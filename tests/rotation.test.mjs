@@ -84,3 +84,18 @@ test('unknown issuance outcome requires explicit recovery before another job can
   assert.notEqual(replacement.jobId, job.jobId);
   assert.equal((await f.worker.status({ jobId: job.jobId })).state, 'superseded');
 });
+
+test('schedule disable is idempotent and rejects an active rotation', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config);
+  assert.equal((await f.worker.getSchedule({ path: f.config.path })).config.intervalSeconds, f.config.intervalSeconds);
+  const job = await f.worker.start({ path: f.config.path });
+  await assert.rejects(f.worker.disable({ path: f.config.path }), /conflict: rotation job is active/);
+  assert.equal((await f.worker.start({ path: f.config.path })).jobId, job.jobId);
+  await f.workflow.run({ payload: { jobId: job.jobId } }, f.step);
+  await f.worker.disable({ path: f.config.path });
+  assert.equal(await f.worker.getSchedule({ path: f.config.path }), null);
+  await f.worker.disable({ path: f.config.path });
+  assert.equal((await f.worker.status({ jobId: job.jobId })).state, 'complete');
+  await assert.rejects(f.worker.start({ path: f.config.path }), /schedule not found/);
+});

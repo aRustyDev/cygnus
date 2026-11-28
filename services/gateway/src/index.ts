@@ -12,6 +12,8 @@ interface KV {
 }
 interface Rotation {
   configure(input: Record<string, unknown>): Promise<unknown>;
+  disable(input: { path: string }): Promise<void>;
+  getSchedule(input: { path: string }): Promise<unknown>;
   start(input: Record<string, unknown>): Promise<unknown>;
   status(input: { jobId: string }): Promise<unknown>;
   recover(input: { jobId: string }): Promise<unknown>;
@@ -102,7 +104,18 @@ export default {
       else {
         const parts = route.split('/');
         if (parts[1] === 'jobs' && parts[2] && request.method === 'GET') result = await env.ROTATION.status({ jobId: parts[2] });
+        else if (parts[1] === 'schedule' && request.method === 'GET') {
+          const path = new URL(request.url).searchParams.get('path');
+          if (!path) return error(400, 'path is required');
+          result = await env.ROTATION.getSchedule({ path });
+        }
         else if (parts[1] === 'configure' && request.method === 'POST') result = await env.ROTATION.configure(await json(request));
+        else if (parts[1] === 'disable' && request.method === 'POST') {
+          const body = await json(request);
+          if (typeof body.path !== 'string' || !body.path) return error(400, 'path is required');
+          await env.ROTATION.disable({ path: body.path });
+          result = null;
+        }
         else if (parts[1] === 'start' && request.method === 'POST') result = await env.ROTATION.start(await json(request));
         else if (parts[1] === 'recover' && request.method === 'POST') {
           const body = await json(request);

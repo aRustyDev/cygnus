@@ -64,6 +64,24 @@ export class RotationScheduler extends DurableObject<Env> {
     config.path, JSON.stringify(config), Date.now() + config.intervalSeconds * 1000);
   }
 
+  async getSchedule(path: string): Promise<{ config: Configuration; nextDue: number } | null> {
+    const row = this.ctx.storage.sql.exec<{ config: string; next_due: number }>(
+      'SELECT config, next_due FROM schedules WHERE path = ?', path,
+    ).toArray()[0];
+    return row ? { config: JSON.parse(row.config) as Configuration, nextDue: row.next_due } : null;
+  }
+
+  async disable(path: string): Promise<void> {
+    this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const active = sql.exec<{ id: string }>(
+        "SELECT id FROM jobs WHERE path = ? AND state NOT IN ('complete', 'superseded') LIMIT 1", path,
+      ).toArray()[0];
+      if (active) throw new Error('conflict: rotation job is active');
+      sql.exec('DELETE FROM schedules WHERE path = ?', path);
+    });
+  }
+
   async due(): Promise<string[]> {
     return this.ctx.storage.sql.exec<{ path: string }>('SELECT path FROM schedules WHERE next_due <= ?', Date.now()).toArray().map((row) => row.path);
   }
@@ -149,6 +167,16 @@ export default class RotationWorker extends WorkerEntrypoint<Env> {
     if (!validConfig(config, this.env.ALLOWED_PROBE_HOSTS)) throw new Error('invalid rotation configuration');
     await this.env.KV.markManaged({ path: config.path });
     await scheduler(this.env).configure(config);
+  }
+
+  async getSchedule(input: { path: string }): Promise<{ config: Configuration; nextDue: number } | null> {
+    if (!input || typeof input.path !== 'string' || !input.path) throw new Error('invalid rotation path');
+    return scheduler(this.env).getSchedule(input.path);
+  }
+
+  async disable(input: { path: string }): Promise<void> {
+    if (!input || typeof input.path !== 'string' || !input.path) throw new Error('invalid rotation path');
+    await scheduler(this.env).disable(input.path);
   }
 
   async start(input: { path: string }): Promise<Job> {

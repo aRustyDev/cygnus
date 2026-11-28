@@ -30,3 +30,29 @@ test('write passes CAS and rejects bad requests and paths', async () => {
   assert.equal((await gateway.fetch(req('secret/data/app%2Fother'),env)).status,400);
   assert.equal((await gateway.fetch(req('secret/data/private'),env)).status,403);
 });
+
+test('schedule disable requires rotation authorization and forwards its path', async () => {
+  let called = false;
+  const rotation = { async disable(input) { called = true; assert.equal(input.path, 'staging/token'); } };
+  const request = () => req('rotation/disable', { method: 'POST', body: JSON.stringify({ path: 'staging/token' }) });
+  const denied = await gateway.fetch(request(), { ...env, ROTATION: rotation });
+  assert.equal(denied.status, 403);
+  assert.equal(called, false);
+  const authorized = { ...env, ROTATION: rotation, POLICY: { authorize: async (_role, path, capability) => path === 'rotation/disable' && capability === 'rotate' } };
+  assert.equal((await gateway.fetch(request(), authorized)).status, 200);
+  assert.equal(called, true);
+});
+
+test('schedule inspection requires rotation authorization and returns configuration', async () => {
+  let called = false;
+  const rotation = { async getSchedule(input) { called = true; assert.equal(input.path, 'staging/token'); return { config: { intervalSeconds: 2592000 }, nextDue: 123 }; } };
+  const request = () => req('rotation/schedule?path=staging%2Ftoken');
+  const denied = await gateway.fetch(request(), { ...env, ROTATION: rotation });
+  assert.equal(denied.status, 403);
+  assert.equal(called, false);
+  const authorized = { ...env, ROTATION: rotation, POLICY: { authorize: async (_role, path, capability) => path === 'rotation/schedule' && capability === 'rotate' } };
+  const result = await gateway.fetch(request(), authorized);
+  assert.equal(result.status, 200);
+  assert.equal((await result.json()).data.config.intervalSeconds, 2592000);
+  assert.equal(called, true);
+});
