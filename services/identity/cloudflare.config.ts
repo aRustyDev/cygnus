@@ -1,0 +1,2 @@
+import { bindings, defineConfig, exports, triggers, defineContainer } from "cf/config";
+export default defineConfig({worker: {name: "cygnus-identity", entrypoint: "./src/index.ts", compatibilityDate: "2026-11-28", workersDev: false, previewUrls: false, observability: {enabled:true, redactQueryString:true, traces:{enabled:true}},  exports: {TokenRecord: exports.durableObject({storage:"sqlite"})}, env: {TOKENS: bindings.durableObject({worker:"cygnus-identity",exportName:"TokenRecord"}), JWT_ROLES: bindings.text("{}")} } });

@@ -1,2 +1,21 @@
-# cygnus
-OpenBao Rewritten as Cloudflare Worker Microservices
+# Cygnus
+
+Cygnus is a Workers-native KV v2-compatible secret service. An isolated 1Password vault stores versioned secret values. Cloudflare Durable Objects store version pointers, token state, rotation schedules, and audit journals.
+
+This is an experimental implementation. Real 1Password, Cloudflare Access, recovery, and upstream CLI integration must be verified in staging before production use. The initial contract covers JWT login, token self-lookup and revocation, KV v2 put/get/list/delete, version reads and CAS. It does not implement OpenBao storage compatibility, seal/unseal, other auth methods, Transit, or dynamic leases.
+
+## Development
+
+Use Node 26.12 or later, Docker, and `npm install`. Run `npm run check` and `npm test`. Set `BAO_CLI` to an OpenBao v2.7.3 binary to include the CLI compatibility test, which uses a local server and mocked external services. Each service has a `cloudflare.config.ts` and can be built from its directory with `npx cf build`. The adapter build also builds its container image. Generated `.cloudflare` output is ignored.
+
+The deployment configuration defaults to empty policy and JWT role maps, no 1Password vault, and no permitted probe hosts. It requires environment-specific settings and Cloudflare resources before deployment. Internal Workers disable workers.dev and preview URLs. The gateway is the only Worker with a workers.dev endpoint enabled.
+
+Provision a separate 1Password vault and a service account with read/write access to that vault. Set `OP_VAULT_ID` in the adapter configuration and supply `OP_SERVICE_ACCOUNT_TOKEN` as an adapter Worker secret. Supply `CLOUDFLARE_API_TOKEN` only to the issuer Worker. Set `ALLOWED_PROBE_HOSTS` on both issuer and rotation Workers to the comma-separated allowed hostnames. Create the `cygnus-audit` R2 bucket. Bind a non-production Access application as the probe target. Configure a Cloudflare alert for the structured `rotation_needs_recovery` and `rotation_grace_deadline` log events.
+
+Set `JWT_ROLES` to a JSON string mapping role names to `issuer`, `audience`, `jwksUri`, `boundClaims`, and `ttlSeconds` values. JWT expiry and the configured TTL bound the issued token lifetime. Set `POLICIES` to a JSON string mapping each role to an array of rules, each with `path` and `capabilities`. Paths refer to API routes such as `secret/data/app` and `secret/metadata/app`; suffix `/*` matches descendants. Capabilities are `read`, `list`, `write`, `delete`, and `rotate`. Policy defaults to deny.
+
+Deploy private services before the gateway, and set the same environment-specific Worker names in all service bindings. No deployment has been performed by this repository setup. The rotation endpoints accept `POST /v1/rotation/configure` with `path`, `accountId`, `serviceTokenId`, `probeUrl`, `intervalSeconds`, `graceSeconds`, and `refreshSeconds`, `POST /v1/rotation/start` with `path`, `GET /v1/rotation/jobs/{jobId}`, and `POST /v1/rotation/recover` with `jobId`. Recovery starts a new issuer operation and is reserved for a deliberate operator action after inspecting the original outcome.
+
+1Password create outcomes that cannot be confirmed leave the affected KV path reserved. The DO periodically reconciles confirmed staged items. Operators must investigate unresolved reservations. Rotation logs identify jobs that need recovery and the previous secret's expiry. After restoring DO state, disable rotation and reconcile every active version with 1Password and Cloudflare Access before resuming.
+
+Secret values are integrity-checked with HMAC-SHA-256. Generate one random 32-byte key, encode it as base64, and set the same `INTEGRITY_KEY` secret on the KV and issuer Workers. Store a recovery copy securely and retain it across deployments, rollback, and Durable Object restores. Key rotation is not implemented. Existing SHA-256 records are verified and migrated on access and when the vault Durable Object wakes and runs its alarm. Unavailable or tampered items remain eligible for retry and require operator investigation. Until every legacy record has been migrated, its unkeyed digest remains vulnerable to offline guessing.

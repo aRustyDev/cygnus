@@ -1,0 +1,101 @@
+import { createServer } from "node:http";
+import sdk from "@1password/sdk";
+
+const vaultId = process.env.OP_VAULT_ID;
+const token = process.env.OP_SERVICE_ACCOUNT_TOKEN;
+if (!vaultId || !token) throw new Error("1Password adapter is not configured");
+
+const client = await sdk.createClient({
+  auth: token,
+  integrationName: "Cygnus",
+  integrationVersion: "v0.1.0",
+});
+
+const titleFor = (operationId) => `cygnus:${operationId}`;
+
+async function find(operationId) {
+  if (typeof operationId !== "string" || !/^[a-zA-Z0-9-]{1,128}$/.test(operationId)) {
+    throw new Error("invalid operation ID");
+  }
+  const items = await client.items.list(vaultId);
+  const matches = items.filter((item) => item.title === titleFor(operationId) && item.state === "active");
+  if (matches.length > 1) throw new Error("ambiguous staged operation");
+  return matches.length === 1 ? { itemId: matches[0].id } : null;
+}
+
+async function stage(input) {
+  if (typeof input.path !== "string" || !input.path || !Number.isSafeInteger(input.version) || input.version < 1 ||
+      !input.data || typeof input.data !== "object" || Array.isArray(input.data)) {
+    throw new Error("invalid staged version");
+  }
+  const existing = await find(input.operationId);
+  if (existing) {
+    const item = await client.items.get(vaultId, existing.itemId);
+    const fields = Object.fromEntries(item.fields.map((field) => [field.id, field.value]));
+    if (fields.path !== input.path || fields.version !== String(input.version) || fields.data !== JSON.stringify(input.data)) {
+      throw new Error("staged operation differs from existing item");
+    }
+    return existing;
+  }
+  const item = await client.items.create({
+    title: titleFor(input.operationId),
+    category: sdk.ItemCategory.SecureNote,
+    vaultId,
+    tags: ["cygnus-managed"],
+    fields: [
+      { id: "operationId", title: "Operation ID", fieldType: sdk.ItemFieldType.Text, value: input.operationId },
+      { id: "path", title: "Path", fieldType: sdk.ItemFieldType.Text, value: input.path },
+      { id: "version", title: "Version", fieldType: sdk.ItemFieldType.Text, value: String(input.version) },
+      { id: "data", title: "Secret data", fieldType: sdk.ItemFieldType.Concealed, value: JSON.stringify(input.data) },
+    ],
+  });
+  return { itemId: item.id };
+}
+
+async function read(itemId) {
+  if (typeof itemId !== "string" || !itemId) throw new Error("invalid item ID");
+  const item = await client.items.get(vaultId, itemId);
+  if (!item.tags.includes("cygnus-managed")) throw new Error("item is not managed by Cygnus");
+  const fields = item.fields.filter((field) => field.id === "data" && field.fieldType === sdk.ItemFieldType.Concealed);
+  if (fields.length !== 1) throw new Error("invalid managed item");
+  const data = JSON.parse(fields[0].value);
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("invalid managed item data");
+  return { data };
+}
+
+// Serialize creation inside the bridge so simultaneous attempts see the same item.
+let staging = Promise.resolve();
+async function serializedStage(input) {
+  const result = staging.then(() => stage(input));
+  staging = result.then(() => undefined, () => undefined);
+  return result;
+}
+
+createServer(async (request, response) => {
+  response.setHeader("Cache-Control", "no-store");
+  if (request.method === "GET" && request.url === "/health") {
+    response.writeHead(200).end();
+    return;
+  }
+  response.setHeader("Content-Type", "application/json");
+  if (request.method !== "POST" || !["/stage", "/find", "/read"].includes(request.url)) {
+    response.writeHead(404).end(JSON.stringify({ error: "not found" }));
+    return;
+  }
+  try {
+    let body = "";
+    for await (const chunk of request) {
+      body += chunk;
+      if (body.length > 1024 * 1024) throw new Error("request too large");
+    }
+    const input = JSON.parse(body);
+    let result;
+    if (request.url === "/stage") result = await serializedStage(input);
+    if (request.url === "/find") result = await find(input.operationId);
+    if (request.url === "/read") result = await read(input.itemId);
+    response.writeHead(200).end(JSON.stringify(result));
+  } catch {
+    // SDK errors can include sensitive data, so never propagate them.
+    response.writeHead(503).end(JSON.stringify({ error: "1Password operation failed or requires reconciliation" }));
+  }
+}).listen(8080, "0.0.0.0");

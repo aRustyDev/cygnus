@@ -1,0 +1,69 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { readFile } from 'node:fs/promises';
+import ts from 'typescript';
+import * as jose from 'jose';
+
+globalThis.IdentityBase = class { constructor(ctx, env) { this.ctx = ctx; this.env = env; } };
+const { publicKey, privateKey } = await jose.generateKeyPair('ES256', { extractable: true });
+const publicJwk = await jose.exportJWK(publicKey);
+publicJwk.kid = 'test-key';
+globalThis.identityJose = { ...jose, createRemoteJWKSet: () => jose.createLocalJWKSet({ keys: [publicJwk] }) };
+async function load(path, replacement) {
+  const source = await readFile(new URL(path, import.meta.url), 'utf8');
+  const js = ts.transpileModule(replacement(source), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
+  return import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+}
+const { TokenRecord, default: Identity } = await load('../services/identity/src/index.ts', (source) => source
+  .replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.IdentityBase, WorkerEntrypoint = globalThis.IdentityBase;')
+  .replace("import { createRemoteJWKSet, jwtVerify } from 'jose';", 'const { createRemoteJWKSet, jwtVerify } = globalThis.identityJose;'));
+const { default: Policy } = await load('../services/policy/src/index.ts', (source) => source
+  .replace("import { WorkerEntrypoint } from 'cloudflare:workers';", 'const WorkerEntrypoint = globalThis.IdentityBase;'));
+
+test('JWT claims, expiry and token revocation control access', async () => {
+  const records = new Map();
+  const namespace = { getByName(name) {
+    if (!records.has(name)) {
+      const db = new DatabaseSync(':memory:');
+      records.set(name, new TokenRecord({ storage: { sql: { exec(sql, ...args) {
+        const stmt = db.prepare(sql);
+        if (stmt.columns().length) return { toArray: () => stmt.all(...args) };
+        stmt.run(...args);
+        return { toArray: () => [] };
+      } } } }, {}));
+    }
+    return records.get(name);
+  } };
+  const role = { issuer: 'https://issuer.example', audience: 'cygnus', jwksUri: 'https://issuer.example/keys', boundClaims: { team: 'ops' }, ttlSeconds: 300 };
+  const identity = new Identity({}, { TOKENS: namespace, JWT_ROLES: JSON.stringify({ ops: role }) });
+  const makeJwt = (team) => new jose.SignJWT({ team }).setProtectedHeader({ alg: 'ES256', kid: 'test-key' })
+    .setIssuer(role.issuer).setAudience(role.audience).setSubject('workload').setExpirationTime('5m').sign(privateKey);
+  await assert.rejects(identity.login('ops', await makeJwt('other')), /invalid credentials/);
+  const login = await identity.login('ops', await makeJwt('ops'));
+  assert.equal((await identity.lookup(login.client_token)).subject, 'workload');
+  assert.equal(await identity.revoke(login.client_token), true);
+  assert.equal(await identity.lookup(login.client_token), null);
+  const expired = await new jose.SignJWT({ team: 'ops' }).setProtectedHeader({ alg: 'ES256', kid: 'test-key' })
+    .setIssuer(role.issuer).setAudience(role.audience).setSubject('workload').setExpirationTime('1s ago').sign(privateKey);
+  await assert.rejects(identity.login('ops', expired), /invalid credentials/);
+});
+
+test('policy denies unmatched capabilities and traversal paths', async () => {
+  const policy = new Policy({}, { POLICIES: JSON.stringify({ ops: [{ path: 'secret/data/team/*', capabilities: ['read'] }] }) });
+  assert.equal(await policy.authorize('ops', 'secret/data/team/key', 'read'), true);
+  assert.equal(await policy.authorize('ops', 'secret/data/team/key', 'write'), false);
+  assert.equal(await policy.authorize('ops', 'secret/data/team/../key', 'read'), false);
+  assert.equal(await policy.authorize('unknown', 'secret/data/team/key', 'read'), false);
+});
+
+test('mount discovery permits only mounts granted to a role', async () => {
+  const policy = new Policy({}, { POLICIES: JSON.stringify({ ops: [
+    { path: 'secret/data/team/*', capabilities: ['write'] },
+    { path: 'other/metadata', capabilities: ['list'] },
+  ] }) });
+  assert.equal(await policy.authorizeMount('ops', 'secret'), true);
+  assert.equal(await policy.authorizeMount('ops', 'other'), true);
+  assert.equal(await policy.authorizeMount('ops', 'unknown'), false);
+  assert.equal(await policy.authorizeMount('missing', 'secret'), false);
+});
