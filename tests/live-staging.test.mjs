@@ -124,6 +124,28 @@ test('live staging validates 1Password-backed KV and optionally Access rotation'
   const kvEnv = { ...vaultEnv, VAULT: { getByName: () => vault } };
   const kv = new KV({}, kvEnv);
   const rotationKV = new RotationKV({}, kvEnv);
+  if (process.env.CYGNUS_RECONCILE_OPERATION_ID) {
+    requireValue(accessEnabled, 'Reconciliation requires Access staging configuration');
+    const operationId = process.env.CYGNUS_RECONCILE_OPERATION_ID;
+    const path = process.env.CYGNUS_RECONCILE_PATH;
+    requireValue(path && path.startsWith('staging/rotation/'), 'Reconciliation requires the staging rotation path');
+    const staged = await adapter.findStagedVersion({ operationId });
+    requireValue(staged?.itemId, 'Staged replacement could not be found');
+    await rotationKV.markManaged({ path });
+    const reservation = await rotationKV.reserveRotation({ path, jobId: operationId });
+    requireValue(reservation.version === 1, 'Unexpected reconstruction version');
+    const issuer = new Issuer({}, { ADAPTER: adapter, INTEGRITY_KEY: integrityKey,
+      CLOUDFLARE_API_TOKEN: process.env.CLOUDFLARE_API_TOKEN, ALLOWED_PROBE_HOSTS: probe.hostname });
+    const verified = await issuer.verify({ jobId: operationId, path, version: 1,
+      accountId: process.env.CYGNUS_ACCESS_ACCOUNT_ID,
+      serviceTokenId: process.env.CYGNUS_ACCESS_SERVICE_TOKEN_ID, probeUrl: probe.href,
+      previousExpiresAt: 0 }, staged.itemId);
+    await rotationKV.promoteRotation({ path, jobId: operationId, itemId: staged.itemId, digest: verified.digest });
+    const credential = (await kv.read({ path })).data;
+    requireValue(typeof credential.client_id === 'string' && typeof credential.client_secret === 'string',
+      'Reconciled credential is incomplete');
+    return;
+  }
   const testPath = `staging/${randomUUID()}`;
   const value = randomBytes(32).toString('base64');
   const stored = await kv.write({ path: testPath, data: { value } });
@@ -157,7 +179,17 @@ test('live staging validates 1Password-backed KV and optionally Access rotation'
     intervalSeconds: 7200, graceSeconds: 3600, refreshSeconds: 300 });
   const job = await rotation.start({ path: rotationPath });
   const workflow = new RotationWorkflow({}, workflowEnv);
-  const steps = { async do(_name, options, callback) { return (callback ?? options)(); } };
+  const steps = { async do(name, options, callback) {
+    const action = callback ?? options;
+    if (name !== 'verify replacement') return action();
+    for (let attempt = 0; attempt < 10; attempt++) {
+      try { return await action(); }
+      catch (error) {
+        if (attempt === 9) throw error;
+        await new Promise(resolve => setTimeout(resolve, 2000));
+      }
+    }
+  } };
   const result = await workflow.run({ payload: { jobId: job.jobId } }, steps);
   requireValue(result.state === 'complete', `Access rotation did not complete: ${result.state}`);
   requireValue((await rotation.status({ jobId: job.jobId }))?.state === 'complete', 'Rotation status did not commit');
