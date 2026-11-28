@@ -32,6 +32,8 @@ function probeAllowed(url: string, allowedHosts: string): boolean {
 }
 
 export default class IssuerWorker extends WorkerEntrypoint<Env> {
+  fetch(): Response { return new Response(null, { status: 404 }); }
+
   async issue(input: Issuance): Promise<{ itemId: string; digest: string }> {
     if (!/^[0-9a-f]{32}$/i.test(input.accountId) || !/^[0-9a-f-]{36}$/i.test(input.serviceTokenId) ||
         !probeAllowed(input.probeUrl, this.env.ALLOWED_PROBE_HOSTS) || input.previousExpiresAt <= Date.now()) {

@@ -10,6 +10,8 @@ interface Env {
 }
 
 export default class PolicyWorker extends WorkerEntrypoint<Env> {
+  fetch(): Response { return new Response(null, { status: 404 }); }
+
   async authorizeMount(role: string, mount: string): Promise<boolean> {
     if (!mount || mount.includes('/') || mount.includes('*')) return false;
     let policies: unknown;
