@@ -46,7 +46,7 @@ export default class IssuerWorker extends WorkerEntrypoint<Env> {
       method: 'POST',
       headers: { Authorization: `Bearer ${this.env.CLOUDFLARE_API_TOKEN}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ previous_client_secret_expires_at: new Date(input.previousExpiresAt).toISOString() }),
-      redirect: 'error',
+      redirect: 'manual',
       signal: AbortSignal.timeout(15000),
     });
     if (!response.ok) throw new Error('issuer call failed or its outcome is unknown');

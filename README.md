@@ -18,6 +18,8 @@ Deploy private services before the gateway, and set the same environment-specifi
 
 1Password create outcomes that cannot be confirmed leave the affected KV path reserved. The DO periodically reconciles confirmed staged items. Operators must investigate unresolved reservations. Rotation logs identify jobs that need recovery and the previous secret's expiry. After restoring DO state, disable rotation and reconcile every active version with 1Password and Cloudflare Access before resuming.
 
+The identity and issuer Workers enable Cloudflare’s `global_fetch_strictly_public` compatibility flag so a JWKS endpoint or Access probe on the same zone is fetched through public routing. Configure JWT issuer URLs and the probe-host allowlist deliberately because these requests pass through the public security and routing path.
+
 Secret values are integrity-checked with HMAC-SHA-256. Generate one random 32-byte key, encode it as base64, and set the same `INTEGRITY_KEY` secret on the KV and issuer Workers. Store a recovery copy securely and retain it across deployments, rollback, and Durable Object restores. Key rotation is not implemented. Existing SHA-256 records are verified and migrated on access and when the vault Durable Object wakes and runs its alarm. Unavailable or tampered items remain eligible for retry and require operator investigation. Until every legacy record has been migrated, its unkeyed digest remains vulnerable to offline guessing.
 
 ## Live staging validation
