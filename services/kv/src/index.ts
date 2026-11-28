@@ -1,5 +1,5 @@
 import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
-import { signSecret, verifySecret, verifyLegacy } from '../../shared/integrity';
+import { signSecret, verifySecret } from '../../shared/integrity';
 
 type SecretData = Record<string, unknown>;
 type VersionRow = { path: string; version: number; item_id: string; digest: string; created_at: string; deleted_at: string | null };
@@ -23,9 +23,7 @@ export class Vault extends DurableObject<VaultEnv> {
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS audit_outbox (id TEXT PRIMARY KEY, action TEXT NOT NULL, path TEXT NOT NULL, version INTEGER, created_at TEXT NOT NULL)`);
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS operations (operation_id TEXT PRIMARY KEY, path TEXT NOT NULL, version INTEGER NOT NULL, digest TEXT NOT NULL)`);
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS stage_attempts (operation_id TEXT PRIMARY KEY)`);
-      ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS integrity_migration (id INTEGER PRIMARY KEY CHECK (id = 1), path TEXT NOT NULL, version INTEGER NOT NULL)`);
-      const legacy = ctx.storage.sql.exec("SELECT path FROM versions WHERE length(digest) = 64 UNION ALL SELECT path FROM pending WHERE length(digest) = 64 LIMIT 1").toArray();
-      if (legacy.length && await ctx.storage.getAlarm() === null) await ctx.storage.setAlarm(Date.now() + 1_000);
+
     });
   }
 
@@ -34,7 +32,7 @@ export class Vault extends DurableObject<VaultEnv> {
       const sql = this.ctx.storage.sql;
       const finished = sql.exec<{ path: string; version: number; digest: string }>('SELECT path, version, digest FROM operations WHERE operation_id = ?', input.operationId).toArray()[0];
       if (finished) {
-        if (finished.path !== input.path || (input.digest !== null && finished.digest !== input.digest)) fail('conflict: operation ID reused');
+        if (finished.path !== input.path) fail('conflict: operation ID reused');
         const row = sql.exec<VersionRow>('SELECT * FROM versions WHERE path = ? AND version = ?', finished.path, finished.version).toArray()[0];
         return { path: row.path, version: row.version, operation_id: input.operationId, digest: input.digest, kind: input.kind, created_at: row.created_at };
       }
@@ -60,76 +58,26 @@ export class Vault extends DurableObject<VaultEnv> {
   }
 
   async alarm(): Promise<void> {
-    const cursor = this.ctx.storage.sql.exec<{ path: string; version: number }>('SELECT path, version FROM integrity_migration WHERE id = 1').toArray()[0];
-    const versions = this.ctx.storage.sql.exec<VersionRow>(
-      'SELECT * FROM versions WHERE length(digest) = 64 AND (path > ? OR (path = ? AND version > ?)) ORDER BY path, version LIMIT 100',
-      cursor?.path ?? '', cursor?.path ?? '', cursor?.version ?? 0,
-    ).toArray();
-    for (const row of versions) {
-      try {
-        const actual = await this.env.ADAPTER.readVersion({ itemId: row.item_id });
-        if (!await verifyLegacy(actual.data, row.digest)) continue;
-        const tag = await signSecret(this.env.INTEGRITY_KEY, row.path, actual.data);
-        this.migrateVersion({ row, tag });
-      } catch {
-        // Keep legacy records for retry when the vault becomes available.
-      }
-    }
-    if (versions.length) {
-      const last = versions[versions.length - 1];
-      this.ctx.storage.sql.exec('INSERT INTO integrity_migration VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET path = excluded.path, version = excluded.version', last.path, last.version);
-    } else {
-      // A subsequent scan revisits failures without starving later records.
-      this.ctx.storage.sql.exec('DELETE FROM integrity_migration WHERE id = 1');
-    }
     const rows = this.ctx.storage.sql.exec<PendingRow>("SELECT * FROM pending WHERE kind = 'write'").toArray();
     for (const row of rows) {
       try {
+        if (this.cancelUnstarted({ path: row.path, operationId: row.operation_id })) continue;
         const staged = await this.env.ADAPTER.findStagedVersion({ operationId: row.operation_id });
         if (!staged || !row.digest) continue;
         const actual = await this.env.ADAPTER.readVersion({ itemId: staged.itemId });
-        const tag = await this.migratePending(row, actual.data);
-        this.commit({ path: row.path, operationId: row.operation_id, itemId: staged.itemId, digest: tag });
+        if (!await verifySecret(this.env.INTEGRITY_KEY, row.path, actual.data, row.digest, 0, row.operation_id)) fail('integrity: pending content differs');
+        const tag = await signSecret(this.env.INTEGRITY_KEY, row.path, actual.data, row.version, staged.itemId);
+        this.commit({ path: row.path, operationId: row.operation_id, itemId: staged.itemId, digest: tag, pendingDigest: row.digest });
       } catch {
         // Keep the reservation for the next reconciliation attempt.
       }
     }
-    if (this.ctx.storage.sql.exec("SELECT path FROM pending WHERE kind = 'write' UNION ALL SELECT path FROM versions WHERE length(digest) = 64 LIMIT 1").toArray().length) {
+    if (this.ctx.storage.sql.exec("SELECT path FROM pending WHERE kind = 'write' LIMIT 1").toArray().length) {
       await this.ctx.storage.setAlarm(Date.now() + 300_000);
     }
   }
 
-  migrateVersion(input: { row: VersionRow; tag: string }): void {
-    this.ctx.storage.transactionSync(() => {
-      const sql = this.ctx.storage.sql;
-      const current = sql.exec<VersionRow>('SELECT * FROM versions WHERE path = ? AND version = ?', input.row.path, input.row.version).toArray()[0];
-      if (!current || current.item_id !== input.row.item_id) fail('conflict: version changed');
-      if (current.digest === input.tag) return;
-      if (current.digest !== input.row.digest) fail('conflict: digest changed');
-      sql.exec('UPDATE versions SET digest = ? WHERE path = ? AND version = ?', input.tag, input.row.path, input.row.version);
-      sql.exec('UPDATE operations SET digest = ? WHERE path = ? AND version = ? AND digest = ?', input.tag, input.row.path, input.row.version, input.row.digest);
-    });
-  }
-
-  async migratePending(row: PendingRow, data: SecretData): Promise<string> {
-    if (!row.digest) fail('integrity: missing pending digest');
-    if (row.digest.startsWith('hmac-sha256:')) {
-      if (!await verifySecret(this.env.INTEGRITY_KEY, row.path, data, row.digest)) fail('integrity: pending content differs');
-      return row.digest;
-    }
-    if (!await verifyLegacy(data, row.digest)) fail('integrity: legacy pending content differs');
-    const tag = await signSecret(this.env.INTEGRITY_KEY, row.path, data);
-    this.ctx.storage.transactionSync(() => {
-      const current = this.ctx.storage.sql.exec<PendingRow>('SELECT * FROM pending WHERE path = ?', row.path).toArray()[0];
-      if (!current || current.operation_id !== row.operation_id) fail('conflict: pending operation changed');
-      if (current.digest === tag) return;
-      if (current.digest !== row.digest) fail('conflict: pending digest changed');
-      this.ctx.storage.sql.exec('UPDATE pending SET digest = ? WHERE path = ? AND operation_id = ?', tag, row.path, row.operation_id);
-    });
-    return tag;
-  }
-
-  commit(input: { path: string; operationId: string; itemId: string; digest: string }): VersionRow {
+  commit(input: { path: string; operationId: string; itemId: string; digest: string; pendingDigest?: string }): VersionRow {
     return this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
       const finished = sql.exec<{ path: string; version: number; digest: string }>('SELECT path, version, digest FROM operations WHERE operation_id = ?', input.operationId).toArray()[0];
@@ -140,7 +88,7 @@ export class Vault extends DurableObject<VaultEnv> {
       }
       const pending = sql.exec<PendingRow>('SELECT * FROM pending WHERE path = ?', input.path).toArray()[0];
       if (!pending || pending.operation_id !== input.operationId) fail('conflict: reservation not found');
-      if (pending.digest !== null && pending.digest !== input.digest) fail('conflict: content changed');
+      if (pending.digest !== null && pending.digest !== input.pendingDigest) fail('conflict: content changed');
       sql.exec('INSERT INTO versions VALUES (?, ?, ?, ?, ?, NULL)', input.path, pending.version, input.itemId, input.digest, pending.created_at);
       sql.exec('INSERT INTO operations VALUES (?, ?, ?, ?)', input.operationId, input.path, pending.version, input.digest);
       sql.exec('UPDATE paths SET current_version = ? WHERE path = ?', pending.version, input.path);
@@ -217,6 +165,17 @@ export class Vault extends DurableObject<VaultEnv> {
     return this.ctx.storage.sql.exec<{ path: string; version: number; digest: string }>('SELECT path, version, digest FROM operations WHERE operation_id = ?', input.operationId).toArray()[0] ?? null;
   }
 
+  cancelUnstarted(input: { path: string; operationId: string }): boolean {
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const pending = sql.exec<PendingRow>('SELECT * FROM pending WHERE path = ?', input.path).toArray()[0];
+      if (!pending || pending.operation_id !== input.operationId || pending.kind !== 'write') return false;
+      if (sql.exec('SELECT operation_id FROM stage_attempts WHERE operation_id = ?', input.operationId).toArray().length) return false;
+      sql.exec('DELETE FROM pending WHERE path = ? AND operation_id = ?', input.path, input.operationId);
+      return true;
+    });
+  }
+
   beginStage(input: { path: string; operationId: string }): boolean {
     return this.ctx.storage.transactionSync(() => {
       const pending = this.ctx.storage.sql.exec<PendingRow>('SELECT * FROM pending WHERE path = ?', input.path).toArray()[0];
@@ -242,29 +201,28 @@ export default class KvWorker extends WorkerEntrypoint<VaultEnv> {
 
   async write(input: { path: string; data: SecretData; cas?: number; requestId?: string }) {
     const operationId = input.requestId ?? crypto.randomUUID();
-    const contentDigest = await signSecret(this.env.INTEGRITY_KEY, input.path, input.data);
+    const contentDigest = await signSecret(this.env.INTEGRITY_KEY, input.path, input.data, 0, operationId);
     const completed = await this.vault().completed({ operationId });
     if (completed) {
       if (completed.path !== input.path) fail('conflict: operation ID reused');
       const row = await this.vault().get({ path: input.path, version: completed.version });
-      if (completed.digest !== contentDigest) {
-        if (!await verifyLegacy(input.data, completed.digest)) fail('conflict: operation ID reused');
-        const actual = await this.env.ADAPTER.readVersion({ itemId: row.item_id });
-        if (!await verifyLegacy(actual.data, row.digest)) fail('integrity: legacy secret content differs');
-        await this.vault().migrateVersion({ row, tag: contentDigest });
-      }
+      if (!await verifySecret(this.env.INTEGRITY_KEY, row.path, input.data, row.digest, row.version, row.item_id)) fail('conflict: operation ID reused');
       return { created_time: row.created_at, deletion_time: row.deleted_at ?? '', destroyed: false, version: row.version };
     }
     const previous = await this.vault().pending({ path: input.path });
-    if (previous?.kind === 'write' && previous.operation_id === operationId && previous.digest && !previous.digest.startsWith('hmac-sha256:')) {
-      await this.vault().migratePending(previous, input.data);
-    }
     if (previous?.kind === 'write' && previous.operation_id !== operationId) {
-      const staged = await this.env.ADAPTER.findStagedVersion({ operationId: previous.operation_id });
-      if (staged) await this.recover({ path: input.path });
+      if (!await this.vault().cancelUnstarted({ path: input.path, operationId: previous.operation_id })) {
+        const staged = await this.env.ADAPTER.findStagedVersion({ operationId: previous.operation_id });
+        if (staged) await this.recover({ path: input.path });
+      }
     }
     const reservation = await this.vault().reserve({ path: input.path, cas: input.cas, operationId, digest: contentDigest, kind: 'write' });
-    const found = await this.env.ADAPTER.findStagedVersion({ operationId });
+    let found: { itemId: string } | null;
+    try { found = await this.env.ADAPTER.findStagedVersion({ operationId }); }
+    catch (error) {
+      await this.vault().cancelUnstarted({ path: input.path, operationId });
+      throw error;
+    }
     let staged = found;
     if (!staged) {
       const firstAttempt = await this.vault().beginStage({ path: input.path, operationId });
@@ -272,21 +230,16 @@ export default class KvWorker extends WorkerEntrypoint<VaultEnv> {
       staged = await this.env.ADAPTER.stageVersion({ operationId, path: input.path, version: reservation.version, data: input.data });
     }
     const actual = await this.env.ADAPTER.readVersion({ itemId: staged.itemId });
-    if (!await verifySecret(this.env.INTEGRITY_KEY, input.path, actual.data, contentDigest)) fail('integrity: staged content differs');
-    const row = await this.vault().commit({ path: input.path, operationId, itemId: staged.itemId, digest: contentDigest });
+    if (!await verifySecret(this.env.INTEGRITY_KEY, input.path, actual.data, contentDigest, 0, operationId)) fail('integrity: staged content differs');
+    const digest = await signSecret(this.env.INTEGRITY_KEY, input.path, actual.data, reservation.version, staged.itemId);
+    const row = await this.vault().commit({ path: input.path, operationId, itemId: staged.itemId, digest, pendingDigest: contentDigest });
     return { created_time: row.created_at, deletion_time: row.deleted_at ?? '', destroyed: false, version: row.version };
   }
 
   async read(input: { path: string; version?: number }) {
     const row = await this.vault().get(input);
     const result = await this.env.ADAPTER.readVersion({ itemId: row.item_id });
-    if (row.digest.startsWith('hmac-sha256:')) {
-      if (!await verifySecret(this.env.INTEGRITY_KEY, row.path, result.data, row.digest)) fail('integrity: secret content differs');
-    } else {
-      if (!await verifyLegacy(result.data, row.digest)) fail('integrity: legacy secret content differs');
-      const tag = await signSecret(this.env.INTEGRITY_KEY, row.path, result.data);
-      await this.vault().migrateVersion({ row, tag });
-    }
+    if (!await verifySecret(this.env.INTEGRITY_KEY, row.path, result.data, row.digest, row.version, row.item_id)) fail('integrity: secret content differs or requires trusted re-import');
     return { data: result.data, metadata: { created_time: row.created_at, deletion_time: row.deleted_at ?? '', destroyed: false, version: row.version } };
   }
 
@@ -298,8 +251,9 @@ export default class KvWorker extends WorkerEntrypoint<VaultEnv> {
     const staged = await this.env.ADAPTER.findStagedVersion({ operationId: pending.operation_id });
     if (!staged) fail('needs_recovery: staged item not yet confirmed');
     const actual = await this.env.ADAPTER.readVersion({ itemId: staged.itemId });
-    const tag = await this.vault().migratePending(pending, actual.data);
-    return this.vault().commit({ path: input.path, operationId: pending.operation_id, itemId: staged.itemId, digest: tag });
+    if (!await verifySecret(this.env.INTEGRITY_KEY, input.path, actual.data, pending.digest, 0, pending.operation_id)) fail('integrity: pending content differs');
+    const digest = await signSecret(this.env.INTEGRITY_KEY, input.path, actual.data, pending.version, staged.itemId);
+    return this.vault().commit({ path: input.path, operationId: pending.operation_id, itemId: staged.itemId, digest, pendingDigest: pending.digest });
   }
 }
 
@@ -309,7 +263,10 @@ export class RotationKV extends WorkerEntrypoint<VaultEnv> {
   async reserveRotation(input: { path: string; jobId: string }) { return this.vault().reserve({ path: input.path, operationId: input.jobId, digest: null, kind: 'rotation' }); }
   async promoteRotation(input: { path: string; jobId: string; itemId: string; digest: string }) {
     const actual = await this.env.ADAPTER.readVersion({ itemId: input.itemId });
-    if (!await verifySecret(this.env.INTEGRITY_KEY, input.path, actual.data, input.digest)) fail('integrity: staged rotation content differs');
+    const pending = await this.vault().pending({ path: input.path });
+    const completed = await this.vault().completed({ operationId: input.jobId });
+    const version = pending?.operation_id === input.jobId ? pending.version : completed?.path === input.path ? completed.version : undefined;
+    if (!version || !await verifySecret(this.env.INTEGRITY_KEY, input.path, actual.data, input.digest, version, input.itemId)) fail('integrity: staged rotation content differs');
     return this.vault().commit({ path: input.path, operationId: input.jobId, itemId: input.itemId, digest: input.digest });
   }
   async pending(input: { path: string }) { return this.vault().pending(input); }

@@ -23,15 +23,24 @@ const { default: Policy } = await load('../services/policy/src/index.ts', (sourc
 
 test('JWT claims, expiry and token revocation control access', async () => {
   const records = new Map();
+  const events = new Map();
+  let failAfterRecord = false;
+  const audit = { async record(event) {
+    const key = `${event.requestId}:${event.phase}`;
+    if (events.has(key)) assert.deepEqual(events.get(key), event);
+    events.set(key, event);
+    if (failAfterRecord) { failAfterRecord = false; throw Error('ack lost'); }
+  } };
   const namespace = { getByName(name) {
     if (!records.has(name)) {
       const db = new DatabaseSync(':memory:');
-      records.set(name, new TokenRecord({ storage: { sql: { exec(sql, ...args) {
+      const storage = { transactionSync(fn) { db.exec('BEGIN'); try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; } }, async setAlarm(value) { this.alarmTime = value; }, sql: { exec(sql, ...args) {
         const stmt = db.prepare(sql);
         if (stmt.columns().length) return { toArray: () => stmt.all(...args) };
         stmt.run(...args);
         return { toArray: () => [] };
-      } } } }, {}));
+      } } };
+      records.set(name, new TokenRecord({ storage }, { AUDIT: audit }));
     }
     return records.get(name);
   } };
@@ -40,10 +49,33 @@ test('JWT claims, expiry and token revocation control access', async () => {
   const makeJwt = (team) => new jose.SignJWT({ team }).setProtectedHeader({ alg: 'ES256', kid: 'test-key' })
     .setIssuer(role.issuer).setAudience(role.audience).setSubject('workload').setExpirationTime('5m').sign(privateKey);
   await assert.rejects(identity.login('ops', await makeJwt('other')), /invalid credentials/);
-  const login = await identity.login('ops', await makeJwt('ops'));
+  const unavailable = new Identity({}, { TOKENS: {getByName: () => ({issue: async () => { throw Error('token storage unavailable'); }})}, JWT_ROLES: JSON.stringify({ ops: role }) });
+  await assert.rejects(unavailable.login('ops', await makeJwt('ops')), /token storage unavailable/);
+  const validJwt = await makeJwt('ops');
+  const localJwks = globalThis.identityJose.createRemoteJWKSet;
+  try {
+    for (const failure of [new TypeError('network down'), new jose.errors.JWKSTimeout(), new jose.errors.JOSEError('JWKS HTTP 503'), new jose.errors.JWKSInvalid('bad JWKS')]) {
+      globalThis.identityJose.createRemoteJWKSet = () => async () => { throw failure; };
+      // The module's import replacement captures createRemoteJWKSet at load time;
+      // use a fresh module to exercise the provider failures.
+      const { default: UnavailableIdentity } = await load('../services/identity/src/index.ts', (source) => source
+        .replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.IdentityBase, WorkerEntrypoint = globalThis.IdentityBase;')
+        .replace("import { createRemoteJWKSet, jwtVerify } from 'jose';", 'const { createRemoteJWKSet, jwtVerify } = globalThis.identityJose;') + `\n// ${failure.constructor.name}`);
+      await assert.rejects(new UnavailableIdentity({}, { TOKENS: namespace, JWT_ROLES: JSON.stringify({ ops: role }) }).login('ops', validJwt), /identity provider unavailable/);
+    }
+  } finally { globalThis.identityJose.createRemoteJWKSet = localJwks; }
+  const login = await identity.login('ops', validJwt);
   assert.equal((await identity.lookup(login.client_token)).subject, 'workload');
   assert.equal(await identity.revoke(login.client_token), true);
   assert.equal(await identity.lookup(login.client_token), null);
+  const record = [...records.values()][0];
+  assert.ok(record.ctx.storage.alarmTime);
+  failAfterRecord = true;
+  await record.alarm();
+  assert.ok(record.ctx.storage.alarmTime > Date.now());
+  await record.alarm();
+  assert.deepEqual([...events.values()].map(e => e.phase).sort(), ['token-issued', 'token-revoked']);
+  assert.doesNotMatch(JSON.stringify([...events.values()]), /hvs\.|private-key/);
   const expired = await new jose.SignJWT({ team: 'ops' }).setProtectedHeader({ alg: 'ES256', kid: 'test-key' })
     .setIssuer(role.issuer).setAudience(role.audience).setSubject('workload').setExpirationTime('1s ago').sign(privateKey);
   await assert.rejects(identity.login('ops', expired), /invalid credentials/);

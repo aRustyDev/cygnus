@@ -15,6 +15,8 @@ const { RotationScheduler, RotationWorkflow, default: Rotation } = await import(
 function fixture() {
   const db = new DatabaseSync(':memory:');
   const storage = {
+    async getAlarm() { return this.alarmTime ?? null; },
+    async setAlarm(value) { this.alarmTime = value; },
     sql: { exec(query, ...params) {
       const statement = db.prepare(query);
       if (statement.columns().length) return { toArray: () => statement.all(...params) };
@@ -32,6 +34,7 @@ function fixture() {
   let issueCount = 0;
   let item = null;
   let failVerify = false;
+  const auditEvents = new Map();
   const env = {
     ALLOWED_PROBE_HOSTS: 'probe.example.com',
     SCHEDULER: { getByName: () => sched },
@@ -48,14 +51,20 @@ function fixture() {
       async issue() { issueCount++; item = { itemId: 'item' }; return item; },
       async verify() { if (failVerify) throw Error('probe unavailable'); return { digest: 'digest' }; },
     },
+    AUDIT: { async record(event) {
+      const key = `${event.requestId}:${event.phase}`;
+      if (auditEvents.has(key)) assert.deepEqual(auditEvents.get(key), event);
+      auditEvents.set(key, event);
+    } },
   };
   const config = { path: 'access/test', accountId: 'a'.repeat(32), serviceTokenId: 'b'.repeat(36),
     probeUrl: 'https://probe.example.com/check', intervalSeconds: 8000, graceSeconds: 4000, refreshSeconds: 600 };
   const worker = new Rotation({}, env);
+  sched.env = env;
   const workflow = new RotationWorkflow({}, env);
   const step = { async do(_name, options, callback) { return (callback ?? options)(); } };
-  return { worker, workflow, sched, env, config, step, jobs,
-    setFailVerify(value) { failVerify = value; }, get issueCount() { return issueCount; } };
+  return { worker, workflow, sched, env, config, step, jobs, db, auditEvents,
+    setFailVerify(value) { failVerify = value; }, setItem(value) { item = value; }, get issueCount() { return issueCount; } };
 }
 
 test('verification retry reconciles the staged item without issuing twice', async () => {
@@ -70,7 +79,7 @@ test('verification retry reconciles the staged item without issuing twice', asyn
   assert.equal(f.issueCount, 1);
 });
 
-test('unknown issuance outcome requires explicit recovery before another job can issue', async () => {
+test('unknown issuance never starts a second call, even if the original workflow has finished', async () => {
   const f = fixture();
   await f.worker.configure(f.config);
   f.env.ISSUER.issue = async () => { throw Error('response lost'); };
@@ -78,11 +87,171 @@ test('unknown issuance outcome requires explicit recovery before another job can
   const result = await f.workflow.run({ payload: { jobId: job.jobId } }, f.step);
   assert.equal(result.state, 'needs_recovery');
   assert.equal((await f.worker.start({ path: f.config.path })).jobId, job.jobId);
-  await assert.rejects(f.worker.recover({ jobId: job.jobId }), /not finished/);
   f.jobs.set(job.jobId, 'complete');
-  const replacement = await f.worker.recover({ jobId: job.jobId });
-  assert.notEqual(replacement.jobId, job.jobId);
-  assert.equal((await f.worker.status({ jobId: job.jobId })).state, 'superseded');
+  await assert.rejects(f.worker.recover({ jobId: job.jobId }), /no staged item confirmed/);
+  assert.equal((await f.worker.start({ path: f.config.path })).jobId, job.jobId);
+  f.setItem({ itemId: 'late-item' });
+  assert.equal((await f.worker.recover({ jobId: job.jobId })).state, 'complete');
+  assert.equal(f.issueCount, 0);
+});
+
+test('one provider token cannot be configured for two paths or changed while active', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config);
+  await assert.rejects(f.worker.configure({ ...f.config, path: 'other', accountId: f.config.accountId.toUpperCase() }), /already has a rotation schedule/);
+  await assert.rejects(f.worker.configure({ ...f.config, serviceTokenId: 'c'.repeat(36) }), /disable the schedule/);
+  await f.worker.start({ path: f.config.path });
+  await assert.rejects(f.worker.configure(f.config), /job is active/);
+});
+
+test('legacy duplicate schedules and active jobs fail closed', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config);
+  const other = { ...f.config, path: 'other' };
+  f.db.prepare('INSERT INTO schedules(path, config, next_due) VALUES (?, ?, ?)').run(other.path, JSON.stringify(other), 0);
+  await assert.rejects(f.worker.start({ path: f.config.path }), /multiple rotation schedules/);
+  const makeJob = (id, config) => ({ ...config, jobId: id, state: 'reserved', createdAt: Date.now(), previousExpiresAt: 0 });
+  for (const [id, config] of [['a', f.config], ['b', other]]) {
+    const job = makeJob(id, config);
+    f.db.prepare('INSERT INTO jobs(id, path, state, job) VALUES (?, ?, ?, ?)').run(id, config.path, job.state, JSON.stringify(job));
+  }
+  await assert.rejects(f.sched.claimIssuer('a'), /another active rotation/);
+  await assert.rejects(f.sched.claimIssuer('b'), /another active rotation/);
+});
+
+test('provider target preconditions reject a changed schedule', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config);
+  const stale = { path: f.config.path, accountId: f.config.accountId, serviceTokenId: 'c'.repeat(36) };
+  await assert.rejects(f.worker.start(stale), /target changed/);
+  await assert.rejects(f.worker.disable(stale), /target changed/);
+  assert.ok(await f.worker.getSchedule({ path: f.config.path }));
+});
+
+test('a schedule cannot run until marking its path managed succeeds', async () => {
+  const f = fixture();
+  f.env.KV.markManaged = async () => { throw Error('KV unavailable'); };
+  await assert.rejects(f.worker.configure(f.config), /KV unavailable/);
+  await assert.rejects(f.worker.start({ path: f.config.path }), /not activated/);
+  f.db.prepare('UPDATE schedules SET next_due = 0 WHERE path = ?').run(f.config.path);
+  assert.deepEqual(await f.sched.due(), []);
+  await f.worker.scheduled();
+  assert.equal(f.jobs.size, 0);
+  f.env.KV.markManaged = async () => {};
+  await f.worker.configure(f.config);
+  assert.equal((await f.worker.start({ path: f.config.path })).state, 'reserved');
+});
+
+test('a superseded configure cannot activate a different pending configuration', async () => {
+  const f = fixture();
+  await f.sched.configure(f.config);
+  const changed = { ...f.config, intervalSeconds: 9000 };
+  await f.sched.configure(changed);
+  await assert.rejects(f.sched.activate(f.config), /configuration changed/);
+  await assert.rejects(f.worker.start({ path: f.config.path }), /not activated/);
+  await f.sched.activate(changed);
+  assert.equal((await f.worker.start({ path: f.config.path })).state, 'reserved');
+});
+
+test('grace begins at issuance rather than job creation', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config);
+  const job = await f.worker.start({ path: f.config.path });
+  assert.equal(job.previousExpiresAt, 0);
+  const originalNow = Date.now;
+  try {
+    Date.now = () => job.createdAt + 3500_000;
+    const claimed = await f.sched.claimIssuer(job.jobId);
+    assert.equal(claimed.previousExpiresAt, Date.now() + f.config.graceSeconds * 1000);
+    assert.equal((await f.sched.get(job.jobId)).previousExpiresAt, claimed.previousExpiresAt);
+  } finally { Date.now = originalNow; }
+});
+
+test('late promotion succeeds and alerts when the refresh deadline has passed', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config);
+  const job = await f.worker.start({ path: f.config.path });
+  const originalNow = Date.now;
+  const originalError = console.error;
+  const events = [];
+  try {
+    let now = job.createdAt;
+    Date.now = () => now;
+    console.error = value => events.push(JSON.parse(value));
+    f.env.KV.promoteRotation = async () => { now += (f.config.graceSeconds - f.config.refreshSeconds + 1) * 1000; };
+    assert.equal((await f.workflow.run({ payload: { jobId: job.jobId } }, f.step)).state, 'complete');
+    assert.equal(events.some(event => event.event === 'rotation_grace_deadline'), true);
+  } finally { Date.now = originalNow; console.error = originalError; }
+});
+
+test('scheduler creates a missing workflow for a reserved job', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config);
+  const job = await f.sched.start(f.config.path);
+  assert.equal(f.jobs.has(job.jobId), false);
+  await f.worker.scheduled();
+  assert.equal(f.jobs.get(job.jobId), 'running');
+});
+
+test('scheduler audit outcomes survive audit outages and lost acknowledgements', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config, 'configure-request');
+  const job = await f.worker.start({ path: f.config.path, requestId: 'start-request' });
+  await f.workflow.run({ payload: { jobId: job.jobId } }, f.step);
+  const originalRecord = f.env.AUDIT.record;
+  let fail = true;
+  f.env.AUDIT.record = async event => {
+    await originalRecord(event);
+    if (fail) { fail = false; throw Error('ack lost'); }
+  };
+  await f.worker.drainAudit();
+  assert.ok((await f.sched.auditEvents()).length > 0);
+  await f.worker.drainAudit();
+  assert.deepEqual(await f.sched.auditEvents(), []);
+  assert.ok(f.auditEvents.has('configure-request:rotation-configured'));
+  assert.ok(f.auditEvents.has('start-request:rotation-started'));
+  assert.ok(f.auditEvents.has(`${job.jobId}:rotation-issuing`));
+  assert.ok(f.auditEvents.has(`${job.jobId}:rotation-complete`));
+});
+
+test('scheduler alarm drains a large audit backlog in bounded batches', async () => {
+  const f = fixture();
+  const insert = f.db.prepare('INSERT INTO audit_outbox(id, event) VALUES (?, ?)');
+  for (let i = 0; i < 250; i++) {
+    const event = { requestId: `batch-${i}`, path: 'access/test', phase: 'rotation-started' };
+    insert.run(`${event.requestId}:${event.phase}`, JSON.stringify(event));
+  }
+  await f.sched.alarm();
+  assert.equal(f.auditEvents.size, 100);
+  assert.ok(f.sched.ctx.storage.alarmTime > Date.now());
+  await f.sched.alarm();
+  assert.equal(f.auditEvents.size, 200);
+  await f.sched.alarm();
+  assert.equal(f.auditEvents.size, 250);
+  assert.deepEqual(await f.sched.auditEvents(), []);
+});
+
+test('new audit events do not postpone an already scheduled alarm', async () => {
+  const f = fixture();
+  const originalNow = Date.now;
+  try {
+    let now = originalNow();
+    Date.now = () => now;
+    await f.worker.configure(f.config);
+    const first = f.sched.ctx.storage.alarmTime;
+    now += 500;
+    await f.worker.start({ path: f.config.path });
+    assert.equal(f.sched.ctx.storage.alarmTime, first);
+  } finally { Date.now = originalNow; }
+});
+
+test('cron attempts to drain audit events even when schedule lookup fails', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config, 'request');
+  f.sched.due = async () => { throw Error('scheduler unavailable'); };
+  await assert.rejects(f.worker.scheduled(), /scheduler unavailable/);
+  assert.ok(f.auditEvents.has('request:rotation-configured'));
+  assert.deepEqual(await f.sched.auditEvents(), []);
 });
 
 test('schedule disable is idempotent and rejects an active rotation', async () => {

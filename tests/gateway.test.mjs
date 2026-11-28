@@ -31,28 +31,108 @@ test('write passes CAS and rejects bad requests and paths', async () => {
   assert.equal((await gateway.fetch(req('secret/data/private'),env)).status,403);
 });
 
-test('schedule disable requires rotation authorization and forwards its path', async () => {
-  let called = false;
-  const rotation = { async disable(input) { called = true; assert.equal(input.path, 'staging/token'); } };
-  const request = () => req('rotation/disable', { method: 'POST', body: JSON.stringify({ path: 'staging/token' }) });
-  const denied = await gateway.fetch(request(), { ...env, ROTATION: rotation });
-  assert.equal(denied.status, 403);
-  assert.equal(called, false);
-  const authorized = { ...env, ROTATION: rotation, POLICY: { authorize: async (_role, path, capability) => path === 'rotation/disable' && capability === 'rotate' } };
-  assert.equal((await gateway.fetch(request(), authorized)).status, 200);
-  assert.equal(called, true);
+const target = { path: 'staging/token', accountId: 'a'.repeat(32), serviceTokenId: 'b'.repeat(36) };
+const rotatePolicy = { authorize: async (_role, path, capability) => capability === 'rotate' && (
+  path.startsWith('rotation/') || path === `secret/data/${target.path}` || path === `providers/access/${target.accountId}/${target.serviceTokenId}`) };
+
+test('rotation checks secret path and provider before accessing schedules and jobs', async () => {
+  let calls = 0;
+  const rotation = { async getSchedule() { return { config: target, nextDue: 123 }; },
+    async status() { return { ...target, state: 'needs_recovery' }; },
+    async disable(input) { calls++; assert.deepEqual({...input, requestId: undefined}, {...target, requestId: undefined}); assert.ok(input.requestId); },
+    async start(input) { calls++; assert.deepEqual({...input, requestId: undefined}, {...target, requestId: undefined}); assert.ok(input.requestId); },
+    async recover() { calls++; }, async configure() { calls++; } };
+  const allowed = { ...env, ROTATION: rotation, POLICY: rotatePolicy };
+  const blocked = { ...allowed, POLICY: { authorize: async (_role, path) => path.startsWith('rotation/') } };
+  const requests = [
+    () => req('rotation/disable', { method: 'POST', body: JSON.stringify({ path: target.path }) }),
+    () => req('rotation/start', { method: 'POST', body: JSON.stringify({ path: target.path }) }),
+    () => req('rotation/configure', { method: 'POST', body: JSON.stringify(target) }),
+    () => req('rotation/schedule?path=staging%2Ftoken'),
+    () => req('rotation/jobs/job'),
+    () => req('rotation/recover', { method: 'POST', body: JSON.stringify({ jobId: 'job' }) }),
+  ];
+  for (const request of requests) assert.equal((await gateway.fetch(request(), blocked)).status, 403);
+  assert.equal(calls, 0);
+  for (const request of requests) assert.equal((await gateway.fetch(request(), allowed)).status, 200);
+  assert.equal(calls, 4);
+  const providerDenied = { ...allowed, POLICY: { authorize: async (_role, path) => !path.startsWith('providers/access/') } };
+  assert.equal((await gateway.fetch(requests[2](), providerDenied)).status, 403);
+  assert.equal(calls, 4);
 });
 
-test('schedule inspection requires rotation authorization and returns configuration', async () => {
-  let called = false;
-  const rotation = { async getSchedule(input) { called = true; assert.equal(input.path, 'staging/token'); return { config: { intervalSeconds: 2592000 }, nextDue: 123 }; } };
-  const request = () => req('rotation/schedule?path=staging%2Ftoken');
-  const denied = await gateway.fetch(request(), { ...env, ROTATION: rotation });
-  assert.equal(denied.status, 403);
-  assert.equal(called, false);
-  const authorized = { ...env, ROTATION: rotation, POLICY: { authorize: async (_role, path, capability) => path === 'rotation/schedule' && capability === 'rotate' } };
-  const result = await gateway.fetch(request(), authorized);
+test('success audit outage does not turn a committed write into an error', async () => {
+  let commits = 0;
+  const tested = { ...env, KV: { ...env.KV, write: async () => { commits++; return {version: commits}; } },
+    AUDIT: { record: async ({phase}) => { if (phase === 'success') throw Error('audit unavailable'); } } };
+  const result = await gateway.fetch(req('secret/data/app', { method: 'POST', body: JSON.stringify({data: {password:'value'}}) }), tested);
   assert.equal(result.status, 200);
-  assert.equal((await result.json()).data.config.intervalSeconds, 2592000);
-  assert.equal(called, true);
+  assert.equal((await result.json()).data.version, 1);
+  assert.equal(commits, 1);
+});
+
+test('audits successful login, denied requests, and self revocation without credentials', async () => {
+  const events = [];
+  const tested = { ...env, AUDIT: { record: async event => events.push(event) } };
+  await gateway.fetch(req('auth/jwt/login', {method:'POST', body:JSON.stringify({role:'test',jwt:'private-jwt'})}), tested);
+  await gateway.fetch(req('secret/data/private'), tested);
+  await gateway.fetch(req('secret/data/app', {headers:{'x-vault-token':'bad-token'}}), tested);
+  await gateway.fetch(req('auth/token/revoke-self', {method:'POST'}), tested);
+  assert.equal(events.filter(e => e.path === 'auth/jwt/login' && e.phase === 'success').length, 1);
+  assert.equal(events.filter(e => e.phase === 'denied').length, 2);
+  assert.equal(events.filter(e => e.path === 'auth/token/revoke-self' && e.phase === 'success').length, 1);
+  assert.doesNotMatch(JSON.stringify(events), /private-jwt|bad-token|good/);
+});
+
+test('malformed JSON is a client error', async () => {
+  assert.equal((await gateway.fetch(req('secret/data/app', {method:'POST',body:'{'}), env)).status, 400);
+});
+
+test('read values and denied decisions fail closed when their audit outcome is unavailable', async () => {
+  const tested = { ...env, AUDIT: { record: async ({phase}) => {
+    if (phase === 'success' || phase === 'denied') throw Error('audit unavailable');
+  } } };
+  const read = await gateway.fetch(req('secret/data/app'), tested);
+  assert.equal(read.status, 503);
+  assert.doesNotMatch(await read.text(), /value/);
+  const denied = await gateway.fetch(req('secret/data/private'), tested);
+  assert.equal(denied.status, 503);
+});
+
+test('login distinguishes token-store outages from invalid credentials', async () => {
+  const request = () => req('auth/jwt/login', {method:'POST',body:JSON.stringify({role:'test',jwt:'jwt'})});
+  const unavailable = { ...env, IDENTITY: { ...env.IDENTITY, login: async () => { throw Error('token storage unavailable'); } } };
+  const invalid = { ...env, IDENTITY: { ...env.IDENTITY, login: async () => { throw Error('invalid credentials'); } } };
+  assert.equal((await gateway.fetch(request(), unavailable)).status, 503);
+  assert.equal((await gateway.fetch(request(), invalid)).status, 403);
+});
+
+test('mount discovery requires durable audit of intent and outcome', async () => {
+  const events = [];
+  const tested = { ...env, AUDIT: { record: async event => { events.push(event); } } };
+  assert.equal((await gateway.fetch(req('sys/internal/ui/mounts/secret/app'), tested)).status, 200);
+  assert.deepEqual(events.map(event => event.phase), ['request', 'success']);
+  assert.ok(events.every(event => event.capability === 'discover' && event.role === 'test'));
+  const unavailable = { ...env, AUDIT: { record: async ({phase}) => { if (phase === 'success') throw Error('journal down'); } } };
+  assert.equal((await gateway.fetch(req('sys/internal/ui/mounts/secret/app'), unavailable)).status, 503);
+});
+
+test('validation errors are recorded without request payloads', async () => {
+  const events = [];
+  const tested = { ...env, AUDIT: { record: async event => { events.push(event); } } };
+  const invalidLogin = await gateway.fetch(req('auth/jwt/login', { method: 'POST', body: JSON.stringify({role: 'test', jwt: 4, data: 'private-value'}) }), tested);
+  assert.equal(invalidLogin.status, 400);
+  const invalidWrite = await gateway.fetch(req('secret/data/app', {method: 'POST', body: JSON.stringify({data: [], secret: 'private-value'})}), tested);
+  assert.equal(invalidWrite.status, 400);
+  assert.equal(events.filter(event => event.phase === 'failure' && event.status === 400).length, 2);
+  assert.doesNotMatch(JSON.stringify(events), /private-value/);
+});
+
+test('malformed requests and rejected logins fail closed when failure audit is unavailable', async () => {
+  const tested = { ...env, IDENTITY: { ...env.IDENTITY, login: async () => { throw Error('invalid credentials'); } },
+    AUDIT: { record: async ({ phase }) => { if (phase === 'failure') throw Error('audit unavailable'); } } };
+  const malformed = await gateway.fetch(req('secret/data/app', { method:'POST', body:'{' }), tested);
+  const invalidLogin = await gateway.fetch(req('auth/jwt/login', { method:'POST', body: JSON.stringify({ role:'test', jwt:'invalid' }) }), tested);
+  assert.equal(malformed.status, 503);
+  assert.equal(invalidLogin.status, 503);
 });

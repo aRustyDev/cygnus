@@ -40,7 +40,8 @@ function makeIdentity() {
     if (!records.has(name)) {
       const db = new DatabaseSync(':memory:');
       const sql = {exec(query,...params) {const stmt=db.prepare(query); if(stmt.columns().length) return {toArray:()=>stmt.all(...params)}; stmt.run(...params); return {toArray:()=>[]};}};
-      records.set(name,new TokenRecord({storage:{sql}},{}));
+      const storage = {sql, async setAlarm() {}, transactionSync(callback) { db.exec('BEGIN'); try { const result = callback(); db.exec('COMMIT'); return result; } catch(error) { db.exec('ROLLBACK'); throw error; } }};
+      records.set(name,new TokenRecord({storage},{}));
     }
     return records.get(name);
   }};

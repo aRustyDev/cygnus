@@ -1,5 +1,6 @@
 import { createServer } from "node:http";
 import sdk from "@1password/sdk";
+import { readJsonBody } from "./body.mjs";
 
 const vaultId = process.env.OP_VAULT_ID;
 const token = process.env.OP_SERVICE_ACCOUNT_TOKEN;
@@ -83,12 +84,7 @@ createServer(async (request, response) => {
     return;
   }
   try {
-    let body = "";
-    for await (const chunk of request) {
-      body += chunk;
-      if (body.length > 1024 * 1024) throw new Error("request too large");
-    }
-    const input = JSON.parse(body);
+    const input = await readJsonBody(request);
     let result;
     if (request.url === "/stage") result = await serializedStage(input);
     if (request.url === "/find") result = await find(input.operationId);

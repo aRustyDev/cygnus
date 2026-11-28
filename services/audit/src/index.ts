@@ -9,6 +9,7 @@ interface RequestAudit {
   capability: string;
   phase: string;
   status?: number;
+  jobId?: string;
 }
 
 interface Env {
@@ -70,6 +71,7 @@ export default class Audit extends WorkerEntrypoint<Env> {
       path: input.path,
       capability: input.capability,
       phase: input.phase,
+      ...(input.jobId === undefined ? {} : { jobId: input.jobId }),
       ...(input.status === undefined ? {} : { status: input.status }),
     };
     if (!event.requestId || !event.phase) throw new Error("invalid audit event");

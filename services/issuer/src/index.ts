@@ -19,6 +19,7 @@ export interface Issuance {
   serviceTokenId: string;
   probeUrl: string;
   previousExpiresAt: number;
+  refreshSeconds: number;
 }
 
 function probeAllowed(url: string, allowedHosts: string): boolean {
@@ -40,8 +41,12 @@ export default class IssuerWorker extends WorkerEntrypoint<Env> {
       throw new Error('invalid issuer configuration');
     }
     // Validate the key before the provider performs the irreversible rotation.
-    await signSecret(this.env.INTEGRITY_KEY, input.path, {});
+    await signSecret(this.env.INTEGRITY_KEY, input.path, {}, input.version, input.jobId);
     const endpoint = `https://api.cloudflare.com/client/v4/accounts/${input.accountId}/access/service_tokens/${input.serviceTokenId}/rotate`;
+    if (!Number.isSafeInteger(input.refreshSeconds) || input.refreshSeconds <= 0 ||
+        input.previousExpiresAt <= Date.now() + (input.refreshSeconds + 30) * 1000) {
+      throw new Error('issuer grace period does not cover consumer refresh interval');
+    }
     const response = await fetch(endpoint, {
       method: 'POST',
       headers: { Authorization: `Bearer ${this.env.CLOUDFLARE_API_TOKEN}`, 'Content-Type': 'application/json' },
@@ -56,7 +61,7 @@ export default class IssuerWorker extends WorkerEntrypoint<Env> {
     }
     const data = { client_id: result.result.client_id, client_secret: result.result.client_secret };
     const staged = await this.env.ADAPTER.stageVersion({ operationId: input.jobId, path: input.path, version: input.version, data });
-    return { itemId: staged.itemId, digest: await signSecret(this.env.INTEGRITY_KEY, input.path, data) };
+    return { itemId: staged.itemId, digest: await signSecret(this.env.INTEGRITY_KEY, input.path, data, input.version, staged.itemId) };
   }
 
   async verify(input: Issuance, itemId: string): Promise<{ digest: string }> {
@@ -65,12 +70,27 @@ export default class IssuerWorker extends WorkerEntrypoint<Env> {
     if (typeof data.client_id !== 'string' || typeof data.client_secret !== 'string') {
       throw new Error('staged credential is invalid');
     }
+    // An open or bypassed endpoint cannot prove that this credential works.
+    // Reject transient upstream failures as well: they are not evidence of access enforcement.
+    const unauthenticated = await fetch(input.probeUrl, {
+      method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(15000),
+    });
+    if (![301, 302, 303, 307, 308, 401, 403].includes(unauthenticated.status)) {
+      throw new Error('probe does not enforce authentication');
+    }
+    const invalidCredential = await fetch(input.probeUrl, {
+      method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(15000),
+      headers: { 'CF-Access-Client-Id': data.client_id, 'CF-Access-Client-Secret': crypto.randomUUID() },
+    });
+    if (![301, 302, 303, 307, 308, 401, 403].includes(invalidCredential.status)) {
+      throw new Error('probe accepts invalid credentials');
+    }
     const response = await fetch(input.probeUrl, {
       method: 'GET', redirect: 'manual',
       signal: AbortSignal.timeout(15000),
       headers: { 'CF-Access-Client-Id': data.client_id, 'CF-Access-Client-Secret': data.client_secret },
     });
     if (!response.ok) throw new Error('credential probe failed');
-    return { digest: await signSecret(this.env.INTEGRITY_KEY, input.path, data) };
+    return { digest: await signSecret(this.env.INTEGRITY_KEY, input.path, data, input.version, itemId) };
   }
 }

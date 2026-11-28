@@ -101,7 +101,7 @@ test('integrity tags are keyed, path-bound, and fail closed for missing or wrong
   const f = fixture();
   await f.worker.write({ path: 'key', data: { password: '1234' }, requestId: 'first' });
   const row = f.db.prepare('SELECT digest FROM versions WHERE path = ?').get('key');
-  assert.match(row.digest, /^hmac-sha256:v1:[0-9a-f]{64}$/);
+  assert.match(row.digest, /^hmac-sha256:v2:[0-9a-f]{64}$/);
   const legacy = Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify({password:'1234'})))).toString('hex');
   assert.notEqual(row.digest, legacy);
   f.items.set('first', { password: '5678' });
@@ -114,42 +114,28 @@ test('integrity tags are keyed, path-bound, and fail closed for missing or wrong
   assert.equal(f.items.has('missing'), false);
 });
 
-test('legacy versions and pending writes migrate to keyed tags after verification', async () => {
+test('legacy digest downgrade and substitution of earlier versions fail closed', async () => {
   const f = fixture();
-  const payload = { password: 'old-value' };
-  const legacy = Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(payload)))).toString('hex');
-  f.items.set('legacy-item', payload);
-  f.db.prepare('INSERT INTO paths(path,current_version) VALUES (?,?)').run('old', 1);
-  f.db.prepare('INSERT INTO versions VALUES (?,?,?,?,?,NULL)').run('old',1,'legacy-item',legacy,new Date().toISOString());
-  f.db.prepare('INSERT INTO operations VALUES (?,?,?,?)').run('old-op','old',1,legacy);
-  assert.deepEqual((await f.worker.read({ path:'old' })).data, payload);
-  const row = f.db.prepare('SELECT digest FROM versions WHERE path = ?').get('old');
-  assert.match(row.digest, /^hmac-sha256:v1:/);
-  assert.equal(f.db.prepare('SELECT digest FROM operations WHERE operation_id = ?').get('old-op').digest, row.digest);
-  f.db.prepare('INSERT INTO paths(path) VALUES (?)').run('pending');
-  f.db.prepare('INSERT INTO pending VALUES (?,?,?,?,?,?)').run('pending',1,'pending-op',legacy,'write',new Date().toISOString());
-  f.items.set('pending-op', payload);
-  await f.vault.alarm();
-  assert.match(f.db.prepare('SELECT digest FROM versions WHERE path = ?').get('pending').digest, /^hmac-sha256:v1:/);
+  await f.worker.write({ path: 'key', data: { value: 'one' }, requestId: 'one' });
+  const old = f.db.prepare('SELECT item_id,digest FROM versions WHERE path = ? AND version = 1').get('key');
+  await f.worker.write({ path: 'key', data: { value: 'two' }, requestId: 'two' });
+  const legacy = Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify({value:'one'})))).toString('hex');
+  f.db.prepare('UPDATE versions SET item_id = ?, digest = ? WHERE path = ? AND version = 2').run('one', legacy, 'key');
+  await assert.rejects(f.worker.read({ path:'key' }), /integrity/);
+  f.db.prepare('UPDATE versions SET item_id = ?, digest = ? WHERE path = ? AND version = 2').run(old.item_id, old.digest, 'key');
+  await assert.rejects(f.worker.read({ path:'key' }), /integrity/);
 });
 
-test('legacy migration progresses past inaccessible items and revisits them', async () => {
+test('failed lookup before stage releases reservation, while ambiguous staging remains reserved', async () => {
   const f = fixture();
-  const payload = {password:'old'};
-  const legacy = Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(payload)))).toString('hex');
-  for (let index = 0; index < 101; index++) {
-    const path = `key-${String(index).padStart(3, '0')}`;
-    const id = `item-${index}`;
-    f.db.prepare('INSERT INTO paths(path,current_version) VALUES (?,1)').run(path);
-    f.db.prepare('INSERT INTO versions VALUES (?,?,?,?,?,NULL)').run(path,1,id,legacy,new Date().toISOString());
-    if (index !== 0) f.items.set(id, payload);
-  }
-  await f.vault.alarm();
-  await f.vault.alarm();
-  assert.match(f.db.prepare('SELECT digest FROM versions WHERE path = ?').get('key-100').digest, /^hmac-sha256:v1:/);
-  assert.equal(f.db.prepare('SELECT digest FROM versions WHERE path = ?').get('key-000').digest, legacy);
-  f.items.set('item-0', payload);
-  await f.vault.alarm();
-  await f.vault.alarm();
-  assert.match(f.db.prepare('SELECT digest FROM versions WHERE path = ?').get('key-000').digest, /^hmac-sha256:v1:/);
+  const find = f.adapter.findStagedVersion;
+  f.adapter.findStagedVersion = async () => { throw new Error('lookup unavailable'); };
+  await assert.rejects(f.worker.write({ path:'key', data:{a:1}, requestId:'first' }), /lookup unavailable/);
+  assert.equal(f.vault.pending({path:'key'}), null);
+  f.adapter.findStagedVersion = find;
+  assert.equal((await f.worker.write({ path:'key', data:{a:2}, requestId:'second' })).version, 1);
+
+  const data = {a:3};
+  await f.vault.reserve({path:'abandoned', operationId:'abandoned-op', digest:'pending', kind:'write'});
+  assert.equal((await f.worker.write({path:'abandoned', data, requestId:'replacement'})).version, 1);
 });

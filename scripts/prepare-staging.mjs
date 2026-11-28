@@ -39,7 +39,7 @@ for (const service of services) {
 mkdirSync(join(target, 'services', 'shared'), { recursive: true });
 cpSync(join(root, 'services', 'shared', 'integrity.ts'), join(target, 'services', 'shared', 'integrity.ts'));
 mkdirSync(join(target, 'services', 'adapter', 'container'), { recursive: true });
-for (const name of ['Dockerfile', 'package.json', 'server.mjs']) {
+for (const name of ['Dockerfile', 'package.json', 'server.mjs', 'body.mjs']) {
   cpSync(join(root, 'services', 'adapter', 'container', name), join(target, 'services', 'adapter', 'container', name));
 }
 symlinkSync(join(root, 'node_modules'), join(target, 'node_modules'), 'dir');
