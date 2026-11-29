@@ -9,6 +9,7 @@ interface Env {
   OPERATIONS: {
     begin(input: { id: string; kind: string }): Promise<{ id: string; epoch: number }>;
     finish(input: { id: string }): Promise<void>;
+    assertEpoch(input: { id: string; epoch: number }): Promise<void>;
     claimIssue(input: { jobId: string; path: string; version: number; accountId: string; serviceTokenId: string; epoch: number; admissionId: string }): Promise<boolean>;
     recordReceipt(input: { jobId: string; digest: string }): Promise<void>;
     completeIssue(input: { jobId: string; admissionId: string }): Promise<void>;
@@ -90,6 +91,10 @@ export default class IssuerWorker extends WorkerEntrypoint<Env> {
       await this.env.OPERATIONS.finish({ id: admissionId });
       throw new Error('conflict: issuer operation already claimed');
     }
+    // A pause may have happened while the independent attempt was archived.
+    // Keep the claim if this check fails: the archived attempt needs explicit
+    // reconciliation, and a timeout cannot prove any provider request stopped.
+    await this.env.OPERATIONS.assertEpoch(admission);
     const response = await fetch(endpoint, {
       method: 'POST',
       headers: { Authorization: `Bearer ${this.env.CLOUDFLARE_API_TOKEN}`, 'Content-Type': 'application/json' },

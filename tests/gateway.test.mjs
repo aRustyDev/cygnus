@@ -257,20 +257,74 @@ test('operator reconciliation is read-only, audited, and requires stable drained
   assert.equal((await gateway.fetch(request('valid-jwt'), tested)).status, 409);
 });
 
+test('bootstrap needs an authenticated preview and explicit attestation before commit', async () => {
+  let session;
+  let commits = 0;
+  const snapshot = { path: 'app', currentVersion: 1, managed: false, versions: [{ operationId: 'write', version: 1,
+    itemId: 'item', digest: `hmac-sha256:v2:${'a'.repeat(64)}`, createdAt: '2026-01-01T00:00:00.000Z', deletedAt: null }] };
+  const tested = { ...env,
+    IDENTITY: { ...env.IDENTITY, verifyOperator: async (_role, jwt) => {
+      if (jwt !== 'valid') throw Error('invalid credentials');
+      return { role: 'admin', subject: 'operator' };
+    } },
+    OPERATIONS_ADMIN: { beginBootstrap: async input => { session = { ...input, state: 'preparing' }; },
+      bootstrapStatus: async () => session, saveBootstrapPreview: async () => { session.state = 'preview'; },
+      commitBootstrap: async input => { assert.equal(input.attested, true); assert.equal(input.operator, 'admin:operator'); commits++; session.state = 'committed'; } },
+    VAULT_RECOVERY: { captureBootstrap: async ({ path }) => { assert.equal(path, 'app'); return snapshot; } },
+    AUDIT_OPERATOR: { record: async () => {} },
+  };
+  const headers = { authorization: 'Bearer valid', 'x-cygnus-operator-role': 'admin' };
+  const preview = await gateway.fetch(req('operations/bootstrap-preview', { method: 'POST', headers,
+    body: JSON.stringify({ path: 'app', evidence: 'incident/123', reason: 'pre-restore baseline' }) }), tested);
+  assert.equal(preview.status, 200);
+  const result = (await preview.json()).data;
+  assert.equal(result.restoreAuthorized, false);
+  assert.equal(result.state, 'preview');
+  assert.equal((await gateway.fetch(req('operations/bootstrap-commit', { method: 'POST', headers, body: JSON.stringify({ id: result.id }) }), tested)).status, 400);
+  assert.equal(commits, 0);
+  const committed = await gateway.fetch(req('operations/bootstrap-commit', { method: 'POST', headers, body: JSON.stringify({ id: result.id, attested: true }) }), tested);
+  assert.equal(committed.status, 200);
+  assert.equal((await committed.json()).data.restoreAuthorized, false);
+  assert.equal(commits, 1);
+});
+
 test('scheduler reconciliation rejects archive gaps, pending history and rolled back state', async () => {
-  let pending = 0, revision = 2, snapshot = 'current';
+  let pending = 0, revision = 2, snapshot = 'current', rebased = false;
   const tested = { ...env, IDENTITY: { ...env.IDENTITY, verifyOperator: async () => ({ role: 'admin', subject: 'operator' }) },
     OPERATIONS_ADMIN: { status: async () => ({ maintenance: true, outstanding: 0, epoch: 1 }),
       schedulerHistoryStatus: async () => ({ revision: 2, snapshot: 'current', complete: true }) },
-    SCHEDULER_RECOVERY: { historyState: async () => ({ revision, snapshot, pending }) }, AUDIT_OPERATOR: { record: async () => {} } };
+    SCHEDULER_RECOVERY: { historyState: async () => ({ revision, snapshot, pending, rebased }) }, AUDIT_OPERATOR: { record: async () => {} } };
   const request = () => req('operations/reconcile-scheduler', { headers: { authorization: 'Bearer jwt', 'x-cygnus-operator-role': 'admin' } });
   const report = async () => (await (await gateway.fetch(request(), tested)).json()).data;
   assert.equal((await report()).matches, true);
   pending = 1; assert.equal((await report()).matches, false);
   pending = 0; revision = 1; assert.equal((await report()).matches, false);
   revision = 2; snapshot = 'different'; assert.equal((await report()).matches, false);
+  snapshot = 'current'; rebased = true;
+  const rebasedReport = await report();
+  assert.equal(rebasedReport.matches, false);
+  assert.equal(rebasedReport.restoreAuthorized, false);
+  rebased = false;
   snapshot = 'current'; tested.OPERATIONS_ADMIN.schedulerHistoryStatus = async () => ({ revision: 2, snapshot: 'current', complete: false });
   assert.equal((await report()).matches, false);
+});
+
+test('quarantine inventory and reapplication require authenticated operator access', async () => {
+  let applied = 0;
+  const jobId = 'a'.repeat(36);
+  const tested = { ...env, IDENTITY: { ...env.IDENTITY, verifyOperator: async (_role, jwt) => {
+    if (jwt !== 'valid') throw Error('invalid credentials'); return { role: 'admin', subject: 'operator' };
+  } }, OPERATIONS_ADMIN: { status: async () => ({ maintenance: true, outstanding: 0, epoch: 1 }),
+    quarantinePage: async () => [{ path: 'old', jobId, accountId: 'b'.repeat(32), serviceTokenId: 'c'.repeat(36) }] },
+    VAULT_RECOVERY: { reapplyQuarantine: async input => { assert.equal(input.path, 'old'); applied++; } },
+    AUDIT_OPERATOR: { record: async () => {} } };
+  const headers = { authorization: 'Bearer valid', 'x-cygnus-operator-role': 'admin' };
+  assert.equal((await gateway.fetch(req('operations/quarantines', { headers: { ...headers, authorization: 'Bearer invalid' } }), tested)).status, 403);
+  const list = await gateway.fetch(req('operations/quarantines?limit=1', { headers }), tested);
+  assert.equal((await list.json()).data.next, 'old');
+  const response = await gateway.fetch(req('operations/quarantine-reapply', { method: 'POST', headers, body: JSON.stringify({ target: 'vault', path: 'old', jobId }) }), tested);
+  assert.equal(response.status, 200);
+  assert.equal(applied, 1);
 });
 
 test('restore preview and apply require operator authentication and remain in maintenance', async () => {
@@ -422,4 +476,74 @@ test('undo preview uses the exact bookmark of the latest verified restore', asyn
   assert.equal(preview.undoOf, originalId);
   assert.equal(preview.operator, 'admin:operator');
   assert.equal((await response.json()).data.maintenanceRequired, true);
+});
+
+test('readiness report remains partial and detects recovery discrepancies without exposing secrets', async () => {
+  let maintenance = true, opsBookmark = 'o1', pending = 0, rebased = false;
+  let deletedAt = null, tombstone = null, latestVersion = 2;
+  const tested = { ...env,
+    IDENTITY: { ...env.IDENTITY, verifyOperator: async () => ({ role: 'admin', subject: 'operator' }) },
+    OPERATIONS_ADMIN: { status: async () => ({ maintenance, outstanding: 0, epoch: 1 }),
+      currentBookmark: async () => opsBookmark,
+      publicationPath: async () => ({ latest: { operation_id: 'job', version: latestVersion, item_id: 'item', completed: 1 }, unresolvedIssuance: 0 }),
+      schedulerHistoryStatus: async () => ({ revision: 2, snapshot: 'current', complete: true }),
+      restoreStatus: async () => null, bootstrapStatus: async () => null, quarantinePage: async () => [] },
+    VAULT_RECOVERY: { currentBookmark: async () => 'v1', inspect: async () => ({ currentVersion: 2, managed: true, pending: null, tombstone: null }),
+      versions: async () => [{ version: 2, deleted_at: deletedAt, tombstone, digest: 'private-hmac' }],
+      verifyActive: async () => ({ version: 2, itemId: 'item' }) },
+    SCHEDULER_RECOVERY: { currentBookmark: async () => 's1', historyState: async () => ({ revision: 2, snapshot: 'current', pending, rebased }) },
+    AUDIT_OPERATOR: { record: async () => {} },
+  };
+  const request = () => req('operations/readiness?path=app', { headers: { authorization: 'Bearer jwt', 'x-cygnus-operator-role': 'admin' } });
+  maintenance = false; assert.equal((await gateway.fetch(request(), tested)).status, 409); maintenance = true;
+  let response = await gateway.fetch(request(), tested);
+  assert.equal(response.status, 200);
+  let report = (await response.json()).data;
+  assert.equal(report.resumeAuthorized, false); assert.equal(report.coverage, 'partial'); assert.equal(report.schedulerMatches, true);
+  assert.ok(report.findings.includes('access_provider_generation_and_consumers_not_verified'));
+  assert.doesNotMatch(JSON.stringify(report), /private-hmac|item/);
+  rebased = true; pending = 1; deletedAt = '2026-01-01'; latestVersion = 3;
+  report = (await (await gateway.fetch(request(), tested)).json()).data;
+  assert.ok(report.findings.includes('scheduler_history_requires_reconciliation'));
+  assert.ok(report.findings.includes('deletion_ledger_disagrees_with_vault'));
+  assert.ok(report.findings.includes('publication_high_water_disagrees_with_vault'));
+  tested.OPERATIONS_ADMIN.bootstrapStatus = async () => { opsBookmark = 'o2'; return null; };
+  assert.equal((await gateway.fetch(request(), tested)).status, 409);
+});
+
+test('scheduler rebase operator route remains maintenance-only and cannot authorize resume', async () => {
+  const tested = { ...env, IDENTITY: { ...env.IDENTITY, verifyOperator: async () => ({ role: 'admin', subject: 'operator' }) },
+    SCHEDULER_RECOVERY: { resolveRebase: async ({ requestId }) => ({ resolved: Boolean(requestId) }) },
+    AUDIT_OPERATOR: { record: async () => {} } };
+  const response = await gateway.fetch(req('operations/reconcile-scheduler-rebase', { method: 'POST', headers: { authorization: 'Bearer jwt', 'x-cygnus-operator-role': 'admin' } }), tested);
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).data, { resolved: true, restoreAuthorized: false, maintenanceRequired: true });
+});
+
+test('bootstrap validation and missing sessions durably record failure outcomes', async () => {
+  const events = [];
+  let missing = false, failAudit = false;
+  const id = '10000000-0000-4000-8000-000000000001';
+  const tested = { ...env, IDENTITY: { ...env.IDENTITY, verifyOperator: async () => ({ role: 'admin', subject: 'operator' }) },
+    OPERATIONS_ADMIN: { bootstrapStatus: async () => missing ? null : { id, state: 'preview', path: 'app' } },
+    AUDIT_OPERATOR: { record: async event => { events.push(event); if (failAudit && event.phase === 'failure') throw Error('audit down'); } },
+  };
+  const headers = { authorization: 'Bearer jwt', 'x-cygnus-operator-role': 'admin' };
+  const cases = [
+    ['operations/bootstrap-status?id=bad', undefined, 400],
+    ['operations/bootstrap-preview', {}, 400],
+    ['operations/bootstrap-commit', { id: 'bad' }, 400],
+    ['operations/bootstrap-commit', { id }, 400],
+  ];
+  for (const [path, body, expected] of cases) {
+    events.length = 0;
+    const response = await gateway.fetch(req(path, { headers, ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}) }), tested);
+    assert.equal(response.status, expected);
+    assert.deepEqual(events.map(event => [event.phase, event.status]), [['request', undefined], ['failure', expected]]);
+  }
+  missing = true; events.length = 0;
+  assert.equal((await gateway.fetch(req('operations/bootstrap-cancel', { headers, method: 'POST', body: JSON.stringify({ id }) }), tested)).status, 404);
+  assert.equal(events.at(-1).phase, 'failure'); assert.equal(events.at(-1).status, 404); assert.equal(events.at(-1).jobId, id);
+  failAudit = true;
+  assert.equal((await gateway.fetch(req('operations/bootstrap-cancel', { headers, method: 'POST', body: JSON.stringify({ id }) }), tested)).status, 503);
 });

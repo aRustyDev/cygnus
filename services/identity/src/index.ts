@@ -19,7 +19,7 @@ export interface Identity {
 interface Env {
   JWT_ROLES: string;
   OPERATOR_ROLES: string;
-  OPERATIONS: { status(): Promise<{ epoch: number }>; begin(input: { id: string; kind: string }): Promise<unknown>; finish(input: { id: string }): Promise<void>; registerToken(input: { id: string; admissionId: string }): Promise<void>; endTokenWrite(input: { id: string; admissionId: string }): Promise<void>; removeTokenIfIdle(input: { id: string; generation: number }): Promise<boolean>; nextTokenBatch(): Promise<Array<{ id: string; generation: number }>> };
+  OPERATIONS: { status(): Promise<{ epoch: number; maintenance: boolean }>; begin(input: { id: string; kind: string }): Promise<unknown>; finish(input: { id: string }): Promise<void>; registerToken(input: { id: string; admissionId: string }): Promise<void>; endTokenWrite(input: { id: string; admissionId: string }): Promise<void>; removeTokenIfIdle(input: { id: string; generation: number }): Promise<boolean>; nextTokenBatch(): Promise<Array<{ id: string; generation: number }>> };
   TOKENS: DurableObjectNamespace<TokenRecord>;
   AUDIT: { record(input: Record<string, unknown>): Promise<void> };
 }
@@ -196,6 +196,8 @@ export default class IdentityWorker extends WorkerEntrypoint<Env> {
   }
 
   async scheduled(): Promise<void> {
+    // Keep the replay cursor stable while maintenance forbids rearming.
+    if ((await this.env.OPERATIONS.status()).maintenance) return;
     const ids = await this.env.OPERATIONS.nextTokenBatch();
     for (const { id, generation } of ids) {
       try { await this.env.TOKENS.get(this.env.TOKENS.idFromString(id)).rearmOutbox(generation); }

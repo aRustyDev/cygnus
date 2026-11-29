@@ -8,7 +8,7 @@ globalThis.OperationsBase = class { constructor(ctx, env) { this.ctx = ctx; this
 const source = (await readFile(new URL('../services/operations/src/index.ts', import.meta.url), 'utf8'))
   .replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.OperationsBase, WorkerEntrypoint = globalThis.OperationsBase;');
 const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-const { OperationsState } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+const { OperationsState, OperationsRecovery, default: Operations } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 
 function fixture(db = new DatabaseSync(':memory:')) {
   const storage = {
@@ -37,6 +37,9 @@ function fixture(db = new DatabaseSync(':memory:')) {
 
 test('maintenance blocks new admissions and cannot resume while admitted work remains', () => {
   const state = fixture();
+  assert.throws(() => state.begin({ id: 'forged', kind: 'scheduler-history-recovery' }), /reserved/);
+  assert.throws(() => state.begin({ id: 'forged', kind: 'quarantine-reapply:vault:job' }), /reserved/);
+  assert.throws(() => state.begin({ id: 'forged', kind: 'QUARANTINE-REAPPLY:vault:job' }), /reserved/);
   const first = state.begin({ id: 'request-1', kind: 'read' });
   state.assertEpoch(first);
   assert.deepEqual(state.pause(), { epoch: 2, maintenance: true, outstanding: 1 });
@@ -46,6 +49,15 @@ test('maintenance blocks new admissions and cannot resume while admitted work re
   state.finish(first);
   assert.deepEqual(state.resume(), { epoch: 2, maintenance: false, outstanding: 0 });
   assert.throws(() => state.begin({ id: 'request-1', kind: 'read' }), /already used/);
+});
+
+test('maintenance capabilities are exposed only by the recovery service entrypoint', () => {
+  const ordinary = new Operations({}, {});
+  const recovery = new OperationsRecovery({}, {});
+  for (const name of ['beginQuarantineReapply', 'authorizeQuarantineReapply', 'beginSchedulerHistoryRecovery', 'recordSchedulerHistoryRecovery', 'consumeRestore', 'recordRestoreUndo', 'authorizeBootstrap']) {
+    assert.equal(ordinary[name], undefined);
+    assert.equal(typeof recovery[name], 'function');
+  }
 });
 
 test('restore preview and one-time apply require drained maintenance and archive both undo bookmarks', async () => {
@@ -96,6 +108,118 @@ test('a failed preview archive cannot grant a restore permit', async () => {
   await assert.rejects(state.createRestorePreview(preview), /archive unavailable/);
   assert.equal(state.restoreStatus({ id: preview.id }).state, 'preparing');
   await assert.rejects(state.claimRestore({ id: preview.id, operator: 'admin:operator', requestId: 'apply-request' }), /unavailable/);
+});
+
+test('pre-restore bootstrap requires explicit attestation and imports verified publication and deletion evidence', async () => {
+  const state = fixture();
+  state.pause();
+  const id = '33333333-3333-4333-8333-333333333333';
+  state.beginBootstrap({ id, path: 'key', evidence: 'incident/123', reason: 'legacy baseline', operator: 'admin:first', requestId: 'preview-request' });
+  const snapshot = { path: 'key', currentVersion: 2, managed: false, versions: [
+    { operationId: 'write-1', version: 1, itemId: 'item-1', digest: `hmac-sha256:v2:${'a'.repeat(64)}`, createdAt: '2026-01-01T00:00:00.000Z', deletedAt: '2026-01-02T00:00:00.000Z' },
+    { operationId: 'write-2', version: 2, itemId: 'item-2', digest: `hmac-sha256:v2:${'b'.repeat(64)}`, createdAt: '2026-01-03T00:00:00.000Z', deletedAt: null },
+  ] };
+  await state.saveBootstrapPreview({ id, snapshot });
+  await assert.rejects(state.commitBootstrap({ id, snapshot, attested: false, operator: 'admin:second', requestId: 'commit-request' }), /attestation/);
+  assert.equal(state.publicationHighWater({ path: 'key' }), 0);
+  await state.commitBootstrap({ id, snapshot, attested: true, operator: 'admin:second', requestId: 'commit-request' });
+  assert.equal(state.publicationHighWater({ path: 'key' }), 2);
+  assert.equal(state.deletionStatus({ path: 'key', version: 1 }).deletedAt, snapshot.versions[0].deletedAt);
+  assert.equal(state.deletionStatus({ path: 'key', version: 2 }), null);
+  assert.equal(state.bootstrapStatus({ id }).state, 'committed');
+  assert.equal(state.status().maintenance, true);
+  const commit = JSON.parse(await (await state.env.OPERATIONS_ARCHIVE.get(`bootstraps/${id}/commit.json`)).text());
+  assert.equal(commit.operator, 'admin:second');
+  assert.equal(commit.requestId, 'commit-request');
+  assert.equal(commit.evidence, 'incident/123');
+});
+
+test('bootstrap refuses ledger divergence, gaps, and any prior applied restore', async () => {
+  const state = fixture();
+  const publication = { operationId: 'newer', path: 'key', version: 2, itemId: 'item', digest: `hmac-sha256:v2:${'a'.repeat(64)}` };
+  await state.preparePublication(publication);
+  await state.completePublication(publication);
+  state.pause();
+  const id = '33333333-3333-4333-8333-333333333333';
+  state.beginBootstrap({ id, path: 'key', evidence: 'incident/123', reason: 'baseline', operator: 'admin', requestId: 'request' });
+  const snapshot = { path: 'key', currentVersion: 1, managed: false, versions: [
+    { operationId: 'old', version: 1, itemId: 'old-item', digest: `hmac-sha256:v2:${'b'.repeat(64)}`, createdAt: '2026-01-01T00:00:00.000Z', deletedAt: null },
+  ] };
+  await assert.rejects(state.saveBootstrapPreview({ id, snapshot }), /publication history differs/);
+  await assert.rejects(state.saveBootstrapPreview({ id, snapshot: { ...snapshot, currentVersion: 3, versions: [{ ...snapshot.versions[0], version: 3 }] } }), /gaps/);
+  state.cancelBootstrap({ id });
+  const restore = { id: '44444444-4444-4444-8444-444444444444', target: 'vault', bookmark: 'target', undoBookmark: 'undo', reason: 'drill', operator: 'admin', requestId: 'request' };
+  await state.createRestorePreview(restore);
+  assert.throws(() => state.beginBootstrap({ id, path: 'key', evidence: 'external', reason: 'baseline', operator: 'admin', requestId: 'request' }), /precede any restore/);
+});
+
+test('bootstrap commit retries archived intent after an outage without importing a partial baseline', async () => {
+  const state = fixture();
+  state.pause();
+  const id = '33333333-3333-4333-8333-333333333333';
+  state.beginBootstrap({ id, path: 'key', evidence: 'ticket/42', reason: 'baseline', operator: 'admin:preview', requestId: 'preview' });
+  const snapshot = { path: 'key', currentVersion: 1, managed: false, versions: [
+    { operationId: 'write', version: 1, itemId: 'item', digest: `hmac-sha256:v2:${'a'.repeat(64)}`, createdAt: '2026-01-01T00:00:00.000Z', deletedAt: null },
+  ] };
+  await state.saveBootstrapPreview({ id, snapshot });
+  const archive = state.env.OPERATIONS_ARCHIVE;
+  const put = archive.put;
+  archive.put = async (key, value, options) => {
+    if (key.endsWith('/commit.json')) throw Error('archive unavailable');
+    return put(key, value, options);
+  };
+  await assert.rejects(state.commitBootstrap({ id, snapshot, attested: true, operator: 'admin:first', requestId: 'first' }), /archive unavailable/);
+  assert.equal(state.publicationHighWater({ path: 'key' }), 0);
+  assert.equal(state.bootstrapStatus({ id }).state, 'committing');
+  assert.throws(() => state.cancelBootstrap({ id }), /cannot be cancelled/);
+  archive.put = put;
+  await state.commitBootstrap({ id, snapshot, attested: true, operator: 'admin:retry', requestId: 'retry' });
+  assert.equal(state.publicationHighWater({ path: 'key' }), 1);
+  const record = JSON.parse(await (await archive.get(`bootstraps/${id}/commit.json`)).text());
+  assert.equal(record.operator, 'admin:first');
+  assert.equal(record.requestId, 'first');
+});
+
+test('bootstrap and maintenance mutations are mutually exclusive until cancellation or commit', () => {
+  const state = fixture();
+  state.pause();
+  const id = '33333333-3333-4333-8333-333333333333';
+  state.beginBootstrap({ id, path: 'key', evidence: 'ticket/42', reason: 'baseline', operator: 'admin', requestId: 'request' });
+  state.authorizeBootstrap({ id, path: 'key' });
+  assert.throws(() => state.beginQuarantineReapply({ id: 'reapply', target: 'vault', path: 'key', jobId: 'job' }), /bootstrap is pending/);
+  assert.throws(() => state.beginSchedulerHistoryRecovery({ id: 'history' }), /bootstrap is pending/);
+  state.cancelBootstrap({ id });
+  assert.throws(() => state.authorizeBootstrap({ id, path: 'key' }), /bootstrap unavailable/);
+  const admission = state.beginSchedulerHistoryRecovery({ id: 'history' });
+  assert.equal(admission.kind, 'scheduler-history-recovery');
+});
+
+test('a delayed bootstrap archive keeps recovery mutations fenced through the commit', async () => {
+  const state = fixture();
+  state.pause();
+  const id = '33333333-3333-4333-8333-333333333333';
+  state.beginBootstrap({ id, path: 'key', evidence: 'ticket/42', reason: 'baseline', operator: 'admin', requestId: 'preview' });
+  const snapshot = { path: 'key', currentVersion: 1, managed: false, versions: [
+    { operationId: 'write', version: 1, itemId: 'item', digest: `hmac-sha256:v2:${'a'.repeat(64)}`, createdAt: '2026-01-01T00:00:00.000Z', deletedAt: null },
+  ] };
+  await state.saveBootstrapPreview({ id, snapshot });
+  const archive = state.env.OPERATIONS_ARCHIVE;
+  const put = archive.put;
+  let started, release;
+  const writing = new Promise(resolve => { started = resolve; });
+  const hold = new Promise(resolve => { release = resolve; });
+  archive.put = async (key, value, options) => {
+    if (key.endsWith('/commit.json')) { started(); await hold; }
+    return put(key, value, options);
+  };
+  const commit = state.commitBootstrap({ id, snapshot, attested: true, operator: 'admin', requestId: 'commit' });
+  await writing;
+  assert.throws(() => state.beginQuarantineReapply({ id: 'reapply', target: 'vault', path: 'key', jobId: 'job' }), /bootstrap is pending/);
+  assert.throws(() => state.beginSchedulerHistoryRecovery({ id: 'history' }), /bootstrap is pending/);
+  release();
+  await commit;
+  assert.equal(state.bootstrapStatus({ id }).state, 'committed');
+  assert.equal(state.beginSchedulerHistoryRecovery({ id: 'history' }).kind, 'scheduler-history-recovery');
 });
 
 test('preparing preview retries after an archive outage and preserves original attribution', async () => {
@@ -268,6 +392,57 @@ test('quarantine permanently blocks the old token and path while leaving other t
   await state.recordRetirementReadiness({ ...target, replacementJobId: 'replacement', requestId: 'r', checkedAt: '2026-01-01T00:00:00Z', version: 1, acknowledged: [{ role: 'reader', subject: 'workload' }] });
   await state.recordRetirementReadiness({ ...target, replacementJobId: 'replacement', requestId: 'r', checkedAt: '2026-01-01T00:00:00Z', version: 1, acknowledged: [{ role: 'reader', subject: 'workload' }] });
   await assert.rejects(state.recordRetirementReadiness({ ...target, replacementJobId: 'different', requestId: 'r', checkedAt: '2026-01-01T00:00:00Z', version: 1, acknowledged: [{ role: 'reader', subject: 'workload' }] }), /archive differs/);
+});
+
+test('maintenance reapplication holds an admission and excludes concurrent restore', async () => {
+  const state = fixture();
+  const target = { path: 'old/path', accountId: 'a'.repeat(32), serviceTokenId: 'b'.repeat(36), jobId: 'old-job' };
+  await state.quarantineTarget(target);
+  assert.equal(state.quarantinePage({ limit: 1 })[0].path, target.path);
+  assert.throws(() => state.beginQuarantineReapply({ id: 'reapply', target: 'vault', path: target.path, jobId: target.jobId }), /maintenance/);
+  state.pause();
+  const admission = state.beginQuarantineReapply({ id: 'reapply', target: 'vault', path: target.path, jobId: target.jobId });
+  assert.throws(() => state.finish({ id: admission.id }), /recovery entrypoint/);
+  state.authorizeQuarantineReapply({ ...admission, target: 'vault', path: target.path, jobId: target.jobId });
+  assert.throws(() => state.authorizeQuarantineReapply({ ...admission, target: 'scheduler', path: target.path, jobId: target.jobId }), /unavailable/);
+  await assert.rejects(state.createRestorePreview({ id: 'a'.repeat(36), target: 'vault', bookmark: 'old', undoBookmark: 'new', reason: 'test', operator: 'admin', requestId: 'r' }), /drained/);
+  state.finishRecovery({ id: admission.id });
+  assert.equal(state.status().outstanding, 0);
+});
+
+test('maintenance history drain validates admission and archives the same format', async () => {
+  const state = fixture();
+  await state.recordSchedulerHistory({ revision: 1, snapshot: '{}' });
+  state.pause();
+  const admission = state.beginSchedulerHistoryRecovery({ id: 'history' });
+  await state.recordSchedulerHistoryRecovery({ id: admission.id, epoch: admission.epoch, revision: 1, snapshot: '{}' });
+  await assert.rejects(state.recordSchedulerHistoryRecovery({ id: admission.id, epoch: admission.epoch + 1, revision: 2, snapshot: '{}' }), /unavailable/);
+  state.finishRecovery({ id: admission.id });
+  assert.equal(state.schedulerHistoryStatus().complete, true);
+});
+
+test('scheduler rebase proof accepts only the archived baseline with attested quarantines applied', async () => {
+  const state = fixture();
+  const target = { path: 'old', accountId: 'a'.repeat(32), serviceTokenId: 'b'.repeat(36), jobId: 'old-job' };
+  await state.quarantineTarget(target);
+  const job = { jobId: 'old-job', state: 'issuing' };
+  const baseline = { schedules: [{ path: 'old', config: '{}' }, { path: 'keep', config: '{}' }], pendingSchedules: [],
+    jobs: [{ id: 'old-job', path: 'old', state: 'issuing', job: JSON.stringify(job) }, { id: 'keep', path: 'keep', state: 'complete', job: '{}' }], adoption: [] };
+  await state.recordSchedulerHistory({ revision: 1, snapshot: JSON.stringify(baseline) });
+  state.pause();
+  const admission = state.beginSchedulerHistoryRecovery({ id: 'proof' });
+  const expected = { ...baseline, schedules: [baseline.schedules[1]], jobs: [
+    { ...baseline.jobs[0], state: 'superseded', job: JSON.stringify({ ...job, state: 'superseded' }) }, baseline.jobs[1] ] };
+  const input = { id: admission.id, epoch: admission.epoch, baseRevision: 1, snapshot: JSON.stringify(expected) };
+  assert.equal(await state.verifySchedulerRebase(input), true);
+  assert.equal(await state.verifySchedulerRebase({ ...input, snapshot: JSON.stringify({ ...expected, jobs: [expected.jobs[0]] }) }), false);
+  const get = state.env.OPERATIONS_ARCHIVE.get;
+  state.env.OPERATIONS_ARCHIVE.get = async key => key.startsWith('scheduler-history/') ? { text: async () => '{}' } : get(key);
+  assert.equal(await state.verifySchedulerRebase(input), false);
+  state.env.OPERATIONS_ARCHIVE.get = async key => key.startsWith('quarantines/') ? null : get(key);
+  assert.equal(await state.verifySchedulerRebase(input), false);
+  await assert.rejects(state.verifySchedulerRebase({ ...input, epoch: input.epoch + 1 }), /admission unavailable/);
+  state.finishRecovery({ id: admission.id });
 });
 
 test('quarantine and readiness archives recover lost acknowledgements with locked objects', async () => {

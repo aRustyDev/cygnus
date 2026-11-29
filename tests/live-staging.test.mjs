@@ -120,8 +120,8 @@ test('live staging validates 1Password-backed KV and optionally Access rotation'
       'const DurableObject = globalThis.LiveTestEntrypoint, WorkerEntrypoint = globalThis.LiveTestEntrypoint, WorkflowEntrypoint = globalThis.LiveTestEntrypoint;'));
   const integrityKey = randomBytes(32).toString('base64');
   const operations = { async begin({ id }) { return { id, epoch: 1 }; }, async finish() {},
-    async claimIssue() { return true; }, async recordReceipt() {}, async completeIssue() {}, async preparePublication() {}, async completePublication() {}, async publicationRecord() { return {}; }, async publicationHighWater() { return 0; }, async deletionStatus() { return null; }, async prepareDeletion() {}, async completeDeletion() {}, async recordSchedulerHistory() {} };
-  const vaultEnv = { ADAPTER: adapter, INTEGRITY_KEY: integrityKey, OPERATIONS: operations };
+    async claimIssue() { return true; }, async assertEpoch() {}, async recordReceipt() {}, async completeIssue() {}, async preparePublication() {}, async completePublication() {}, async publicationRecord() { return {}; }, async publicationHighWater() { return 0; }, async deletionStatus() { return null; }, async prepareDeletion() {}, async completeDeletion() {}, async recordSchedulerHistory() {} };
+  const vaultEnv = { ADAPTER: adapter, INTEGRITY_KEY: integrityKey, OPERATIONS: operations, RECOVERY_OPERATIONS: operations };
   const vault = new Vault(sqliteContext(), vaultEnv);
   const kvEnv = { ...vaultEnv, VAULT: { getByName: () => vault } };
   const kv = new KV({}, kvEnv);
@@ -148,7 +148,7 @@ test('live staging validates 1Password-backed KV and optionally Access rotation'
     CLOUDFLARE_API_TOKEN: process.env.CLOUDFLARE_API_TOKEN, ALLOWED_PROBE_HOSTS: probe.hostname, OPERATIONS: operations });
   const scheduler = new RotationScheduler(sqliteContext(), {});
   const state = new Map();
-  const workflowEnv = { SCHEDULER: { getByName: () => scheduler }, KV: rotationKV, ADAPTER: adapter, OPERATIONS: operations,
+  const workflowEnv = { SCHEDULER: { getByName: () => scheduler }, KV: rotationKV, ADAPTER: adapter, OPERATIONS: operations, RECOVERY_OPERATIONS: operations,
     ISSUER: issuer, ALLOWED_PROBE_HOSTS: probe.hostname,
     ROTATION_WORKFLOW: {
       async create({ id }) { state.set(id, 'running'); },

@@ -5,12 +5,15 @@ type SecretData = Record<string, unknown>;
 type VersionRow = { path: string; version: number; item_id: string; digest: string; created_at: string; deleted_at: string | null };
 type PendingRow = { path: string; version: number; operation_id: string; digest: string | null; kind: string; created_at: string };
 type Deletion = { operationId: string; path: string; version: number; deletedAt: string };
+type BootstrapVersion = { operationId: string; version: number; itemId: string; digest: string; createdAt: string; deletedAt: string | null };
+type BootstrapSnapshot = { path: string; currentVersion: number; managed: boolean; versions: BootstrapVersion[] };
 type VaultEnv = { INTEGRITY_KEY: string; VAULT: DurableObjectNamespace<Vault>; ADAPTER: Fetcher & {
   stageVersion(input: { operationId: string; path: string; version: number; data: SecretData }): Promise<{ itemId: string }>;
   findStagedVersion(input: { operationId: string }): Promise<{ itemId: string } | null>;
   readVersion(input: { itemId: string }): Promise<{ data: SecretData }>;
 }; OPERATIONS: {
   begin(input: { id: string; kind: string }): Promise<{ id: string; epoch: number }>;
+  status(): Promise<{ maintenance: boolean }>;
   finish(input: { id: string }): Promise<void>;
   preparePublication(input: { operationId: string; path: string; version: number; itemId: string; digest: string }): Promise<void>;
   completePublication(input: { operationId: string; path: string; version: number; itemId: string; digest: string }): Promise<void>;
@@ -20,6 +23,11 @@ type VaultEnv = { INTEGRITY_KEY: string; VAULT: DurableObjectNamespace<Vault>; A
   completeDeletion(input: Deletion): Promise<void>;
   deletionStatus(input: { path: string; version: number }): Promise<Deletion | null>;
   deletionStatuses(input: { path: string; versions: number[] }): Promise<Array<Deletion & { completed: boolean }>>;
+}; RECOVERY_OPERATIONS: {
+  finish(input: { id: string }): Promise<void>;
+  beginQuarantineReapply(input: { id: string; target: 'vault' | 'scheduler'; path: string; jobId: string }): Promise<{ id: string; epoch: number }>;
+  authorizeQuarantineReapply(input: { id: string; target: 'vault' | 'scheduler'; path: string; jobId: string; epoch: number }): Promise<{ schedulerRevision: number }>;
+  authorizeBootstrap(input: { id: string; path: string }): Promise<void>;
   consumeRestore(input: { id: string; target: 'vault' | 'scheduler' }): Promise<{ bookmark: string }>;
   recordRestoreBaseline(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string }): Promise<void>;
   recordRestoreUndo(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string }): Promise<void>;
@@ -145,12 +153,25 @@ export class Vault extends DurableObject<VaultEnv> {
     }
   }
 
+  async ensureRecoveryAlarm(): Promise<void> {
+    return this.guardMutation('rearm', async () => {
+      const sql = this.ctx.storage.sql;
+      const pending = sql.exec("SELECT path FROM pending WHERE kind = 'write' LIMIT 1").toArray().length ||
+        sql.exec('SELECT operation_id FROM publication_outbox LIMIT 1').toArray().length ||
+        sql.exec('SELECT operation_id FROM deletion_outbox LIMIT 1').toArray().length;
+      if (!pending) return;
+      const deadline = Date.now() + 1000;
+      const existing = await this.ctx.storage.getAlarm();
+      if (existing === null || existing > deadline) await this.ctx.storage.setAlarm(deadline);
+    });
+  }
+
   async currentBookmark(): Promise<string> {
     return this.ctx.storage.getCurrentBookmark();
   }
 
   async applyRestore(input: { id: string }): Promise<void> {
-    const permit = await this.env.OPERATIONS.consumeRestore({ id: input.id, target: 'vault' });
+    const permit = await this.env.RECOVERY_OPERATIONS.consumeRestore({ id: input.id, target: 'vault' });
     // Persist a unique marker after the selected bookmark. Its absence after
     // restart proves the SQLite state crossed this point in the restore.
     this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS cygnus_restore_markers (id TEXT PRIMARY KEY)');
@@ -159,19 +180,19 @@ export class Vault extends DurableObject<VaultEnv> {
     const baseline = await this.ctx.storage.getCurrentBookmark();
     if (permit.bookmark >= baseline) throw new Error('conflict: restore bookmark does not precede marker');
     if (!this.ctx.storage.sql.exec('SELECT id FROM cygnus_restore_markers WHERE id = ?', input.id).toArray().length) throw new Error('conflict: restore marker missing');
-    await this.env.OPERATIONS.recordRestoreBaseline({ id: input.id, target: 'vault', bookmark: baseline });
+    await this.env.RECOVERY_OPERATIONS.recordRestoreBaseline({ id: input.id, target: 'vault', bookmark: baseline });
     const undo = await this.ctx.storage.onNextSessionRestoreBookmark(permit.bookmark);
-    try { await this.env.OPERATIONS.recordRestoreUndo({ id: input.id, target: 'vault', bookmark: undo }); }
+    try { await this.env.RECOVERY_OPERATIONS.recordRestoreUndo({ id: input.id, target: 'vault', bookmark: undo }); }
     finally { this.ctx.abort('Restore scheduled; maintenance remains active'); }
   }
 
   async verifyRestore(input: { id: string; operator: string; requestId: string }): Promise<void> {
-    await this.env.OPERATIONS.authorizeRestoreVerification({ id: input.id, target: 'vault' });
+    await this.env.RECOVERY_OPERATIONS.authorizeRestoreVerification({ id: input.id, target: 'vault' });
     const table = this.ctx.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'cygnus_restore_markers'").toArray();
     if (table.length && this.ctx.storage.sql.exec('SELECT id FROM cygnus_restore_markers WHERE id = ?', input.id).toArray().length) {
       throw new Error('conflict: target has not crossed the restore marker');
     }
-    await this.env.OPERATIONS.recordRestoreVerified({ ...input, target: 'vault' });
+    await this.env.RECOVERY_OPERATIONS.recordRestoreVerified({ ...input, target: 'vault' });
   }
 
   async bookmarkForTime(input: { timestamp: number }): Promise<string> {
@@ -199,6 +220,22 @@ export class Vault extends DurableObject<VaultEnv> {
         (input.afterVersion !== undefined && (!Number.isSafeInteger(input.afterVersion) || input.afterVersion < 0))) fail('invalid recovery page');
     return this.ctx.storage.sql.exec<VersionRow>('SELECT * FROM versions WHERE path = ? AND version > ? ORDER BY version LIMIT ?',
       input.path, input.afterVersion ?? 0, input.limit).toArray();
+  }
+
+  bootstrapSnapshot(input: { path: string }): BootstrapSnapshot {
+    if (!input.path) fail('invalid bootstrap path');
+    const sql = this.ctx.storage.sql;
+    const path = sql.exec<{ current_version: number; managed: number }>('SELECT current_version, managed FROM paths WHERE path = ?', input.path).toArray()[0];
+    if (!path || !path.current_version) fail('not_found: secret');
+    for (const table of ['pending', 'publication_outbox', 'deletion_outbox', 'quarantined_paths']) {
+      if (sql.exec(`SELECT path FROM ${table} WHERE path = ? LIMIT 1`, input.path).toArray().length) fail('conflict: path has unresolved work');
+    }
+    const rows = sql.exec<VersionRow & { operation_id: string | null; operation_digest: string | null }>(`SELECT v.*, o.operation_id, o.digest AS operation_digest FROM versions v
+      LEFT JOIN operations o ON o.path = v.path AND o.version = v.version WHERE v.path = ? ORDER BY v.version`, input.path).toArray();
+    if (!rows.length || rows[rows.length - 1].version !== path.current_version ||
+        rows.some((row, index) => !row.operation_id || row.operation_digest !== row.digest || (index > 0 && rows[index - 1].version >= row.version))) fail('integrity: incomplete version metadata');
+    return { path: input.path, currentVersion: path.current_version, managed: !!path.managed,
+      versions: rows.map(row => ({ operationId: row.operation_id!, version: row.version, itemId: row.item_id, digest: row.digest, createdAt: row.created_at, deletedAt: row.deleted_at })) };
   }
 
   async commit(input: { path: string; operationId: string; itemId: string; digest: string; pendingDigest?: string; rotationReceipt?: string }): Promise<VersionRow> {
@@ -356,6 +393,19 @@ export class Vault extends DurableObject<VaultEnv> {
     });
   }
 
+  async reapplyQuarantine(input: { path: string; jobId: string; requestId: string; admissionId: string; epoch: number }): Promise<void> {
+    await this.env.RECOVERY_OPERATIONS.authorizeQuarantineReapply({ id: input.admissionId, target: 'vault', path: input.path, jobId: input.jobId, epoch: input.epoch });
+    this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const row = sql.exec<{ job_id: string }>('SELECT job_id FROM quarantined_paths WHERE path = ?', input.path).toArray()[0];
+      if (row && row.job_id !== input.jobId) fail('conflict: path is quarantined by another job');
+      if (!row) {
+        sql.exec('INSERT INTO quarantined_paths VALUES (?, ?)', input.path, input.jobId);
+        sql.exec('INSERT OR IGNORE INTO audit_outbox VALUES (?, ?, ?, NULL, ?)', `${input.requestId}:reapply`, 'rotation_quarantine_reapplied', input.path, new Date().toISOString());
+      }
+    });
+  }
+
   pending(input: { path: string }): PendingRow | null {
     return this.ctx.storage.sql.exec<PendingRow>('SELECT * FROM pending WHERE path = ?', input.path).toArray()[0] ?? null;
   }
@@ -435,6 +485,16 @@ export class Vault extends DurableObject<VaultEnv> {
 
 export default class KvWorker extends WorkerEntrypoint<VaultEnv> {
   private vault() { return this.env.VAULT.getByName('default'); }
+
+  async scheduled(): Promise<void> {
+    try {
+      if ((await this.env.OPERATIONS.status()).maintenance) return;
+      await this.vault().ensureRecoveryAlarm();
+    } catch (error) {
+      console.error(JSON.stringify({ event: 'vault_rearm_failed' }));
+      throw error;
+    }
+  }
 
   async write(input: { path: string; data: SecretData; cas?: number; requestId?: string }) {
     const operationId = input.requestId ?? crypto.randomUUID();
@@ -547,6 +607,12 @@ export class AuditKV extends WorkerEntrypoint<VaultEnv> {
 export class VaultRecovery extends WorkerEntrypoint<VaultEnv> {
   private vault() { return this.env.VAULT.getByName('default'); }
   currentBookmark() { return this.vault().currentBookmark(); }
+  async reapplyQuarantine(input: { path: string; jobId: string; requestId: string }): Promise<void> {
+    const id = crypto.randomUUID();
+    const admission = await this.env.RECOVERY_OPERATIONS.beginQuarantineReapply({ id, target: 'vault', path: input.path, jobId: input.jobId });
+    await this.vault().reapplyQuarantine({ ...input, admissionId: id, epoch: admission.epoch });
+    await this.env.RECOVERY_OPERATIONS.finish({ id });
+  }
   applyRestore(input: { id: string }) { return this.vault().applyRestore(input); }
   verifyRestore(input: { id: string; operator: string; requestId: string }) { return this.vault().verifyRestore(input); }
   bookmarkForTime(input: { timestamp: number }) { return this.vault().bookmarkForTime(input); }
@@ -562,6 +628,18 @@ export class VaultRecovery extends WorkerEntrypoint<VaultEnv> {
     const tombstones = await this.env.OPERATIONS.deletionStatuses({ path: input.path, versions: rows.map(row => row.version) });
     const byVersion = new Map(tombstones.map(row => [row.version, row]));
     return rows.map(row => ({ ...row, tombstone: byVersion.get(row.version) ?? null }));
+  }
+  async captureBootstrap(input: { id: string; path: string }): Promise<BootstrapSnapshot> {
+    await this.env.RECOVERY_OPERATIONS.authorizeBootstrap(input);
+    const snapshot = await this.vault().bootstrapSnapshot({ path: input.path });
+    for (const row of snapshot.versions) {
+      const { data } = await this.env.ADAPTER.readVersion({ itemId: row.itemId });
+      if (!await verifySecret(this.env.INTEGRITY_KEY, snapshot.path, data, row.digest, row.version, row.itemId)) fail('integrity: bootstrap item mismatch');
+    }
+    await this.env.RECOVERY_OPERATIONS.authorizeBootstrap(input);
+    const after = await this.vault().bootstrapSnapshot({ path: input.path });
+    if (JSON.stringify(after) !== JSON.stringify(snapshot)) fail('conflict: bootstrap snapshot changed');
+    return snapshot;
   }
   async verifyActive(input: { path: string }): Promise<{ version: number; itemId: string }> {
     const row = await this.vault().get(input);

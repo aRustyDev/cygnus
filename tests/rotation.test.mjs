@@ -10,7 +10,7 @@ const js = ts.transpileModule(source.replace(
   "import { DurableObject, WorkerEntrypoint, WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';",
   'const DurableObject = globalThis.RotationBase, WorkerEntrypoint = globalThis.RotationBase, WorkflowEntrypoint = globalThis.RotationBase;',
 ), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-const { RotationScheduler, RotationWorkflow, default: Rotation } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+const { RotationScheduler, RotationWorkflow, SchedulerRecovery, default: Rotation } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 
 function fixture() {
   const db = new DatabaseSync(':memory:');
@@ -59,6 +59,7 @@ function fixture() {
       auditEvents.set(key, event);
     } },
   };
+  env.RECOVERY_OPERATIONS = env.OPERATIONS;
   const config = { path: 'access/test', accountId: 'a'.repeat(32), serviceTokenId: 'b'.repeat(36),
     probeUrl: 'https://probe.example.com/check', intervalSeconds: 8000, graceSeconds: 4000, refreshSeconds: 600,
     consumers: [{ role: 'reader', subject: 'workload' }] };
@@ -388,6 +389,62 @@ test('scheduler history captures post-transaction state and retries failed archi
   assert.equal(f.sched.historyState().pending, 0);
   assert.equal(stored.at(-1).revision, before.revision);
   assert.equal(stored.at(-1).snapshot, before.snapshot);
+});
+
+test('maintenance recovery reapplies quarantines and drains scheduler history with a separate admission', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config);
+  const job = await f.worker.start({ path: f.config.path });
+  const open = new Set(), revisions = [];
+  f.env.OPERATIONS.beginQuarantineReapply = async ({ id }) => { open.add(id); return { id, epoch: 3 }; };
+  f.env.OPERATIONS.beginSchedulerHistoryRecovery = async ({ id }) => { open.add(id); return { id, epoch: 3 }; };
+  f.env.OPERATIONS.authorizeQuarantineReapply = async input => { assert.equal(input.epoch, 3); return { schedulerRevision: 10 }; };
+  f.env.OPERATIONS.recordSchedulerHistoryRecovery = async input => { assert.equal(input.epoch, 3); revisions.push(input.revision); };
+  f.env.OPERATIONS.finish = async ({ id }) => { open.delete(id); };
+  const recovery = new SchedulerRecovery({}, f.env);
+  // A restore may roll the scheduler back to revision 5 while Operations has archived through 10.
+  f.db.prepare('UPDATE history_revision SET revision = 5').run();
+  await recovery.reapplyQuarantine({ path: f.config.path, jobId: job.jobId, requestId: 'reapply' });
+  await recovery.reapplyQuarantine({ path: f.config.path, jobId: job.jobId, requestId: 'retry' });
+  assert.equal((await f.sched.get(job.jobId)).state, 'superseded');
+  assert.equal(await f.sched.getSchedule(f.config.path), null);
+  assert.equal(f.sched.historyState().revision, 11);
+  assert.equal(f.sched.historyState().rebased, true);
+  assert.ok(f.sched.historyState().pending > 0);
+  assert.equal((await recovery.drainHistory()).pending, 0);
+  assert.deepEqual(revisions, [...revisions].sort((a, b) => a - b));
+  assert.equal(open.size, 0);
+});
+
+test('scheduler rebase stays blocked on missing proof or concurrent scheduler change', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config);
+  const job = await f.worker.start({ path: f.config.path });
+  f.env.OPERATIONS.beginQuarantineReapply = async ({ id }) => ({ id, epoch: 3 });
+  f.env.OPERATIONS.beginSchedulerHistoryRecovery = async ({ id }) => ({ id, epoch: 3 });
+  f.env.OPERATIONS.authorizeQuarantineReapply = async () => ({ schedulerRevision: 10 });
+  f.env.OPERATIONS.recordSchedulerHistoryRecovery = async () => {};
+  const recovery = new SchedulerRecovery({}, f.env);
+  f.db.prepare('UPDATE history_revision SET revision = 5').run();
+  await recovery.reapplyQuarantine({ path: f.config.path, jobId: job.jobId, requestId: 'reapply' });
+  await recovery.drainHistory();
+  f.env.OPERATIONS.verifySchedulerRebase = async () => false;
+  assert.equal((await recovery.resolveRebase({ requestId: 'no-proof' })).resolved, false);
+  assert.equal(f.sched.historyState().rebased, true);
+  let release, entered;
+  const gate = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  f.env.OPERATIONS.verifySchedulerRebase = async () => { entered(); await gate; return true; };
+  const result = recovery.resolveRebase({ requestId: 'raced' });
+  await started;
+  f.db.prepare('UPDATE history_revision SET revision = revision + 1').run();
+  release();
+  assert.equal((await result).resolved, false);
+  assert.equal(f.sched.historyState().rebased, true);
+  f.env.OPERATIONS.verifySchedulerRebase = async () => true;
+  assert.equal((await recovery.resolveRebase({ requestId: 'confirmed' })).resolved, true);
+  assert.equal(f.sched.historyState().rebased, false);
+  assert.ok(f.sched.historyState().pending > 0);
 });
 
 test('scheduler mutations have independent admissions and retain uncertain failures', async () => {

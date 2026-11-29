@@ -39,6 +39,14 @@ interface Env {
     quarantineTarget(input: { path: string; jobId: string; accountId: string; serviceTokenId: string }): Promise<void>;
     recordSchedulerHistory(input: { revision: number; snapshot: string }): Promise<void>;
     recordRetirementReadiness(input: { path: string; jobId: string; accountId: string; serviceTokenId: string; replacementJobId: string; requestId: string; checkedAt: string; version: number; acknowledged: Consumer[] }): Promise<void>;
+  };
+  RECOVERY_OPERATIONS: {
+    finish(input: { id: string }): Promise<void>;
+    beginQuarantineReapply(input: { id: string; target: 'vault' | 'scheduler'; path: string; jobId: string }): Promise<{ id: string; epoch: number }>;
+    authorizeQuarantineReapply(input: { id: string; target: 'vault' | 'scheduler'; path: string; jobId: string; epoch: number }): Promise<{ schedulerRevision: number }>;
+    beginSchedulerHistoryRecovery(input: { id: string }): Promise<{ id: string; epoch: number }>;
+    recordSchedulerHistoryRecovery(input: { id: string; epoch: number; revision: number; snapshot: string }): Promise<void>;
+    verifySchedulerRebase(input: { id: string; epoch: number; baseRevision: number; snapshot: string }): Promise<boolean>;
     consumeRestore(input: { id: string; target: 'vault' | 'scheduler' }): Promise<{ bookmark: string }>;
     recordRestoreBaseline(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string }): Promise<void>;
     recordRestoreUndo(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string }): Promise<void>;
@@ -84,15 +92,38 @@ export class RotationScheduler extends DurableObject<Env> {
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS audit_outbox (id TEXT PRIMARY KEY, event TEXT NOT NULL)`);
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS adoption (path TEXT PRIMARY KEY, version INTEGER NOT NULL, job_id TEXT NOT NULL, deadline INTEGER NOT NULL, consumers TEXT NOT NULL, acknowledgements TEXT NOT NULL)`);
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS history_revision (id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL)`);
-    this.ctx.storage.sql.exec(`INSERT OR IGNORE INTO history_revision VALUES (1, 0)`);
+    const historyColumns = this.ctx.storage.sql.exec<{ name: string }>('PRAGMA table_info(history_revision)').toArray();
+    if (!historyColumns.some(column => column.name === 'rebased')) this.ctx.storage.sql.exec('ALTER TABLE history_revision ADD COLUMN rebased INTEGER NOT NULL DEFAULT 0');
+    if (!historyColumns.some(column => column.name === 'base_revision')) this.ctx.storage.sql.exec('ALTER TABLE history_revision ADD COLUMN base_revision INTEGER NOT NULL DEFAULT 0');
+    this.ctx.storage.sql.exec(`INSERT OR IGNORE INTO history_revision (id, revision) VALUES (1, 0)`);
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS history_outbox (revision INTEGER PRIMARY KEY, snapshot TEXT NOT NULL)`);
     this.ctx.storage.sql.exec(`CREATE UNIQUE INDEX IF NOT EXISTS one_active_job ON jobs(path) WHERE state NOT IN ('complete', 'superseded')`);
   }
 
   async currentBookmark(): Promise<string> { return this.ctx.storage.getCurrentBookmark(); }
 
+  async reapplyQuarantine(input: { path: string; jobId: string; requestId: string; admissionId: string; epoch: number }): Promise<void> {
+    const { schedulerRevision } = await this.env.RECOVERY_OPERATIONS.authorizeQuarantineReapply({ id: input.admissionId, target: 'scheduler', path: input.path, jobId: input.jobId, epoch: input.epoch });
+    this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const schedules = sql.exec('SELECT path FROM schedules WHERE path = ? UNION SELECT path FROM pending_schedules WHERE path = ?', input.path, input.path).toArray();
+      const jobs = sql.exec<{ id: string; job: string }>("SELECT id, job FROM jobs WHERE path = ? AND state NOT IN ('complete', 'superseded')", input.path).toArray();
+      for (const row of jobs) {
+        const job = JSON.parse(row.job) as Job;
+        job.state = 'superseded';
+        sql.exec('UPDATE jobs SET state = ?, job = ? WHERE id = ?', job.state, JSON.stringify(job), row.id);
+      }
+      sql.exec('DELETE FROM schedules WHERE path = ?', input.path);
+      sql.exec('DELETE FROM pending_schedules WHERE path = ?', input.path);
+      if (jobs.length || schedules.length) {
+        sql.exec('UPDATE history_revision SET base_revision = CASE WHEN rebased = 0 AND revision < ? THEN ? ELSE base_revision END, rebased = CASE WHEN revision < ? THEN 1 ELSE rebased END, revision = MAX(revision, ?) WHERE id = 1', schedulerRevision, schedulerRevision, schedulerRevision, schedulerRevision);
+        this.audit(input.requestId, input.path, 'rotation-quarantine-reapplied', input.jobId);
+      }
+    });
+  }
+
   async applyRestore(input: { id: string }): Promise<void> {
-    const permit = await this.env.OPERATIONS.consumeRestore({ id: input.id, target: 'scheduler' });
+    const permit = await this.env.RECOVERY_OPERATIONS.consumeRestore({ id: input.id, target: 'scheduler' });
     // Persist a unique marker after the selected bookmark. Its absence after
     // restart proves the SQLite state crossed this point in the restore.
     this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS cygnus_restore_markers (id TEXT PRIMARY KEY)');
@@ -101,19 +132,19 @@ export class RotationScheduler extends DurableObject<Env> {
     const baseline = await this.ctx.storage.getCurrentBookmark();
     if (permit.bookmark >= baseline) throw new Error('conflict: restore bookmark does not precede marker');
     if (!this.ctx.storage.sql.exec('SELECT id FROM cygnus_restore_markers WHERE id = ?', input.id).toArray().length) throw new Error('conflict: restore marker missing');
-    await this.env.OPERATIONS.recordRestoreBaseline({ id: input.id, target: 'scheduler', bookmark: baseline });
+    await this.env.RECOVERY_OPERATIONS.recordRestoreBaseline({ id: input.id, target: 'scheduler', bookmark: baseline });
     const undo = await this.ctx.storage.onNextSessionRestoreBookmark(permit.bookmark);
-    try { await this.env.OPERATIONS.recordRestoreUndo({ id: input.id, target: 'scheduler', bookmark: undo }); }
+    try { await this.env.RECOVERY_OPERATIONS.recordRestoreUndo({ id: input.id, target: 'scheduler', bookmark: undo }); }
     finally { this.ctx.abort('Restore scheduled; maintenance remains active'); }
   }
 
   async verifyRestore(input: { id: string; operator: string; requestId: string }): Promise<void> {
-    await this.env.OPERATIONS.authorizeRestoreVerification({ id: input.id, target: 'scheduler' });
+    await this.env.RECOVERY_OPERATIONS.authorizeRestoreVerification({ id: input.id, target: 'scheduler' });
     const table = this.ctx.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'cygnus_restore_markers'").toArray();
     if (table.length && this.ctx.storage.sql.exec('SELECT id FROM cygnus_restore_markers WHERE id = ?', input.id).toArray().length) {
       throw new Error('conflict: target has not crossed the restore marker');
     }
-    await this.env.OPERATIONS.recordRestoreVerified({ ...input, target: 'scheduler' });
+    await this.env.RECOVERY_OPERATIONS.recordRestoreVerified({ ...input, target: 'scheduler' });
   }
 
   async bookmarkForTime(timestamp: number): Promise<string> {
@@ -153,9 +184,10 @@ export class RotationScheduler extends DurableObject<Env> {
       adoption: sql.exec('SELECT path, version, job_id, deadline, consumers, acknowledgements FROM adoption ORDER BY path').toArray() });
   }
 
-  historyState(): { revision: number; snapshot: string; pending: number } {
+  historyState(): { revision: number; snapshot: string; pending: number; rebased: boolean } {
     const sql = this.ctx.storage.sql;
-    return { revision: sql.exec<{ revision: number }>('SELECT revision FROM history_revision WHERE id = 1').toArray()[0].revision,
+    const revision = sql.exec<{ revision: number; rebased: number }>('SELECT revision, rebased FROM history_revision WHERE id = 1').toArray()[0];
+    return { revision: revision.revision, rebased: !!revision.rebased,
       snapshot: this.snapshot(), pending: sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM history_outbox').toArray()[0].count };
   }
 
@@ -167,6 +199,30 @@ export class RotationScheduler extends DurableObject<Env> {
         this.ctx.storage.sql.exec('DELETE FROM history_outbox WHERE revision = ? AND snapshot = ?', row.revision, row.snapshot);
       }
       if (rows.length === 100) await this.scheduleAudit(1000);
+    });
+  }
+
+  async drainHistoryRecovery(input: { id: string; epoch: number }): Promise<{ pending: number }> {
+    const rows = this.ctx.storage.sql.exec<{ revision: number; snapshot: string }>('SELECT revision, snapshot FROM history_outbox ORDER BY revision LIMIT 100').toArray();
+    for (const row of rows) {
+      await this.env.RECOVERY_OPERATIONS.recordSchedulerHistoryRecovery({ ...input, ...row });
+      this.ctx.storage.sql.exec('DELETE FROM history_outbox WHERE revision = ? AND snapshot = ?', row.revision, row.snapshot);
+    }
+    return { pending: this.historyState().pending };
+  }
+
+  async resolveHistoryRebase(input: { id: string; epoch: number; requestId: string }): Promise<{ resolved: boolean; reason?: string }> {
+    const sql = this.ctx.storage.sql;
+    const before = sql.exec<{ revision: number; rebased: number; base_revision: number }>('SELECT revision, rebased, base_revision FROM history_revision WHERE id = 1').toArray()[0];
+    if (!before.rebased || !before.base_revision || this.historyState().pending) return { resolved: false, reason: 'scheduler rebase or history backlog requires reconciliation' };
+    const snapshot = this.snapshot();
+    if (!await this.env.RECOVERY_OPERATIONS.verifySchedulerRebase({ id: input.id, epoch: input.epoch, baseRevision: before.base_revision, snapshot })) return { resolved: false, reason: 'scheduler differs from the independently archived baseline' };
+    return this.ctx.storage.transactionSync(() => {
+      const current = sql.exec<{ revision: number; rebased: number; base_revision: number }>('SELECT revision, rebased, base_revision FROM history_revision WHERE id = 1').toArray()[0];
+      if (current.revision !== before.revision || current.rebased !== 1 || current.base_revision !== before.base_revision || this.snapshot() !== snapshot || this.historyState().pending) return { resolved: false, reason: 'scheduler changed during reconciliation' };
+      sql.exec('UPDATE history_revision SET rebased = 0, base_revision = 0 WHERE id = 1');
+      this.audit(input.requestId, 'scheduler', 'scheduler-rebase-reconciled');
+      return { resolved: true };
     });
   }
 
@@ -494,6 +550,26 @@ export class RotationScheduler extends DurableObject<Env> {
 export class SchedulerRecovery extends WorkerEntrypoint<Env> {
   async historyState() { return scheduler(this.env).historyState(); }
   async currentBookmark(): Promise<string> { return scheduler(this.env).currentBookmark(); }
+  async drainHistory(): Promise<{ pending: number }> {
+    const id = crypto.randomUUID();
+    const admission = await this.env.RECOVERY_OPERATIONS.beginSchedulerHistoryRecovery({ id });
+    const result = await scheduler(this.env).drainHistoryRecovery({ id, epoch: admission.epoch });
+    await this.env.RECOVERY_OPERATIONS.finish({ id });
+    return result;
+  }
+  async resolveRebase(input: { requestId: string }): Promise<{ resolved: boolean; reason?: string }> {
+    const id = crypto.randomUUID();
+    const admission = await this.env.RECOVERY_OPERATIONS.beginSchedulerHistoryRecovery({ id });
+    const result = await scheduler(this.env).resolveHistoryRebase({ id, epoch: admission.epoch, requestId: input.requestId });
+    await this.env.RECOVERY_OPERATIONS.finish({ id });
+    return result;
+  }
+  async reapplyQuarantine(input: { path: string; jobId: string; requestId: string }): Promise<void> {
+    const id = crypto.randomUUID();
+    const admission = await this.env.RECOVERY_OPERATIONS.beginQuarantineReapply({ id, target: 'scheduler', path: input.path, jobId: input.jobId });
+    await scheduler(this.env).reapplyQuarantine({ ...input, admissionId: id, epoch: admission.epoch });
+    await this.env.RECOVERY_OPERATIONS.finish({ id });
+  }
   async applyRestore(input: { id: string }): Promise<void> { return scheduler(this.env).applyRestore(input); }
   async verifyRestore(input: { id: string; operator: string; requestId: string }): Promise<void> { return scheduler(this.env).verifyRestore(input); }
   async bookmarkForTime(input: { timestamp: number }): Promise<string> { return scheduler(this.env).bookmarkForTime(input.timestamp); }
@@ -520,7 +596,7 @@ export class RotationWorkflow extends WorkflowEntrypoint<Env, { jobId: string }>
     const id = crypto.randomUUID();
     await this.env.OPERATIONS.begin({ id, kind: 'rotation-workflow' });
     const result = await this.runAdmitted(event, step);
-    await this.env.OPERATIONS.finish({ id });
+    await this.env.RECOVERY_OPERATIONS.finish({ id });
     return result;
   }
 
@@ -660,7 +736,7 @@ export default class RotationWorker extends WorkerEntrypoint<Env> {
     const id = crypto.randomUUID();
     await this.env.OPERATIONS.begin({ id, kind: 'rotation-cron' });
     await this.runScheduled();
-    await this.env.OPERATIONS.finish({ id });
+    await this.env.RECOVERY_OPERATIONS.finish({ id });
   }
 
   private async runScheduled(): Promise<void> {

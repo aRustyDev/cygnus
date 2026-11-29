@@ -52,11 +52,11 @@ function fixture() {
   };
   const INTEGRITY_KEY = Buffer.alloc(32, 7).toString('base64');
   const tombstones = new Map();
-  const operations = { begin: async ({ id }) => ({ id, epoch: 1 }), finish: async () => {}, preparePublication: async () => {}, completePublication: async () => {}, publicationRecord: async () => ({}), publicationHighWater: async () => 0,
+  const operations = { status: async () => ({ maintenance: false }), begin: async ({ id }) => ({ id, epoch: 1 }), finish: async () => {}, preparePublication: async () => {}, completePublication: async () => {}, publicationRecord: async () => ({}), publicationHighWater: async () => 0,
     deletionStatus: async ({ path, version }) => tombstones.get(`${path}:${version}`) ?? null,
     deletionStatuses: async ({ path, versions }) => versions.map(version => tombstones.get(`${path}:${version}`)).filter(Boolean),
     prepareDeletion: async input => { tombstones.set(`${input.path}:${input.version}`, input); }, completeDeletion: async () => {} };
-  const vault = new Vault(context, { ADAPTER: adapter, INTEGRITY_KEY, OPERATIONS: operations });
+  const vault = new Vault(context, { ADAPTER: adapter, INTEGRITY_KEY, OPERATIONS: operations, RECOVERY_OPERATIONS: operations });
   const worker = new KV({}, { VAULT: { getByName: () => vault }, ADAPTER: adapter, INTEGRITY_KEY, OPERATIONS: operations });
   const rotation = new RotationKV({}, { VAULT: { getByName: () => vault }, ADAPTER: adapter, INTEGRITY_KEY });
   const receipts = new IssuerKV({}, { VAULT: { getByName: () => vault }, ADAPTER: adapter, INTEGRITY_KEY });
@@ -170,6 +170,21 @@ test('quarantining a path blocks a late publication already awaiting the ledger'
   await assert.rejects(f.worker.write({ path: 'key', data: { secret: 'next' }, requestId: 'new' }), /quarantined/);
 });
 
+test('maintenance quarantine reapplication is idempotent and retains uncertain admissions', async () => {
+  const f = fixture();
+  const open = new Set();
+  f.operations.beginQuarantineReapply = async ({ id }) => { open.add(id); return { id, epoch: 3 }; };
+  f.operations.authorizeQuarantineReapply = async ({ epoch, path }) => { if (epoch !== 3 || path !== 'key') throw Error('not authorized'); };
+  f.operations.finish = async ({ id }) => { open.delete(id); };
+  const recovery = new VaultRecovery({}, { VAULT: { getByName: () => f.vault }, OPERATIONS: f.operations, RECOVERY_OPERATIONS: f.operations });
+  await recovery.reapplyQuarantine({ path: 'key', jobId: 'job', requestId: 'first' });
+  await recovery.reapplyQuarantine({ path: 'key', jobId: 'job', requestId: 'second' });
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM quarantined_paths').get().count, 1);
+  assert.equal(open.size, 0);
+  await assert.rejects(recovery.reapplyQuarantine({ path: 'other', jobId: 'job', requestId: 'bad' }), /not authorized/);
+  assert.equal(open.size, 1);
+});
+
 test('restored version below independent high-water fails before staging or issuer reservation', async () => {
   const f = fixture();
   f.operations.publicationHighWater = async () => 4;
@@ -220,7 +235,7 @@ test('vault restore records a baseline before scheduling and aborts even if exac
 
 test('recovery inventory pages metadata and detects altered active item contents', async () => {
   const f = fixture();
-  const recovery = new VaultRecovery({}, { VAULT: { getByName: () => f.vault }, ADAPTER: f.adapter, INTEGRITY_KEY: f.INTEGRITY_KEY, OPERATIONS: f.operations });
+  const recovery = new VaultRecovery({}, { VAULT: { getByName: () => f.vault }, ADAPTER: f.adapter, INTEGRITY_KEY: f.INTEGRITY_KEY, OPERATIONS: f.operations, RECOVERY_OPERATIONS: f.operations });
   await f.worker.write({ path: 'alpha', data: { secret: 'first' }, requestId: 'request-1' });
   await f.worker.write({ path: 'alpha', data: { secret: 'second' }, requestId: 'request-2' });
   await f.worker.write({ path: 'beta', data: { secret: 'third' }, requestId: 'request-3' });
@@ -236,9 +251,39 @@ test('recovery inventory pages metadata and detects altered active item contents
   assert.throws(() => recovery.paths({ limit: 101 }), /invalid recovery page/);
 });
 
+test('bootstrap capture authenticates every historical and deleted item without returning secret bytes', async () => {
+  const f = fixture();
+  f.operations.authorizeBootstrap = async () => {};
+  await f.worker.write({ path: 'key', data: { secret: 'first-value' }, requestId: 'write-1' });
+  await f.worker.write({ path: 'key', data: { secret: 'second-value' }, requestId: 'write-2' });
+  await f.worker.delete({ path: 'key', requestId: 'delete' });
+  const recovery = new VaultRecovery({}, { VAULT: { getByName: () => f.vault }, ADAPTER: f.adapter, INTEGRITY_KEY: f.INTEGRITY_KEY, OPERATIONS: f.operations, RECOVERY_OPERATIONS: f.operations });
+  const snapshot = await recovery.captureBootstrap({ id: 'session', path: 'key' });
+  assert.equal(snapshot.versions.length, 2);
+  assert.ok(snapshot.versions[1].deletedAt);
+  assert.doesNotMatch(JSON.stringify(snapshot), /first-value|second-value/);
+  const originalRead = f.adapter.readVersion;
+  f.adapter.readVersion = async input => {
+    const result = await originalRead(input);
+    f.db.prepare('UPDATE paths SET managed = 1 WHERE path = ?').run('key');
+    return result;
+  };
+  await assert.rejects(recovery.captureBootstrap({ id: 'session', path: 'key' }), /snapshot changed/);
+  f.db.prepare('UPDATE paths SET managed = 0 WHERE path = ?').run('key');
+  f.adapter.readVersion = originalRead;
+  const oldDigest = f.db.prepare('SELECT digest FROM operations WHERE operation_id = ?').get('write-1').digest;
+  f.db.prepare('UPDATE operations SET digest = ? WHERE operation_id = ?').run('changed', 'write-1');
+  await assert.rejects(recovery.captureBootstrap({ id: 'session', path: 'key' }), /incomplete version metadata/);
+  f.db.prepare('UPDATE operations SET digest = ? WHERE operation_id = ?').run(oldDigest, 'write-1');
+  f.items.set('write-2', { secret: 'changed' });
+  await assert.rejects(recovery.captureBootstrap({ id: 'session', path: 'key' }), /integrity/);
+  f.operations.authorizeBootstrap = async () => { throw Error('bootstrap unavailable'); };
+  await assert.rejects(recovery.captureBootstrap({ id: 'session', path: 'key' }), /bootstrap unavailable/);
+});
+
 test('rotation receipt authenticates staged data through verification, promotion and lost acknowledgement recovery', async () => {
   const f = fixture();
-  const issuer = new Issuer({}, { ADAPTER:f.adapter, RECEIPTS:f.receipts, INTEGRITY_KEY:f.INTEGRITY_KEY, CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example', OPERATIONS: { async publicationHighWater() { return 0; }, async begin({id}) { return {id, epoch:1}; }, async claimIssue() { return true; }, async recordReceipt() {}, async completeIssue() {} } });
+  const issuer = new Issuer({}, { ADAPTER:f.adapter, RECEIPTS:f.receipts, INTEGRITY_KEY:f.INTEGRITY_KEY, CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example', OPERATIONS: { async publicationHighWater() { return 0; }, async begin({id}) { return {id, epoch:1}; }, async claimIssue() { return true; }, async assertEpoch() {}, async recordReceipt() {}, async completeIssue() {} } });
   const input = { path:'managed', jobId:'job', version:1, accountId:'a'.repeat(32), serviceTokenId:'b'.repeat(36), probeUrl:'https://probe.example/', previousExpiresAt:Date.now()+3600000, refreshSeconds:300 };
   await f.rotation.markManaged({path:input.path});
   await f.rotation.reserveRotation({path:input.path,jobId:input.jobId});
@@ -314,7 +359,7 @@ test('independent tombstone prevents a restored deleted version from becoming re
   assert.equal((await f.worker.read({ path: 'key', version: 1 })).data.secret, 'old');
   await assert.rejects(f.worker.read({ path: 'key' }), /not_found/);
   await assert.rejects(f.worker.read({ path: 'key', version: 2 }), /not_found/);
-  const recovery = new VaultRecovery({}, { VAULT: { getByName: () => f.vault }, ADAPTER: f.adapter, INTEGRITY_KEY: f.INTEGRITY_KEY, OPERATIONS: f.operations });
+  const recovery = new VaultRecovery({}, { VAULT: { getByName: () => f.vault }, ADAPTER: f.adapter, INTEGRITY_KEY: f.INTEGRITY_KEY, OPERATIONS: f.operations, RECOVERY_OPERATIONS: f.operations });
   const report = await recovery.inspect({ path: 'key' });
   assert.equal(report.tombstone.operationId, 'delete');
   const versions = await recovery.versions({ path: 'key', limit: 10 });
@@ -474,4 +519,60 @@ test('vault refuses a target bookmark at or after the persisted marker', async (
   f.vault.ctx.storage.onNextSessionRestoreBookmark = async () => { scheduled = true; return 'undo'; };
   await assert.rejects(f.vault.applyRestore({ id: 'marker' }), /does not precede marker/);
   assert.equal(scheduled, false);
+});
+
+test('vault cron rearms pending recovery after maintenance without postponing an earlier alarm', async () => {
+  const f = fixture();
+  await f.vault.reserve({ path: 'key', operationId: 'pending', digest: 'digest', kind: 'write' });
+  await f.vault.ctx.storage.setAlarm(null);
+  f.operations.begin = async () => { throw Error('maintenance'); };
+  f.operations.status = async () => ({ maintenance: true });
+  await assert.rejects(f.vault.ensureRecoveryAlarm(), /maintenance/);
+  await f.worker.scheduled();
+  assert.equal(f.alarmAt, null);
+  f.operations.status = async () => ({ maintenance: false });
+  f.operations.begin = async ({ id }) => ({ id, epoch: 1 });
+  await f.worker.scheduled();
+  assert.ok(f.alarmAt >= Date.now());
+  const earlier = Date.now() + 10;
+  await f.vault.ctx.storage.setAlarm(earlier);
+  await f.worker.scheduled();
+  assert.equal(f.alarmAt, earlier);
+});
+
+test('vault rearm detects publication and deletion outboxes and ignores an empty vault', async () => {
+  const empty = fixture();
+  await empty.worker.scheduled();
+  assert.equal(empty.alarmAt, null);
+  const publication = fixture();
+  publication.db.prepare('INSERT INTO publication_outbox VALUES (?, ?, ?, ?, ?)').run('op', 'path', 1, 'item', 'digest');
+  await publication.worker.scheduled();
+  assert.ok(publication.alarmAt);
+  const deletion = fixture();
+  deletion.db.prepare('INSERT INTO deletion_outbox (operation_id, path, version, deleted_at) VALUES (?, ?, ?, ?)').run('op', 'path', 1, 'now');
+  await deletion.worker.scheduled();
+  assert.ok(deletion.alarmAt);
+});
+
+test('a rearm already admitted remains tracked until its alarm write finishes', async () => {
+  const f = fixture();
+  await f.vault.reserve({ path: 'key', operationId: 'pending', digest: 'digest', kind: 'write' });
+  let release;
+  let entered;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  let active = 0;
+  let paused = false;
+  f.operations.begin = async ({ id }) => { if (paused) throw Error('maintenance'); active++; return { id, epoch: 1 }; };
+  f.operations.finish = async () => { active--; };
+  f.vault.ctx.storage.getAlarm = async () => { entered(); await blocked; return null; };
+  const rearm = f.vault.ensureRecoveryAlarm();
+  await started;
+  paused = true;
+  assert.equal(active, 1);
+  release();
+  await rearm;
+  assert.equal(active, 0);
+  assert.ok(f.alarmAt);
+  await assert.rejects(f.vault.ensureRecoveryAlarm(), /maintenance/);
 });

@@ -60,6 +60,18 @@ test('operator audit remains available during maintenance and rejects conflictin
   await assert.rejects(audit.record({ ...event, subject: 'other' }), /conflict/);
 });
 
+test('operator audit preserves operation correlation and status without arbitrary request fields', async () => {
+  const f = fixture();
+  const audit = new AuditOperator({}, f.env);
+  await audit.record({ requestId: 'request', role: 'admin', subject: 'operator', path: 'operations/bootstrap-cancel',
+    phase: 'success', jobId: 'bootstrap-id', status: 200, unrelated: 'secret-value' });
+  const event = JSON.parse(f.objects.get('operator/request-success.json'));
+  assert.equal(event.jobId, 'bootstrap-id');
+  assert.equal(event.status, 200);
+  assert.equal(event.subject, 'operator');
+  assert.equal(JSON.stringify(event).includes('secret-value'), false);
+});
+
 test('audit alarm waits for maintenance to end before draining the outbox', async () => {
   const f = fixture();
   f.setMaintenance(true);

@@ -30,9 +30,16 @@ interface Operations {
   assertEpoch(input: { id: string; epoch: number }): Promise<void>;
 }
 interface OperationsAdmin {
+  currentBookmark(): Promise<string>;
   status(): Promise<{ epoch: number; maintenance: boolean; outstanding: number }>;
+  quarantinePage(input: { after?: string; limit: number }): Promise<Array<{ path: string; accountId: string; serviceTokenId: string; jobId: string }>>;
   schedulerHistoryStatus(): Promise<{ revision: number; snapshot: string | null; complete: boolean }>;
   pause(): Promise<unknown>;
+  beginBootstrap(input: { id: string; path: string; evidence: string; reason: string; operator: string; requestId: string }): Promise<void>;
+  bootstrapStatus(input: { id?: string }): Promise<{ id: string; path: string; state: string; evidence: string; reason: string; snapshot: string | null } | null>;
+  saveBootstrapPreview(input: { id: string; snapshot: BootstrapSnapshot }): Promise<void>;
+  commitBootstrap(input: { id: string; operator: string; requestId: string; snapshot: BootstrapSnapshot; attested: boolean }): Promise<void>;
+  cancelBootstrap(input: { id: string }): Promise<void>;
   outstandingAdmissions(input: { after?: string; limit: number }): Promise<unknown>;
   createRestorePreview(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string; undoBookmark: string; reason: string; operator: string; requestId: string; undoOf?: string }): Promise<void>;
   retryRestorePreview(input: { id: string; operator: string; requestId: string }): Promise<void>;
@@ -43,17 +50,23 @@ interface OperationsAdmin {
   verifiedRestoreEvidence(input: { id: string; target: 'vault' | 'scheduler' }): Promise<void>;
   publicationPath(input: { path: string }): Promise<{ latest: { operation_id: string; version: number; item_id: string; completed: number } | null; unresolvedIssuance: number }>;
 }
+type BootstrapSnapshot = { path: string; currentVersion: number; managed: boolean; versions: Array<{ operationId: string; version: number; itemId: string; digest: string; createdAt: string; deletedAt: string | null }> };
 interface VaultRecovery {
+  reapplyQuarantine(input: { path: string; jobId: string; requestId: string }): Promise<void>;
   inspect(input: { path: string }): Promise<{ currentVersion: number; managed: boolean; pending: unknown | null; tombstone: { operationId: string; version: number; deletedAt: string; completed?: boolean } | null } | null>;
   versions(input: { path: string; afterVersion?: number; limit: number }): Promise<unknown[]>;
   verifyActive(input: { path: string }): Promise<{ version: number; itemId: string }>;
+  captureBootstrap(input: { id: string; path: string }): Promise<BootstrapSnapshot>;
   currentBookmark(): Promise<string>;
   bookmarkForTime(input: { timestamp: number }): Promise<string>;
   applyRestore(input: { id: string }): Promise<void>;
   verifyRestore(input: { id: string; operator: string; requestId: string }): Promise<void>;
 }
 interface SchedulerRecovery {
-  historyState(): Promise<{ revision: number; snapshot: string; pending: number }>;
+  resolveRebase(input: { requestId: string }): Promise<{ resolved: boolean; reason?: string }>;
+  drainHistory(): Promise<{ pending: number }>;
+  reapplyQuarantine(input: { path: string; jobId: string; requestId: string }): Promise<void>;
+  historyState(): Promise<{ revision: number; snapshot: string; pending: number; rebased: boolean }>;
   currentBookmark(): Promise<string>;
   bookmarkForTime(input: { timestamp: number }): Promise<string>;
   applyRestore(input: { id: string }): Promise<void>;
@@ -250,7 +263,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
 async function operatorRequest(request: Request, env: Env): Promise<Response> {
   const path = new URL(request.url).pathname;
   const operation = path.slice('/v1/operations/'.length);
-  if (!((['status', 'reconcile', 'reconcile-versions', 'reconcile-scheduler', 'admissions', 'restore-status'].includes(operation) && request.method === 'GET') || (['pause', 'restore-preview', 'restore-retry', 'restore-apply', 'restore-cancel', 'restore-verify', 'restore-undo-preview'].includes(operation) && request.method === 'POST'))) return error(404, 'unsupported path');
+  if (!((['status', 'reconcile', 'readiness', 'reconcile-versions', 'reconcile-scheduler', 'quarantines', 'admissions', 'restore-status', 'bootstrap-status'].includes(operation) && request.method === 'GET') || (['pause', 'restore-preview', 'restore-retry', 'restore-apply', 'restore-cancel', 'restore-verify', 'restore-undo-preview', 'quarantine-reapply', 'reconcile-scheduler-drain', 'reconcile-scheduler-rebase', 'bootstrap-preview', 'bootstrap-retry', 'bootstrap-commit', 'bootstrap-cancel'].includes(operation) && request.method === 'POST'))) return error(404, 'unsupported path');
   const role = request.headers.get('x-cygnus-operator-role');
   const auth = request.headers.get('authorization');
   if (!role || !auth?.startsWith('Bearer ')) {
@@ -258,7 +271,7 @@ async function operatorRequest(request: Request, env: Env): Promise<Response> {
     return error(403, 'permission denied');
   }
   const requestId = crypto.randomUUID();
-  let event: { requestId: string; role: string; subject: string; path: string; capability: string } | undefined;
+  let event: { requestId: string; role: string; subject: string; path: string; capability: string; jobId?: string } | undefined;
   try {
     const identity = await env.IDENTITY.verifyOperator(role, auth.slice(7));
     event = { requestId, role: identity.role, subject: identity.subject, path: `operations/${operation}`, capability: 'operator' };
@@ -266,6 +279,168 @@ async function operatorRequest(request: Request, env: Env): Promise<Response> {
     let result: unknown;
     if (operation === 'status') result = await env.OPERATIONS_ADMIN.status();
     else if (operation === 'pause') result = await env.OPERATIONS_ADMIN.pause();
+    else if (operation === 'bootstrap-status') {
+      const id = new URL(request.url).searchParams.get('id');
+      if (id !== null && !/^[0-9a-f-]{36}$/i.test(id)) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 400 });
+        return error(400, 'invalid bootstrap id');
+      }
+      const session = await env.OPERATIONS_ADMIN.bootstrapStatus({ id: id ?? undefined });
+      result = session ? { ...session, restoreAuthorized: false } : null;
+    }
+    else if (operation === 'bootstrap-preview') {
+      const body = await json(request);
+      const key = body.path;
+      let valid = false;
+      try { valid = typeof key === 'string' && Boolean(key && !key.includes('%') && canonicalPath(key) === key); } catch { /* Invalid path. */ }
+      if (!valid || typeof key !== 'string' || typeof body.evidence !== 'string' || !body.evidence.trim() || body.evidence.length > 2048 ||
+          typeof body.reason !== 'string' || !body.reason.trim() || body.reason.length > 512) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 400 });
+        return error(400, 'invalid bootstrap request');
+      }
+      const id = crypto.randomUUID();
+      event = { ...event, jobId: id };
+      await env.OPERATIONS_ADMIN.beginBootstrap({ id, path: key, evidence: body.evidence, reason: body.reason,
+        operator: `${identity.role}:${identity.subject}`, requestId });
+      const snapshot = await env.VAULT_RECOVERY.captureBootstrap({ id, path: key });
+      await env.OPERATIONS_ADMIN.saveBootstrapPreview({ id, snapshot });
+      result = { id, snapshot, evidence: body.evidence, reason: body.reason, state: 'preview', restoreAuthorized: false,
+        attestation: 'The current metadata and deletion history are authoritative and predate any restore.' };
+    }
+    else if (['bootstrap-retry', 'bootstrap-commit', 'bootstrap-cancel'].includes(operation)) {
+      const body = await json(request);
+      if (typeof body.id !== 'string' || !/^[0-9a-f-]{36}$/i.test(body.id)) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 400 });
+        return error(400, 'invalid bootstrap id');
+      }
+      event = { ...event, jobId: body.id };
+      const session = await env.OPERATIONS_ADMIN.bootstrapStatus({ id: body.id });
+      if (!session) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 404 });
+        return error(404, 'bootstrap not found');
+      }
+      if (operation === 'bootstrap-cancel') {
+        await env.OPERATIONS_ADMIN.cancelBootstrap({ id: body.id });
+        result = { id: body.id, state: 'cancelled', restoreAuthorized: false };
+      } else if (operation === 'bootstrap-commit' && body.attested !== true) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 400 });
+        return error(400, 'explicit attestation is required');
+      } else if (operation === 'bootstrap-commit' && session.state === 'committed') {
+        result = { id: body.id, state: 'committed', restoreAuthorized: false };
+      } else {
+        const snapshot = await env.VAULT_RECOVERY.captureBootstrap({ id: body.id, path: session.path });
+        if (operation === 'bootstrap-retry') {
+          await env.OPERATIONS_ADMIN.saveBootstrapPreview({ id: body.id, snapshot });
+          result = { id: body.id, snapshot, evidence: session.evidence, reason: session.reason, state: 'preview', restoreAuthorized: false };
+        } else {
+          await env.OPERATIONS_ADMIN.commitBootstrap({ id: body.id, snapshot, attested: true, operator: `${identity.role}:${identity.subject}`, requestId });
+          result = { id: body.id, state: 'committed', restoreAuthorized: false };
+        }
+      }
+    }
+    else if (operation === 'reconcile-scheduler-drain') {
+      const drain = await env.SCHEDULER_RECOVERY.drainHistory();
+      result = { ...drain, maintenanceRequired: true };
+    }
+    else if (operation === 'reconcile-scheduler-rebase') {
+      const resolution = await env.SCHEDULER_RECOVERY.resolveRebase({ requestId });
+      result = { ...resolution, restoreAuthorized: false, maintenanceRequired: true };
+    }
+    else if (operation === 'quarantines') {
+      const params = new URL(request.url).searchParams;
+      const limit = params.has('limit') ? Number(params.get('limit')) : 100;
+      const after = params.get('after') ?? undefined;
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || (after !== undefined && after.length > 2048)) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 400 });
+        return error(400, 'invalid quarantine page');
+      }
+      const before = await env.OPERATIONS_ADMIN.status();
+      if (!before.maintenance || before.outstanding !== 0) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 409 });
+        return error(409, 'maintenance must be active and admissions drained');
+      }
+      const targets = await env.OPERATIONS_ADMIN.quarantinePage({ after, limit });
+      const afterStatus = await env.OPERATIONS_ADMIN.status();
+      if (!afterStatus.maintenance || afterStatus.outstanding !== 0 || afterStatus.epoch !== before.epoch) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 409 });
+        return error(409, 'maintenance state changed');
+      }
+      result = { targets, next: targets.length === limit ? targets[targets.length - 1].path : null };
+    }
+    else if (operation === 'quarantine-reapply') {
+      const body = await json(request);
+      if ((body.target !== 'vault' && body.target !== 'scheduler') || typeof body.path !== 'string' || !body.path || body.path.includes('%') || canonicalPath(body.path) !== body.path || typeof body.jobId !== 'string' || !/^[0-9a-f-]{36}$/i.test(body.jobId)) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 400 });
+        return error(400, 'invalid quarantine reapply');
+      }
+      const source = body.target === 'vault' ? env.VAULT_RECOVERY : env.SCHEDULER_RECOVERY;
+      await source.reapplyQuarantine({ path: body.path, jobId: body.jobId, requestId });
+      result = { target: body.target, path: body.path, jobId: body.jobId, maintenanceRequired: true };
+    }
+    else if (operation === 'readiness') {
+      // This is an observational, path-scoped report, never permission to resume.
+      const key = new URL(request.url).searchParams.get('path');
+      let valid = false;
+      try { valid = Boolean(key && !key.includes('%') && canonicalPath(key) === key); } catch { /* Invalid path. */ }
+      if (!key || !valid) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 400 });
+        return error(400, 'invalid recovery path');
+      }
+      const before = await env.OPERATIONS_ADMIN.status();
+      if (!before.maintenance || before.outstanding !== 0) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 409 });
+        return error(409, 'maintenance must be active and admissions drained');
+      }
+      const [vaultBookmark, schedulerBookmark, operationsBookmark] = await Promise.all([
+        env.VAULT_RECOVERY.currentBookmark(), env.SCHEDULER_RECOVERY.currentBookmark(), env.OPERATIONS_ADMIN.currentBookmark(),
+      ]);
+      const [vault, ledger, rawVersions, scheduler, schedulerLedger, restore, quarantines, bootstrap] = await Promise.all([
+        env.VAULT_RECOVERY.inspect({ path: key }), env.OPERATIONS_ADMIN.publicationPath({ path: key }),
+        env.VAULT_RECOVERY.versions({ path: key, limit: 100 }), env.SCHEDULER_RECOVERY.historyState(),
+        env.OPERATIONS_ADMIN.schedulerHistoryStatus(), env.OPERATIONS_ADMIN.restoreStatus({}),
+        env.OPERATIONS_ADMIN.quarantinePage({ limit: 100 }), env.OPERATIONS_ADMIN.bootstrapStatus({}),
+      ]);
+      const findings: string[] = [
+        'global_inventory_and_historical_publications_not_fully_verified',
+        'access_provider_generation_and_consumers_not_verified',
+        'identity_audit_and_external_provider_state_not_verified',
+        'no_safe_resume_gate_implemented',
+      ];
+      if (!vault) findings.push('vault_path_missing');
+      if (vault?.pending) findings.push('vault_write_pending');
+      if (ledger.unresolvedIssuance) findings.push('issuer_outcome_unresolved');
+      if (bootstrap && !['committed', 'cancelled'].includes(bootstrap.state)) findings.push('bootstrap_pending');
+      if (ledger.latest && (!vault || ledger.latest.version !== vault.currentVersion || ledger.latest.completed !== 1)) findings.push('publication_high_water_disagrees_with_vault');
+      if (restore && !['verified', 'cancelled'].includes(restore.state)) findings.push('restore_not_verified');
+      if (quarantines.length) findings.push('quarantines_require_full_reconciliation');
+      if (quarantines.length === 100) findings.push('quarantine_inventory_truncated');
+      const schedulerMatches = schedulerLedger.complete && !scheduler.rebased && scheduler.pending === 0 &&
+        scheduler.revision === schedulerLedger.revision && scheduler.snapshot === schedulerLedger.snapshot;
+      if (!schedulerMatches) findings.push('scheduler_history_requires_reconciliation');
+      const versions = rawVersions as Array<{ version: number; deleted_at: string | null; tombstone: { deletedAt: string; completed?: boolean } | null }>;
+      if (versions.length === 100) findings.push('version_inventory_may_be_truncated');
+      if (versions.some(row => row.deleted_at ? !row.tombstone?.completed || row.tombstone.deletedAt !== row.deleted_at : Boolean(row.tombstone))) {
+        findings.push('deletion_ledger_disagrees_with_vault');
+      }
+      let active: { version: number; itemId: string } | null = null;
+      if (vault?.currentVersion && !vault.tombstone) {
+        try { active = await env.VAULT_RECOVERY.verifyActive({ path: key }); }
+        catch { findings.push('active_item_integrity_unverified'); }
+      }
+      if (vault?.currentVersion && !vault.tombstone && (!active || !ledger.latest || ledger.latest.completed !== 1 ||
+          active.version !== ledger.latest.version || active.itemId !== ledger.latest.item_id)) findings.push('active_publication_mismatch');
+      if (vault?.tombstone && !vault.tombstone.completed) findings.push('current_deletion_unsettled');
+      const [after, vaultAfter, schedulerAfter, operationsAfter] = await Promise.all([
+        env.OPERATIONS_ADMIN.status(), env.VAULT_RECOVERY.currentBookmark(), env.SCHEDULER_RECOVERY.currentBookmark(), env.OPERATIONS_ADMIN.currentBookmark(),
+      ]);
+      if (!after.maintenance || after.outstanding !== 0 || after.epoch !== before.epoch ||
+          vaultAfter !== vaultBookmark || schedulerAfter !== schedulerBookmark || operationsAfter !== operationsBookmark) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 409 });
+        return error(409, 'recovery state changed during observation');
+      }
+      result = { path: key, epoch: before.epoch, coverage: 'partial', resumeAuthorized: false,
+        versionsObserved: versions.length, schedulerMatches, findings };
+    }
     else if (operation === 'reconcile-versions') {
       const params = new URL(request.url).searchParams;
       const key = params.get('path');
@@ -302,9 +477,9 @@ async function operatorRequest(request: Request, env: Env): Promise<Response> {
         await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 409 });
         return error(409, 'maintenance state changed');
       }
-      const matches = ledger.complete && current.pending === 0 && current.revision === ledger.revision && current.snapshot === ledger.snapshot;
+      const matches = ledger.complete && !current.rebased && current.pending === 0 && current.revision === ledger.revision && current.snapshot === ledger.snapshot;
       result = { epoch: before.epoch, currentRevision: current.revision, archivedRevision: ledger.revision, pending: current.pending,
-        complete: ledger.complete, matches, restoreAuthorized: false };
+        complete: ledger.complete, rebased: current.rebased, matches, restoreAuthorized: false };
     }
     else if (operation === 'restore-status') {
       const id = new URL(request.url).searchParams.get('id');

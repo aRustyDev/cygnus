@@ -256,3 +256,67 @@ test('identity alarm finishes local admission on audit timeout while the fenced 
   assert.ok(alarm > Date.now());
   await OPERATIONS.finish({ id: 'journal-append' });
 });
+
+test('identity replay preserves its cursor during maintenance and rearms registered objects afterward', async () => {
+  let maintenance = true;
+  let pages = 0;
+  const rearmed = [];
+  const identity = new Identity({}, {
+    OPERATIONS: {
+      async status() { return { epoch: 1, maintenance }; },
+      async nextTokenBatch() { pages++; return [{ id: 'a'.repeat(64), generation: 7 }, { id: 'b'.repeat(64), generation: 8 }]; },
+    },
+    TOKENS: {
+      idFromString: id => id,
+      get: id => ({ rearmOutbox: async generation => { rearmed.push({ id, generation }); } }),
+    },
+  });
+  await identity.scheduled();
+  assert.equal(pages, 0);
+  assert.deepEqual(rearmed, []);
+  maintenance = false;
+  await identity.scheduled();
+  assert.equal(pages, 1);
+  assert.deepEqual(rearmed, [{ id: 'a'.repeat(64), generation: 7 }, { id: 'b'.repeat(64), generation: 8 }]);
+});
+
+test('pause after identity status prevents cursor advancement and rearming', async () => {
+  globalThis.IndexOperationsBase = class { constructor(ctx, env) { this.ctx = ctx; this.env = env; } };
+  const { OperationsState } = await load('../services/operations/src/index.ts', source => source.replace(
+    "import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';",
+    'const DurableObject = globalThis.IndexOperationsBase, WorkerEntrypoint = globalThis.IndexOperationsBase;',
+  ));
+  const db = new DatabaseSync(':memory:');
+  const storage = {
+    transactionSync(fn) { db.exec('BEGIN'); try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; } },
+    sql: { exec(query, ...params) { const statement = db.prepare(query); const rows = statement.columns().length ? statement.all(...params) : (statement.run(...params), []); return { toArray: () => rows, one: () => { assert.equal(rows.length, 1); return rows[0]; } }; } },
+  };
+  const control = new OperationsState({ storage, blockConcurrencyWhile: fn => fn() }, {});
+  const ids = Array.from({ length: 101 }, (_, n) => n.toString(16).padStart(64, '0'));
+  control.begin({ id: 'registry-writer', kind: 'identity-issue' });
+  for (const id of ids) {
+    control.registerToken({ id, admissionId: 'registry-writer' });
+    control.endTokenWrite({ id, admissionId: 'registry-writer' });
+  }
+  control.finish({ id: 'registry-writer' });
+  let releaseStatus, statusRead;
+  const statusBlocked = new Promise(resolve => { releaseStatus = resolve; });
+  const statusCaptured = new Promise(resolve => { statusRead = resolve; });
+  const rearmed = [];
+  const identity = new Identity({}, {
+    OPERATIONS: {
+      async status() { const snapshot = control.status(); statusRead(); await statusBlocked; return snapshot; },
+      async nextTokenBatch() { return control.nextTokenBatch(); },
+    },
+    TOKENS: { idFromString: id => id, get: id => ({ rearmOutbox: async () => { rearmed.push(id); } }) },
+  });
+  const replay = identity.scheduled();
+  await statusCaptured;
+  control.pause();
+  releaseStatus();
+  await replay;
+  assert.deepEqual(rearmed, []);
+  assert.equal(db.prepare('SELECT cursor FROM token_replay WHERE id = 1').get().cursor, '');
+  control.resume();
+  assert.deepEqual(control.nextTokenBatch().map(row => row.id), ids.slice(0, 100));
+});

@@ -147,10 +147,12 @@ export default class Audit extends WorkerEntrypoint<Env> {
 // Operator audit remains available during maintenance without touching the
 // journal object that may itself be subject to recovery.
 export class AuditOperator extends WorkerEntrypoint<Env> {
-  async record(input: { requestId: string; role: string; subject: string; path: string; phase: string }): Promise<void> {
+  async record(input: { requestId: string; role: string; subject: string; path: string; phase: string; jobId?: string; status?: number }): Promise<void> {
     if (!input.requestId || !input.role || !input.subject || !input.path || !input.phase) throw new Error('invalid operator audit event');
     const event = JSON.stringify({ type: 'operator', requestId: input.requestId, role: input.role,
-      subject: input.subject, path: input.path, phase: input.phase });
+      subject: input.subject, path: input.path, phase: input.phase,
+      ...(input.jobId === undefined ? {} : { jobId: input.jobId }),
+      ...(input.status === undefined ? {} : { status: input.status }) });
     const key = `operator/${encodeURIComponent(input.requestId)}-${encodeURIComponent(input.phase)}.json`;
     let result: R2Object | null = null;
     try {

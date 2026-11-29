@@ -4,6 +4,9 @@ type Admission = { id: string; epoch: number; kind: string };
 type Issue = { jobId: string; path: string; version: number; accountId: string; serviceTokenId: string; epoch: number; admissionId: string };
 type Publication = { operationId: string; path: string; version: number; itemId: string; digest: string };
 type Deletion = { operationId: string; path: string; version: number; deletedAt: string };
+type BootstrapVersion = { operationId: string; version: number; itemId: string; digest: string; createdAt: string; deletedAt: string | null };
+type BootstrapSnapshot = { path: string; currentVersion: number; managed: boolean; versions: BootstrapVersion[] };
+type BootstrapActor = { id: string; operator: string; requestId: string };
 type RestorePreview = { id: string; target: 'vault' | 'scheduler'; bookmark: string; undoBookmark: string; reason: string; operator: string; requestId: string; undoOf?: string };
 type RestoreActor = { id: string; operator: string; requestId: string };
 interface Env { OPERATIONS: DurableObjectNamespace<OperationsState>; OPERATIONS_ARCHIVE: R2Bucket }
@@ -29,6 +32,7 @@ export class OperationsState extends DurableObject<Env> {
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS quarantined_targets (path TEXT PRIMARY KEY, account_id TEXT NOT NULL, token_id TEXT NOT NULL, job_id TEXT NOT NULL UNIQUE, UNIQUE(account_id, token_id))');
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS vault_publications (operation_id TEXT PRIMARY KEY, path TEXT NOT NULL, version INTEGER NOT NULL, item_id TEXT NOT NULL, digest TEXT NOT NULL, completed INTEGER NOT NULL DEFAULT 0, UNIQUE(path, version))');
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS vault_deletions (operation_id TEXT PRIMARY KEY, path TEXT NOT NULL, version INTEGER NOT NULL, deleted_at TEXT NOT NULL, completed INTEGER NOT NULL DEFAULT 0, UNIQUE(path, version))');
+      ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS bootstrap_sessions (id TEXT PRIMARY KEY, path TEXT NOT NULL, evidence TEXT NOT NULL, reason TEXT NOT NULL, operator TEXT NOT NULL, request_id TEXT NOT NULL, epoch INTEGER NOT NULL, state TEXT NOT NULL, snapshot TEXT, commit_operator TEXT, commit_request_id TEXT)');
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS scheduler_history (revision INTEGER PRIMARY KEY, snapshot TEXT NOT NULL)');
       ctx.storage.sql.exec('CREATE UNIQUE INDEX IF NOT EXISTS vault_publication_pending ON vault_publications(path) WHERE completed = 0');
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS restore_previews (id TEXT PRIMARY KEY, target TEXT NOT NULL, bookmark TEXT NOT NULL, undo_bookmark TEXT NOT NULL, reason TEXT NOT NULL, operator TEXT NOT NULL, epoch INTEGER NOT NULL, state TEXT NOT NULL, actual_undo_bookmark TEXT)');
@@ -48,6 +52,145 @@ export class OperationsState extends DurableObject<Env> {
     const state = this.status();
     if (!state.maintenance || state.outstanding !== 0) throw new Error('conflict: maintenance must be active and admissions drained');
     return state.epoch;
+  }
+
+  currentBookmark(): Promise<string> { return this.ctx.storage.getCurrentBookmark(); }
+
+  beginBootstrap(input: BootstrapActor & { path: string; evidence: string; reason: string }): void {
+    if (!/^[0-9a-f-]{36}$/i.test(input.id) || !input.path || !input.evidence || input.evidence.length > 2048 ||
+        !input.reason || input.reason.length > 512 || !input.operator || input.operator.length > 512 || !input.requestId || input.requestId.length > 256) throw new Error('invalid bootstrap request');
+    this.ctx.storage.transactionSync(() => {
+      const epoch = this.restoreReady();
+      if (this.ctx.storage.sql.exec("SELECT id FROM restore_previews WHERE state != 'cancelled' LIMIT 1").toArray().length) throw new Error('conflict: bootstrap must precede any restore');
+      if (this.ctx.storage.sql.exec("SELECT id FROM bootstrap_sessions WHERE state NOT IN ('committed', 'cancelled') LIMIT 1").toArray().length) throw new Error('conflict: a bootstrap is pending');
+      this.ctx.storage.sql.exec('INSERT INTO bootstrap_sessions (id, path, evidence, reason, operator, request_id, epoch, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        input.id, input.path, input.evidence, input.reason, input.operator, input.requestId, epoch, 'preparing');
+    });
+  }
+
+  authorizeBootstrap(input: { id: string; path: string }): void {
+    const row = this.ctx.storage.sql.exec<{ path: string; epoch: number; state: string }>('SELECT path, epoch, state FROM bootstrap_sessions WHERE id = ?', input.id).toArray()[0];
+    if (!row || row.path !== input.path || !['preparing', 'preview', 'committing'].includes(row.state) || row.epoch !== this.restoreReady()) throw new Error('conflict: bootstrap unavailable');
+  }
+
+  bootstrapStatus(input: { id?: string }): { id: string; path: string; epoch: number; state: string; evidence: string; reason: string; operator: string; snapshot: string | null } | null {
+    const sql = this.ctx.storage.sql;
+    const query = input.id ? 'SELECT id, path, epoch, state, evidence, reason, operator, snapshot FROM bootstrap_sessions WHERE id = ?' :
+      'SELECT id, path, epoch, state, evidence, reason, operator, snapshot FROM bootstrap_sessions ORDER BY rowid DESC LIMIT 1';
+    const cursor = input.id ? sql.exec<{ id: string; path: string; epoch: number; state: string; evidence: string; reason: string; operator: string; snapshot: string | null }>(query, input.id) :
+      sql.exec<{ id: string; path: string; epoch: number; state: string; evidence: string; reason: string; operator: string; snapshot: string | null }>(query);
+    return cursor.toArray()[0] ?? null;
+  }
+
+  private async archiveBootstrap(id: string, phase: string, record: Record<string, unknown>): Promise<void> {
+    const key = `bootstraps/${encodeURIComponent(id)}/${phase}.json`;
+    const content = JSON.stringify(record);
+    let written: R2Object | null = null;
+    try { written = await this.env.OPERATIONS_ARCHIVE.put(key, content, { onlyIf: new Headers({ 'If-None-Match': '*' }), httpMetadata: { contentType: 'application/json' } }); }
+    catch (error) { if (!await this.env.OPERATIONS_ARCHIVE.head(key)) throw error; }
+    if (!written) {
+      const existing = await this.env.OPERATIONS_ARCHIVE.get(key);
+      if (!existing || await existing.text() !== content) throw new Error('conflict: bootstrap archive differs');
+    }
+  }
+
+  private checkBootstrap(snapshot: BootstrapSnapshot): void {
+    if (!snapshot.path || !Number.isSafeInteger(snapshot.currentVersion) || snapshot.currentVersion < 1 || typeof snapshot.managed !== 'boolean' ||
+        !Array.isArray(snapshot.versions) || !snapshot.versions.length) throw new Error('invalid bootstrap snapshot');
+    const versions = new Map<number, BootstrapVersion>();
+    const operationIds = new Set<string>();
+    const itemIds = new Set<string>();
+    let maxVersion = 0;
+    for (const version of snapshot.versions) {
+      if (!Number.isSafeInteger(version.version) || version.version < 1 || !version.operationId || !version.itemId ||
+          !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(version.digest) || !Number.isFinite(Date.parse(version.createdAt)) ||
+          (version.deletedAt !== null && !Number.isFinite(Date.parse(version.deletedAt))) || versions.has(version.version) ||
+          operationIds.has(version.operationId) || itemIds.has(version.itemId)) throw new Error('invalid bootstrap version');
+      versions.set(version.version, version);
+      operationIds.add(version.operationId);
+      itemIds.add(version.itemId);
+      maxVersion = Math.max(maxVersion, version.version);
+    }
+    if (maxVersion !== snapshot.currentVersion) throw new Error('conflict: invalid current version');
+    if (versions.size !== snapshot.currentVersion) throw new Error('conflict: version history has gaps');
+    const sql = this.ctx.storage.sql;
+    const publications = sql.exec<{ operation_id: string; version: number; item_id: string; digest: string; completed: number }>('SELECT operation_id, version, item_id, digest, completed FROM vault_publications WHERE path = ?', snapshot.path).toArray();
+    for (const row of publications) {
+      const version = versions.get(row.version);
+      if (!version || !row.completed || row.operation_id !== version.operationId || row.item_id !== version.itemId || row.digest !== version.digest) throw new Error('conflict: publication history differs');
+    }
+    const deletions = sql.exec<{ version: number; deleted_at: string; completed: number }>('SELECT version, deleted_at, completed FROM vault_deletions WHERE path = ?', snapshot.path).toArray();
+    for (const row of deletions) {
+      const version = versions.get(row.version);
+      if (!version || !row.completed || version.deletedAt !== row.deleted_at) throw new Error('conflict: deletion history differs');
+    }
+    for (const version of snapshot.versions) {
+      const row = sql.exec<{ path: string; version: number }>('SELECT path, version FROM vault_publications WHERE operation_id = ?', version.operationId).toArray()[0];
+      if (row && (row.path !== snapshot.path || row.version !== version.version)) throw new Error('conflict: operation ID belongs to another version');
+    }
+  }
+
+  async saveBootstrapPreview(input: { id: string; snapshot: BootstrapSnapshot }): Promise<void> {
+    const row = this.ctx.storage.sql.exec<{ path: string; evidence: string; reason: string; operator: string; request_id: string; epoch: number; state: string; snapshot: string | null }>(
+      'SELECT path, evidence, reason, operator, request_id, epoch, state, snapshot FROM bootstrap_sessions WHERE id = ?', input.id,
+    ).toArray()[0];
+    if (!row || !['preparing', 'preview'].includes(row.state) || row.path !== input.snapshot.path || row.epoch !== this.restoreReady()) throw new Error('conflict: bootstrap unavailable');
+    const serialized = JSON.stringify(input.snapshot);
+    if (row.snapshot && row.snapshot !== serialized) throw new Error('conflict: bootstrap snapshot changed');
+    this.checkBootstrap(input.snapshot);
+    await this.archiveBootstrap(input.id, 'preview', { id: input.id, evidence: row.evidence, reason: row.reason, operator: row.operator,
+      requestId: row.request_id, epoch: row.epoch, snapshot: input.snapshot });
+    this.ctx.storage.transactionSync(() => {
+      if (row.epoch !== this.restoreReady()) throw new Error('conflict: maintenance epoch changed');
+      this.checkBootstrap(input.snapshot);
+      const updated = this.ctx.storage.sql.exec("UPDATE bootstrap_sessions SET snapshot = ?, state = 'preview' WHERE id = ? AND state IN ('preparing', 'preview') AND (snapshot IS NULL OR snapshot = ?) RETURNING id", serialized, input.id, serialized).toArray();
+      if (!updated.length) throw new Error('conflict: bootstrap preview changed');
+    });
+  }
+
+  async commitBootstrap(input: BootstrapActor & { snapshot: BootstrapSnapshot; attested: boolean }): Promise<void> {
+    if (input.attested !== true || !input.operator || input.operator.length > 512 || !input.requestId || input.requestId.length > 256) throw new Error('invalid bootstrap attestation');
+    const serialized = JSON.stringify(input.snapshot);
+    const row = this.ctx.storage.transactionSync(() => {
+      const epoch = this.restoreReady();
+      const session = this.ctx.storage.sql.exec<{ path: string; evidence: string; reason: string; epoch: number; state: string; snapshot: string | null; commit_operator: string | null; commit_request_id: string | null }>(
+        'SELECT path, evidence, reason, epoch, state, snapshot, commit_operator, commit_request_id FROM bootstrap_sessions WHERE id = ?', input.id,
+      ).toArray()[0];
+      if (!session || !['preview', 'committing'].includes(session.state) || session.epoch !== epoch || session.path !== input.snapshot.path || session.snapshot !== serialized) throw new Error('conflict: bootstrap preview changed');
+      this.checkBootstrap(input.snapshot);
+      if (session.state === 'preview') {
+        this.ctx.storage.sql.exec("UPDATE bootstrap_sessions SET state = 'committing', commit_operator = ?, commit_request_id = ? WHERE id = ?", input.operator, input.requestId, input.id);
+        return { ...session, commit_operator: input.operator, commit_request_id: input.requestId };
+      }
+      return session;
+    });
+    await this.archiveBootstrap(input.id, 'commit', { id: input.id, evidence: row.evidence, reason: row.reason, epoch: row.epoch,
+      operator: row.commit_operator, requestId: row.commit_request_id, attested: true, snapshot: input.snapshot });
+    this.ctx.storage.transactionSync(() => {
+      if (row.epoch !== this.restoreReady()) throw new Error('conflict: maintenance epoch changed');
+      const session = this.ctx.storage.sql.exec<{ state: string; snapshot: string }>('SELECT state, snapshot FROM bootstrap_sessions WHERE id = ?', input.id).toArray()[0];
+      if (!session || session.state !== 'committing' || session.snapshot !== serialized) throw new Error('conflict: bootstrap changed');
+      this.checkBootstrap(input.snapshot);
+      for (const version of input.snapshot.versions) {
+        this.ctx.storage.sql.exec('INSERT OR IGNORE INTO vault_publications (operation_id, path, version, item_id, digest, completed) VALUES (?, ?, ?, ?, ?, 1)',
+          version.operationId, input.snapshot.path, version.version, version.itemId, version.digest);
+        if (version.deletedAt) this.ctx.storage.sql.exec('INSERT OR IGNORE INTO vault_deletions (operation_id, path, version, deleted_at, completed) VALUES (?, ?, ?, ?, 1)',
+          `bootstrap-delete:${input.id}:${version.version}`, input.snapshot.path, version.version, version.deletedAt);
+        if (version.deletedAt) {
+          const deletion = this.deletionStatus({ path: input.snapshot.path, version: version.version });
+          if (!deletion || !deletion.completed || deletion.deletedAt !== version.deletedAt) throw new Error('conflict: deletion bootstrap failed');
+        }
+      }
+      this.ctx.storage.sql.exec("UPDATE bootstrap_sessions SET state = 'committed' WHERE id = ?", input.id);
+    });
+  }
+
+  cancelBootstrap(input: { id: string }): void {
+    this.ctx.storage.transactionSync(() => {
+      const epoch = this.restoreReady();
+      const updated = this.ctx.storage.sql.exec("UPDATE bootstrap_sessions SET state = 'cancelled' WHERE id = ? AND epoch = ? AND state IN ('preparing', 'preview') RETURNING id", input.id, epoch).toArray();
+      if (!updated.length) throw new Error('conflict: bootstrap cannot be cancelled');
+    });
   }
 
   private async archiveRestore(id: string, phase: string, record: Record<string, unknown>): Promise<void> {
@@ -71,6 +214,7 @@ export class OperationsState extends DurableObject<Env> {
     this.ctx.storage.transactionSync(() => {
       const current = this.restoreReady();
       if (this.ctx.storage.sql.exec("SELECT id FROM restore_previews WHERE state IN ('preparing', 'preview', 'cancelling', 'claiming', 'claimed', 'consumed', 'baseline_recorded', 'undo_recorded', 'verifying') LIMIT 1").toArray().length) throw new Error('conflict: a restore is already pending');
+      if (this.ctx.storage.sql.exec("SELECT id FROM bootstrap_sessions WHERE state NOT IN ('committed', 'cancelled') LIMIT 1").toArray().length) throw new Error('conflict: a bootstrap is pending');
       if (input.undoOf) {
         const original = this.ctx.storage.sql.exec<{ target: string; actual_undo_bookmark: string | null }>('SELECT target, actual_undo_bookmark FROM restore_previews WHERE id = ?', input.undoOf).toArray()[0];
         if (!this.isLatestVerifiedRestore({ id: input.undoOf }) || !original || original.target !== input.target || original.actual_undo_bookmark !== input.bookmark) {
@@ -337,11 +481,16 @@ export class OperationsState extends DurableObject<Env> {
   }
 
   async recordSchedulerHistory(input: { revision: number; snapshot: string }): Promise<void> {
-    if (!Number.isSafeInteger(input.revision) || input.revision < 1 || typeof input.snapshot !== 'string' || !input.snapshot) throw new Error('invalid scheduler history');
     const id = crypto.randomUUID();
     this.begin({ id, kind: 'scheduler-history-archive' });
+    await this.archiveSchedulerHistory(input);
+    this.finish({ id });
+  }
+
+  private async archiveSchedulerHistory(input: { revision: number; snapshot: string }): Promise<void> {
+    if (!Number.isSafeInteger(input.revision) || input.revision < 1 || typeof input.snapshot !== 'string' || !input.snapshot) throw new Error('invalid scheduler history');
     const key = `scheduler-history/${input.revision}.json`;
-    const content = JSON.stringify(input);
+    const content = JSON.stringify({ revision: input.revision, snapshot: input.snapshot });
     let written: R2Object | null = null;
     try {
       written = await this.env.OPERATIONS_ARCHIVE.put(key, content, { onlyIf: new Headers({ 'If-None-Match': '*' }), httpMetadata: { contentType: 'application/json' } });
@@ -358,7 +507,62 @@ export class OperationsState extends DurableObject<Env> {
       if (old && old.snapshot !== input.snapshot) throw new Error('conflict: scheduler history differs');
       if (!old) sql.exec('INSERT INTO scheduler_history VALUES (?, ?)', input.revision, input.snapshot);
     });
-    this.finish({ id });
+  }
+
+  beginSchedulerHistoryRecovery(input: { id: string }): Admission {
+    if (!input.id) throw new Error('invalid recovery admission');
+    return this.ctx.storage.transactionSync(() => {
+      const status = this.status();
+      if (!status.maintenance) throw new Error('conflict: maintenance is not active');
+      if (this.ctx.storage.sql.exec("SELECT id FROM bootstrap_sessions WHERE state NOT IN ('committed', 'cancelled') LIMIT 1").toArray().length) throw new Error('conflict: a bootstrap is pending');
+      if (this.ctx.storage.sql.exec("SELECT id FROM restore_previews WHERE state IN ('preparing', 'preview', 'cancelling', 'claiming', 'claimed', 'consumed', 'baseline_recorded', 'undo_recorded', 'verifying') LIMIT 1").toArray().length) throw new Error('conflict: a restore is pending');
+      if (this.ctx.storage.sql.exec("SELECT id FROM admissions WHERE completed = 0 AND kind NOT LIKE 'quarantine-reapply:%' AND kind != 'scheduler-history-recovery' LIMIT 1").toArray().length) throw new Error('conflict: normal admissions have not drained');
+      this.ctx.storage.sql.exec('INSERT INTO admissions (id, epoch, kind) VALUES (?, ?, ?)', input.id, status.epoch, 'scheduler-history-recovery');
+      return { id: input.id, epoch: status.epoch, kind: 'scheduler-history-recovery' };
+    });
+  }
+
+  async recordSchedulerHistoryRecovery(input: { id: string; epoch: number; revision: number; snapshot: string }): Promise<void> {
+    const status = this.status();
+    const row = this.ctx.storage.sql.exec<{ epoch: number; kind: string; completed: number }>('SELECT epoch, kind, completed FROM admissions WHERE id = ?', input.id).toArray()[0];
+    if (!status.maintenance || status.epoch !== input.epoch || !row || row.completed || row.epoch !== input.epoch || row.kind !== 'scheduler-history-recovery') throw new Error('conflict: scheduler history recovery admission unavailable');
+    await this.archiveSchedulerHistory(input);
+  }
+
+  async verifySchedulerRebase(input: { id: string; epoch: number; baseRevision: number; snapshot: string }): Promise<boolean> {
+    const validateAdmission = () => {
+      const status = this.status();
+      const admission = this.ctx.storage.sql.exec<{ epoch: number; kind: string; completed: number }>('SELECT epoch, kind, completed FROM admissions WHERE id = ?', input.id).toArray()[0];
+      if (!status.maintenance || status.epoch !== input.epoch || !admission || admission.completed || admission.epoch !== input.epoch || admission.kind !== 'scheduler-history-recovery') throw new Error('conflict: scheduler history recovery admission unavailable');
+    };
+    validateAdmission();
+    if (!Number.isSafeInteger(input.baseRevision) || input.baseRevision < 1 || typeof input.snapshot !== 'string' || !this.schedulerHistoryStatus().complete) return false;
+    const baseline = this.ctx.storage.sql.exec<{ snapshot: string }>('SELECT snapshot FROM scheduler_history WHERE revision = ?', input.baseRevision).toArray()[0];
+    if (!baseline) return false;
+    const archived = await this.env.OPERATIONS_ARCHIVE.get(`scheduler-history/${input.baseRevision}.json`);
+    if (!archived || await archived.text() !== JSON.stringify({ revision: input.baseRevision, snapshot: baseline.snapshot })) return false;
+    const quarantines = this.ctx.storage.sql.exec<{ path: string; account_id: string; token_id: string; job_id: string }>('SELECT path, account_id, token_id, job_id FROM quarantined_targets ORDER BY path').toArray();
+    for (const item of quarantines) {
+      const record = await this.env.OPERATIONS_ARCHIVE.get(`quarantines/${encodeURIComponent(item.job_id)}.json`);
+      if (!record || await record.text() !== JSON.stringify({ path: item.path, accountId: item.account_id, serviceTokenId: item.token_id, jobId: item.job_id })) return false;
+    }
+    validateAdmission();
+    try {
+      const expected = JSON.parse(baseline.snapshot) as { schedules: Array<{ path: string }>; pendingSchedules: Array<{ path: string }>; jobs: Array<{ path: string; state: string; job: string }>; adoption: unknown[] };
+      if (!Array.isArray(expected.schedules) || !Array.isArray(expected.pendingSchedules) || !Array.isArray(expected.jobs) || !Array.isArray(expected.adoption)) return false;
+      const paths = new Set(quarantines.map(item => item.path));
+      expected.schedules = expected.schedules.filter(row => !paths.has(row.path));
+      expected.pendingSchedules = expected.pendingSchedules.filter(row => !paths.has(row.path));
+      for (const row of expected.jobs) {
+        if (paths.has(row.path) && row.state !== 'complete' && row.state !== 'superseded') {
+          const job = JSON.parse(row.job) as { state: string };
+          job.state = 'superseded';
+          row.state = 'superseded';
+          row.job = JSON.stringify(job);
+        }
+      }
+      return JSON.stringify(expected) === input.snapshot;
+    } catch { return false; }
   }
 
   schedulerHistoryStatus(): { revision: number; snapshot: string | null; complete: boolean } {
@@ -470,6 +674,8 @@ export class OperationsState extends DurableObject<Env> {
 
   nextTokenBatch(): Array<{ id: string; generation: number }> {
     return this.ctx.storage.transactionSync(() => {
+      const control = this.ctx.storage.sql.exec<{ maintenance: number }>('SELECT maintenance FROM control WHERE id = 1').one();
+      if (control.maintenance) return [];
       const cursor = this.ctx.storage.sql.exec<{ cursor: string }>('SELECT cursor FROM token_replay WHERE id = 1').one().cursor;
       const rows = this.ctx.storage.sql.exec<{ id: string; generation: number }>('SELECT id, generation FROM token_registry WHERE id > ? ORDER BY id LIMIT 100', cursor).toArray();
       this.ctx.storage.sql.exec('UPDATE token_replay SET cursor = ? WHERE id = 1', rows.length === 100 ? rows[rows.length - 1].id : '');
@@ -495,6 +701,8 @@ export class OperationsState extends DurableObject<Env> {
 
   begin(input: { id: string; kind: string }): Admission {
     if (!input.id || !input.kind) throw new Error('invalid admission');
+    const normalizedKind = input.kind.toLowerCase();
+    if (normalizedKind.startsWith('quarantine-reapply:') || normalizedKind === 'scheduler-history-recovery') throw new Error('invalid reserved admission kind');
     return this.ctx.storage.transactionSync(() => {
       const state = this.status();
       if (state.maintenance) throw new Error('maintenance: service unavailable');
@@ -514,7 +722,11 @@ export class OperationsState extends DurableObject<Env> {
   }
 
   finish(input: { id: string }): void {
-    this.ctx.storage.sql.exec('UPDATE admissions SET completed = 1 WHERE id = ?', input.id);
+    this.ctx.storage.transactionSync(() => {
+      const row = this.ctx.storage.sql.exec<{ kind: string }>('SELECT kind FROM admissions WHERE id = ?', input.id).toArray()[0];
+      if (row && (row.kind.toLowerCase().startsWith('quarantine-reapply:') || row.kind.toLowerCase() === 'scheduler-history-recovery')) throw new Error('conflict: recovery admission requires recovery entrypoint');
+      this.ctx.storage.sql.exec('UPDATE admissions SET completed = 1 WHERE id = ?', input.id);
+    });
   }
 
   pause(): { epoch: number; maintenance: boolean; outstanding: number } {
@@ -595,6 +807,44 @@ export class OperationsState extends DurableObject<Env> {
     return this.ctx.storage.sql.exec('SELECT path FROM quarantined_targets WHERE path = ? AND account_id = ? AND token_id = ? AND job_id = ?', input.path, input.accountId.toLowerCase(), input.serviceTokenId.toLowerCase(), input.jobId).toArray().length === 1;
   }
 
+  quarantinePage(input: { after?: string; limit: number }): Array<{ path: string; accountId: string; serviceTokenId: string; jobId: string }> {
+    if (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 100 || (input.after !== undefined && typeof input.after !== 'string')) throw new Error('invalid quarantine page');
+    const rows = this.ctx.storage.sql.exec<{ path: string; account_id: string; token_id: string; job_id: string }>('SELECT path, account_id, token_id, job_id FROM quarantined_targets WHERE path > ? ORDER BY path LIMIT ?', input.after ?? '', input.limit).toArray();
+    return rows.map(row => ({ path: row.path, accountId: row.account_id, serviceTokenId: row.token_id, jobId: row.job_id }));
+  }
+
+  beginQuarantineReapply(input: { id: string; target: 'vault' | 'scheduler'; path: string; jobId: string }): Admission {
+    if (!input.id || !['vault', 'scheduler'].includes(input.target) || !input.path || !input.jobId) throw new Error('invalid reapply request');
+    return this.ctx.storage.transactionSync(() => {
+      const status = this.status();
+      if (!status.maintenance) throw new Error('conflict: maintenance is not active');
+      if (this.ctx.storage.sql.exec("SELECT id FROM bootstrap_sessions WHERE state NOT IN ('committed', 'cancelled') LIMIT 1").toArray().length) throw new Error('conflict: a bootstrap is pending');
+      if (this.ctx.storage.sql.exec("SELECT id FROM admissions WHERE completed = 0 AND kind NOT LIKE 'quarantine-reapply:%' LIMIT 1").toArray().length) throw new Error('conflict: normal admissions have not drained');
+      if (this.ctx.storage.sql.exec("SELECT id FROM restore_previews WHERE state IN ('preparing', 'preview', 'cancelling', 'claiming', 'claimed', 'consumed', 'baseline_recorded', 'undo_recorded', 'verifying') LIMIT 1").toArray().length) throw new Error('conflict: a restore is pending');
+      if (!this.ctx.storage.sql.exec('SELECT path FROM quarantined_targets WHERE path = ? AND job_id = ?', input.path, input.jobId).toArray().length) throw new Error('conflict: quarantine is not recorded');
+      const kind = `quarantine-reapply:${input.target}:${input.jobId}`;
+      this.ctx.storage.sql.exec('INSERT INTO admissions (id, epoch, kind) VALUES (?, ?, ?)', input.id, status.epoch, kind);
+      return { id: input.id, epoch: status.epoch, kind };
+    });
+  }
+
+  authorizeQuarantineReapply(input: { id: string; target: 'vault' | 'scheduler'; path: string; jobId: string; epoch: number }): { schedulerRevision: number } {
+    const status = this.status();
+    const kind = `quarantine-reapply:${input.target}:${input.jobId}`;
+    const admission = this.ctx.storage.sql.exec<{ epoch: number; kind: string; completed: number }>('SELECT epoch, kind, completed FROM admissions WHERE id = ?', input.id).toArray()[0];
+    if (!status.maintenance || status.epoch !== input.epoch || !admission || admission.completed || admission.epoch !== input.epoch || admission.kind !== kind ||
+        !this.ctx.storage.sql.exec('SELECT path FROM quarantined_targets WHERE path = ? AND job_id = ?', input.path, input.jobId).toArray().length) throw new Error('conflict: quarantine reapply admission unavailable');
+    return { schedulerRevision: this.schedulerHistoryStatus().revision };
+  }
+
+  finishRecovery(input: { id: string }): void {
+    this.ctx.storage.transactionSync(() => {
+      const admission = this.ctx.storage.sql.exec<{ kind: string; completed: number }>('SELECT kind, completed FROM admissions WHERE id = ?', input.id).toArray()[0];
+      if (!admission || (!admission.kind.startsWith('quarantine-reapply:') && admission.kind !== 'scheduler-history-recovery')) throw new Error('conflict: recovery admission unavailable');
+      this.ctx.storage.sql.exec('UPDATE admissions SET completed = 1 WHERE id = ?', input.id);
+    });
+  }
+
   async recordRetirementReadiness(input: { path: string; accountId: string; serviceTokenId: string; jobId: string; replacementJobId: string; requestId: string; checkedAt: string; version: number; acknowledged: Array<{ role: string; subject: string }> }): Promise<void> {
     if (!input.replacementJobId || !input.requestId || !input.checkedAt || !Number.isSafeInteger(input.version) || input.version < 1 || !Array.isArray(input.acknowledged) || !this.isQuarantined(input)) throw new Error('conflict: target is not quarantined or readiness evidence is invalid');
     const id = crypto.randomUUID();
@@ -642,11 +892,6 @@ export default class Operations extends WorkerEntrypoint<Env> {
   fetch(): Response { return new Response(null, { status: 404 }); }
   private state() { return this.env.OPERATIONS.getByName('control'); }
   status() { return this.state().status(); }
-  consumeRestore(input: { id: string; target: 'vault' | 'scheduler' }) { return this.state().consumeRestore(input); }
-  recordRestoreBaseline(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string }) { return this.state().recordRestoreBaseline(input); }
-  recordRestoreUndo(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string }) { return this.state().recordRestoreUndo(input); }
-  authorizeRestoreVerification(input: { id: string; target: 'vault' | 'scheduler' }) { return this.state().authorizeRestoreVerification(input); }
-  recordRestoreVerified(input: { id: string; target: 'vault' | 'scheduler'; operator: string; requestId: string }) { return this.state().recordRestoreVerified(input); }
   preparePublication(input: Publication) { return this.state().preparePublication(input); }
   prepareDeletion(input: Deletion) { return this.state().prepareDeletion(input); }
   completeDeletion(input: Deletion) { return this.state().completeDeletion(input); }
@@ -672,10 +917,34 @@ export default class Operations extends WorkerEntrypoint<Env> {
   recordReceipt(input: { jobId: string; digest: string }) { return this.state().recordReceipt(input); }
 }
 
+/** Maintenance capabilities are bound only to private Vault and Scheduler recovery services. */
+export class OperationsRecovery extends WorkerEntrypoint<Env> {
+  private state() { return this.env.OPERATIONS.getByName('control'); }
+  authorizeBootstrap(input: { id: string; path: string }) { return this.state().authorizeBootstrap(input); }
+  consumeRestore(input: { id: string; target: 'vault' | 'scheduler' }) { return this.state().consumeRestore(input); }
+  recordRestoreBaseline(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string }) { return this.state().recordRestoreBaseline(input); }
+  recordRestoreUndo(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string }) { return this.state().recordRestoreUndo(input); }
+  authorizeRestoreVerification(input: { id: string; target: 'vault' | 'scheduler' }) { return this.state().authorizeRestoreVerification(input); }
+  recordRestoreVerified(input: { id: string; target: 'vault' | 'scheduler'; operator: string; requestId: string }) { return this.state().recordRestoreVerified(input); }
+  beginQuarantineReapply(input: { id: string; target: 'vault' | 'scheduler'; path: string; jobId: string }) { return this.state().beginQuarantineReapply(input); }
+  authorizeQuarantineReapply(input: { id: string; target: 'vault' | 'scheduler'; path: string; jobId: string; epoch: number }) { return this.state().authorizeQuarantineReapply(input); }
+  beginSchedulerHistoryRecovery(input: { id: string }) { return this.state().beginSchedulerHistoryRecovery(input); }
+  recordSchedulerHistoryRecovery(input: { id: string; epoch: number; revision: number; snapshot: string }) { return this.state().recordSchedulerHistoryRecovery(input); }
+  verifySchedulerRebase(input: { id: string; epoch: number; baseRevision: number; snapshot: string }) { return this.state().verifySchedulerRebase(input); }
+  finish(input: { id: string }) { return this.state().finishRecovery(input); }
+}
+
 /** Only an authenticated administrative entrypoint should be bound to this service. */
 export class OperationsAdmin extends WorkerEntrypoint<Env> {
   private state() { return this.env.OPERATIONS.getByName('control'); }
   status() { return this.state().status(); }
+  currentBookmark() { return this.state().currentBookmark(); }
+  beginBootstrap(input: BootstrapActor & { path: string; evidence: string; reason: string }) { return this.state().beginBootstrap(input); }
+  bootstrapStatus(input: { id?: string }) { return this.state().bootstrapStatus(input); }
+  saveBootstrapPreview(input: { id: string; snapshot: BootstrapSnapshot }) { return this.state().saveBootstrapPreview(input); }
+  commitBootstrap(input: BootstrapActor & { snapshot: BootstrapSnapshot; attested: boolean }) { return this.state().commitBootstrap(input); }
+  cancelBootstrap(input: { id: string }) { return this.state().cancelBootstrap(input); }
+  quarantinePage(input: { after?: string; limit: number }) { return this.state().quarantinePage(input); }
   schedulerHistoryStatus() { return this.state().schedulerHistoryStatus(); }
   outstandingAdmissions(input: { after?: string; limit: number }) { return this.state().outstandingAdmissions(input); }
   pause() { return this.state().pause(); }

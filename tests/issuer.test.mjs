@@ -71,7 +71,7 @@ test('issuer persists the original credential receipt before staging and rejects
   let stages = 0;
   const key = Buffer.alloc(32, 5).toString('base64');
   const issuer = new Issuer({}, { INTEGRITY_KEY: key, CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example.com',
-    OPERATIONS: { async publicationHighWater() { return 0; }, async begin({ id }) { return { id, epoch:1 }; }, async claimIssue() { return true; }, async recordReceipt() {}, async completeIssue() {} },
+    OPERATIONS: { async publicationHighWater() { return 0; }, async begin({ id }) { return { id, epoch:1 }; }, async claimIssue() { return true; }, async assertEpoch() {}, async recordReceipt() {}, async completeIssue() {} },
     RECEIPTS: { async recordReceipt(input) { stored.set(input.jobId, input.digest); }, async getReceipt(input) { return stored.get(input.jobId) ?? null; } },
     ADAPTER: { async stageVersion(input) { assert.ok(stored.has(input.operationId)); stages++; data = input.data; return {itemId:'item'}; }, async readVersion() { return {data}; } },
   });
@@ -132,7 +132,7 @@ test('ambiguous rotation leaves its independent issuer claim outstanding', async
   const originalFetch = globalThis.fetch;
   let claims = 0, completed = 0, finished = 0, posts = 0;
   const issuer = new Issuer({}, { INTEGRITY_KEY: Buffer.alloc(32, 5).toString('base64'), CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example.com',
-    OPERATIONS: { async publicationHighWater() { return 0; }, async begin({id}) { return {id,epoch:1}; }, async claimIssue() { claims++; return true; }, async completeIssue() { completed++; }, async finish() { finished++; } } });
+    OPERATIONS: { async publicationHighWater() { return 0; }, async begin({id}) { return {id,epoch:1}; }, async claimIssue() { claims++; return true; }, async assertEpoch() {}, async completeIssue() { completed++; }, async finish() { finished++; } } });
   const input = { accountId:'a'.repeat(32), serviceTokenId:'b'.repeat(36), probeUrl:'https://probe.example.com/', previousExpiresAt:Date.now()+3600000, refreshSeconds:300, path:'staging/test', jobId:'job', version:1 };
   try {
     globalThis.fetch = async (_url, options) => {
@@ -148,12 +148,40 @@ test('ambiguous rotation leaves its independent issuer claim outstanding', async
   } finally { globalThis.fetch = originalFetch; }
 });
 
+test('a pause during attempt archival prevents the issuer POST and retains the claim', async () => {
+  const originalFetch = globalThis.fetch;
+  let releaseArchive, archiveStarted;
+  const blocked = new Promise(resolve => { releaseArchive = resolve; });
+  const started = new Promise(resolve => { archiveStarted = resolve; });
+  let paused = false, posts = 0, finished = 0, completed = 0;
+  const issuer = new Issuer({}, { INTEGRITY_KEY: Buffer.alloc(32, 5).toString('base64'), CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example.com',
+    OPERATIONS: { async publicationHighWater() { return 0; }, async begin({id}) { return {id,epoch:1}; },
+      async claimIssue() { archiveStarted(); await blocked; return true; },
+      async assertEpoch(input) { assert.deepEqual(input, {id:'issuer:job',epoch:1}); if (paused) throw Error('maintenance: admission no longer valid'); },
+      async finish() { finished++; }, async completeIssue() { completed++; } } });
+  const input = { accountId:'a'.repeat(32), serviceTokenId:'b'.repeat(36), probeUrl:'https://probe.example.com/', previousExpiresAt:Date.now()+3600000, refreshSeconds:300, path:'staging/test', jobId:'job', version:1 };
+  try {
+    globalThis.fetch = async (_url, options) => {
+      if (options.method === 'POST') posts++;
+      return Response.json({success:true,result:{enabled:true,expires_at:new Date(Date.now()+7200000).toISOString()}});
+    };
+    const issuance = issuer.issue(input);
+    await started;
+    paused = true;
+    releaseArchive();
+    await assert.rejects(issuance, /maintenance: admission no longer valid/);
+    assert.equal(posts, 0);
+    assert.equal(finished, 0);
+    assert.equal(completed, 0);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test('a receipt archive failure prevents staging and keeps the issuer claim', async () => {
   const originalFetch = globalThis.fetch;
   let staged = 0, completed = 0, finished = 0, receipt = null;
   const issuer = new Issuer({}, { INTEGRITY_KEY: Buffer.alloc(32, 5).toString('base64'), CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example.com',
     RECEIPTS: { async recordReceipt(input) { receipt = input.digest; } }, ADAPTER: { async stageVersion() { staged++; } },
-    OPERATIONS: { async publicationHighWater() { return 0; }, async begin({id}) { return {id,epoch:1}; }, async claimIssue() { return true; },
+    OPERATIONS: { async publicationHighWater() { return 0; }, async begin({id}) { return {id,epoch:1}; }, async claimIssue() { return true; }, async assertEpoch() {},
       async recordReceipt() { throw Error('archive unavailable'); }, async completeIssue() { completed++; }, async finish() { finished++; } } });
   const input = { accountId:'a'.repeat(32), serviceTokenId:'b'.repeat(36), probeUrl:'https://probe.example.com/', previousExpiresAt:Date.now()+3600000, refreshSeconds:300, path:'staging/test', jobId:'job', version:1 };
   try {
