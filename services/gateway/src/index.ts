@@ -11,6 +11,8 @@ interface KV {
   delete(input: { path: string; requestId: string }): Promise<unknown>;
 }
 interface Rotation {
+  acknowledge(input: { path: string; version: number; role: string; subject: string; requestId: string }): Promise<unknown>;
+  enrollLegacy(input: { jobId: string; consumers: Array<{ role: string; subject: string }>; requestId: string }): Promise<unknown>;
   configure(input: Record<string, unknown>, requestId: string): Promise<unknown>;
   disable(input: { path: string; accountId?: string; serviceTokenId?: string; requestId: string }): Promise<void>;
   getSchedule(input: { path: string }): Promise<{ config: { path: string; accountId: string; serviceTokenId: string } } | null>;
@@ -92,7 +94,8 @@ export default {
       } else if (route === `${mount}/metadata` || route.startsWith(`${mount}/metadata/`)) {
         key = route.slice(`${mount}/metadata`.length).replace(/^\//, '');
         if (request.method === 'LIST' || (request.method === 'GET' && new URL(request.url).searchParams.get('list') === 'true')) { action = 'list'; capability = 'list'; }
-      } else if (route.startsWith('rotation/')) { action = 'rotation'; capability = 'rotate'; }
+      } else if (route === 'rotation/ack' && request.method === 'POST') { action = 'ack'; capability = 'read'; }
+      else if (route.startsWith('rotation/')) { action = 'rotation'; capability = 'rotate'; }
       else if (route.startsWith('sys/internal/ui/mounts/')) {
         const target = route.slice('sys/internal/ui/mounts/'.length);
         if (!target.startsWith(`${mount}/`) && target !== mount) return await reject(404, 'mount not found');
@@ -107,11 +110,18 @@ export default {
         await audit({ role: identity.role, subject: identity.subject, capability: 'discover', phase: 'success' });
         return response(200, envelope(requestId, { path: `${mount}/`, type: 'kv', options: { version: '2' }, accessor: 'kv', uuid: 'kv' }));
       }
-      if (!action || (action !== 'list' && action !== 'rotation' && !key)) return await reject(404, 'unsupported path');
-      if (!await env.POLICY.authorize(identity.role, route, capability)) return await denied();
+      if (!action || (action !== 'list' && action !== 'rotation' && action !== 'ack' && !key)) return await reject(404, 'unsupported path');
+      if (action !== 'ack' && !await env.POLICY.authorize(identity.role, route, capability)) return await denied();
       await env.AUDIT.record({ requestId, role: identity.role, subject: identity.subject, path: route, capability, phase: 'request' });
       let result: unknown;
-      if (action === 'read') {
+      if (action === 'ack') {
+        const body = await json(request);
+        if (typeof body.path !== 'string' || !body.path || canonicalPath(body.path) !== body.path || body.path.includes('%') ||
+            !Number.isSafeInteger(body.version) || Number(body.version) < 1) return await reject(400, 'invalid acknowledgement');
+        if (!await env.POLICY.authorize(identity.role, `${mount}/data/${body.path}`, 'read')) return await denied();
+        await env.ROTATION.acknowledge({ path: body.path, version: Number(body.version), role: identity.role, subject: identity.subject, requestId });
+        result = { version: Number(body.version), acknowledged: true };
+      } else if (action === 'read') {
         const raw = new URL(request.url).searchParams.get('version');
         const version = raw === null ? undefined : Number(raw);
         if (version !== undefined && (!Number.isInteger(version) || version < 1)) return await reject(400, 'invalid version');
@@ -133,7 +143,7 @@ export default {
         if (parts[1] === 'jobs' && parts[2] && parts.length === 3 && request.method === 'GET') {
           jobId = parts[2];
           target = await env.ROTATION.status({ jobId });
-        } else if (parts[1] === 'recover' && parts.length === 2 && request.method === 'POST') {
+        } else if (['recover', 'enroll'].includes(parts[1]) && parts.length === 2 && request.method === 'POST') {
           body = await json(request);
           if (typeof body.jobId !== 'string' || !body.jobId) return await reject(400, 'jobId is required');
           jobId = body.jobId;
@@ -159,6 +169,10 @@ export default {
             !await env.POLICY.authorize(identity.role, `providers/access/${target.accountId.toLowerCase()}/${target.serviceTokenId.toLowerCase()}`, 'rotate')) return await denied();
         if (parts[1] === 'jobs') result = target;
         else if (parts[1] === 'recover') result = await env.ROTATION.recover({ jobId, requestId });
+        else if (parts[1] === 'enroll') {
+          if (!Array.isArray(body.consumers)) return await reject(400, 'consumers are required');
+          result = await env.ROTATION.enrollLegacy({ jobId, consumers: body.consumers as Array<{ role: string; subject: string }>, requestId });
+        }
         else if (parts[1] === 'schedule') result = schedule;
         else if (parts[1] === 'configure') result = await env.ROTATION.configure(body, requestId);
         else if (parts[1] === 'disable') { await env.ROTATION.disable({ path: target.path, accountId: target.accountId, serviceTokenId: target.serviceTokenId, requestId }); result = null; }

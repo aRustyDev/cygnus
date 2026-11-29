@@ -1,6 +1,8 @@
 import { DurableObject, WorkerEntrypoint, WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';
 import type { Issuance } from '../../issuer/src/index';
 
+type Consumer = { role: string; subject: string };
+type Adoption = { version: number; jobId: string; deadline: number; consumers: Consumer[]; acknowledgements: Consumer[] };
 interface Configuration {
   path: string;
   accountId: string;
@@ -9,6 +11,7 @@ interface Configuration {
   intervalSeconds: number;
   graceSeconds: number;
   refreshSeconds: number;
+  consumers: Array<{ role: string; subject: string }>;
 }
 interface Job extends Configuration {
   jobId: string;
@@ -38,6 +41,12 @@ interface Env {
   ALLOWED_PROBE_HOSTS: string;
 }
 
+function validConsumers(consumers: Consumer[]): boolean {
+  return Array.isArray(consumers) && consumers.length > 0 && consumers.length <= 100 &&
+    consumers.every(c => c && typeof c.role === 'string' && c.role.length > 0 && typeof c.subject === 'string' && c.subject.length > 0) &&
+    new Set(consumers.map(c => JSON.stringify([c.role, c.subject]))).size === consumers.length;
+}
+
 function validConfig(config: Configuration, allowedHosts: string): boolean {
   try {
     const url = new URL(config.probeUrl);
@@ -47,6 +56,7 @@ function validConfig(config: Configuration, allowedHosts: string): boolean {
       allowedHosts.split(',').map((host) => host.trim().toLowerCase()).includes(url.hostname.toLowerCase()) &&
       Number.isSafeInteger(config.intervalSeconds) && Number.isSafeInteger(config.graceSeconds) &&
       Number.isSafeInteger(config.refreshSeconds) && config.refreshSeconds > 0 &&
+      validConsumers(config.consumers) &&
       config.graceSeconds >= 3600 && config.graceSeconds <= 30 * 86400 &&
       config.graceSeconds > config.refreshSeconds + 30 && config.intervalSeconds > config.graceSeconds;
   } catch { return false; }
@@ -59,7 +69,15 @@ export class RotationScheduler extends DurableObject<Env> {
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS pending_schedules (path TEXT PRIMARY KEY, config TEXT NOT NULL)`);
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, path TEXT NOT NULL, state TEXT NOT NULL, job TEXT NOT NULL)`);
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS audit_outbox (id TEXT PRIMARY KEY, event TEXT NOT NULL)`);
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS adoption (path TEXT PRIMARY KEY, version INTEGER NOT NULL, job_id TEXT NOT NULL, deadline INTEGER NOT NULL, consumers TEXT NOT NULL, acknowledgements TEXT NOT NULL)`);
     this.ctx.storage.sql.exec(`CREATE UNIQUE INDEX IF NOT EXISTS one_active_job ON jobs(path) WHERE state NOT IN ('complete', 'superseded')`);
+  }
+
+  async currentBookmark(): Promise<string> { return this.ctx.storage.getCurrentBookmark(); }
+
+  async bookmarkForTime(timestamp: number): Promise<string> {
+    if (!Number.isSafeInteger(timestamp) || timestamp < 0) throw new Error('invalid bookmark time');
+    return this.ctx.storage.getBookmarkForTime(timestamp);
   }
 
   private audit(requestId: string, path: string, phase: string, jobId?: string): void {
@@ -138,11 +156,34 @@ export class RotationScheduler extends DurableObject<Env> {
     });
   }
 
-  async getSchedule(path: string): Promise<{ config: Configuration; nextDue: number } | null> {
+  async getSchedule(path: string): Promise<{ config: Configuration; nextDue: number; adoption: Adoption | null } | null> {
     const row = this.ctx.storage.sql.exec<{ config: string; next_due: number }>(
       'SELECT config, next_due FROM schedules WHERE path = ?', path,
     ).toArray()[0];
-    return row ? { config: JSON.parse(row.config) as Configuration, nextDue: row.next_due } : null;
+    return row ? { config: JSON.parse(row.config) as Configuration, nextDue: row.next_due, adoption: this.adoption(path) } : null;
+  }
+
+  adoption(path: string): Adoption | null {
+    const row = this.ctx.storage.sql.exec<{ version: number; job_id: string; deadline: number; consumers: string; acknowledgements: string }>(
+      'SELECT version, job_id, deadline, consumers, acknowledgements FROM adoption WHERE path = ?', path).toArray()[0];
+    return row ? { version: row.version, jobId: row.job_id, deadline: row.deadline,
+      consumers: JSON.parse(row.consumers), acknowledgements: JSON.parse(row.acknowledgements) } : null;
+  }
+
+  async acknowledge(input: { path: string; version: number; role: string; subject: string; requestId: string }): Promise<Adoption> {
+    await this.scheduleAudit(1000);
+    return this.ctx.storage.transactionSync(() => {
+      const adoption = this.adoption(input.path);
+      if (!adoption || adoption.version !== input.version) throw new Error('conflict: version is not the published rotation');
+      const matches = (c: Consumer) => c.role === input.role && c.subject === input.subject;
+      if (!adoption.consumers.some(matches)) throw new Error('forbidden: consumer is not registered');
+      if (!adoption.acknowledgements.some(matches)) {
+        adoption.acknowledgements.push({ role: input.role, subject: input.subject });
+        this.ctx.storage.sql.exec('UPDATE adoption SET acknowledgements = ? WHERE path = ? AND version = ?', JSON.stringify(adoption.acknowledgements), input.path, input.version);
+        this.audit(input.requestId, input.path, 'rotation-consumer-acknowledged', adoption.jobId);
+      }
+      return adoption;
+    });
   }
 
   async disable(path: string, expected: { accountId: string; serviceTokenId: string } | undefined = undefined, requestId: string = crypto.randomUUID()): Promise<void> {
@@ -153,6 +194,8 @@ export class RotationScheduler extends DurableObject<Env> {
         "SELECT id FROM jobs WHERE path = ? AND state NOT IN ('complete', 'superseded') LIMIT 1", path,
       ).toArray()[0];
       if (active) throw new Error('conflict: rotation job is active');
+      const adoption = this.adoption(path);
+      if (adoption && adoption.acknowledgements.length !== adoption.consumers.length) throw new Error('conflict: waiting for consumer acknowledgements');
       const row = sql.exec<{ config: string }>('SELECT config FROM schedules WHERE path = ?', path).toArray()[0];
       if (expected && (!row || !sameTarget(JSON.parse(row.config) as Configuration, expected))) throw new Error('conflict: rotation target changed');
       sql.exec('DELETE FROM schedules WHERE path = ?', path);
@@ -167,6 +210,11 @@ export class RotationScheduler extends DurableObject<Env> {
 
   async active(): Promise<Job[]> {
     return this.ctx.storage.sql.exec<{ job: string }>("SELECT job FROM jobs WHERE state NOT IN ('complete', 'superseded')").toArray().map((row) => JSON.parse(row.job) as Job);
+  }
+
+  async adoptionDeadlines(): Promise<string[]> {
+    return this.ctx.storage.sql.exec<{ path: string }>(`SELECT path FROM adoption WHERE deadline <= ?
+      AND json_array_length(acknowledgements) < json_array_length(consumers)`, Date.now()).toArray().map(row => row.path);
   }
 
   async start(path: string, expected: { accountId: string; serviceTokenId: string } | undefined = undefined, requestId: string = crypto.randomUUID()): Promise<Job> {
@@ -184,6 +232,9 @@ export class RotationScheduler extends DurableObject<Env> {
     const row = this.ctx.storage.sql.exec<{ config: string }>('SELECT config FROM schedules WHERE path = ?', path).toArray()[0];
     if (!row) throw new Error('rotation schedule not found');
     const config = JSON.parse(row.config) as Configuration;
+    if (!Array.isArray(config.consumers) || config.consumers.length === 0) throw new Error('conflict: legacy schedule requires consumer enrollment');
+    const adoption = this.adoption(path);
+    if (adoption && adoption.acknowledgements.length !== adoption.consumers.length) throw new Error('conflict: waiting for consumer acknowledgements');
     if (expected && !sameTarget(config, expected)) throw new Error('conflict: rotation target changed');
     // Fail closed for duplicate schedules created by an older deployment.
     const owners = this.ctx.storage.sql.exec<{ path: string }>(`SELECT path FROM schedules
@@ -209,12 +260,35 @@ export class RotationScheduler extends DurableObject<Env> {
     return row ? JSON.parse(row.job) as Job : null;
   }
 
+  async enrollLegacy(input: { jobId: string; consumers: Consumer[]; requestId: string }): Promise<Job> {
+    if (!validConsumers(input.consumers)) throw new Error('invalid consumers');
+    await this.scheduleAudit(1000);
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const row = sql.exec<{ job: string }>('SELECT job FROM jobs WHERE id = ?', input.jobId).toArray()[0];
+      if (!row) throw new Error('job not found');
+      const job = JSON.parse(row.job) as Job;
+      if (job.state === 'complete' || job.state === 'superseded' || validConsumers(job.consumers)) throw new Error('conflict: job does not require enrollment');
+      const schedule = sql.exec<{ config: string }>('SELECT config FROM schedules WHERE path = ?', job.path).toArray()[0];
+      if (!schedule) throw new Error('conflict: rotation schedule missing');
+      const config = JSON.parse(schedule.config) as Configuration;
+      if (!sameTarget(config, job)) throw new Error('conflict: rotation target changed');
+      job.consumers = input.consumers;
+      config.consumers = input.consumers;
+      sql.exec('UPDATE jobs SET job = ? WHERE id = ?', JSON.stringify(job), job.jobId);
+      sql.exec('UPDATE schedules SET config = ? WHERE path = ?', JSON.stringify(config), job.path);
+      this.audit(input.requestId, job.path, 'rotation-consumers-enrolled', job.jobId);
+      return job;
+    });
+  }
+
   async claimIssuer(jobId: string): Promise<Job | null> {
     await this.scheduleAudit(1000);
     return this.ctx.storage.transactionSync(() => {
     const row = this.ctx.storage.sql.exec<{ job: string }>('SELECT job FROM jobs WHERE id = ?', jobId).toArray()[0];
     const job = row ? JSON.parse(row.job) as Job : null;
     if (!job || job.state !== 'reserved') return null;
+    if (!validConsumers(job.consumers)) throw new Error('conflict: job requires consumer enrollment');
     const others = this.ctx.storage.sql.exec<{ job: string }>("SELECT job FROM jobs WHERE id != ? AND state NOT IN ('complete', 'superseded')", jobId).toArray();
     if (others.some(({ job: value }) => sameTarget(job, JSON.parse(value) as Job)))
       throw new Error('conflict: service token has another active rotation');
@@ -226,18 +300,29 @@ export class RotationScheduler extends DurableObject<Env> {
     });
   }
 
-  async setState(jobId: string, state: 'needs_recovery' | 'recovering' | 'complete' | 'superseded', requestId = jobId): Promise<void> {
+  async setState(jobId: string, state: 'needs_recovery' | 'recovering' | 'complete' | 'superseded', requestId = jobId, version?: number): Promise<void> {
     await this.scheduleAudit(1000);
     const row = this.ctx.storage.sql.exec<{ job: string }>('SELECT job FROM jobs WHERE id = ?', jobId).toArray()[0];
     const job = row ? JSON.parse(row.job) as Job : null;
     if (!job || job.state === 'complete' || job.state === 'superseded') return;
+    if (state === 'complete' && (!Number.isSafeInteger(version) || !version || !Array.isArray(job.consumers) || !job.consumers.length)) throw new Error('conflict: published version or consumers missing');
     job.state = state;
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec('UPDATE jobs SET state = ?, job = ? WHERE id = ?', state, JSON.stringify(job), jobId);
       this.audit(requestId, job.path, `rotation-${state}`, jobId);
-      if (state === 'complete') this.ctx.storage.sql.exec('UPDATE schedules SET next_due = ? WHERE path = ?', Date.now() + job.intervalSeconds * 1000, job.path);
+      if (state === 'complete') {
+        this.ctx.storage.sql.exec('UPDATE schedules SET next_due = ? WHERE path = ?', Date.now() + job.intervalSeconds * 1000, job.path);
+        this.ctx.storage.sql.exec(`INSERT INTO adoption(path, version, job_id, deadline, consumers, acknowledgements) VALUES (?, ?, ?, ?, ?, ?)
+          ON CONFLICT(path) DO UPDATE SET version=excluded.version, job_id=excluded.job_id, deadline=excluded.deadline, consumers=excluded.consumers, acknowledgements=excluded.acknowledgements`,
+          job.path, version!, job.jobId, job.previousExpiresAt - job.refreshSeconds * 1000, JSON.stringify(job.consumers), '[]');
+      }
     });
   }
+}
+
+export class SchedulerRecovery extends WorkerEntrypoint<Env> {
+  async currentBookmark(): Promise<string> { return scheduler(this.env).currentBookmark(); }
+  async bookmarkForTime(input: { timestamp: number }): Promise<string> { return scheduler(this.env).bookmarkForTime(input.timestamp); }
 }
 
 function scheduler(env: Env) { return env.SCHEDULER.getByName('rotation-scheduler'); }
@@ -266,6 +351,8 @@ export class RotationWorkflow extends WorkflowEntrypoint<Env, { jobId: string }>
     });
     const reservation = await step.do('reserve version', () => this.env.KV.reserveRotation({ path: job.path, jobId }));
     const staged = await step.do('issue or reconcile', async () => {
+      const current = await scheduler(this.env).get(jobId);
+      if (!current || !validConsumers(current.consumers)) throw new Error('conflict: job requires consumer enrollment');
       const claimed = await scheduler(this.env).claimIssuer(jobId);
       let item: { itemId: string } | null = null;
       if (claimed) {
@@ -275,20 +362,23 @@ export class RotationWorkflow extends WorkflowEntrypoint<Env, { jobId: string }>
       const receipt = await this.env.KV.getReceipt({ path: job.path, jobId, version: reservation.version });
       if (item && receipt) return { itemId: item.itemId };
       await scheduler(this.env).setState(jobId, 'needs_recovery');
-      const current = await scheduler(this.env).get(jobId);
-      console.error(JSON.stringify({ event: 'rotation_needs_recovery', jobId, path: job.path, previousExpiresAt: current?.previousExpiresAt }));
+      const afterFailure = await scheduler(this.env).get(jobId);
+      console.error(JSON.stringify({ event: 'rotation_needs_recovery', jobId, path: job.path, previousExpiresAt: afterFailure?.previousExpiresAt }));
       return null;
     });
     if (!staged) return { state: 'needs_recovery' };
     const current = await scheduler(this.env).get(jobId);
     if (!current) throw new Error('rotation job not found');
+    if (!validConsumers(current.consumers)) throw new Error('conflict: job requires consumer enrollment');
     const input: Issuance = { ...current, version: reservation.version };
     const verification = await step.do('verify replacement', () => this.env.ISSUER.verify(input, staged.itemId));
     await step.do('promote replacement', async () => {
+      const latest = await scheduler(this.env).get(jobId);
+      if (!latest || !validConsumers(latest.consumers)) throw new Error('conflict: job requires consumer enrollment');
       await this.env.KV.promoteRotation({ path: job.path, jobId, itemId: staged.itemId, digest: verification.digest });
       alertIfRefreshDeadlineMissed(current);
     });
-    await step.do('complete job', () => scheduler(this.env).setState(jobId, 'complete'));
+    await step.do('complete job', () => scheduler(this.env).setState(jobId, 'complete', jobId, reservation.version));
     return { state: 'complete' };
   }
 }
@@ -301,7 +391,7 @@ export default class RotationWorker extends WorkerEntrypoint<Env> {
     await scheduler(this.env).activate(config, requestId);
   }
 
-  async getSchedule(input: { path: string }): Promise<{ config: Configuration; nextDue: number } | null> {
+  async getSchedule(input: { path: string }): Promise<{ config: Configuration; nextDue: number; adoption: Adoption | null } | null> {
     if (!input || typeof input.path !== 'string' || !input.path) throw new Error('invalid rotation path');
     return scheduler(this.env).getSchedule(input.path);
   }
@@ -326,11 +416,26 @@ export default class RotationWorker extends WorkerEntrypoint<Env> {
     return job;
   }
 
-  async status(input: { jobId: string }): Promise<Job | null> { return scheduler(this.env).get(input.jobId); }
+  async status(input: { jobId: string }): Promise<(Job & { adoption: Adoption | null }) | null> {
+    const job = await scheduler(this.env).get(input.jobId);
+    if (!job) return null;
+    const adoption = await scheduler(this.env).adoption(job.path);
+    return { ...job, adoption: adoption?.jobId === job.jobId ? adoption : null };
+  }
+
+  async acknowledge(input: { path: string; version: number; role: string; subject: string; requestId: string }): Promise<Adoption> {
+    if (!input.path || !Number.isSafeInteger(input.version) || input.version < 1 || !input.role || !input.subject) throw new Error('invalid acknowledgement');
+    return scheduler(this.env).acknowledge(input);
+  }
+
+  async enrollLegacy(input: { jobId: string; consumers: Consumer[]; requestId: string }): Promise<Job> {
+    return scheduler(this.env).enrollLegacy(input);
+  }
 
   async recover(input: { jobId: string; requestId?: string }): Promise<Job> {
     const old = await scheduler(this.env).get(input.jobId);
     if (!old || (old.state !== 'needs_recovery' && old.state !== 'recovering')) throw new Error('job is not awaiting recovery');
+    if (!validConsumers(old.consumers)) throw new Error('conflict: job requires consumer enrollment');
     // A finished Workflow does not prove that an earlier issuer RPC has stopped.
     // Never issue again: a late first request could invalidate the replacement.
     const staged = await this.env.ADAPTER.findStagedVersion({ operationId: old.jobId });
@@ -339,7 +444,7 @@ export default class RotationWorker extends WorkerEntrypoint<Env> {
     const verification = await this.env.ISSUER.verify({ ...old, version: reservation.version }, staged.itemId);
     await this.env.KV.promoteRotation({ path: old.path, jobId: old.jobId, itemId: staged.itemId, digest: verification.digest });
     alertIfRefreshDeadlineMissed(old);
-    await scheduler(this.env).setState(old.jobId, 'complete', input.requestId ?? old.jobId);
+    await scheduler(this.env).setState(old.jobId, 'complete', input.requestId ?? old.jobId, reservation.version);
     return (await scheduler(this.env).get(old.jobId))!;
   }
 
@@ -348,6 +453,9 @@ export default class RotationWorker extends WorkerEntrypoint<Env> {
     for (const path of await scheduler(this.env).due()) {
       try { await this.start({ path }); }
       catch { console.error(JSON.stringify({ event: 'rotation_schedule_failed', path })); }
+    }
+    for (const path of await scheduler(this.env).adoptionDeadlines()) {
+      console.error(JSON.stringify({ event: 'rotation_adoption_deadline', path }));
     }
     for (const job of await scheduler(this.env).active()) {
       if (job.state === 'issuing' || job.state === 'reserved') {

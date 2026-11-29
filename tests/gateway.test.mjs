@@ -41,7 +41,7 @@ test('rotation checks secret path and provider before accessing schedules and jo
     async status() { return { ...target, state: 'needs_recovery' }; },
     async disable(input) { calls++; assert.deepEqual({...input, requestId: undefined}, {...target, requestId: undefined}); assert.ok(input.requestId); },
     async start(input) { calls++; assert.deepEqual({...input, requestId: undefined}, {...target, requestId: undefined}); assert.ok(input.requestId); },
-    async recover() { calls++; }, async configure() { calls++; } };
+    async recover() { calls++; }, async enrollLegacy() { calls++; }, async configure() { calls++; } };
   const allowed = { ...env, ROTATION: rotation, POLICY: rotatePolicy };
   const blocked = { ...allowed, POLICY: { authorize: async (_role, path) => path.startsWith('rotation/') } };
   const requests = [
@@ -51,14 +51,27 @@ test('rotation checks secret path and provider before accessing schedules and jo
     () => req('rotation/schedule?path=staging%2Ftoken'),
     () => req('rotation/jobs/job'),
     () => req('rotation/recover', { method: 'POST', body: JSON.stringify({ jobId: 'job' }) }),
+    () => req('rotation/enroll', { method: 'POST', body: JSON.stringify({ jobId: 'job', consumers: [{role: 'test', subject: 'workload'}] }) }),
   ];
   for (const request of requests) assert.equal((await gateway.fetch(request(), blocked)).status, 403);
   assert.equal(calls, 0);
   for (const request of requests) assert.equal((await gateway.fetch(request(), allowed)).status, 200);
-  assert.equal(calls, 4);
+  assert.equal(calls, 5);
   const providerDenied = { ...allowed, POLICY: { authorize: async (_role, path) => !path.startsWith('providers/access/') } };
   assert.equal((await gateway.fetch(requests[2](), providerDenied)).status, 403);
-  assert.equal(calls, 4);
+  assert.equal(calls, 5);
+});
+
+test('consumer acknowledgement uses authenticated identity and requires secret read access', async () => {
+  let input;
+  const tested = { ...env, ROTATION: { acknowledge: async value => { input = value; } } };
+  const request = body => req('rotation/ack', { method: 'POST', body: JSON.stringify(body) });
+  assert.equal((await gateway.fetch(request({ path: 'app', version: 3, subject: 'impersonated' }), tested)).status, 200);
+  assert.equal(input.subject, 'workload');
+  assert.equal(input.role, 'test');
+  assert.equal(input.version, 3);
+  assert.equal((await gateway.fetch(request({ path: 'private', version: 3 }), tested)).status, 403);
+  assert.equal((await gateway.fetch(request({ path: 'app', version: 0 }), tested)).status, 400);
 });
 
 test('success audit outage does not turn a committed write into an error', async () => {

@@ -59,7 +59,8 @@ function fixture() {
     } },
   };
   const config = { path: 'access/test', accountId: 'a'.repeat(32), serviceTokenId: 'b'.repeat(36),
-    probeUrl: 'https://probe.example.com/check', intervalSeconds: 8000, graceSeconds: 4000, refreshSeconds: 600 };
+    probeUrl: 'https://probe.example.com/check', intervalSeconds: 8000, graceSeconds: 4000, refreshSeconds: 600,
+    consumers: [{ role: 'reader', subject: 'workload' }] };
   const worker = new Rotation({}, env);
   sched.env = env;
   const workflow = new RotationWorkflow({}, env);
@@ -286,9 +287,69 @@ test('schedule disable is idempotent and rejects an active rotation', async () =
   await assert.rejects(f.worker.disable({ path: f.config.path }), /conflict: rotation job is active/);
   assert.equal((await f.worker.start({ path: f.config.path })).jobId, job.jobId);
   await f.workflow.run({ payload: { jobId: job.jobId } }, f.step);
+  await f.worker.acknowledge({ path: f.config.path, version: 1, role: 'reader', subject: 'workload', requestId: 'ack' });
   await f.worker.disable({ path: f.config.path });
   assert.equal(await f.worker.getSchedule({ path: f.config.path }), null);
   await f.worker.disable({ path: f.config.path });
   assert.equal((await f.worker.status({ jobId: job.jobId })).state, 'complete');
   await assert.rejects(f.worker.start({ path: f.config.path }), /schedule not found/);
+});
+
+test('every registered consumer must acknowledge the published version before the next rotation', async () => {
+  const f = fixture();
+  const config = { ...f.config, consumers: [...f.config.consumers, { role: 'reader', subject: 'second' }] };
+  await f.worker.configure(config);
+  const job = await f.worker.start({ path: config.path });
+  await f.workflow.run({ payload: { jobId: job.jobId } }, f.step);
+  assert.equal((await f.worker.getSchedule({ path: config.path })).adoption.version, 1);
+  await assert.rejects(f.worker.start({ path: config.path }), /waiting for consumer/);
+  await assert.rejects(f.worker.disable({ path: config.path }), /waiting for consumer/);
+  await assert.rejects(f.worker.configure({ ...config, path: 'other' }), /already has a rotation schedule/);
+  await assert.rejects(f.worker.acknowledge({ path: config.path, version: 1, role: 'reader', subject: 'unknown', requestId: 'bad' }), /forbidden/);
+  await assert.rejects(f.worker.acknowledge({ path: config.path, version: 2, role: 'reader', subject: 'workload', requestId: 'bad' }), /published rotation/);
+  const ack = { path: config.path, version: 1, role: 'reader', subject: 'workload', requestId: 'one' };
+  await f.worker.acknowledge(ack);
+  await f.worker.acknowledge(ack);
+  await assert.rejects(f.worker.start({ path: config.path }), /waiting for consumer/);
+  await f.worker.acknowledge({ ...ack, subject: 'second', requestId: 'two' });
+  assert.equal((await f.worker.start({ path: config.path })).state, 'reserved');
+});
+
+test('legacy schedules cannot issue before consumers are enrolled', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config);
+  const old = { ...f.config }; delete old.consumers;
+  f.db.prepare('UPDATE schedules SET config = ? WHERE path = ?').run(JSON.stringify(old), old.path);
+  await assert.rejects(f.worker.start({ path: old.path }), /consumer enrollment/);
+});
+
+test('legacy in-flight rotation requires enrollment before issuance and resumes after enrollment', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config);
+  const job = await f.worker.start({ path: f.config.path });
+  const old = { ...job }; delete old.consumers;
+  const oldConfig = { ...f.config }; delete oldConfig.consumers;
+  f.db.prepare('UPDATE jobs SET job = ? WHERE id = ?').run(JSON.stringify(old), job.jobId);
+  f.db.prepare('UPDATE schedules SET config = ? WHERE path = ?').run(JSON.stringify(oldConfig), old.path);
+  await assert.rejects(f.workflow.run({ payload: { jobId: job.jobId } }, f.step), /consumer enrollment/);
+  assert.equal(f.issueCount, 0);
+  await f.worker.enrollLegacy({ jobId: job.jobId, consumers: f.config.consumers, requestId: 'enroll' });
+  assert.equal((await f.workflow.run({ payload: { jobId: job.jobId } }, f.step)).state, 'complete');
+  assert.equal(f.issueCount, 1);
+  assert.equal((await f.worker.status({ jobId: job.jobId })).adoption.version, 1);
+});
+
+test('legacy recovery enrollment permits replay of an already-promoted reservation', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config);
+  const job = await f.worker.start({ path: f.config.path });
+  const legacy = { ...job, state: 'needs_recovery', previousExpiresAt: Date.now() + 3600000 }; delete legacy.consumers;
+  const oldConfig = { ...f.config }; delete oldConfig.consumers;
+  f.db.prepare('UPDATE jobs SET state = ?, job = ? WHERE id = ?').run(legacy.state, JSON.stringify(legacy), job.jobId);
+  f.db.prepare('UPDATE schedules SET config = ? WHERE path = ?').run(JSON.stringify(oldConfig), legacy.path);
+  f.setItem({ itemId: 'confirmed' });
+  await assert.rejects(f.worker.recover({ jobId: job.jobId }), /consumer enrollment/);
+  await f.worker.enrollLegacy({ jobId: job.jobId, consumers: f.config.consumers, requestId: 'enroll' });
+  assert.equal((await f.worker.recover({ jobId: job.jobId })).state, 'complete');
+  assert.equal(f.issueCount, 0);
 });

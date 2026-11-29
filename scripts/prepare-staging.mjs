@@ -28,7 +28,7 @@ const target = mkdtempSync(join(parent, 'cygnus-staging-'));
 for (const name of ['package.json', 'package-lock.json', 'tsconfig.json']) {
   cpSync(join(root, name), join(target, name));
 }
-const services = ['adapter', 'audit', 'gateway', 'identity', 'issuer', 'kv', 'policy', 'rotation'];
+const services = ['adapter', 'audit', 'checkpoint', 'gateway', 'identity', 'issuer', 'kv', 'operations', 'policy', 'rotation'];
 for (const service of services) {
   const directory = join(target, 'services', service);
   mkdirSync(join(directory, 'src'), { recursive: true });

@@ -1,0 +1,13 @@
+# Alerting and audit operations
+
+Connect staging and production to separate Cloudflare Alert destinations backed by the existing on-call webhook. Identify the destination by name and ID. Keep its URL and credentials outside the repository. Configure monitors in the Cloudflare dashboard against Workers Logs for the relevant environment and preview each query against actual emitted records before enabling it.
+
+Create threshold monitors for `rotation_needs_recovery`, `rotation_grace_deadline`, `rotation_adoption_deadline`, `rotation_schedule_failed`, `rotation_restart_failed`, `rotation_audit_drain_failed`, and `audit_export_failed`. Scope each monitor to the appropriate Worker name and environment, evaluate a 15-minute window at the shortest supported interval, and alert on any matching event. Configure the Access service-token expiration platform notification. Cloudflare's logs may be sampled or unavailable, so monitor delivery and the alerting pipeline independently.
+
+The audit cron logs `audit_drain_heartbeat` after a successful drain. Create a missing-heartbeat alert that yields a numeric zero when there are no matching events and triggers below one for a 20-minute window. Verify its query with an intentionally missed heartbeat because a monitor query that returns no rows cannot trigger. Alert on stale rotation cron, recovery checkpoints, and consumer acknowledgements using the same method once their corresponding metrics exist.
+
+Test notifications to the real destination and record delivery evidence without including secret values. Staging test notifications must identify staging. Alert on 1Password errors and rate limits based on validated adapter error telemetry. A configured monitor is not proven until both a synthetic failure and a missing-heartbeat drill are observed at the destination.
+
+Audit events are written to R2 with create-only preconditions. Identical event replays after a restore reuse the archived event, while a conflicting payload halts export. A failed archive leaves the producer outbox pending. Journal alarms and cron retry failed exports. The R2 bucket requires restricted write access, a retention policy, and a separate backup policy. An R2 outage can make audit intent unavailable and cause authorized API operations to fail closed. Monitor export failure and investigate the oldest pending event before resuming normal service.
+
+References: [Workers Logs and Monitors](https://developers.cloudflare.com/workers/observability/logs/workers-logs/), [Cloudflare Monitors](https://developers.cloudflare.com/notifications/monitors/), [R2 conditional writes](https://developers.cloudflare.com/r2/api/workers/workers-api-reference/).

@@ -1,0 +1,8 @@
+import { bindings, defineConfig, exports } from 'cf/config';
+
+export default defineConfig({ worker: {
+  name: 'cygnus-operations', entrypoint: './src/index.ts', compatibilityDate: '2026-11-28',
+  workersDev: false, previewUrls: false, observability: { enabled: true, redactQueryString: true },
+  exports: { OperationsState: exports.durableObject({ storage: 'sqlite' }), OperationsAdmin: exports.worker() },
+  env: { OPERATIONS: bindings.durableObject({ worker: 'cygnus-operations', exportName: 'OperationsState' }) },
+} });

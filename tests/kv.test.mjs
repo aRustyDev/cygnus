@@ -39,6 +39,8 @@ function fixture() {
     },
     async getAlarm() { return alarmAt; },
     async setAlarm(value) { alarmAt = value; },
+    async getCurrentBookmark() { return 'current-bookmark'; },
+    async getBookmarkForTime(timestamp) { return `bookmark-${timestamp}`; },
   };
   const context = { storage, blockConcurrencyWhile(callback) { return callback(); } };
   const items = new Map();
@@ -55,6 +57,14 @@ function fixture() {
   const receipts = new IssuerKV({}, { VAULT: { getByName: () => vault }, ADAPTER: adapter, INTEGRITY_KEY });
   return { worker, vault, rotation, receipts, adapter, items, db, INTEGRITY_KEY, get attempts() { return attempts; } };
 }
+
+test('recovery entrypoint exposes read-only bookmarks and validates time', async () => {
+  const { vault } = fixture();
+  assert.equal(await vault.currentBookmark(), 'current-bookmark');
+  assert.equal(await vault.bookmarkForTime({ timestamp: 1234 }), 'bookmark-1234');
+  await assert.rejects(vault.bookmarkForTime({ timestamp: -1 }), /invalid bookmark time/);
+  await assert.rejects(vault.bookmarkForTime({ timestamp: NaN }), /invalid bookmark time/);
+});
 
 test('rotation receipt authenticates staged data through verification, promotion and lost acknowledgement recovery', async () => {
   const f = fixture();

@@ -78,6 +78,15 @@ export class Vault extends DurableObject<VaultEnv> {
     }
   }
 
+  async currentBookmark(): Promise<string> {
+    return this.ctx.storage.getCurrentBookmark();
+  }
+
+  async bookmarkForTime(input: { timestamp: number }): Promise<string> {
+    if (!Number.isSafeInteger(input.timestamp) || input.timestamp < 0) fail('invalid bookmark time');
+    return this.ctx.storage.getBookmarkForTime(input.timestamp);
+  }
+
   commit(input: { path: string; operationId: string; itemId: string; digest: string; pendingDigest?: string; rotationReceipt?: string }): VersionRow {
     return this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
@@ -308,4 +317,12 @@ export class AuditKV extends WorkerEntrypoint<VaultEnv> {
   private vault() { return this.env.VAULT.getByName('default'); }
   async auditEvents() { return this.vault().auditEvents(); }
   async ackAudit(input: { ids: string[] }) { return this.vault().ackAudit(input); }
+}
+
+// Read-only recovery entrypoint. Restoration remains unavailable until all
+// requests and background operations participate in the maintenance fence.
+export class VaultRecovery extends WorkerEntrypoint<VaultEnv> {
+  private vault() { return this.env.VAULT.getByName('default'); }
+  currentBookmark() { return this.vault().currentBookmark(); }
+  bookmarkForTime(input: { timestamp: number }) { return this.vault().bookmarkForTime(input); }
 }

@@ -156,7 +156,8 @@ test('live staging validates 1Password-backed KV and optionally Access rotation'
   const rotationPath = `staging/rotation/${randomUUID()}`;
   await rotation.configure({ path: rotationPath, accountId: process.env.CYGNUS_ACCESS_ACCOUNT_ID,
     serviceTokenId: process.env.CYGNUS_ACCESS_SERVICE_TOKEN_ID, probeUrl: probe.href,
-    intervalSeconds: 7200, graceSeconds: 3600, refreshSeconds: 300 });
+    intervalSeconds: 7200, graceSeconds: 3600, refreshSeconds: 300,
+    consumers: [{ role: 'staging-consumer', subject: 'staging-consumer' }] });
   const job = await rotation.start({ path: rotationPath });
   const workflow = new RotationWorkflow({}, workflowEnv);
   const steps = { async do(name, options, callback) {

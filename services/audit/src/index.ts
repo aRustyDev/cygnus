@@ -29,11 +29,43 @@ export class AuditJournal extends DurableObject<Env> {
   }
 
   async append(input: { id: string; payload: string }): Promise<void> {
+    // Arm before committing the local record so a failed export is retried.
+    const alarm = await this.ctx.storage.getAlarm();
+    if (alarm === null || alarm > Date.now() + 1000) await this.ctx.storage.setAlarm(Date.now() + 1000);
     const sql = this.ctx.storage.sql;
     const existing = sql.exec<{ payload: string }>("SELECT payload FROM events WHERE id = ?", input.id).toArray()[0];
     if (existing && existing.payload !== input.payload) throw new Error("audit event ID conflict");
     if (!existing) sql.exec("INSERT INTO events (id, payload, recorded_at) VALUES (?, ?, ?)", input.id, input.payload, new Date().toISOString());
-    await this.ctx.storage.setAlarm(Date.now() + 1000);
+    const row = sql.exec<{ id: string; payload: string; recorded_at: string }>(
+      "SELECT id, payload, recorded_at FROM events WHERE id = ?", input.id,
+    ).toArray()[0];
+    await this.exportEvent(row);
+  }
+
+  private async exportEvent(event: { id: string; payload: string; recorded_at: string }): Promise<void> {
+    const key = `audit/${encodeURIComponent(event.id)}.json`;
+    const payload = JSON.parse(event.payload) as Record<string, unknown>;
+    const output = JSON.stringify({ ...payload, recorded_at: event.recorded_at });
+    // A bucket lock can reject even a conditional duplicate write. Inspect an
+    // existing object after a failed write, but fail if it cannot be confirmed.
+    let created: R2Object | null = null;
+    try {
+      created = await this.env.AUDIT_BUCKET.put(key, output, {
+        onlyIf: new Headers({ "If-None-Match": "*" }),
+        httpMetadata: { contentType: "application/json" },
+      });
+    } catch (error) {
+      if (!await this.env.AUDIT_BUCKET.head(key)) throw error;
+    }
+    if (!created) {
+      const existing = await this.env.AUDIT_BUCKET.get(key);
+      if (!existing) throw new Error("audit export could not be confirmed");
+      const archived = await existing.json<Record<string, unknown>>();
+      // A restored journal may assign a different recorded_at to the same event.
+      delete archived.recorded_at;
+      if (JSON.stringify(archived) !== JSON.stringify(payload)) throw new Error("audit archive event ID conflict");
+    }
+    this.ctx.storage.sql.exec("UPDATE events SET exported = 1 WHERE id = ? AND payload = ?", event.id, event.payload);
   }
 
   async drain(): Promise<void> {
@@ -46,18 +78,16 @@ export class AuditJournal extends DurableObject<Env> {
     const pending = this.ctx.storage.sql.exec<{ id: string; payload: string; recorded_at: string }>(
       "SELECT id, payload, recorded_at FROM events WHERE exported = 0 ORDER BY rowid LIMIT 100",
     ).toArray();
-    for (const event of pending) {
-      const output = JSON.stringify({ ...JSON.parse(event.payload), recorded_at: event.recorded_at });
-      await this.env.AUDIT_BUCKET.put(`audit/${encodeURIComponent(event.id)}.json`, output, {
-        httpMetadata: { contentType: "application/json" },
-      });
-      this.ctx.storage.sql.exec("UPDATE events SET exported = 1 WHERE id = ? AND payload = ?", event.id, event.payload);
-    }
+    for (const event of pending) await this.exportEvent(event);
     if (events.length === 100 || pending.length === 100) await this.ctx.storage.setAlarm(Date.now() + 1000);
   }
 
   async alarm(): Promise<void> {
-    await this.drain();
+    try { await this.drain(); }
+    catch {
+      console.error(JSON.stringify({ event: "audit_export_failed" }));
+      await this.ctx.storage.setAlarm(Date.now() + 60_000);
+    }
   }
 }
 
@@ -86,6 +116,12 @@ export default class Audit extends WorkerEntrypoint<Env> {
   }
 
   async scheduled(): Promise<void> {
-    await this.drain();
+    try {
+      await this.drain();
+      console.log(JSON.stringify({ event: "audit_drain_heartbeat" }));
+    } catch (error) {
+      console.error(JSON.stringify({ event: "audit_export_failed" }));
+      throw error;
+    }
   }
 }
