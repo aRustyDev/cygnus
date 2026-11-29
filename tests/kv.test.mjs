@@ -46,6 +46,7 @@ function fixture() {
   const items = new Map();
   let attempts = 0;
   const adapter = {
+    async ensureReady() {},
     async stageVersion({ operationId, data }) { attempts++; items.set(operationId, structuredClone(data)); return { itemId: operationId }; },
     async findStagedVersion({ operationId }) { return items.has(operationId) ? { itemId: operationId } : null; },
     async readVersion({ itemId }) { return { data: structuredClone(items.get(itemId)) }; },

@@ -2,6 +2,7 @@ import { WorkerEntrypoint } from 'cloudflare:workers';
 import { signSecret, verifySecret } from '../../shared/integrity';
 
 interface Adapter {
+  ensureReady(): Promise<void>;
   stageVersion(input: { operationId: string; path: string; version: number; data: Record<string, string> }): Promise<{ itemId: string }>;
   readVersion(input: { itemId: string }): Promise<{ data: Record<string, unknown> }>;
 }
@@ -76,6 +77,14 @@ export default class IssuerWorker extends WorkerEntrypoint<Env> {
     const endpoint = `https://api.cloudflare.com/client/v4/accounts/${input.accountId}/access/service_tokens/${input.serviceTokenId}/rotate`;
     if (!Number.isSafeInteger(input.refreshSeconds) || input.refreshSeconds <= 0 ||
         input.previousExpiresAt <= Date.now() + (input.refreshSeconds + 30) * 1000) {
+      throw new Error('issuer grace period does not cover consumer refresh interval');
+    }
+    // Start the private bridge before contacting the provider. This is a
+    // point-in-time readiness observation, not a guarantee that staging will
+    // succeed or a reason to repeat an issuance after an uncertain result.
+    try { await this.env.ADAPTER.ensureReady(); }
+    catch { throw new Error('issuer bridge unavailable before rotation'); }
+    if (input.previousExpiresAt <= Date.now() + (input.refreshSeconds + 30) * 1000) {
       throw new Error('issuer grace period does not cover consumer refresh interval');
     }
     const tokenResponse = await fetch(endpoint.slice(0, -'/rotate'.length), {

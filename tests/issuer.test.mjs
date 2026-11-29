@@ -55,7 +55,7 @@ test('issuer prevents redirected API requests from forwarding authorization', as
     const issuer = new Issuer({}, {
       CLOUDFLARE_API_TOKEN: 'test-token', INTEGRITY_KEY: Buffer.alloc(32, 3).toString('base64'),
       ALLOWED_PROBE_HOSTS: 'probe.example.com',
-      ADAPTER: { async stageVersion() { staged = true; } },
+      ADAPTER: { async ensureReady() {}, async stageVersion() { staged = true; } },
     });
     await assert.rejects(issuer.issue({ accountId: 'a'.repeat(32), serviceTokenId: 'b'.repeat(36),
       probeUrl: 'https://probe.example.com/', previousExpiresAt: Date.now() + 3600_000,
@@ -102,7 +102,7 @@ test('issuer persists the original credential receipt before staging and rejects
   const issuer = new Issuer({}, { INTEGRITY_KEY: key, CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example.com',
     OPERATIONS: { async publicationHighWater() { return 0; }, async begin({ id }) { return { id, epoch:1 }; }, async claimIssue() { return true; }, async assertEpoch() {}, async recordReceipt() {}, async completeIssue() {} },
     RECEIPTS: { async recordReceipt(input) { stored.set(input.jobId, input.digest); }, async getReceipt(input) { return stored.get(input.jobId) ?? null; } },
-    ADAPTER: { async stageVersion(input) { assert.ok(stored.has(input.operationId)); stages++; data = input.data; return {itemId:'item'}; }, async readVersion() { return {data}; } },
+    ADAPTER: { async ensureReady() {}, async stageVersion(input) { assert.ok(stored.has(input.operationId)); stages++; data = input.data; return {itemId:'item'}; }, async readVersion() { return {data}; } },
   });
   const input = { accountId:'a'.repeat(32), serviceTokenId:'b'.repeat(36), probeUrl:'https://probe.example.com/', previousExpiresAt:Date.now()+3600000, refreshSeconds:300, path:'staging/test', jobId:'job', version:1 };
   try {
@@ -124,7 +124,7 @@ test('issuer persists the original credential receipt before staging and rejects
 
 test('issuer checks token status and grace before making a rotation request', async () => {
   const originalFetch = globalThis.fetch;
-  const issuer = new Issuer({}, { INTEGRITY_KEY: Buffer.alloc(32, 5).toString('base64'), CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example.com' });
+  const issuer = new Issuer({}, { INTEGRITY_KEY: Buffer.alloc(32, 5).toString('base64'), CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example.com', ADAPTER: { async ensureReady() {} } });
   const input = { accountId:'a'.repeat(32), serviceTokenId:'b'.repeat(36), probeUrl:'https://probe.example.com/', previousExpiresAt:Date.now()+3600000, refreshSeconds:300, path:'staging/test', jobId:'job', version:1 };
   try {
     for (const result of [
@@ -145,7 +145,7 @@ test('issuer rejects a replayed reservation at the publication high-water mark',
   const originalFetch = globalThis.fetch;
   let posts = 0;
   const issuer = new Issuer({}, { INTEGRITY_KEY: Buffer.alloc(32, 5).toString('base64'), CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example.com',
-    OPERATIONS: { async publicationHighWater() { return 3; } } });
+    OPERATIONS: { async publicationHighWater() { return 3; } }, ADAPTER: { async ensureReady() {} } });
   const input = { accountId:'a'.repeat(32), serviceTokenId:'b'.repeat(36), probeUrl:'https://probe.example.com/', previousExpiresAt:Date.now()+3600000, refreshSeconds:300, path:'staging/test', jobId:'job', version:3 };
   try {
     globalThis.fetch = async (_url, options) => {
@@ -157,11 +157,42 @@ test('issuer rejects a replayed reservation at the publication high-water mark',
   } finally { globalThis.fetch = originalFetch; }
 });
 
+test('unavailable bridge prevents all provider calls and issuer claims', async () => {
+  const originalFetch = globalThis.fetch;
+  let providerCalls = 0, begins = 0, claims = 0;
+  const issuer = new Issuer({}, { INTEGRITY_KEY: Buffer.alloc(32, 5).toString('base64'), CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example.com',
+    ADAPTER: { async ensureReady() { throw Error('sensitive upstream detail'); } },
+    OPERATIONS: { async begin() { begins++; }, async claimIssue() { claims++; } } });
+  const input = { accountId:'a'.repeat(32), serviceTokenId:'b'.repeat(36), probeUrl:'https://probe.example.com/', previousExpiresAt:Date.now()+3600000, refreshSeconds:300, path:'staging/test', jobId:'job', version:1 };
+  try {
+    globalThis.fetch = async () => { providerCalls++; throw Error('unexpected provider call'); };
+    await assert.rejects(issuer.issue(input), error => error.message === 'issuer bridge unavailable before rotation');
+    assert.equal(providerCalls, 0);
+    assert.equal(begins, 0);
+    assert.equal(claims, 0);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('issuer rechecks remaining grace after bridge startup', async () => {
+  const originalFetch = globalThis.fetch, originalNow = Date.now;
+  const initialNow = originalNow();
+  let now = initialNow, providerCalls = 0;
+  const issuer = new Issuer({}, { INTEGRITY_KEY: Buffer.alloc(32, 5).toString('base64'), CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example.com',
+    ADAPTER: { async ensureReady() { now += 2000; } } });
+  const input = { accountId:'a'.repeat(32), serviceTokenId:'b'.repeat(36), probeUrl:'https://probe.example.com/', previousExpiresAt:initialNow+331000, refreshSeconds:300, path:'staging/test', jobId:'job', version:1 };
+  try {
+    Date.now = () => now;
+    globalThis.fetch = async () => { providerCalls++; throw Error('unexpected provider call'); };
+    await assert.rejects(issuer.issue(input), /grace period does not cover consumer refresh interval/);
+    assert.equal(providerCalls, 0);
+  } finally { Date.now = originalNow; globalThis.fetch = originalFetch; }
+});
+
 test('ambiguous rotation leaves its independent issuer claim outstanding', async () => {
   const originalFetch = globalThis.fetch;
   let claims = 0, completed = 0, finished = 0, posts = 0;
   const issuer = new Issuer({}, { INTEGRITY_KEY: Buffer.alloc(32, 5).toString('base64'), CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example.com',
-    OPERATIONS: { async publicationHighWater() { return 0; }, async begin({id}) { return {id,epoch:1}; }, async claimIssue() { claims++; return true; }, async assertEpoch() {}, async completeIssue() { completed++; }, async finish() { finished++; } } });
+    OPERATIONS: { async publicationHighWater() { return 0; }, async begin({id}) { return {id,epoch:1}; }, async claimIssue() { claims++; return true; }, async assertEpoch() {}, async completeIssue() { completed++; }, async finish() { finished++; } }, ADAPTER: { async ensureReady() {} } });
   const input = { accountId:'a'.repeat(32), serviceTokenId:'b'.repeat(36), probeUrl:'https://probe.example.com/', previousExpiresAt:Date.now()+3600000, refreshSeconds:300, path:'staging/test', jobId:'job', version:1 };
   try {
     globalThis.fetch = async (_url, options) => {
@@ -187,7 +218,7 @@ test('a pause during attempt archival prevents the issuer POST and retains the c
     OPERATIONS: { async publicationHighWater() { return 0; }, async begin({id}) { return {id,epoch:1}; },
       async claimIssue() { archiveStarted(); await blocked; return true; },
       async assertEpoch(input) { assert.deepEqual(input, {id:'issuer:job',epoch:1}); if (paused) throw Error('maintenance: admission no longer valid'); },
-      async finish() { finished++; }, async completeIssue() { completed++; } } });
+      async finish() { finished++; }, async completeIssue() { completed++; } }, ADAPTER: { async ensureReady() {} } });
   const input = { accountId:'a'.repeat(32), serviceTokenId:'b'.repeat(36), probeUrl:'https://probe.example.com/', previousExpiresAt:Date.now()+3600000, refreshSeconds:300, path:'staging/test', jobId:'job', version:1 };
   try {
     globalThis.fetch = async (_url, options) => {
@@ -209,7 +240,7 @@ test('a receipt archive failure prevents staging and keeps the issuer claim', as
   const originalFetch = globalThis.fetch;
   let staged = 0, completed = 0, finished = 0, receipt = null;
   const issuer = new Issuer({}, { INTEGRITY_KEY: Buffer.alloc(32, 5).toString('base64'), CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example.com',
-    RECEIPTS: { async recordReceipt(input) { receipt = input.digest; } }, ADAPTER: { async stageVersion() { staged++; } },
+    RECEIPTS: { async recordReceipt(input) { receipt = input.digest; } }, ADAPTER: { async ensureReady() {}, async stageVersion() { staged++; } },
     OPERATIONS: { async publicationHighWater() { return 0; }, async begin({id}) { return {id,epoch:1}; }, async claimIssue() { return true; }, async assertEpoch() {},
       async recordReceipt() { throw Error('archive unavailable'); }, async completeIssue() { completed++; }, async finish() { finished++; } } });
   const input = { accountId:'a'.repeat(32), serviceTokenId:'b'.repeat(36), probeUrl:'https://probe.example.com/', previousExpiresAt:Date.now()+3600000, refreshSeconds:300, path:'staging/test', jobId:'job', version:1 };

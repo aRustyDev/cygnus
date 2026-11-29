@@ -15,6 +15,10 @@ interface Env {
   OP_VAULT_ID: string;
 }
 
+function capacityUnavailable(cause: unknown): boolean {
+  return cause instanceof Error && cause.message.includes("There is no container instance that can be provided to this Durable Object, try again later");
+}
+
 // The container is accessible only through this Durable Object and its binding.
 export class PasswordBridge extends DurableObject<Env> {
   private starting?: Promise<void>;
@@ -56,7 +60,10 @@ export class PasswordBridge extends DurableObject<Env> {
         const response = await port.fetch("http://container/health", { signal: AbortSignal.timeout(1000) });
         await response.body?.cancel();
         if (response.ok) return;
-      } catch {
+      } catch (cause) {
+        // Let the caller retry this known pre-dispatch capacity failure; do not
+        // hide it among ordinary health checks while the container starts.
+        if (capacityUnavailable(cause)) throw cause;
         // The container may still be starting.
       }
       await scheduler.wait(200);
@@ -66,7 +73,31 @@ export class PasswordBridge extends DurableObject<Env> {
 }
 
 export default class PasswordAdapter extends WorkerEntrypoint<Env> {
+  // This request contains no secret and is never forwarded to a mutating
+  // endpoint. Retry only the platform's explicit pre-dispatch capacity error.
+  async ensureReady(): Promise<void> {
+    const delays = [250, 500, 1000, 2000, 4000, 4000];
+    for (let attempt = 0; ; attempt++) {
+      try {
+        // Obtain a fresh stub after each failed call: a Durable Object stub can
+        // become unusable when its previous request throws.
+        const response = await this.env.BRIDGE.getByName("vault").fetch("http://container/health");
+        await response.body?.cancel();
+        if (!response.ok) throw new Error("1Password bridge readiness failed");
+        return;
+      } catch (cause) {
+        if (!capacityUnavailable(cause) || attempt >= delays.length) {
+          throw new Error("1Password bridge readiness unavailable");
+        }
+        await scheduler.wait(delays[attempt]);
+      }
+    }
+  }
+
   private async call<T>(method: string, data: unknown): Promise<T> {
+    // Keep capacity retries separate from the secret-bearing request. If that
+    // POST fails, its outcome is uncertain and must not be repeated here.
+    await this.ensureReady();
     const response = await this.env.BRIDGE.getByName("vault").fetch("http://container/" + method, {
       method: "POST",
       headers: { "content-type": "application/json" },

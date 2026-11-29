@@ -30,7 +30,10 @@ interface KV {
   promoteRotation(input: { path: string; jobId: string; itemId: string; digest: string }): Promise<unknown>;
   cancelRotation(input: { path: string; jobId: string }): Promise<void>;
 }
-interface Adapter { findStagedVersion(input: { operationId: string }): Promise<{ itemId: string } | null> }
+interface Adapter {
+  ensureReady(): Promise<void>;
+  findStagedVersion(input: { operationId: string }): Promise<{ itemId: string } | null>;
+}
 interface Issuer {
   issue(input: Issuance): Promise<{ itemId: string; digest: string }>;
   verify(input: Issuance, itemId: string): Promise<{ digest: string }>;
@@ -709,13 +712,25 @@ function alertIfRefreshDeadlineMissed(job: Job): void {
   }
 }
 
+// This marker is constructed only around the read-only step that precedes the
+// scheduler's issuer claim. Never derive it from an RPC error's message.
+class BridgeReadinessFailure extends Error {}
+
 export class RotationWorkflow extends WorkflowEntrypoint<Env, { jobId: string }> {
   async run(event: WorkflowEvent<{ jobId: string }>, step: WorkflowStep) {
     const id = crypto.randomUUID();
     await this.env.OPERATIONS.begin({ id, kind: 'rotation-workflow' });
-    const result = await this.runAdmitted(event, step);
-    await this.env.OPERATIONS.finish({ id });
-    return result;
+    try {
+      const result = await this.runAdmitted(event, step);
+      await this.env.OPERATIONS.finish({ id });
+      return result;
+    } catch (cause) {
+      // The only operation that can produce this local marker is the
+      // pre-claim readiness check. Any earlier in-flight Workflow or issuer
+      // has its own independent admission and remains fenced.
+      if (cause instanceof BridgeReadinessFailure) await this.env.OPERATIONS.finish({ id });
+      throw cause;
+    }
   }
 
   private async runAdmitted(event: WorkflowEvent<{ jobId: string }>, step: WorkflowStep) {
@@ -726,6 +741,10 @@ export class RotationWorkflow extends WorkflowEntrypoint<Env, { jobId: string }>
       return found;
     });
     const reservation = await step.do('reserve version', () => this.env.KV.reserveRotation({ path: job.path, jobId }));
+    // This step can be retried independently because it only checks the bridge;
+    // no provider request or issuer claim is performed until it succeeds.
+    try { await step.do('bridge readiness', () => this.env.ADAPTER.ensureReady()); }
+    catch { throw new BridgeReadinessFailure('rotation bridge readiness unavailable'); }
     const staged = await step.do('issue or reconcile', async () => {
       const current = await scheduler(this.env).get(jobId);
       if (!current || !validConsumers(current.consumers)) throw new Error('conflict: job requires consumer enrollment');

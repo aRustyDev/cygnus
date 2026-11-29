@@ -74,7 +74,7 @@ function fixture() {
       async getReceipt() { return item ? 'receipt' : null; },
       async promoteRotation() {}, async cancelRotation() {},
     },
-    ADAPTER: { async findStagedVersion() { return item; } },
+    ADAPTER: { async ensureReady() {}, async findStagedVersion() { return item; } },
     ISSUER: {
       async issue() { issueCount++; item = { itemId: 'item' }; return item; },
       async verify() { if (failVerify) throw Error('probe unavailable'); return { digest: 'digest' }; },
@@ -96,6 +96,103 @@ function fixture() {
   return { worker, workflow, sched, env, config, step, jobs, db, auditEvents,
     setFailVerify(value) { failVerify = value; }, setItem(value) { item = value; }, get issueCount() { return issueCount; } };
 }
+
+test('Workflow retries read-only bridge readiness before claiming issuer', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config);
+  const job = await f.worker.start({path:f.config.path});
+  let attempts = 0;
+  f.env.ADAPTER.ensureReady = async () => {
+    attempts++;
+    assert.equal((await f.sched.get(job.jobId)).state, 'reserved');
+    assert.equal(f.issueCount, 0);
+    if (attempts === 1) throw Error('bridge temporarily unavailable');
+  };
+  const step = { async do(name, options, callback) {
+    const action = callback ?? options;
+    if (name !== 'bridge readiness') return action();
+    await assert.rejects(action(), /bridge temporarily unavailable/);
+    return action(); // Model Workflow retrying the read-only step.
+  } };
+  assert.deepEqual(await f.workflow.run({payload:{jobId:job.jobId}},step), {state:'complete'});
+  assert.equal(attempts, 2);
+  assert.equal(f.issueCount, 1);
+});
+
+test('exhausted bridge readiness releases only its pre-claim Workflow admission', async () => {
+  const f = fixture();
+  const active = new Map();
+  f.env.OPERATIONS.begin = async ({id,kind}) => { active.set(id,kind); return {id,epoch:1}; };
+  f.env.OPERATIONS.finish = async ({id}) => { active.delete(id); };
+  await f.worker.configure(f.config);
+  const job = await f.worker.start({path:f.config.path});
+  // Another invocation's uncertain issuer must stay fenced independently.
+  active.set('issuer:prior', 'issuer');
+  f.env.ADAPTER.ensureReady = async () => { throw Error('bridge unavailable'); };
+  await assert.rejects(f.workflow.run({payload:{jobId:job.jobId}},f.step), /rotation bridge readiness unavailable/);
+  assert.equal((await f.sched.get(job.jobId)).state, 'reserved');
+  assert.equal(f.issueCount, 0);
+  assert.deepEqual([...active], [['issuer:prior', 'issuer']]);
+});
+
+test('an error after issuer claim cannot masquerade as pre-claim readiness failure', async () => {
+  const f = fixture();
+  const active = new Map();
+  f.env.OPERATIONS.begin = async ({id,kind}) => { active.set(id,kind); return {id,epoch:1}; };
+  f.env.OPERATIONS.finish = async ({id}) => { active.delete(id); };
+  await f.worker.configure(f.config);
+  const job = await f.worker.start({path:f.config.path});
+  f.env.ISSUER.verify = async () => { throw Error('rotation bridge readiness unavailable'); };
+  await assert.rejects(f.workflow.run({payload:{jobId:job.jobId}},f.step), /rotation bridge readiness unavailable/);
+  assert.equal(f.issueCount, 1);
+  assert.deepEqual([...active.values()], ['rotation-workflow']);
+});
+
+test('an uncertain reservation failure retains the Workflow admission', async () => {
+  const f = fixture();
+  const active = new Map();
+  let reservationStarted = false, readinessCalls = 0;
+  f.env.OPERATIONS.begin = async ({id,kind}) => { active.set(id,kind); return {id,epoch:1}; };
+  f.env.OPERATIONS.finish = async ({id}) => { active.delete(id); };
+  await f.worker.configure(f.config);
+  const job = await f.worker.start({path:f.config.path});
+  f.env.KV.reserveRotation = async () => {
+    reservationStarted = true;
+    throw Error('rotation bridge readiness unavailable');
+  };
+  f.env.ADAPTER.ensureReady = async () => { readinessCalls++; };
+  await assert.rejects(f.workflow.run({payload:{jobId:job.jobId}},f.step), /rotation bridge readiness unavailable/);
+  assert.equal(reservationStarted, true);
+  assert.equal(readinessCalls, 0);
+  assert.equal(f.issueCount, 0);
+  assert.equal((await f.sched.get(job.jobId)).state, 'reserved');
+  assert.deepEqual([...active.values()], ['rotation-workflow']);
+});
+
+test('pause during failed readiness releases only the current Workflow fence', async () => {
+  const f = fixture();
+  const active = new Map();
+  let paused = false, entered, release;
+  const started = new Promise(resolve => { entered = resolve; });
+  const blocked = new Promise(resolve => { release = resolve; });
+  f.env.OPERATIONS.begin = async ({id,kind}) => {
+    if (paused) throw Error('maintenance');
+    active.set(id,kind); return {id,epoch:1};
+  };
+  f.env.OPERATIONS.finish = async ({id}) => { active.delete(id); };
+  await f.worker.configure(f.config);
+  const job = await f.worker.start({path:f.config.path});
+  active.set('issuer:prior','issuer');
+  f.env.ADAPTER.ensureReady = async () => { entered(); await blocked; throw Error('bridge unavailable'); };
+  const running = f.workflow.run({payload:{jobId:job.jobId}},f.step);
+  await started;
+  paused = true;
+  release();
+  await assert.rejects(running, /rotation bridge readiness unavailable/);
+  assert.equal((await f.sched.get(job.jobId)).state, 'reserved');
+  assert.equal(f.issueCount, 0);
+  assert.deepEqual([...active], [['issuer:prior','issuer']]);
+});
 
 test('clean namespace validates authenticated adoption after a simulated source rollback', async () => {
   const source = fixture(), target = fixture();

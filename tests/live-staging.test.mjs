@@ -97,6 +97,11 @@ test('live staging validates 1Password-backed KV and optionally Access rotation'
     return response.json();
   };
   const adapter = {
+    async ensureReady() {
+      const response = await fetch(`${base}/health`, { signal: AbortSignal.timeout(1000) });
+      if (!response.ok) fail('1Password bridge readiness failed');
+      await response.body?.cancel();
+    },
     stageVersion: input => request('stage', input),
     findStagedVersion: input => request('find', input),
     readVersion: input => request('read', input),
