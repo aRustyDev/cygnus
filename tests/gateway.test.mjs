@@ -12,6 +12,20 @@ const env = {
 };
 function req(path, options={}) { return new Request(`https://example.test/v1/${path}`, { ...options, headers:{'x-vault-token':'good', ...options.headers} }); }
 
+test('retirement requires operator authentication and exact explicit confirmation', async () => {
+  let retired = 0, captured;
+  const tested = { ...env, IDENTITY:{...env.IDENTITY, verifyOperator:async () => ({role:'admin',subject:'operator'})},
+    AUDIT_OPERATOR:{async record(){}}, OPERATIONS_ADMIN:{async retire(input) { retired++; captured=input; return {state:'archived',outstanding:13}; }} };
+  const headers = {authorization:'Bearer jwt','x-cygnus-operator-role':'admin'};
+  const body = {id:'11111111-1111-4111-8111-111111111111',expectedAdmissionIds:['one'],reason:'staging retirement',confirm:true};
+  assert.equal((await gateway.fetch(req('operations/retire',{method:'POST',body:JSON.stringify(body)}),tested)).status,403);
+  assert.equal((await gateway.fetch(req('operations/retire',{method:'POST',headers,body:JSON.stringify({...body,confirm:false})}),tested)).status,400);
+  assert.equal((await gateway.fetch(req('operations/retire',{method:'POST',headers,body:JSON.stringify({...body,expectedAdmissionIds:['one','one']})}),tested)).status,400);
+  const response = await gateway.fetch(req('operations/retire',{method:'POST',headers,body:JSON.stringify(body)}),tested);
+  assert.equal(response.status,200); assert.equal(retired,1);
+  assert.equal(captured.operator,'admin:operator'); assert.equal(captured.confirm,true);
+});
+
 test('operator sees explicit incomplete adoption while verifier failures remain masked', async () => {
   const tested = { ...env, IDENTITY:{...env.IDENTITY, verifyOperator:async () => ({role:'admin',subject:'operator'})},
     AUDIT_OPERATOR:{async record(){}}, RECOVERY_TARGET:{ async verifyReplacement() { return {ready:false,reason:'consumer_adoption_incomplete',sourceResumeAuthorized:false}; } } };

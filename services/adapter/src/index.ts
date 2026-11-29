@@ -14,14 +14,37 @@ interface Env {
   OP_SERVICE_ACCOUNT_TOKEN: string;
   OP_VAULT_ID: string;
 }
+type BridgeStartupOptions = { enableInternet: true; env: Record<string, string>; image?: string; instance?: "lite" };
 
 function capacityUnavailable(cause: unknown): boolean {
   return cause instanceof Error && cause.message.includes("There is no container instance that can be provided to this Durable Object, try again later");
 }
 
+// Kept at module scope: startup options contain the service-account secret and
+// must never be exposed as a Durable Object RPC method.
+function containerOptions(container: Container, env: Env, durable: boolean): BridgeStartupOptions {
+  const options: BridgeStartupOptions = {
+    enableInternet: true,
+    env: { OP_SERVICE_ACCOUNT_TOKEN: env.OP_SERVICE_ACCOUNT_TOKEN, OP_VAULT_ID: env.OP_VAULT_ID },
+  };
+  if (durable) {
+    const image = container.images.base;
+    if (!image) throw new Error("1Password container image is unavailable");
+    options.image = image;
+    options.instance = "lite";
+  }
+  return options;
+}
+
 // The container is accessible only through this Durable Object and its binding.
 export class PasswordBridge extends DurableObject<Env> {
   private starting?: Promise<void>;
+  #durable: boolean;
+
+  constructor(ctx: DurableObjectState, env: Env, durable = false) {
+    super(ctx, env);
+    this.#durable = durable;
+  }
 
   async fetch(request: Request): Promise<Response> {
     this.starting ??= this.start().finally(() => { this.starting = undefined; });
@@ -43,15 +66,7 @@ export class PasswordBridge extends DurableObject<Env> {
       if (!this.env.OP_SERVICE_ACCOUNT_TOKEN || !this.env.OP_VAULT_ID) {
         throw new Error("1Password adapter is not configured");
       }
-      container.start({
-        // The default scheduling policy supplies the image and instance type
-        // from the Container application, rather than from this start call.
-        enableInternet: true,
-        env: {
-          OP_SERVICE_ACCOUNT_TOKEN: this.env.OP_SERVICE_ACCOUNT_TOKEN,
-          OP_VAULT_ID: this.env.OP_VAULT_ID,
-        },
-      });
+      container.start(containerOptions(container, this.env, this.#durable));
     }
     await container.setInactivityTimeout(120_000);
     const port = container.getTcpPort(8080);
@@ -69,6 +84,14 @@ export class PasswordBridge extends DurableObject<Env> {
       await scheduler.wait(200);
     }
     throw new Error("1Password container did not become ready");
+  }
+}
+
+// This is a separate DO class and Container application. Never run both
+// bridges as writers for the same vault during an uncoordinated cutover.
+export class DurablePasswordBridge extends PasswordBridge {
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env, true);
   }
 }
 

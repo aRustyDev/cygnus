@@ -30,6 +30,8 @@ export class OperationsState extends DurableObject<Env> {
       ctx.storage.sql.exec("INSERT OR IGNORE INTO token_replay (id, cursor, next_generation) VALUES (1, '', 0)");
       ctx.storage.sql.exec('UPDATE token_replay SET next_generation = MAX(next_generation, COALESCE((SELECT MAX(generation) FROM token_registry), 0)) WHERE id = 1');
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS admissions (id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, kind TEXT NOT NULL, completed INTEGER NOT NULL DEFAULT 0)');
+      ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS retirement (id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, reason TEXT NOT NULL, operator TEXT NOT NULL, request_id TEXT NOT NULL, created_at TEXT NOT NULL, state TEXT NOT NULL, evidence TEXT NOT NULL)');
+      ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS retirement_admissions (id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, kind TEXT NOT NULL)');
       // A timed-out Workflow create/restart must fence any further attempt for
       // that job until its outcome has been reconciled.
       ctx.storage.sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS active_workflow_launch ON admissions(kind) WHERE completed = 0 AND kind GLOB 'rotation-workflow-launch:*'");
@@ -55,12 +57,17 @@ export class OperationsState extends DurableObject<Env> {
   }
 
   private restoreReady(): number {
+    this.assertNotRetired();
     const state = this.status();
     if (!state.maintenance || state.outstanding !== 0) throw new Error('conflict: maintenance must be active and admissions drained');
     return state.epoch;
   }
 
   currentBookmark(): Promise<string> { return this.ctx.storage.getCurrentBookmark(); }
+
+  private assertNotRetired(): void {
+    if (this.ctx.storage.sql.exec('SELECT id FROM retirement LIMIT 1').toArray().length) throw new Error('conflict: namespace is retired');
+  }
 
   beginBootstrap(input: BootstrapActor & { path: string; evidence: string; reason: string }): void {
     if (!/^[0-9a-f-]{36}$/i.test(input.id) || !input.path || !input.evidence || input.evidence.length > 2048 ||
@@ -518,6 +525,7 @@ export class OperationsState extends DurableObject<Env> {
   beginSchedulerHistoryRecovery(input: { id: string }): Admission {
     if (!input.id) throw new Error('invalid recovery admission');
     return this.ctx.storage.transactionSync(() => {
+      this.assertNotRetired();
       const status = this.status();
       if (!status.maintenance) throw new Error('conflict: maintenance is not active');
       if (this.ctx.storage.sql.exec("SELECT id FROM bootstrap_sessions WHERE state NOT IN ('committed', 'cancelled') LIMIT 1").toArray().length) throw new Error('conflict: a bootstrap is pending');
@@ -595,6 +603,7 @@ export class OperationsState extends DurableObject<Env> {
 
   cancelRecoveryManifest(input: { id: string }): void {
     this.ctx.storage.transactionSync(() => {
+      this.assertNotRetired();
       const changed = this.ctx.storage.sql.exec("UPDATE recovery_manifests SET state = 'cancelled' WHERE id = ? AND state = 'capturing' RETURNING id", input.id).toArray();
       if (!changed.length) throw new Error('conflict: manifest capture is not pending');
       this.ctx.storage.sql.exec('UPDATE admissions SET completed = 1 WHERE id = ? AND kind = ?', input.id, 'recovery-manifest');
@@ -603,6 +612,7 @@ export class OperationsState extends DurableObject<Env> {
 
   async completeRecoveryManifest(input: { id: string; scheduler: { revision: number; snapshot: string; pending: number; rebased: boolean }; bookmark: string }): Promise<RecoveryManifest> {
     const getCapture = () => {
+      this.assertNotRetired();
       const row = this.ctx.storage.sql.exec<{ id: string; path: string; evidence: string; operator: string; epoch: number; created_at: string; state: string }>('SELECT id, path, evidence, operator, epoch, created_at, state FROM recovery_manifests WHERE id = ?', input.id).toArray()[0];
       const admission = this.ctx.storage.sql.exec<{ epoch: number; kind: string; completed: number }>('SELECT epoch, kind, completed FROM admissions WHERE id = ?', input.id).toArray()[0];
       const status = this.status();
@@ -865,6 +875,58 @@ export class OperationsState extends DurableObject<Env> {
     ).toArray();
   }
 
+  retirementStatus(): { id: string; epoch: number; reason: string; operator: string; createdAt: string; state: string; preserved: number; outstanding: number } | null {
+    const row = this.ctx.storage.sql.exec<{ id: string; epoch: number; reason: string; operator: string; created_at: string; state: string }>('SELECT id, epoch, reason, operator, created_at, state FROM retirement LIMIT 1').toArray()[0];
+    if (!row) return null;
+    const count = this.ctx.storage.sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM retirement_admissions').one().count;
+    return { id: row.id, epoch: row.epoch, reason: row.reason, operator: row.operator, createdAt: row.created_at, state: row.state, preserved: count, outstanding: this.status().outstanding };
+  }
+
+  async retire(input: { id: string; expectedAdmissionIds: string[]; reason: string; operator: string; requestId: string; confirm: boolean }): Promise<ReturnType<OperationsState['retirementStatus']>> {
+    if (!/^[0-9a-f-]{36}$/i.test(input.id) || input.confirm !== true || !Array.isArray(input.expectedAdmissionIds) || input.expectedAdmissionIds.length < 1 || input.expectedAdmissionIds.length > 100 || input.expectedAdmissionIds.some(id => typeof id !== 'string' || !id || id.length > 256) || new Set(input.expectedAdmissionIds).size !== input.expectedAdmissionIds.length || typeof input.reason !== 'string' || !input.reason.trim() || input.reason.length > 512 || !input.operator || input.operator.length > 512 || !input.requestId || input.requestId.length > 256) throw new Error('invalid retirement request');
+    const expected = [...input.expectedAdmissionIds].sort();
+    const evidence = this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const previous = sql.exec<{ id: string; reason: string; evidence: string }>('SELECT id, reason, evidence FROM retirement LIMIT 1').toArray()[0];
+      if (previous) {
+        const original = JSON.parse(previous.evidence) as { admissions: Array<{ id: string }> };
+        if (previous.id !== input.id || previous.reason !== input.reason || JSON.stringify(original.admissions.map(row => row.id).sort()) !== JSON.stringify(expected)) throw new Error('conflict: namespace is already retired');
+        return previous.evidence;
+      }
+      const admissions = sql.exec<{ id: string; epoch: number; kind: string }>('SELECT id, epoch, kind FROM admissions WHERE completed = 0 ORDER BY id').toArray();
+      if (JSON.stringify(admissions.map(row => row.id)) !== JSON.stringify(expected)) throw new Error('conflict: outstanding admissions changed');
+      // Advance even if already paused: any in-flight recovery admission must
+      // lose its epoch before this namespace becomes permanently retired.
+      sql.exec('UPDATE control SET maintenance = 1, epoch = epoch + 1 WHERE id = 1');
+      const epoch = this.status().epoch;
+      const createdAt = new Date().toISOString();
+      const record = JSON.stringify({ id: input.id, epoch, reason: input.reason, operator: input.operator, requestId: input.requestId, createdAt, admissions, disposition: 'unresolved', resumeAuthorized: false });
+      sql.exec("INSERT INTO retirement (id, epoch, reason, operator, request_id, created_at, state, evidence) VALUES (?, ?, ?, ?, ?, ?, 'archive_pending', ?)", input.id, epoch, input.reason, input.operator, input.requestId, createdAt, record);
+      for (const row of admissions) sql.exec('INSERT INTO retirement_admissions (id, epoch, kind) VALUES (?, ?, ?)', row.id, row.epoch, row.kind);
+      return record;
+    });
+    // Retirement has already fenced the namespace. An uncertain R2 result
+    // never rolls that decision back; the same id can safely retry archival.
+    const key = `retirements/${encodeURIComponent(input.id)}.json`;
+    try {
+      let written: R2Object | null = null;
+      try { written = await this.env.OPERATIONS_ARCHIVE.put(key, evidence, { onlyIf: new Headers({ 'If-None-Match': '*' }), httpMetadata: { contentType: 'application/json' } }); }
+      catch (error) { if (!await this.env.OPERATIONS_ARCHIVE.head(key)) throw error; }
+      if (!written) {
+        const prior = await this.env.OPERATIONS_ARCHIVE.get(key);
+        if (!prior || await prior.text() !== evidence) throw new Error('conflict: retirement archive differs');
+      }
+    } catch (error) {
+      console.error(JSON.stringify({ event: 'retirement_archive_failed' }));
+      throw error;
+    }
+    this.ctx.storage.transactionSync(() => {
+      const changed = this.ctx.storage.sql.exec("UPDATE retirement SET state = 'archived' WHERE id = ? AND evidence = ? RETURNING id", input.id, evidence).toArray();
+      if (!changed.length) throw new Error('conflict: retirement state changed');
+    });
+    return this.retirementStatus();
+  }
+
   begin(input: { id: string; kind: string }): Admission {
     if (!input.id || !input.kind) throw new Error('invalid admission');
     const normalizedKind = input.kind.toLowerCase();
@@ -873,6 +935,7 @@ export class OperationsState extends DurableObject<Env> {
     if (launch && !/^rotation-workflow-launch:[0-9a-f-]{36}$/.test(normalizedKind)) throw new Error('invalid workflow launch admission');
     const kind = launch ? normalizedKind : input.kind;
     return this.ctx.storage.transactionSync(() => {
+      this.assertNotRetired();
       const state = this.status();
       if (state.maintenance) throw new Error('maintenance: service unavailable');
       const old = this.ctx.storage.sql.exec<Admission & { completed: number }>('SELECT id, epoch, kind, completed FROM admissions WHERE id = ?', input.id).toArray()[0];
@@ -900,6 +963,7 @@ export class OperationsState extends DurableObject<Env> {
 
   finish(input: { id: string }): void {
     this.ctx.storage.transactionSync(() => {
+      if (this.ctx.storage.sql.exec('SELECT id FROM retirement_admissions WHERE id = ?', input.id).toArray().length) throw new Error('conflict: retired admission is preserved');
       const row = this.ctx.storage.sql.exec<{ kind: string }>('SELECT kind FROM admissions WHERE id = ?', input.id).toArray()[0];
       if (row && (row.kind.toLowerCase().startsWith('quarantine-reapply:') || row.kind.toLowerCase() === 'scheduler-history-recovery' || row.kind.toLowerCase() === 'recovery-manifest')) throw new Error('conflict: recovery admission requires recovery entrypoint');
       this.ctx.storage.sql.exec('UPDATE admissions SET completed = 1 WHERE id = ?', input.id);
@@ -916,6 +980,7 @@ export class OperationsState extends DurableObject<Env> {
 
   resume(): { epoch: number; maintenance: boolean; outstanding: number } {
     return this.ctx.storage.transactionSync(() => {
+      this.assertNotRetired();
       const state = this.status();
       if (!state.maintenance) throw new Error('conflict: maintenance is not active');
       if (state.outstanding) throw new Error('conflict: admitted operations have not drained');
@@ -993,6 +1058,7 @@ export class OperationsState extends DurableObject<Env> {
   beginQuarantineReapply(input: { id: string; target: 'vault' | 'scheduler'; path: string; jobId: string }): Admission {
     if (!input.id || !['vault', 'scheduler'].includes(input.target) || !input.path || !input.jobId) throw new Error('invalid reapply request');
     return this.ctx.storage.transactionSync(() => {
+      this.assertNotRetired();
       const status = this.status();
       if (!status.maintenance) throw new Error('conflict: maintenance is not active');
       if (this.ctx.storage.sql.exec("SELECT id FROM bootstrap_sessions WHERE state NOT IN ('committed', 'cancelled') LIMIT 1").toArray().length) throw new Error('conflict: a bootstrap is pending');
@@ -1016,6 +1082,7 @@ export class OperationsState extends DurableObject<Env> {
 
   finishRecovery(input: { id: string }): void {
     this.ctx.storage.transactionSync(() => {
+      if (this.ctx.storage.sql.exec('SELECT id FROM retirement_admissions WHERE id = ?', input.id).toArray().length) throw new Error('conflict: retired admission is preserved');
       const admission = this.ctx.storage.sql.exec<{ kind: string; completed: number }>('SELECT kind, completed FROM admissions WHERE id = ?', input.id).toArray()[0];
       if (!admission || (!admission.kind.startsWith('quarantine-reapply:') && admission.kind !== 'scheduler-history-recovery')) throw new Error('conflict: recovery admission unavailable');
       this.ctx.storage.sql.exec('UPDATE admissions SET completed = 1 WHERE id = ?', input.id);
@@ -1057,6 +1124,7 @@ export class OperationsState extends DurableObject<Env> {
 
   completeIssue(input: { jobId: string; admissionId: string }): void {
     this.ctx.storage.transactionSync(() => {
+      this.assertNotRetired();
       const row = this.ctx.storage.sql.exec<{ admission_id: string }>('SELECT admission_id FROM issuer_attempts WHERE job_id = ?', input.jobId).toArray()[0];
       if (!row || row.admission_id !== input.admissionId) throw new Error('conflict: issuer claim does not match admission');
       this.ctx.storage.sql.exec('UPDATE issuer_attempts SET settled = 1 WHERE job_id = ?', input.jobId);
@@ -1126,6 +1194,8 @@ export class OperationsEvidence extends WorkerEntrypoint<Env> {
 export class OperationsAdmin extends WorkerEntrypoint<Env> {
   private state() { return this.env.OPERATIONS.getByName('control'); }
   status() { return this.state().status(); }
+  retirementStatus() { return this.state().retirementStatus(); }
+  retire(input: { id: string; expectedAdmissionIds: string[]; reason: string; operator: string; requestId: string; confirm: boolean }) { return this.state().retire(input); }
   currentBookmark() { return this.state().currentBookmark(); }
   beginRecoveryManifest(input: { id: string; path: string; evidence: string; operator: string; requestId: string; attested: boolean }) { return this.state().beginRecoveryManifest(input); }
   completeRecoveryManifest(input: { id: string; scheduler: { revision: number; snapshot: string; pending: number; rebased: boolean }; bookmark: string }) { return this.state().completeRecoveryManifest(input); }

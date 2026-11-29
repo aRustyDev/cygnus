@@ -8,7 +8,7 @@ const source = await readFile(new URL('../services/adapter/src/index.ts', import
 const javascript = ts.transpileModule(source.replace('import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";',
   'const DurableObject = globalThis.BridgeTestBase, WorkerEntrypoint = globalThis.BridgeTestBase;'),
 { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-const { default: Adapter, PasswordBridge } = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
+const { default: Adapter, PasswordBridge, DurablePasswordBridge } = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
 const capacityError = 'There is no container instance that can be provided to this Durable Object, try again later';
 
 test('bridge uses default-policy startup options and supplies its runtime secrets', async () => {
@@ -22,6 +22,28 @@ test('bridge uses default-policy startup options and supplies its runtime secret
   assert.equal(response.status, 200);
   assert.deepEqual(started, { enableInternet:true, env:{ OP_SERVICE_ACCOUNT_TOKEN:'test-token', OP_VAULT_ID:'test-vault' } });
   assert.equal(probes, 2);
+});
+
+test('durable-policy bridge starts the named image with its runtime secrets', async () => {
+  let started;
+  const container = { running: false, images:{base:'immutable-image'}, start(options) { started = options; }, async setInactivityTimeout() {}, getTcpPort() {
+    return { async fetch() { return new Response(null, {status:200}); } };
+  } };
+  const bridge = new DurablePasswordBridge({ container }, { OP_SERVICE_ACCOUNT_TOKEN:'test-token', OP_VAULT_ID:'test-vault' });
+  // Startup options contain the service-account secret. They must not exist
+  // as an RPC-callable method on the Durable Object.
+  assert.equal(bridge.containerOptions, undefined);
+  const response = await bridge.fetch(new Request('http://container/health'));
+  assert.equal(response.status, 200);
+  assert.deepEqual(started, { enableInternet:true, env:{ OP_SERVICE_ACCOUNT_TOKEN:'test-token', OP_VAULT_ID:'test-vault' }, image:'immutable-image', instance:'lite' });
+});
+
+test('durable-policy bridge fails closed if its named image is missing', async () => {
+  let started = false;
+  const container = { running:false, images:{}, start() { started = true; } };
+  const bridge = new DurablePasswordBridge({ container }, { OP_SERVICE_ACCOUNT_TOKEN:'test-token', OP_VAULT_ID:'test-vault' });
+  await assert.rejects(bridge.fetch(new Request('http://container/health')), /image is unavailable/);
+  assert.equal(started, false);
 });
 
 test('bridge propagates explicit capacity errors from its internal readiness probe', async () => {

@@ -31,6 +31,8 @@ interface Operations {
 }
 interface OperationsAdmin {
   currentBookmark(): Promise<string>;
+  retirementStatus(): Promise<unknown>;
+  retire(input: { id: string; expectedAdmissionIds: string[]; reason: string; operator: string; requestId: string; confirm: boolean }): Promise<unknown>;
   beginRecoveryManifest(input: { id: string; path: string; evidence: string; operator: string; requestId: string; attested: boolean }): Promise<void>;
   completeRecoveryManifest(input: { id: string; scheduler: { revision: number; snapshot: string; pending: number; rebased: boolean }; bookmark: string }): Promise<unknown>;
   recoveryManifestStatus(input: { id?: string }): Promise<{ id: string; state: string; path: string } | null>;
@@ -284,7 +286,7 @@ async function handle(request: Request, env: Env, requestId: string): Promise<Re
 async function operatorRequest(request: Request, env: Env): Promise<Response> {
   const path = new URL(request.url).pathname;
   const operation = path.slice('/v1/operations/'.length);
-  if (!((['status', 'reconcile', 'readiness', 'inventory-paths', 'inventory-versions', 'reconcile-versions', 'reconcile-scheduler', 'quarantines', 'admissions', 'restore-status', 'bootstrap-status', 'recovery-manifest-status'].includes(operation) && request.method === 'GET') || (['pause', 'restore-preview', 'restore-retry', 'restore-apply', 'restore-cancel', 'restore-verify', 'restore-undo-preview', 'quarantine-reapply', 'reconcile-scheduler-drain', 'reconcile-scheduler-rebase', 'inventory-paths', 'inventory-versions', 'bootstrap-preview', 'bootstrap-retry', 'bootstrap-commit', 'bootstrap-cancel', 'recovery-manifest', 'recovery-manifest-retry', 'recovery-manifest-cancel', 'verify-replacement'].includes(operation) && request.method === 'POST'))) return error(404, 'unsupported path');
+  if (!((['status', 'retirement-status', 'reconcile', 'readiness', 'inventory-paths', 'inventory-versions', 'reconcile-versions', 'reconcile-scheduler', 'quarantines', 'admissions', 'restore-status', 'bootstrap-status', 'recovery-manifest-status'].includes(operation) && request.method === 'GET') || (['pause', 'retire', 'restore-preview', 'restore-retry', 'restore-apply', 'restore-cancel', 'restore-verify', 'restore-undo-preview', 'quarantine-reapply', 'reconcile-scheduler-drain', 'reconcile-scheduler-rebase', 'inventory-paths', 'inventory-versions', 'bootstrap-preview', 'bootstrap-retry', 'bootstrap-commit', 'bootstrap-cancel', 'recovery-manifest', 'recovery-manifest-retry', 'recovery-manifest-cancel', 'verify-replacement'].includes(operation) && request.method === 'POST'))) return error(404, 'unsupported path');
   const role = request.headers.get('x-cygnus-operator-role');
   const auth = request.headers.get('authorization');
   if (!role || !auth?.startsWith('Bearer ')) {
@@ -299,7 +301,17 @@ async function operatorRequest(request: Request, env: Env): Promise<Response> {
     await env.AUDIT_OPERATOR.record({ ...event, phase: 'request' });
     let result: unknown;
     if (operation === 'status') result = await env.OPERATIONS_ADMIN.status();
+    else if (operation === 'retirement-status') result = await env.OPERATIONS_ADMIN.retirementStatus();
     else if (operation === 'pause') result = await env.OPERATIONS_ADMIN.pause();
+    else if (operation === 'retire') {
+      const body = await json(request);
+      if (typeof body.id !== 'string' || !/^[0-9a-f-]{36}$/i.test(body.id) || !Array.isArray(body.expectedAdmissionIds) || body.expectedAdmissionIds.length < 1 || body.expectedAdmissionIds.length > 100 || body.expectedAdmissionIds.some(id => typeof id !== 'string' || !id || id.length > 256) || new Set(body.expectedAdmissionIds).size !== body.expectedAdmissionIds.length || typeof body.reason !== 'string' || !body.reason.trim() || body.reason.length > 512 || body.confirm !== true) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 400 });
+        return error(400, 'invalid retirement request');
+      }
+      event = { ...event, jobId: body.id };
+      result = await env.OPERATIONS_ADMIN.retire({ id: body.id, expectedAdmissionIds: body.expectedAdmissionIds as string[], reason: body.reason, operator: `${identity.role}:${identity.subject}`, requestId, confirm: true });
+    }
     else if (operation === 'recovery-manifest-status') {
       const id = new URL(request.url).searchParams.get('id');
       if (id !== null && !/^[0-9a-f-]{36}$/i.test(id)) { await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 400 }); return error(400, 'invalid manifest id'); }

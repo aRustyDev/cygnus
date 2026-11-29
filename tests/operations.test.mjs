@@ -8,7 +8,7 @@ globalThis.OperationsBase = class { constructor(ctx, env) { this.ctx = ctx; this
 const source = (await readFile(new URL('../services/operations/src/index.ts', import.meta.url), 'utf8'))
   .replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.OperationsBase, WorkerEntrypoint = globalThis.OperationsBase;');
 const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-const { OperationsState, OperationsRecovery, default: Operations } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+const { OperationsState, OperationsRecovery, OperationsAdmin, default: Operations } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 
 function fixture(db = new DatabaseSync(':memory:')) {
   const storage = {
@@ -49,6 +49,105 @@ test('maintenance blocks new admissions and cannot resume while admitted work re
   state.finish(first);
   assert.deepEqual(state.resume(), { epoch: 2, maintenance: false, outstanding: 0 });
   assert.throws(() => state.begin({ id: 'request-1', kind: 'read' }), /already used/);
+});
+
+test('retirement atomically freezes the exact unresolved admissions and prevents resume or restore', async () => {
+  const state = fixture();
+  for (let i = 0; i < 13; i++) state.begin({ id: `gateway-${i}`, kind: 'gateway' });
+  const expectedAdmissionIds = Array.from({ length: 13 }, (_, i) => `gateway-${i}`);
+  const input = { id: crypto.randomUUID(), expectedAdmissionIds, reason: 'retire isolated staging', operator: 'admin:operator', requestId: 'request', confirm: true };
+  await assert.rejects(state.retire({ ...input, expectedAdmissionIds: expectedAdmissionIds.slice(1) }), /admissions changed/);
+  assert.equal(state.status().maintenance, false);
+  const retired = await state.retire(input);
+  assert.equal(retired.state, 'archived');
+  assert.equal(retired.preserved, 13);
+  assert.equal(retired.outstanding, 13);
+  const archive = await state.env.OPERATIONS_ARCHIVE.get(`retirements/${input.id}.json`);
+  const record = JSON.parse(await archive.text());
+  assert.equal(record.disposition, 'unresolved');
+  assert.equal(record.resumeAuthorized, false);
+  assert.deepEqual(record.admissions.map(row => row.id).sort(), [...expectedAdmissionIds].sort());
+  assert.deepEqual(state.status(), { epoch: 2, maintenance: true, outstanding: 13 });
+  assert.equal(state.outstandingAdmissions({ limit: 100 }).length, 13);
+  assert.throws(() => state.finish({ id: expectedAdmissionIds[0] }), /preserved/);
+  assert.throws(() => state.begin({ id: 'new', kind: 'gateway' }), /retired/);
+  assert.throws(() => state.resume(), /retired/);
+  assert.throws(() => state.beginSchedulerHistoryRecovery({ id: 'recovery' }), /retired/);
+  assert.throws(() => state.beginQuarantineReapply({ id: 'recovery', target: 'vault', path: 'p', jobId: 'job' }), /retired/);
+  await assert.rejects(state.createRestorePreview({ id: crypto.randomUUID(), target: 'vault', bookmark: 'b', undoBookmark: 'u', reason: 'x', operator: 'op', requestId: 'r' }), /retired/);
+  assert.equal((await state.retire({ ...input, requestId: 'retry' })).state, 'archived');
+  await assert.rejects(state.retire({ ...input, id: crypto.randomUUID() }), /already retired/);
+});
+
+test('retirement remains irreversible when archival fails, and can retry a lost acknowledgement', async () => {
+  const state = fixture();
+  const first = state.begin({ id: 'outstanding', kind: 'gateway' });
+  const input = { id: crypto.randomUUID(), expectedAdmissionIds: [first.id], reason: 'test', operator: 'admin:operator', requestId: 'r', confirm: true };
+  const archive = state.env.OPERATIONS_ARCHIVE;
+  const put = archive.put;
+  archive.put = async () => { throw Error('storage unavailable'); };
+  await assert.rejects(state.retire(input), /storage unavailable/);
+  assert.equal(state.retirementStatus().state, 'archive_pending');
+  assert.equal(state.status().maintenance, true);
+  assert.throws(() => state.finish(first), /preserved/);
+  assert.throws(() => state.resume(), /retired/);
+  archive.put = async (...args) => { await put(...args); throw Error('acknowledgement lost'); };
+  assert.equal((await state.retire({ ...input, requestId: 'retry' })).state, 'archived');
+  assert.equal(state.status().outstanding, 1);
+});
+
+test('retirement fences late work while the independent archive call is pending', async () => {
+  const state = fixture();
+  const first = state.begin({ id: 'late', kind: 'gateway' });
+  let release, started;
+  const pending = new Promise(resolve => { release = resolve; });
+  const entered = new Promise(resolve => { started = resolve; });
+  const put = state.env.OPERATIONS_ARCHIVE.put;
+  state.env.OPERATIONS_ARCHIVE.put = async (...args) => { started(); await pending; return put(...args); };
+  const retiring = state.retire({ id: crypto.randomUUID(), expectedAdmissionIds: [first.id], reason: 'test', operator: 'op', requestId: 'r', confirm: true });
+  await entered;
+  assert.equal(state.retirementStatus().state, 'archive_pending');
+  assert.throws(() => state.finish(first), /preserved/);
+  assert.throws(() => state.begin({ id: 'new', kind: 'gateway' }), /retired/);
+  release();
+  assert.equal((await retiring).state, 'archived');
+  assert.equal(state.status().outstanding, 1);
+});
+
+test('retirement advances an already-paused epoch and preserves in-flight recovery admissions', async () => {
+  const state = fixture();
+  state.pause();
+  const admitted = state.beginSchedulerHistoryRecovery({ id: 'recovery' });
+  const result = await state.retire({ id: crypto.randomUUID(), expectedAdmissionIds: ['recovery'], reason: 'test', operator: 'op', requestId: 'r', confirm: true });
+  assert.equal(result.epoch, admitted.epoch + 1);
+  assert.throws(() => state.finishRecovery({ id: 'recovery' }), /preserved/);
+  await assert.rejects(state.recordSchedulerHistoryRecovery({ ...admitted, revision: 1, snapshot: '{}' }), /unavailable/);
+});
+
+test('retirement blocks late issuer and manifest completion paths from clearing captured admissions', async () => {
+  const issuer = fixture();
+  const admitted = issuer.begin({ id: 'issuer:job', kind: 'issuer' });
+  await issuer.claimIssue({ jobId: 'job', path: 'p', version: 1, accountId: 'a'.repeat(32), serviceTokenId: 'b'.repeat(36), epoch: admitted.epoch, admissionId: admitted.id });
+  await issuer.retire({ id: crypto.randomUUID(), expectedAdmissionIds: [admitted.id], reason: 'test', operator: 'op', requestId: 'r', confirm: true });
+  assert.throws(() => issuer.completeIssue({ jobId: 'job', admissionId: admitted.id }), /retired/);
+  assert.equal(issuer.status().outstanding, 1);
+  assert.equal(issuer.recoveryPathState({ path: 'p' }).unresolvedIssuance, 1);
+
+  const manifest = fixture();
+  manifest.pause();
+  const id = crypto.randomUUID();
+  manifest.beginRecoveryManifest({ id, path: 'p', evidence: 'proof', operator: 'op', requestId: 'r', attested: true });
+  await manifest.retire({ id: crypto.randomUUID(), expectedAdmissionIds: [id], reason: 'test', operator: 'op', requestId: 'r', confirm: true });
+  assert.throws(() => manifest.cancelRecoveryManifest({ id }), /retired/);
+  await assert.rejects(manifest.completeRecoveryManifest({ id, scheduler: { revision: 0, snapshot: '{}', pending: 0, rebased: false }, bookmark: 'b' }), /retired/);
+  assert.equal(manifest.status().outstanding, 1);
+});
+
+test('retirement fails closed if an older Operations object lacks the retirement RPC', () => {
+  let pauses = 0;
+  const admin = new OperationsAdmin({}, { OPERATIONS: { getByName() { return { pause() { pauses++; } }; } } });
+  assert.throws(() => admin.retire({ id: crypto.randomUUID(), expectedAdmissionIds: ['one'], reason: 'test', operator: 'op', requestId: 'r', confirm: true }), /retire/);
+  assert.equal(pauses, 0);
 });
 
 test('an unresolved Workflow launch exclusively fences further launches for that job', () => {
