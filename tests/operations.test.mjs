@@ -144,6 +144,7 @@ test('replacement evidence only accepts its fenced verification admission and is
   const admission = state.begin({ id: crypto.randomUUID(), kind: 'recovery-replacement-verification' });
   await state.recordReplacementEvidence({ ...admission, evidence });
   await state.recordReplacementEvidence({ ...admission, evidence });
+  await assert.rejects(state.recordReplacementEvidence({ ...admission, evidence: { ...evidence, schedulerRevision: -1 } }), /invalid replacement scheduler revision/);
   await assert.rejects(state.recordReplacementEvidence({ ...admission, evidence: { ...evidence, version: 2 } }), /archive differs/);
   state.pause();
   await assert.rejects(state.recordReplacementEvidence({ ...admission, evidence }), /no longer valid/);

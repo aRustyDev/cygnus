@@ -154,7 +154,9 @@ test('clean namespace validates authenticated adoption after a simulated source 
   assert.equal(report.sourceResumeAuthorized,false);
   assert.equal(sourceOps.state.status().maintenance,true);
   assert.equal(targetOps.state.status().outstanding,0);
-  assert.ok(targetOps.objects.has(`replacement-evidence/${manifestId}/${job.jobId}/${report.evidenceId}.json`));
+  const archived = targetOps.objects.get(`replacement-evidence/${manifestId}/${job.jobId}/${report.evidenceId}.json`);
+  assert.ok(archived);
+  assert.equal(JSON.parse(archived).schedulerRevision, target.sched.verificationState(job.jobId).revision);
 });
 
 test('replacement verification binds fresh provider token and authenticated adoption to sealed source manifest', async () => {
@@ -209,6 +211,46 @@ test('replacement verification binds fresh provider token and authenticated adop
   await assert.rejects(verifier.verifyReplacement(input), /target epoch changed/);
   f.env.OPERATIONS.begin = async () => { throw Error('maintenance'); };
   await assert.rejects(verifier.verifyReplacement(input), /maintenance/);
+});
+
+test('replacement verification tolerates outbox drainage but rejects changed scheduler evidence', async () => {
+  const f = fixture();
+  const manifest = { id:'manifest', epoch:2, createdAt:'2026-01-01T00:00:00Z', path:'old/path', accountId:f.config.accountId,
+    serviceTokenId:'c'.repeat(36), probeUrl:f.config.probeUrl, consumers:f.config.consumers, schedulerRevision:4, schedulerBookmark:'source' };
+  f.env.SOURCE_MANIFEST = { async recoveryManifest() { return structuredClone(manifest); } };
+  f.env.EVIDENCE_OPERATIONS = { async recordReplacementEvidence() {} };
+  f.env.OPERATIONS.assertEpoch = async () => {};
+  f.env.VAULT_RECOVERY = { async currentBookmark() { return 'vault'; }, async verifyActive() { return { version:1, itemId:'item' }; } };
+  f.env.ISSUER.inspectToken = async () => ({ createdAt:'2026-01-02T00:00:00Z', expiresAt:null });
+  let bookmark = 0;
+  f.sched.ctx.storage.getCurrentBookmark = async () => String(bookmark);
+  await f.worker.configure(f.config);
+  const job = await f.worker.start({path:f.config.path});
+  await f.workflow.run({payload:{jobId:job.jobId}}, f.step);
+  await f.worker.acknowledge({path:f.config.path,version:1,role:'reader',subject:'workload',requestId:'ack'});
+  const verifier = new RecoveryTarget({}, f.env);
+  const input = {manifestId:'manifest',replacementJobId:job.jobId};
+  const before = f.sched.verificationState(job.jobId);
+  f.env.ISSUER.verify = async () => {
+    const events = await f.sched.auditEvents();
+    await f.sched.ackAudit([events[0].id]);
+    bookmark++; // Durable Object bookmarks also reflect these outbox deletes.
+    return {digest:'ok'};
+  };
+  assert.equal((await verifier.verifyReplacement(input)).ready, true);
+  assert.deepEqual(f.sched.verificationState(job.jobId), before);
+  f.env.ISSUER.verify = async () => {
+    const changed = { ...f.config, intervalSeconds: f.config.intervalSeconds + 60 };
+    await f.worker.configure(changed);
+    await f.worker.configure(f.config); // Returning to the original configuration must still be detected.
+    return {digest:'ok'};
+  };
+  await assert.rejects(verifier.verifyReplacement(input), /recovery state changed during verification/);
+  f.env.ISSUER.verify = async () => {
+    f.db.prepare('UPDATE adoption SET acknowledgements = ? WHERE path = ?').run('[]', f.config.path);
+    return {digest:'ok'};
+  };
+  await assert.rejects(verifier.verifyReplacement(input), /recovery state changed during verification/);
 });
 
 test('scheduler restore archives baseline before scheduling and aborts on undo archival failure', async () => {

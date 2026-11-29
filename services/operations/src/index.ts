@@ -10,7 +10,7 @@ type BootstrapActor = { id: string; operator: string; requestId: string };
 type RestorePreview = { id: string; target: 'vault' | 'scheduler'; bookmark: string; undoBookmark: string; reason: string; operator: string; requestId: string; undoOf?: string };
 type RestoreActor = { id: string; operator: string; requestId: string };
 type RecoveryManifest = { id: string; epoch: number; createdAt: string; path: string; accountId: string; serviceTokenId: string; probeUrl: string; consumers: Array<{ role: string; subject: string }>; schedulerRevision: number; schedulerBookmark: string; oldJobId: string | null; oldVersion: number | null; evidence: string; operator: string; attested: true };
-type ReplacementEvidence = { manifestId: string; replacementJobId: string; version: number; sourceEpoch: number; schedulerBookmark: string; vaultBookmark: string; checkedAt: string; acknowledged: Array<{ role: string; subject: string }> };
+type ReplacementEvidence = { manifestId: string; replacementJobId: string; version: number; sourceEpoch: number; schedulerBookmark: string; schedulerRevision?: number; vaultBookmark: string; checkedAt: string; acknowledged: Array<{ role: string; subject: string }> };
 interface Env { OPERATIONS: DurableObjectNamespace<OperationsState>; OPERATIONS_ARCHIVE: R2Bucket }
 
 /** State in this namespace must never be included in a vault or scheduler restore. */
@@ -669,13 +669,14 @@ export class OperationsState extends DurableObject<Env> {
   async recordReplacementEvidence(input: { id: string; epoch: number; evidence: ReplacementEvidence }): Promise<void> {
     const e = input.evidence;
     if (!e || !/^[0-9a-f-]{36}$/i.test(e.manifestId) || !/^[0-9a-f-]{36}$/i.test(e.replacementJobId) || !Number.isSafeInteger(e.version) || e.version < 1 || !Number.isSafeInteger(e.sourceEpoch) || e.sourceEpoch < 1 || typeof e.schedulerBookmark !== 'string' || !e.schedulerBookmark || e.schedulerBookmark.length > 2048 || typeof e.vaultBookmark !== 'string' || !e.vaultBookmark || e.vaultBookmark.length > 2048 || typeof e.checkedAt !== 'string' || !Number.isFinite(Date.parse(e.checkedAt)) || !Array.isArray(e.acknowledged) || !e.acknowledged.length || e.acknowledged.length > 100 || e.acknowledged.some(a => !a || typeof a.role !== 'string' || !a.role || a.role.length > 512 || typeof a.subject !== 'string' || !a.subject || a.subject.length > 512)) throw new Error('invalid replacement evidence');
+    if (e.schedulerRevision !== undefined && (!Number.isSafeInteger(e.schedulerRevision) || e.schedulerRevision < 0)) throw new Error('invalid replacement scheduler revision');
     const assertVerificationAdmission = () => {
       this.assertEpoch(input);
       const row = this.ctx.storage.sql.exec<{ kind: string }>('SELECT kind FROM admissions WHERE id = ?', input.id).toArray()[0];
       if (!row || row.kind !== 'recovery-replacement-verification') throw new Error('conflict: replacement verification admission unavailable');
     };
     assertVerificationAdmission();
-    const content = JSON.stringify({ manifestId: e.manifestId, replacementJobId: e.replacementJobId, version: e.version, sourceEpoch: e.sourceEpoch, schedulerBookmark: e.schedulerBookmark, vaultBookmark: e.vaultBookmark, checkedAt: e.checkedAt, acknowledged: e.acknowledged.map(({ role, subject }) => ({ role, subject })) });
+    const content = JSON.stringify({ manifestId: e.manifestId, replacementJobId: e.replacementJobId, version: e.version, sourceEpoch: e.sourceEpoch, schedulerBookmark: e.schedulerBookmark, ...(e.schedulerRevision !== undefined ? { schedulerRevision: e.schedulerRevision } : {}), vaultBookmark: e.vaultBookmark, checkedAt: e.checkedAt, acknowledged: e.acknowledged.map(({ role, subject }) => ({ role, subject })) });
     const key = `replacement-evidence/${e.manifestId}/${e.replacementJobId}/${input.id}.json`;
     let written: R2Object | null = null;
     try { written = await this.env.OPERATIONS_ARCHIVE.put(key, content, { onlyIf: new Headers({ 'If-None-Match': '*' }), httpMetadata: { contentType: 'application/json' } }); }
