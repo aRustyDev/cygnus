@@ -27,8 +27,9 @@ function fixture() {
   let fail = false;
   let maintenance = false;
   let acknowledgements = 0;
+  const admissions = new Set();
   const env = {
-    OPERATIONS: { async begin() { if (maintenance) throw Error('maintenance'); }, async finish() {} },
+    OPERATIONS: { async begin({ id }) { if (maintenance) throw Error('maintenance'); admissions.add(id); }, async finish({ id }) { admissions.delete(id); } },
     AUDIT_BUCKET: {
       async put(key, value, options) {
         assert.equal(options.onlyIf.get('If-None-Match'), '*');
@@ -46,7 +47,7 @@ function fixture() {
     },
   };
   const journal = new AuditJournal({ storage, blockConcurrencyWhile(fn) { return fn(); } }, env);
-  return { journal, env, db, objects, storage, setFailure(value) { fail = value; }, setMaintenance(value) { maintenance = value; }, get acknowledgements() { return acknowledgements; } };
+  return { journal, env, db, objects, storage, admissions, setFailure(value) { fail = value; }, setMaintenance(value) { maintenance = value; }, get acknowledgements() { return acknowledgements; } };
 }
 
 test('operator audit remains available during maintenance and rejects conflicting replay', async () => {
@@ -75,6 +76,7 @@ test('audit outbox remains pending until immutable R2 archival succeeds', async 
   f.setFailure(true);
   await assert.rejects(f.journal.drain(), /R2 unavailable/);
   assert.equal(f.acknowledgements, 0);
+  assert.equal(f.admissions.size, 0);
   assert.ok(f.storage.alarmTime);
   f.setFailure(false);
   await f.journal.drain();
@@ -92,4 +94,36 @@ test('restored journal accepts matching archived events but rejects conflicting 
   await f.journal.append(event);
   f.db.exec('DELETE FROM events');
   await assert.rejects(f.journal.append({ id: 'event', payload: JSON.stringify({ phase: 'revoked' }) }), /archive event ID conflict/);
+});
+
+test('audit timeout releases local admission while a separately fenced KV acknowledgement remains tracked', async () => {
+  const f = fixture();
+  f.env.KV.ackAudit = async () => {
+    await f.env.OPERATIONS.begin({ id: 'late-kv-write', kind: 'vault-ackAudit' });
+    throw Error('acknowledgement timed out');
+  };
+  await assert.rejects(f.journal.drain(), /timed out/);
+  assert.deepEqual([...f.admissions], ['late-kv-write']);
+  f.setMaintenance(true);
+  await assert.rejects(f.journal.append({ id: 'later', payload: '{}' }), /maintenance/);
+  assert.deepEqual([...f.admissions], ['late-kv-write']);
+  await f.env.OPERATIONS.finish({ id: 'late-kv-write' });
+  assert.equal(f.admissions.size, 0);
+});
+
+test('operator audit reconciles a lost R2 write acknowledgement', async () => {
+  const f = fixture();
+  const original = f.env.AUDIT_BUCKET.put;
+  let lost = true;
+  f.env.AUDIT_BUCKET.put = async (...args) => {
+    const result = await original(...args);
+    if (lost) { lost = false; throw Error('acknowledgement lost'); }
+    return result;
+  };
+  const audit = new AuditOperator({}, f.env);
+  const event = { requestId: 'lost', role: 'operator', subject: 's', path: 'operations/status', phase: 'success' };
+  await audit.record(event);
+  assert.equal(f.objects.size, 1);
+  await audit.record(event);
+  assert.equal(f.objects.size, 1);
 });

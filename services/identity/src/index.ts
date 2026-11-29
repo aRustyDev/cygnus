@@ -92,18 +92,21 @@ export class TokenRecord extends DurableObject<Env> {
     // Leave storage untouched when maintenance rejects this invocation.
     // Throw so the platform retries the alarm.
     await this.env.OPERATIONS.begin({ id, kind: 'identity-alarm' });
-    const events = this.ctx.storage.sql.exec<{ id: string; event: string }>('SELECT id, event FROM audit_outbox ORDER BY rowid').toArray();
-    for (const event of events) {
-      try {
-        await this.env.AUDIT.record(JSON.parse(event.event) as Record<string, unknown>);
-        this.ctx.storage.sql.exec('DELETE FROM audit_outbox WHERE id = ?', event.id);
-      } catch {
-        // The audit RPC may still complete. Retain admission for reconciliation.
-        await this.ctx.storage.setAlarm(Date.now() + 60_000);
-        return;
+    try {
+      const events = this.ctx.storage.sql.exec<{ id: string; event: string }>('SELECT id, event FROM audit_outbox ORDER BY rowid').toArray();
+      for (const event of events) {
+        try {
+          await this.env.AUDIT.record(JSON.parse(event.event) as Record<string, unknown>);
+          this.ctx.storage.sql.exec('DELETE FROM audit_outbox WHERE id = ?', event.id);
+        } catch {
+          // AuditJournal protects its own mutation with a separate admission.
+          await this.ctx.storage.setAlarm(Date.now() + 60_000);
+          return;
+        }
       }
+    } finally {
+      await this.env.OPERATIONS.finish({ id });
     }
-    await this.env.OPERATIONS.finish({ id });
   }
 
   async rearmOutbox(generation: number): Promise<void> {

@@ -62,10 +62,11 @@ function fixture() {
 test('vault reconciliation alarm stays fenced for its complete lifetime and retries during maintenance', async () => {
   const f = fixture();
   await f.vault.reserve({ path: 'key', operationId: 'pending', digest: 'pending', kind: 'write' });
+  const alarmBefore = f.alarmAt;
   f.operations.begin = async () => { throw new Error('maintenance'); };
-  await f.vault.alarm();
+  await assert.rejects(f.vault.alarm(), /admission unavailable/);
   assert.equal(f.vault.pending({ path: 'key' }).operation_id, 'pending');
-  assert.ok(f.alarmAt > Date.now());
+  assert.equal(f.alarmAt, alarmBefore);
 
   let release;
   const waiting = new Promise(resolve => { release = resolve; });
@@ -150,6 +151,21 @@ test('publication outbox retries a committed version without the original reques
   assert.equal((await f.worker.write({ path: 'key', data: { secret: 'second' }, requestId: 'new', cas: 1 })).version, 2);
 });
 
+test('quarantining a path blocks a late publication already awaiting the ledger', async () => {
+  const f = fixture();
+  let ready, release;
+  const started = new Promise(resolve => { ready = resolve; });
+  const blocked = new Promise(resolve => { release = resolve; });
+  f.operations.preparePublication = async () => { ready(); await blocked; };
+  const write = f.worker.write({ path: 'key', data: { secret: 'value' }, requestId: 'late' });
+  await started;
+  await f.vault.quarantineRotation({ path: 'key', jobId: 'job', requestId: 'quarantine' });
+  release();
+  await assert.rejects(write, /quarantined/);
+  await assert.rejects(f.worker.read({ path: 'key' }), /quarantined/);
+  await assert.rejects(f.worker.write({ path: 'key', data: { secret: 'next' }, requestId: 'new' }), /quarantined/);
+});
+
 test('restored version below independent high-water fails before staging or issuer reservation', async () => {
   const f = fixture();
   f.operations.publicationHighWater = async () => 4;
@@ -177,6 +193,23 @@ test('recovery entrypoint exposes read-only bookmarks and validates time', async
   assert.equal(await vault.bookmarkForTime({ timestamp: 1234 }), 'bookmark-1234');
   await assert.rejects(vault.bookmarkForTime({ timestamp: -1 }), /invalid bookmark time/);
   await assert.rejects(vault.bookmarkForTime({ timestamp: NaN }), /invalid bookmark time/);
+});
+
+test('vault restore records a baseline before scheduling and aborts even if exact undo archival fails', async () => {
+  const f = fixture();
+  const events = [];
+  f.operations.consumeRestore = async () => { events.push('consume'); return { bookmark: 'target' }; };
+  f.operations.recordRestoreBaseline = async ({ bookmark }) => { events.push(`baseline:${bookmark}`); };
+  f.operations.recordRestoreUndo = async () => { events.push('undo'); throw Error('archive unavailable'); };
+  f.vault.ctx.storage.onNextSessionRestoreBookmark = async bookmark => { events.push(`schedule:${bookmark}`); return 'exact-undo'; };
+  f.vault.ctx.abort = () => { events.push('abort'); };
+  await assert.rejects(f.vault.applyRestore({ id: 'preview' }), /archive unavailable/);
+  assert.deepEqual(events, ['consume', 'baseline:current-bookmark', 'schedule:target', 'undo', 'abort']);
+
+  events.length = 0;
+  f.operations.recordRestoreBaseline = async () => { events.push('baseline-failed'); throw Error('baseline unavailable'); };
+  await assert.rejects(f.vault.applyRestore({ id: 'preview' }), /baseline unavailable/);
+  assert.deepEqual(events, ['consume', 'baseline-failed']);
 });
 
 test('recovery inventory pages metadata and detects altered active item contents', async () => {

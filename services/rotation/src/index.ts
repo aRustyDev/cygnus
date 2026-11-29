@@ -15,12 +15,13 @@ interface Configuration {
 }
 interface Job extends Configuration {
   jobId: string;
-  state: 'reserved' | 'issuing' | 'needs_recovery' | 'recovering' | 'complete' | 'superseded';
+  state: 'reserved' | 'issuing' | 'needs_recovery' | 'recovering' | 'quarantining' | 'complete' | 'superseded';
   createdAt: number;
   previousExpiresAt: number;
 }
 interface KV {
   markManaged(input: { path: string; requestId?: string }): Promise<void>;
+  quarantineRotation(input: { path: string; jobId: string; requestId: string }): Promise<void>;
   reserveRotation(input: { path: string; jobId: string }): Promise<{ version: number }>;
   getReceipt(input: { path: string; jobId: string; version: number }): Promise<string | null>;
   promoteRotation(input: { path: string; jobId: string; itemId: string; digest: string }): Promise<unknown>;
@@ -35,6 +36,11 @@ interface Env {
   OPERATIONS: {
     begin(input: { id: string; kind: string }): Promise<{ id: string; epoch: number }>;
     finish(input: { id: string }): Promise<void>;
+    quarantineTarget(input: { path: string; jobId: string; accountId: string; serviceTokenId: string }): Promise<void>;
+    recordRetirementReadiness(input: { path: string; jobId: string; accountId: string; serviceTokenId: string; replacementJobId: string; requestId: string; checkedAt: string; version: number; acknowledged: Consumer[] }): Promise<void>;
+    consumeRestore(input: { id: string; target: 'vault' | 'scheduler' }): Promise<{ bookmark: string }>;
+    recordRestoreBaseline(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string }): Promise<void>;
+    recordRestoreUndo(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string }): Promise<void>;
   };
   SCHEDULER: DurableObjectNamespace<RotationScheduler>;
   ROTATION_WORKFLOW: Workflow<{ jobId: string }>;
@@ -78,6 +84,15 @@ export class RotationScheduler extends DurableObject<Env> {
   }
 
   async currentBookmark(): Promise<string> { return this.ctx.storage.getCurrentBookmark(); }
+
+  async applyRestore(input: { id: string }): Promise<void> {
+    const permit = await this.env.OPERATIONS.consumeRestore({ id: input.id, target: 'scheduler' });
+    const baseline = await this.ctx.storage.getCurrentBookmark();
+    await this.env.OPERATIONS.recordRestoreBaseline({ id: input.id, target: 'scheduler', bookmark: baseline });
+    const undo = await this.ctx.storage.onNextSessionRestoreBookmark(permit.bookmark);
+    try { await this.env.OPERATIONS.recordRestoreUndo({ id: input.id, target: 'scheduler', bookmark: undo }); }
+    finally { this.ctx.abort('Restore scheduled; maintenance remains active'); }
+  }
 
   async bookmarkForTime(timestamp: number): Promise<string> {
     if (!Number.isSafeInteger(timestamp) || timestamp < 0) throw new Error('invalid bookmark time');
@@ -315,6 +330,44 @@ export class RotationScheduler extends DurableObject<Env> {
     return row ? JSON.parse(row.job) as Job : null;
   }
 
+  async quarantine(jobId: string, requestId: string): Promise<Job> {
+    return this.admitMutation('scheduler-quarantine', async () => {
+      await this.scheduleAudit(1000);
+      return this.ctx.storage.transactionSync(() => {
+        const sql = this.ctx.storage.sql;
+        const row = sql.exec<{ job: string }>('SELECT job FROM jobs WHERE id = ?', jobId).toArray()[0];
+        if (!row) throw new Error('job not found');
+        const job = JSON.parse(row.job) as Job;
+        if (job.state !== 'quarantining' && job.state !== 'superseded') throw new Error('conflict: quarantine has not started');
+        job.state = 'superseded';
+        sql.exec('UPDATE jobs SET state = ?, job = ? WHERE id = ?', job.state, JSON.stringify(job), jobId);
+        sql.exec('DELETE FROM schedules WHERE path = ?', job.path);
+        sql.exec('DELETE FROM pending_schedules WHERE path = ?', job.path);
+        this.audit(requestId, job.path, 'rotation-quarantined', jobId);
+        return job;
+      });
+    });
+  }
+
+  async beginQuarantine(jobId: string, requestId: string): Promise<Job> {
+    return this.admitMutation('scheduler-beginQuarantine', async () => {
+      await this.scheduleAudit(1000);
+      return this.ctx.storage.transactionSync(() => {
+        const sql = this.ctx.storage.sql;
+        const row = sql.exec<{ job: string }>('SELECT job FROM jobs WHERE id = ?', jobId).toArray()[0];
+        if (!row) throw new Error('job not found');
+        const job = JSON.parse(row.job) as Job;
+        if (job.state === 'complete') throw new Error('conflict: completed rotation cannot be quarantined');
+        if (job.state !== 'superseded') {
+          job.state = 'quarantining';
+          sql.exec('UPDATE jobs SET state = ?, job = ? WHERE id = ?', job.state, JSON.stringify(job), jobId);
+          this.audit(requestId, job.path, 'rotation-quarantining', jobId);
+        }
+        return job;
+      });
+    });
+  }
+
   async enrollLegacy(input: { jobId: string; consumers: Consumer[]; requestId: string }): Promise<Job> {
     return this.admitMutation('scheduler-enrollLegacy', () => this.enrollLegacyAdmitted(input));
   }
@@ -371,7 +424,7 @@ export class RotationScheduler extends DurableObject<Env> {
     await this.scheduleAudit(1000);
     const row = this.ctx.storage.sql.exec<{ job: string }>('SELECT job FROM jobs WHERE id = ?', jobId).toArray()[0];
     const job = row ? JSON.parse(row.job) as Job : null;
-    if (!job || job.state === 'complete' || job.state === 'superseded') return;
+    if (!job || job.state === 'complete' || job.state === 'superseded' || job.state === 'quarantining') return;
     if (state === 'complete' && (!Number.isSafeInteger(version) || !version || !Array.isArray(job.consumers) || !job.consumers.length)) throw new Error('conflict: published version or consumers missing');
     job.state = state;
     this.ctx.storage.transactionSync(() => {
@@ -389,6 +442,7 @@ export class RotationScheduler extends DurableObject<Env> {
 
 export class SchedulerRecovery extends WorkerEntrypoint<Env> {
   async currentBookmark(): Promise<string> { return scheduler(this.env).currentBookmark(); }
+  async applyRestore(input: { id: string }): Promise<void> { return scheduler(this.env).applyRestore(input); }
   async bookmarkForTime(input: { timestamp: number }): Promise<string> { return scheduler(this.env).bookmarkForTime(input.timestamp); }
 }
 
@@ -521,6 +575,32 @@ export default class RotationWorker extends WorkerEntrypoint<Env> {
     alertIfRefreshDeadlineMissed(old);
     await scheduler(this.env).setState(old.jobId, 'complete', input.requestId ?? old.jobId, reservation.version);
     return (await scheduler(this.env).get(old.jobId))!;
+  }
+
+  async quarantine(input: { jobId: string; requestId: string }): Promise<Job> {
+    const job = await scheduler(this.env).beginQuarantine(input.jobId, input.requestId);
+    await this.env.OPERATIONS.quarantineTarget({ path: job.path, accountId: job.accountId, serviceTokenId: job.serviceTokenId, jobId: job.jobId });
+    await this.env.KV.quarantineRotation({ path: job.path, jobId: job.jobId, requestId: input.requestId });
+    return scheduler(this.env).quarantine(job.jobId, input.requestId);
+  }
+
+  async retirementReadiness(input: { jobId: string; replacementJobId: string; requestId: string }): Promise<{ checkedAt: string; providerRevocationRequired: true }> {
+    const old = await scheduler(this.env).get(input.jobId);
+    const replacement = await scheduler(this.env).get(input.replacementJobId);
+    if (!old || old.state !== 'superseded' || !replacement || replacement.state !== 'complete' ||
+        old.path === replacement.path || sameTarget(old, replacement) ||
+        old.accountId.toLowerCase() !== replacement.accountId.toLowerCase() || old.probeUrl !== replacement.probeUrl) {
+      throw new Error('conflict: replacement must be a completed rotation for the same application and a different target');
+    }
+    const adoption = await scheduler(this.env).adoption(replacement.path);
+    if (!adoption || adoption.jobId !== replacement.jobId || !validConsumers(old.consumers) ||
+        !adoption.consumers.length || adoption.acknowledgements.length !== adoption.consumers.length ||
+        old.consumers.some(oldConsumer => !adoption.acknowledgements.some(ack => ack.role === oldConsumer.role && ack.subject === oldConsumer.subject))) {
+      throw new Error('conflict: replacement consumer adoption is incomplete');
+    }
+    const checkedAt = new Date().toISOString();
+    await this.env.OPERATIONS.recordRetirementReadiness({ path: old.path, jobId: old.jobId, accountId: old.accountId, serviceTokenId: old.serviceTokenId, replacementJobId: replacement.jobId, requestId: input.requestId, checkedAt, version: adoption.version, acknowledged: adoption.acknowledgements });
+    return { checkedAt, providerRevocationRequired: true };
   }
 
   async scheduled(): Promise<void> {

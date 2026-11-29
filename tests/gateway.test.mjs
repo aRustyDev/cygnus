@@ -33,8 +33,8 @@ test('write passes CAS and rejects bad requests and paths', async () => {
 });
 
 const target = { path: 'staging/token', accountId: 'a'.repeat(32), serviceTokenId: 'b'.repeat(36) };
-const rotatePolicy = { authorize: async (_role, path, capability) => capability === 'rotate' && (
-  path.startsWith('rotation/') || path === `secret/data/${target.path}` || path === `providers/access/${target.accountId}/${target.serviceTokenId}`) };
+const rotatePolicy = { authorize: async (_role, path, capability) => (capability === 'delete' && path === 'rotation/quarantine') || (capability === 'rotate' && (
+  path.startsWith('rotation/') || path === `secret/data/${target.path}` || path === `providers/access/${target.accountId}/${target.serviceTokenId}`)) };
 
 test('rotation checks secret path and provider before accessing schedules and jobs', async () => {
   let calls = 0;
@@ -42,7 +42,7 @@ test('rotation checks secret path and provider before accessing schedules and jo
     async status() { return { ...target, state: 'needs_recovery' }; },
     async disable(input) { calls++; assert.deepEqual({...input, requestId: undefined}, {...target, requestId: undefined}); assert.ok(input.requestId); },
     async start(input) { calls++; assert.deepEqual({...input, requestId: undefined}, {...target, requestId: undefined}); assert.ok(input.requestId); },
-    async recover() { calls++; }, async enrollLegacy() { calls++; }, async configure() { calls++; } };
+    async recover() { calls++; }, async quarantine() { calls++; }, async enrollLegacy() { calls++; }, async configure() { calls++; } };
   const allowed = { ...env, ROTATION: rotation, POLICY: rotatePolicy };
   const blocked = { ...allowed, POLICY: { authorize: async (_role, path) => path.startsWith('rotation/') } };
   const requests = [
@@ -52,15 +52,19 @@ test('rotation checks secret path and provider before accessing schedules and jo
     () => req('rotation/schedule?path=staging%2Ftoken'),
     () => req('rotation/jobs/job'),
     () => req('rotation/recover', { method: 'POST', body: JSON.stringify({ jobId: 'job' }) }),
+    () => req('rotation/quarantine', { method: 'POST', body: JSON.stringify({ jobId: 'job' }) }),
     () => req('rotation/enroll', { method: 'POST', body: JSON.stringify({ jobId: 'job', consumers: [{role: 'test', subject: 'workload'}] }) }),
   ];
   for (const request of requests) assert.equal((await gateway.fetch(request(), blocked)).status, 403);
   assert.equal(calls, 0);
   for (const request of requests) assert.equal((await gateway.fetch(request(), allowed)).status, 200);
-  assert.equal(calls, 5);
+  assert.equal(calls, 6);
+  const rotateOnly = { ...allowed, POLICY: { authorize: async (role, path, capability) => capability !== 'delete' && rotatePolicy.authorize(role, path, capability) } };
+  assert.equal((await gateway.fetch(requests[6](), rotateOnly)).status, 403);
+  assert.equal(calls, 6);
   const providerDenied = { ...allowed, POLICY: { authorize: async (_role, path) => !path.startsWith('providers/access/') } };
   assert.equal((await gateway.fetch(requests[2](), providerDenied)).status, 403);
-  assert.equal(calls, 5);
+  assert.equal(calls, 6);
 });
 
 test('consumer acknowledgement uses authenticated identity and requires secret read access', async () => {
@@ -73,6 +77,19 @@ test('consumer acknowledgement uses authenticated identity and requires secret r
   assert.equal(input.version, 3);
   assert.equal((await gateway.fetch(request({ path: 'private', version: 3 }), tested)).status, 403);
   assert.equal((await gateway.fetch(request({ path: 'app', version: 0 }), tested)).status, 400);
+});
+
+test('retirement readiness requires rotate authorization on both old and replacement targets', async () => {
+  const replacement = { path: 'replacement', accountId: target.accountId, serviceTokenId: 'c'.repeat(36) };
+  let calls = 0;
+  const tested = { ...env, ROTATION: { status: async ({jobId}) => jobId === 'old' ? target : replacement, retirementReadiness: async () => { calls++; return { providerRevocationRequired: true }; } },
+    POLICY: { authorize: async (_role, path) => path.startsWith('rotation/') || path === `secret/data/${target.path}` || path === `providers/access/${target.accountId}/${target.serviceTokenId}` } };
+  const request = () => req('rotation/retirement-readiness', { method: 'POST', body: JSON.stringify({ jobId: 'old', replacementJobId: 'new' }) });
+  assert.equal((await gateway.fetch(request(), tested)).status, 403);
+  assert.equal(calls, 0);
+  tested.POLICY.authorize = async () => true;
+  assert.equal((await gateway.fetch(request(), tested)).status, 200);
+  assert.equal(calls, 1);
 });
 
 test('success audit outage does not turn a committed write into an error', async () => {
@@ -188,4 +205,109 @@ test('operator endpoint uses separate JWT identity and audits maintenance action
   assert.equal(pauses, 1);
   assert.deepEqual(events.map(event => event.phase), ['request', 'success']);
   assert.doesNotMatch(JSON.stringify(events), /workload-jwt/);
+});
+
+test('operator reconciliation is read-only, audited, and requires stable drained maintenance', async () => {
+  const events = [];
+  let status = { maintenance: true, outstanding: 0, epoch: 4 };
+  let inspectionCalls = 0;
+  const tested = { ...env,
+    IDENTITY: { ...env.IDENTITY, verifyOperator: async (_role, jwt) => {
+      if (jwt !== 'valid-jwt') throw Error('invalid credentials');
+      return { role: 'admin', subject: 'operator' };
+    } },
+    OPERATIONS_ADMIN: { status: async () => ({ ...status }), publicationPath: async () => ({
+      latest: { operation_id: 'job', version: 2, item_id: 'item', completed: 1 }, unresolvedIssuance: 0,
+    }) },
+    VAULT_RECOVERY: { inspect: async () => { inspectionCalls++; return { currentVersion: 2, managed: true, pending: null }; },
+      verifyActive: async () => ({ version: 2, itemId: 'item' }) },
+    AUDIT_OPERATOR: { record: async event => events.push(event) },
+  };
+  const request = jwt => req('operations/reconcile?path=app', { headers: { authorization: `Bearer ${jwt}`, 'x-cygnus-operator-role': 'admin' } });
+  assert.equal((await gateway.fetch(request('wrong'), tested)).status, 403);
+  status.maintenance = false;
+  assert.equal((await gateway.fetch(request('valid-jwt'), tested)).status, 409);
+  assert.equal(inspectionCalls, 0);
+  status = { maintenance: true, outstanding: 0, epoch: 4 };
+  const response = await gateway.fetch(request('valid-jwt'), tested);
+  assert.equal(response.status, 200);
+  const report = (await response.json()).data;
+  assert.equal(report.matchesLedger, true);
+  assert.equal(report.integrity, 'verified');
+  assert.equal(report.restoreAuthorized, false);
+  assert.ok(report.limitations.includes('issuer_generation_unverified'));
+  assert.doesNotMatch(JSON.stringify(events), /valid-jwt/);
+  tested.VAULT_RECOVERY.verifyActive = async () => { throw Error('integrity or provider unavailable'); };
+  const unavailable = (await (await gateway.fetch(request('valid-jwt'), tested)).json()).data;
+  assert.equal(unavailable.integrity, 'unavailable');
+  assert.equal(unavailable.matchesLedger, false);
+  tested.VAULT_RECOVERY.inspect = async () => { status.epoch++; return { currentVersion: 2, managed: true, pending: null }; };
+  assert.equal((await gateway.fetch(request('valid-jwt'), tested)).status, 409);
+});
+
+test('restore preview and apply require operator authentication and remain in maintenance', async () => {
+  let preview;
+  let applied = 0;
+  const status = { maintenance: true, outstanding: 0, epoch: 3 };
+  const tested = { ...env,
+    IDENTITY: { ...env.IDENTITY, verifyOperator: async (_role, jwt) => {
+      if (jwt !== 'valid') throw Error('invalid credentials');
+      return { role: 'admin', subject: 'operator' };
+    } },
+    OPERATIONS_ADMIN: { status: async () => status, createRestorePreview: async input => { preview = input; },
+      claimRestore: async ({ id, operator, requestId }) => { assert.equal(id, preview.id); assert.equal(operator, 'admin:operator'); assert.ok(requestId); return { target: preview.target }; },
+      restoreStatus: async () => ({ state: 'undo_recorded' }) },
+    VAULT_RECOVERY: { currentBookmark: async () => 'undo', bookmarkForTime: async () => 'target',
+      applyRestore: async () => { applied++; throw Error('restart'); } },
+    AUDIT_OPERATOR: { record: async () => {} },
+  };
+  const headers = { authorization: 'Bearer valid', 'x-cygnus-operator-role': 'admin' };
+  const body = { target: 'vault', timestamp: Date.now() - 60_000, reason: 'drill' };
+  assert.equal((await gateway.fetch(req('operations/restore-preview', { method: 'POST', headers: { ...headers, authorization: 'Bearer invalid' }, body: JSON.stringify(body) }), tested)).status, 403);
+  const response = await gateway.fetch(req('operations/restore-preview', { method: 'POST', headers, body: JSON.stringify(body) }), tested);
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).data.coordinated, false);
+  assert.equal(preview.undoBookmark, 'undo');
+  assert.equal(preview.operator, 'admin:operator');
+  assert.ok(preview.requestId);
+  const result = await gateway.fetch(req('operations/restore-apply', { method: 'POST', headers, body: JSON.stringify({ id: preview.id }) }), tested);
+  assert.equal(result.status, 202);
+  const accepted = (await result.json()).data;
+  assert.equal(accepted.maintenanceRequired, true);
+  assert.equal(accepted.phase, 'scheduled');
+  assert.equal(accepted.outcome, 'unknown');
+  assert.equal(accepted.recordState, 'undo_recorded');
+  const report = (await (await gateway.fetch(req(`operations/restore-status?id=${preview.id}`, { headers }), tested)).json()).data;
+  assert.equal(report.phase, 'scheduled');
+  assert.equal(report.outcome, 'unknown');
+  assert.equal(applied, 1);
+  assert.equal(status.maintenance, true);
+  tested.OPERATIONS_ADMIN.restoreStatus = async () => ({ state: 'consumed' });
+  const unknown = await gateway.fetch(req('operations/restore-apply', { method: 'POST', headers, body: JSON.stringify({ id: preview.id }) }), tested);
+  assert.equal(unknown.status, 503);
+});
+
+test('operator authentication failures log fixed fields without credentials or request input', async () => {
+  const lines = [];
+  const original = console.error;
+  console.error = (...parts) => lines.push(parts.map(String).join(' '));
+  try {
+    const tested = { ...env, IDENTITY: { ...env.IDENTITY, verifyOperator: async (_role, jwt) => {
+      if (jwt === 'provider-outage') throw Error('identity provider unavailable');
+      throw Error('invalid credentials');
+    } } };
+    const url = 'operations/status?path=secret-query-value';
+    assert.equal((await gateway.fetch(req(url), tested)).status, 403);
+    assert.equal((await gateway.fetch(req(url, { headers: {
+      authorization: 'Bearer secret-token-value', 'x-cygnus-operator-role': 'secret-role-value',
+    } }), tested)).status, 403);
+    assert.equal((await gateway.fetch(req(url, { headers: {
+      authorization: 'Bearer provider-outage', 'x-cygnus-operator-role': 'admin',
+    } }), tested)).status, 503);
+    assert.deepEqual(lines.map(JSON.parse), [
+      { event: 'operator_authentication_failed', reason: 'missing_credentials' },
+      { event: 'operator_authentication_failed', reason: 'invalid_credentials' },
+    ]);
+    assert.doesNotMatch(lines.join('\n'), /secret-token-value|secret-role-value|secret-query-value|provider-outage/);
+  } finally { console.error = original; }
 });

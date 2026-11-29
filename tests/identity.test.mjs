@@ -233,3 +233,26 @@ test('delayed token index writes prevent cleanup while a token mutation is in fl
   await record.rearmOutbox(generation);
   assert.equal(control.nextTokenBatch().length, 0);
 });
+
+test('identity alarm finishes local admission on audit timeout while the fenced journal remains outstanding', async () => {
+  const db = new DatabaseSync(':memory:');
+  const active = new Set();
+  let alarm = null;
+  const OPERATIONS = {
+    begin: async ({ id }) => { active.add(id); }, finish: async ({ id }) => { active.delete(id); },
+    registerToken: async () => {}, endTokenWrite: async () => {},
+  };
+  const storage = {
+    setAlarm: async value => { alarm = value; },
+    transactionSync(fn) { db.exec('BEGIN'); try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; } },
+    sql: { exec(query, ...params) { const statement = db.prepare(query); const rows = statement.columns().length ? statement.all(...params) : (statement.run(...params), []); return { toArray: () => rows }; } },
+  };
+  const AUDIT = { async record() { await OPERATIONS.begin({ id: 'journal-append' }); throw Error('RPC timeout'); } };
+  const record = new TokenRecord({ storage, id: { toString: () => 'a'.repeat(64) } }, { OPERATIONS, AUDIT });
+  await record.issue({ role: 'ops', subject: 'worker', expiresAt: Date.now() + 60000, epoch: 1 }, 'audit-test');
+  await record.alarm();
+  assert.deepEqual([...active], ['journal-append']);
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM audit_outbox').get().count, 1);
+  assert.ok(alarm > Date.now());
+  await OPERATIONS.finish({ id: 'journal-append' });
+});

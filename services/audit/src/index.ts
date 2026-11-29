@@ -32,8 +32,11 @@ export class AuditJournal extends DurableObject<Env> {
   async append(input: { id: string; payload: string }): Promise<void> {
     const id = crypto.randomUUID();
     await this.env.OPERATIONS.begin({ id, kind: 'audit-append' });
-    await this.appendAdmitted(input);
-    await this.env.OPERATIONS.finish({ id });
+    // R2 export is create-only and outside the restored journal. Any late KV
+    // mutation from drain has its own admission, so this local invocation is
+    // finished even when an RPC outcome is unknown.
+    try { await this.appendAdmitted(input); }
+    finally { await this.env.OPERATIONS.finish({ id }); }
   }
 
   private async appendAdmitted(input: { id: string; payload: string }): Promise<void> {
@@ -79,8 +82,8 @@ export class AuditJournal extends DurableObject<Env> {
   async drain(): Promise<void> {
     const id = crypto.randomUUID();
     await this.env.OPERATIONS.begin({ id, kind: 'audit-drain' });
-    await this.drainAdmitted();
-    await this.env.OPERATIONS.finish({ id });
+    try { await this.drainAdmitted(); }
+    finally { await this.env.OPERATIONS.finish({ id }); }
   }
 
   private async drainAdmitted(): Promise<void> {
@@ -149,9 +152,14 @@ export class AuditOperator extends WorkerEntrypoint<Env> {
     const event = JSON.stringify({ type: 'operator', requestId: input.requestId, role: input.role,
       subject: input.subject, path: input.path, phase: input.phase });
     const key = `operator/${encodeURIComponent(input.requestId)}-${encodeURIComponent(input.phase)}.json`;
-    const result = await this.env.AUDIT_BUCKET.put(key, event, {
-      onlyIf: new Headers({ 'If-None-Match': '*' }), httpMetadata: { contentType: 'application/json' },
-    });
+    let result: R2Object | null = null;
+    try {
+      result = await this.env.AUDIT_BUCKET.put(key, event, {
+        onlyIf: new Headers({ 'If-None-Match': '*' }), httpMetadata: { contentType: 'application/json' },
+      });
+    } catch (error) {
+      if (!await this.env.AUDIT_BUCKET.head(key)) throw error;
+    }
     if (!result) {
       const existing = await this.env.AUDIT_BUCKET.get(key);
       if (!existing || await existing.text() !== event) throw new Error('operator audit event conflict');

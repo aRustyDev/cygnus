@@ -15,6 +15,9 @@ type VaultEnv = { INTEGRITY_KEY: string; VAULT: DurableObjectNamespace<Vault>; A
   completePublication(input: { operationId: string; path: string; version: number; itemId: string; digest: string }): Promise<void>;
   publicationRecord(input: { operationId: string }): Promise<{ path: string; version: number } | null>;
   publicationHighWater(input: { path: string }): Promise<number>;
+  consumeRestore(input: { id: string; target: 'vault' | 'scheduler' }): Promise<{ bookmark: string }>;
+  recordRestoreBaseline(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string }): Promise<void>;
+  recordRestoreUndo(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string }): Promise<void>;
 } };
 
 function fail(message: string): never { throw new Error(message); }
@@ -32,6 +35,7 @@ export class Vault extends DurableObject<VaultEnv> {
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS stage_attempts (operation_id TEXT PRIMARY KEY)`);
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS rotation_receipts (operation_id TEXT PRIMARY KEY, path TEXT NOT NULL, version INTEGER NOT NULL, digest TEXT NOT NULL)`);
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS publication_outbox (operation_id TEXT PRIMARY KEY, path TEXT NOT NULL, version INTEGER NOT NULL, item_id TEXT NOT NULL, digest TEXT NOT NULL)`);
+      ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS quarantined_paths (path TEXT PRIMARY KEY, job_id TEXT NOT NULL)`);
 
     });
   }
@@ -42,6 +46,7 @@ export class Vault extends DurableObject<VaultEnv> {
       const publication = await this.env.OPERATIONS.publicationRecord({ operationId: input.operationId });
       const reservation = this.ctx.storage.transactionSync(() => {
         const sql = this.ctx.storage.sql;
+        if (sql.exec('SELECT path FROM quarantined_paths WHERE path = ?', input.path).toArray().length) fail('conflict: path is quarantined');
         const finished = sql.exec<{ path: string; version: number; digest: string }>('SELECT path, version, digest FROM operations WHERE operation_id = ?', input.operationId).toArray()[0];
         if (finished) {
           if (finished.path !== input.path) fail('conflict: operation ID reused');
@@ -84,9 +89,9 @@ export class Vault extends DurableObject<VaultEnv> {
     try {
       await this.env.OPERATIONS.begin({ id: admissionId, kind: 'vault-alarm' });
     } catch {
-      // Maintenance and Operations outages must not lose the reconciliation alarm.
-      await this.ctx.storage.setAlarm(Date.now() + 60_000);
-      return;
+      // Do not mutate the target database while maintenance may restore it.
+      // A future resume protocol must explicitly rearm stranded alarms.
+      throw new Error('maintenance: vault alarm admission unavailable');
     }
     try {
       const publications = this.ctx.storage.sql.exec<{ operation_id: string; path: string; version: number; item_id: string; digest: string }>(
@@ -125,6 +130,15 @@ export class Vault extends DurableObject<VaultEnv> {
 
   async currentBookmark(): Promise<string> {
     return this.ctx.storage.getCurrentBookmark();
+  }
+
+  async applyRestore(input: { id: string }): Promise<void> {
+    const permit = await this.env.OPERATIONS.consumeRestore({ id: input.id, target: 'vault' });
+    const baseline = await this.ctx.storage.getCurrentBookmark();
+    await this.env.OPERATIONS.recordRestoreBaseline({ id: input.id, target: 'vault', bookmark: baseline });
+    const undo = await this.ctx.storage.onNextSessionRestoreBookmark(permit.bookmark);
+    try { await this.env.OPERATIONS.recordRestoreUndo({ id: input.id, target: 'vault', bookmark: undo }); }
+    finally { this.ctx.abort('Restore scheduled; maintenance remains active'); }
   }
 
   async bookmarkForTime(input: { timestamp: number }): Promise<string> {
@@ -179,6 +193,7 @@ export class Vault extends DurableObject<VaultEnv> {
       if (alarmAt === null || alarmAt > Date.now() + 1000) await this.ctx.storage.setAlarm(Date.now() + 1000);
       const result = this.ctx.storage.transactionSync(() => {
         const sql = this.ctx.storage.sql;
+        if (sql.exec('SELECT path FROM quarantined_paths WHERE path = ?', input.path).toArray().length) fail('conflict: path is quarantined');
         const finished = sql.exec<{ path: string; version: number; digest: string }>('SELECT path, version, digest FROM operations WHERE operation_id = ?', input.operationId).toArray()[0];
         if (finished) {
           const row = sql.exec<VersionRow>('SELECT * FROM versions WHERE path = ? AND version = ?', finished.path, finished.version).toArray()[0];
@@ -214,6 +229,7 @@ export class Vault extends DurableObject<VaultEnv> {
 
   get(input: { path: string; version?: number }): VersionRow {
     const sql = this.ctx.storage.sql;
+    if (sql.exec('SELECT path FROM quarantined_paths WHERE path = ?', input.path).toArray().length) fail('conflict: path is quarantined');
     const current = sql.exec<{ current_version: number }>('SELECT current_version FROM paths WHERE path = ?', input.path).toArray()[0];
     const version = input.version ?? current?.current_version;
     if (!version) fail('not_found: secret');
@@ -255,10 +271,23 @@ export class Vault extends DurableObject<VaultEnv> {
     return this.guardMutation('markManaged', async () => {
       this.ctx.storage.transactionSync(() => {
         const sql = this.ctx.storage.sql;
+        if (sql.exec('SELECT path FROM quarantined_paths WHERE path = ?', input.path).toArray().length) fail('conflict: path is quarantined');
         sql.exec('INSERT OR IGNORE INTO paths (path) VALUES (?)', input.path);
         if (sql.exec('SELECT path FROM pending WHERE path = ?', input.path).toArray().length) fail('conflict: a write is pending');
         sql.exec('UPDATE paths SET managed = 1 WHERE path = ?', input.path);
         sql.exec('INSERT OR IGNORE INTO audit_outbox VALUES (?, ?, ?, NULL, ?)', input.requestId, 'manage', input.path, new Date().toISOString());
+      });
+    });
+  }
+
+  async quarantineRotation(input: { path: string; jobId: string; requestId: string }): Promise<void> {
+    return this.guardMutation('quarantine', async () => {
+      this.ctx.storage.transactionSync(() => {
+        const sql = this.ctx.storage.sql;
+        const row = sql.exec<{ job_id: string }>('SELECT job_id FROM quarantined_paths WHERE path = ?', input.path).toArray()[0];
+        if (row && row.job_id !== input.jobId) fail('conflict: path is quarantined by another job');
+        if (!row) sql.exec('INSERT INTO quarantined_paths VALUES (?, ?)', input.path, input.jobId);
+        sql.exec('INSERT OR IGNORE INTO audit_outbox VALUES (?, ?, ?, NULL, ?)', `${input.requestId}:quarantine`, 'rotation_quarantine', input.path, new Date().toISOString());
       });
     });
   }
@@ -417,6 +446,7 @@ export default class KvWorker extends WorkerEntrypoint<VaultEnv> {
 export class RotationKV extends WorkerEntrypoint<VaultEnv> {
   private vault() { return this.env.VAULT.getByName('default'); }
   async markManaged(input: { path: string; requestId?: string }) { return this.vault().markManaged({ path: input.path, requestId: input.requestId ?? crypto.randomUUID() }); }
+  async quarantineRotation(input: { path: string; jobId: string; requestId: string }) { return this.vault().quarantineRotation(input); }
   async reserveRotation(input: { path: string; jobId: string }) { return this.vault().reserve({ path: input.path, operationId: input.jobId, digest: null, kind: 'rotation' }); }
   async getReceipt(input: { path: string; jobId: string; version: number }) { return this.vault().rotationReceipt(input); }
   async promoteRotation(input: { path: string; jobId: string; itemId: string; digest: string }) {
@@ -451,6 +481,7 @@ export class AuditKV extends WorkerEntrypoint<VaultEnv> {
 export class VaultRecovery extends WorkerEntrypoint<VaultEnv> {
   private vault() { return this.env.VAULT.getByName('default'); }
   currentBookmark() { return this.vault().currentBookmark(); }
+  applyRestore(input: { id: string }) { return this.vault().applyRestore(input); }
   bookmarkForTime(input: { timestamp: number }) { return this.vault().bookmarkForTime(input); }
   paths(input: { after?: string; limit: number }) { return this.vault().recoveryPaths(input); }
   inspect(input: { path: string }) { return this.vault().recoveryPath(input); }

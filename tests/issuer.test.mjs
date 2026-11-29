@@ -167,3 +167,7 @@ test('a receipt archive failure prevents staging and keeps the issuer claim', as
     assert.equal(finished, 0);
   } finally { globalThis.fetch = originalFetch; }
 });
+
+test('issuer exposes no provider deletion operation', () => {
+  assert.equal(new Issuer({}, {}).retire, undefined);
+});

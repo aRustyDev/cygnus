@@ -70,6 +70,23 @@ function fixture() {
     setFailVerify(value) { failVerify = value; }, setItem(value) { item = value; }, get issueCount() { return issueCount; } };
 }
 
+test('scheduler restore archives baseline before scheduling and aborts on undo archival failure', async () => {
+  const f = fixture();
+  const events = [];
+  f.env.OPERATIONS.consumeRestore = async () => { events.push('consume'); return { bookmark: 'target' }; };
+  f.env.OPERATIONS.recordRestoreBaseline = async ({ bookmark }) => { events.push(`baseline:${bookmark}`); };
+  f.env.OPERATIONS.recordRestoreUndo = async () => { events.push('undo'); throw Error('archive unavailable'); };
+  f.sched.ctx.storage.getCurrentBookmark = async () => 'baseline';
+  f.sched.ctx.storage.onNextSessionRestoreBookmark = async bookmark => { events.push(`schedule:${bookmark}`); return 'exact-undo'; };
+  f.sched.ctx.abort = () => { events.push('abort'); };
+  await assert.rejects(f.sched.applyRestore({ id: 'preview' }), /archive unavailable/);
+  assert.deepEqual(events, ['consume', 'baseline:baseline', 'schedule:target', 'undo', 'abort']);
+  events.length = 0;
+  f.env.OPERATIONS.recordRestoreBaseline = async () => { events.push('baseline-failed'); throw Error('baseline unavailable'); };
+  await assert.rejects(f.sched.applyRestore({ id: 'preview' }), /baseline unavailable/);
+  assert.deepEqual(events, ['consume', 'baseline-failed']);
+});
+
 test('verification retry reconciles the staged item without issuing twice', async () => {
   const f = fixture();
   await f.worker.configure(f.config);
@@ -96,6 +113,48 @@ test('unknown issuance never starts a second call, even if the original workflow
   f.setItem({ itemId: 'late-item' });
   assert.equal((await f.worker.recover({ jobId: job.jobId })).state, 'complete');
   assert.equal(f.issueCount, 0);
+});
+
+test('quarantine converges through retries and fences stale scheduler completion', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config);
+  const job = await f.worker.start({ path: f.config.path });
+  let records = 0, fences = 0;
+  f.env.OPERATIONS.quarantineTarget = async () => { records++; };
+  f.env.KV.quarantineRotation = async () => { fences++; if (fences === 1) throw Error('temporary vault failure'); };
+  await assert.rejects(f.worker.quarantine({ jobId: job.jobId, requestId: 'request' }), /temporary vault failure/);
+  assert.equal((await f.worker.status({ jobId: job.jobId })).state, 'quarantining');
+  await f.sched.setState(job.jobId, 'complete', job.jobId, 1);
+  assert.equal((await f.worker.status({ jobId: job.jobId })).state, 'quarantining');
+  assert.equal((await f.worker.quarantine({ jobId: job.jobId, requestId: 'request' })).state, 'superseded');
+  assert.equal((await f.worker.quarantine({ jobId: job.jobId, requestId: 'request' })).state, 'superseded');
+  assert.equal(await f.worker.getSchedule({ path: f.config.path }), null);
+  assert.equal(records, 3);
+});
+
+test('retirement readiness requires the replacement credential to be adopted by old consumers', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config);
+  const old = await f.worker.start({ path: f.config.path });
+  f.env.OPERATIONS.quarantineTarget = async () => {};
+  f.env.KV.quarantineRotation = async () => {};
+  await f.worker.quarantine({ jobId: old.jobId, requestId: 'quarantine' });
+  const config = { ...f.config, path: 'access/replacement', serviceTokenId: 'c'.repeat(36) };
+  await f.worker.configure(config);
+  const replacement = await f.worker.start({ path: config.path });
+  let archived = 0;
+  f.env.OPERATIONS.recordRetirementReadiness = async input => { assert.equal(input.replacementJobId, replacement.jobId); archived++; };
+  await assert.rejects(f.worker.retirementReadiness({ jobId: old.jobId, replacementJobId: replacement.jobId, requestId: 'retire' }), /replacement must be/);
+  await f.workflow.run({ payload: { jobId: replacement.jobId } }, f.step);
+  await assert.rejects(f.worker.retirementReadiness({ jobId: old.jobId, replacementJobId: replacement.jobId, requestId: 'retire' }), /adoption is incomplete/);
+  await f.worker.acknowledge({ path: config.path, version: 1, role: 'reader', subject: 'workload', requestId: 'ack' });
+  const modified = { ...old, state: 'superseded', consumers: [...old.consumers, { role: 'reader', subject: 'missing' }] };
+  f.db.prepare('UPDATE jobs SET job = ? WHERE id = ?').run(JSON.stringify(modified), old.jobId);
+  await assert.rejects(f.worker.retirementReadiness({ jobId: old.jobId, replacementJobId: replacement.jobId, requestId: 'retire' }), /adoption is incomplete/);
+  f.db.prepare('UPDATE jobs SET job = ? WHERE id = ?').run(JSON.stringify({ ...old, state: 'superseded' }), old.jobId);
+  const readiness = await f.worker.retirementReadiness({ jobId: old.jobId, replacementJobId: replacement.jobId, requestId: 'retire' });
+  assert.equal(readiness.providerRevocationRequired, true);
+  assert.equal(archived, 1);
 });
 
 test('staged item without trusted receipt remains blocked and is never verified', async () => {
