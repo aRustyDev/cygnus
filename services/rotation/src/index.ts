@@ -200,16 +200,6 @@ export class RotationScheduler extends DurableObject<Env> {
       snapshot: this.snapshot(), pending: sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM history_outbox').toArray()[0].count };
   }
 
-  // Read the business state and its monotonic mutation revision together.
-  // Outbox drainage changes the SQLite bookmark without changing this evidence.
-  verificationState(jobId: string): { revision: number; job: Job | null; adoption: Adoption | null } {
-    const sql = this.ctx.storage.sql;
-    const revision = sql.exec<{ revision: number }>('SELECT revision FROM history_revision WHERE id = 1').toArray()[0].revision;
-    const row = sql.exec<{ job: string }>('SELECT job FROM jobs WHERE id = ?', jobId).toArray()[0];
-    const job = row ? JSON.parse(row.job) as Job : null;
-    return { revision, job, adoption: job ? this.adoption(job.path) : null };
-  }
-
   async drainHistory(): Promise<void> {
     return this.admitMutation('scheduler-history-drain', async () => {
       const rows = this.ctx.storage.sql.exec<{ revision: number; snapshot: string }>('SELECT revision, snapshot FROM history_outbox ORDER BY revision LIMIT 100').toArray();
@@ -625,9 +615,11 @@ export class RecoveryTarget extends WorkerEntrypoint<Env> {
     try {
       const manifest = await this.env.SOURCE_MANIFEST.recoveryManifest({ id: input.manifestId });
       if (!manifest || manifest.id !== input.manifestId || !validConsumers(manifest.consumers) || !Number.isFinite(Date.parse(manifest.createdAt))) throw new Error('conflict: source manifest invalid');
-      const [schedulerBookmark, vaultBookmark, schedulerEvidence] = await Promise.all([
-        scheduler(this.env).currentBookmark(), this.env.VAULT_RECOVERY.currentBookmark(), scheduler(this.env).verificationState(input.replacementJobId),
+      const schedulerBookmark = await scheduler(this.env).currentBookmark();
+      const [vaultBookmark, initialHistory] = await Promise.all([
+        this.env.VAULT_RECOVERY.currentBookmark(), scheduler(this.env).historyState(),
       ]);
+      const schedulerEvidence = recoverySchedulerEvidence(initialHistory, input.replacementJobId);
       const job = schedulerEvidence.job;
       if (!job || job.state !== 'complete' || job.path === manifest.path ||
           job.accountId.toLowerCase() !== manifest.accountId.toLowerCase() ||
@@ -653,9 +645,10 @@ export class RecoveryTarget extends WorkerEntrypoint<Env> {
       const active = await this.env.VAULT_RECOVERY.verifyActive({ path: job.path });
       if (active.version !== adoption.version) throw new Error('conflict: replacement is not the active credential');
       await this.env.ISSUER.verify({ ...job, version: active.version }, active.itemId);
-      const [sourceAfter, schedulerAfter, vaultAfter] = await Promise.all([
-        this.env.SOURCE_MANIFEST.recoveryManifest({ id: input.manifestId }), scheduler(this.env).verificationState(input.replacementJobId), this.env.VAULT_RECOVERY.currentBookmark(),
+      const [sourceAfter, historyAfter, vaultAfter] = await Promise.all([
+        this.env.SOURCE_MANIFEST.recoveryManifest({ id: input.manifestId }), scheduler(this.env).historyState(), this.env.VAULT_RECOVERY.currentBookmark(),
       ]);
+      const schedulerAfter = recoverySchedulerEvidence(historyAfter, input.replacementJobId);
       if (JSON.stringify(sourceAfter) !== JSON.stringify(manifest) || JSON.stringify(schedulerAfter) !== JSON.stringify(schedulerEvidence) || vaultAfter !== vaultBookmark) throw new Error('conflict: recovery state changed during verification');
       await this.env.OPERATIONS.assertEpoch(admission);
       const checkedAt = new Date().toISOString();
@@ -663,9 +656,10 @@ export class RecoveryTarget extends WorkerEntrypoint<Env> {
         manifestId: manifest.id, replacementJobId: job.jobId, version: active.version, sourceEpoch: manifest.epoch,
         schedulerBookmark, schedulerRevision: schedulerEvidence.revision, vaultBookmark, checkedAt, acknowledged: adoption.acknowledgements,
       } });
-      const [sourceFinal, schedulerFinal, vaultFinal] = await Promise.all([
-        this.env.SOURCE_MANIFEST.recoveryManifest({ id: input.manifestId }), scheduler(this.env).verificationState(input.replacementJobId), this.env.VAULT_RECOVERY.currentBookmark(),
+      const [sourceFinal, historyFinal, vaultFinal] = await Promise.all([
+        this.env.SOURCE_MANIFEST.recoveryManifest({ id: input.manifestId }), scheduler(this.env).historyState(), this.env.VAULT_RECOVERY.currentBookmark(),
       ]);
+      const schedulerFinal = recoverySchedulerEvidence(historyFinal, input.replacementJobId);
       if (JSON.stringify(sourceFinal) !== JSON.stringify(manifest) || JSON.stringify(schedulerFinal) !== JSON.stringify(schedulerEvidence) || vaultFinal !== vaultBookmark) throw new Error('conflict: recovery state changed during archival');
       await this.env.OPERATIONS.assertEpoch(admission);
       return { ready: true as const, evidenceId: admissionId, manifestId: manifest.id, sourceEpoch: manifest.epoch, sourcePath: manifest.path, replacementJobId: job.jobId,
@@ -675,6 +669,28 @@ export class RecoveryTarget extends WorkerEntrypoint<Env> {
       await this.env.OPERATIONS.finish({ id: admissionId });
     }
   }
+}
+
+// `historyState` is available on previously deployed Scheduler instances.
+// Parsing the snapshot avoids requiring a new RPC while an existing DO may
+// still be running an older Worker version. Its logical revision excludes
+// routine outbox drainage and catches business-state changes, including ABA.
+function recoverySchedulerEvidence(history: { revision: number; snapshot: string }, jobId: string): { revision: number; job: Job | null; adoption: Adoption | null } {
+  if (!Number.isSafeInteger(history.revision) || history.revision < 0 || typeof history.snapshot !== 'string') throw new Error('conflict: invalid scheduler history');
+  const state = JSON.parse(history.snapshot) as { jobs?: Array<{ id: string; path: string; state: string; job: string }>; adoption?: Array<{ path: string; version: number; job_id: string; deadline: number; consumers: string; acknowledgements: string }> };
+  if (!state || !Array.isArray(state.jobs) || !Array.isArray(state.adoption)) throw new Error('conflict: invalid scheduler snapshot');
+  const rows = state.jobs.filter(row => row && row.id === jobId);
+  if (rows.length > 1) throw new Error('conflict: duplicate scheduler job');
+  if (!rows.length) return { revision: history.revision, job: null, adoption: null };
+  const row = rows[0];
+  const job = JSON.parse(row.job) as Job;
+  if (!job || job.jobId !== jobId || job.path !== row.path || job.state !== row.state) throw new Error('conflict: invalid scheduler job');
+  const adoptions = state.adoption.filter(item => item && item.path === job.path);
+  if (adoptions.length > 1) throw new Error('conflict: duplicate scheduler adoption');
+  const source = adoptions[0];
+  const adoption = source ? { version: source.version, jobId: source.job_id, deadline: source.deadline,
+    consumers: JSON.parse(source.consumers), acknowledgements: JSON.parse(source.acknowledgements) } as Adoption : null;
+  return { revision: history.revision, job, adoption };
 }
 
 function scheduler(env: Env) { return env.SCHEDULER.getByName('rotation-scheduler'); }

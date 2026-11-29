@@ -156,7 +156,7 @@ test('clean namespace validates authenticated adoption after a simulated source 
   assert.equal(targetOps.state.status().outstanding,0);
   const archived = targetOps.objects.get(`replacement-evidence/${manifestId}/${job.jobId}/${report.evidenceId}.json`);
   assert.ok(archived);
-  assert.equal(JSON.parse(archived).schedulerRevision, target.sched.verificationState(job.jobId).revision);
+  assert.equal(JSON.parse(archived).schedulerRevision, target.sched.historyState().revision);
 });
 
 test('replacement verification binds fresh provider token and authenticated adoption to sealed source manifest', async () => {
@@ -230,7 +230,10 @@ test('replacement verification tolerates outbox drainage but rejects changed sch
   await f.worker.acknowledge({path:f.config.path,version:1,role:'reader',subject:'workload',requestId:'ack'});
   const verifier = new RecoveryTarget({}, f.env);
   const input = {manifestId:'manifest',replacementJobId:job.jobId};
-  const before = f.sched.verificationState(job.jobId);
+  // The durable object may still run a prior deployment that has historyState
+  // but has never implemented the newer verificationState RPC.
+  f.sched.verificationState = undefined;
+  const before = f.sched.historyState();
   f.env.ISSUER.verify = async () => {
     const events = await f.sched.auditEvents();
     await f.sched.ackAudit([events[0].id]);
@@ -238,7 +241,9 @@ test('replacement verification tolerates outbox drainage but rejects changed sch
     return {digest:'ok'};
   };
   assert.equal((await verifier.verifyReplacement(input)).ready, true);
-  assert.deepEqual(f.sched.verificationState(job.jobId), before);
+  const afterDrain = f.sched.historyState();
+  assert.equal(afterDrain.revision, before.revision);
+  assert.equal(afterDrain.snapshot, before.snapshot);
   f.env.ISSUER.verify = async () => {
     const changed = { ...f.config, intervalSeconds: f.config.intervalSeconds + 60 };
     await f.worker.configure(changed);
@@ -251,6 +256,16 @@ test('replacement verification tolerates outbox drainage but rejects changed sch
     return {digest:'ok'};
   };
   await assert.rejects(verifier.verifyReplacement(input), /recovery state changed during verification/);
+  const actualHistory = f.sched.historyState.bind(f.sched);
+  f.sched.historyState = () => ({ ...actualHistory(), snapshot: JSON.stringify({jobs: {}, adoption: []}) });
+  await assert.rejects(verifier.verifyReplacement(input), /invalid scheduler snapshot/);
+  f.sched.historyState = () => {
+    const history = actualHistory();
+    const snapshot = JSON.parse(history.snapshot);
+    snapshot.jobs.find(row => row.id === job.jobId).path = 'another/path';
+    return { ...history, snapshot: JSON.stringify(snapshot) };
+  };
+  await assert.rejects(verifier.verifyReplacement(input), /invalid scheduler job/);
 });
 
 test('scheduler restore archives baseline before scheduling and aborts on undo archival failure', async () => {
