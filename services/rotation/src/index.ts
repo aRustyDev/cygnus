@@ -596,7 +596,7 @@ export class RotationWorkflow extends WorkflowEntrypoint<Env, { jobId: string }>
     const id = crypto.randomUUID();
     await this.env.OPERATIONS.begin({ id, kind: 'rotation-workflow' });
     const result = await this.runAdmitted(event, step);
-    await this.env.RECOVERY_OPERATIONS.finish({ id });
+    await this.env.OPERATIONS.finish({ id });
     return result;
   }
 
@@ -616,15 +616,25 @@ export class RotationWorkflow extends WorkflowEntrypoint<Env, { jobId: string }>
       if (claimed) {
         try { item = await this.env.ISSUER.issue({ ...claimed, version: reservation.version }); } catch { /* Reconcile an unknown outcome below. */ }
       }
-      if (!item) item = await this.env.ADAPTER.findStagedVersion({ operationId: jobId });
-      const receipt = await this.env.KV.getReceipt({ path: job.path, jobId, version: reservation.version });
-      if (item && receipt) return { itemId: item.itemId };
+      // A failed lookup does not establish whether the provider rotated the
+      // credential. Enter operator recovery rather than exhausting Workflow
+      // retries while leaving the job indistinguishable from active issuance.
+      try {
+        if (!item) item = await this.env.ADAPTER.findStagedVersion({ operationId: jobId });
+        const receipt = await this.env.KV.getReceipt({ path: job.path, jobId, version: reservation.version });
+        if (item && receipt) return { itemId: item.itemId };
+      } catch { /* The staged item or its trusted receipt could not be confirmed. */ }
+      console.error(JSON.stringify({ event: 'rotation_reconciliation_unconfirmed', jobId, path: job.path,
+        previousExpiresAt: claimed?.previousExpiresAt ?? current.previousExpiresAt }));
       await scheduler(this.env).setState(jobId, 'needs_recovery');
-      const afterFailure = await scheduler(this.env).get(jobId);
-      console.error(JSON.stringify({ event: 'rotation_needs_recovery', jobId, path: job.path, previousExpiresAt: afterFailure?.previousExpiresAt }));
-      return null;
+      // A concurrent recovery or quarantine may have completed first; report
+      // the scheduler's state rather than claiming our attempted update won.
+      const after = await scheduler(this.env).get(jobId);
+      if (!after) throw new Error('rotation job not found');
+      if (after.state === 'needs_recovery') console.error(JSON.stringify({ event: 'rotation_needs_recovery', jobId, path: job.path, previousExpiresAt: after.previousExpiresAt }));
+      return { state: after.state };
     });
-    if (!staged) return { state: 'needs_recovery' };
+    if ('state' in staged) return { state: staged.state };
     const current = await scheduler(this.env).get(jobId);
     if (!current) throw new Error('rotation job not found');
     if (!validConsumers(current.consumers)) throw new Error('conflict: job requires consumer enrollment');
@@ -736,7 +746,7 @@ export default class RotationWorker extends WorkerEntrypoint<Env> {
     const id = crypto.randomUUID();
     await this.env.OPERATIONS.begin({ id, kind: 'rotation-cron' });
     await this.runScheduled();
-    await this.env.RECOVERY_OPERATIONS.finish({ id });
+    await this.env.OPERATIONS.finish({ id });
   }
 
   private async runScheduled(): Promise<void> {

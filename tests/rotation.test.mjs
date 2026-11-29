@@ -102,6 +102,25 @@ test('verification retry reconciles the staged item without issuing twice', asyn
   assert.equal(f.issueCount, 1);
 });
 
+test('workflow and cron finish normal admissions through the normal binding', async () => {
+  const f = fixture();
+  const active = new Map(), finished = [];
+  f.env.OPERATIONS.begin = async ({ id, kind }) => { active.set(id, kind); return { id, epoch: 1 }; };
+  f.env.OPERATIONS.finish = async ({ id }) => {
+    assert.ok(active.has(id), 'normal binding only finishes active normal admissions');
+    finished.push(active.get(id));
+    active.delete(id);
+  };
+  f.env.RECOVERY_OPERATIONS = { async finish() { throw Error('recovery binding cannot finish normal admissions'); } };
+  await f.worker.configure(f.config);
+  const job = await f.worker.start({ path: f.config.path });
+  assert.equal((await f.workflow.run({ payload: { jobId: job.jobId } }, f.step)).state, 'complete');
+  await f.worker.scheduled();
+  assert.ok(finished.includes('rotation-workflow'));
+  assert.ok(finished.includes('rotation-cron'));
+  assert.equal(active.size, 0);
+});
+
 test('unknown issuance never starts a second call, even if the original workflow has finished', async () => {
   const f = fixture();
   await f.worker.configure(f.config);
@@ -117,6 +136,69 @@ test('unknown issuance never starts a second call, even if the original workflow
   assert.equal((await f.worker.recover({ jobId: job.jobId })).state, 'complete');
   assert.equal(f.issueCount, 0);
 });
+
+for (const failingLookup of ['adapter', 'receipt']) {
+  test(`uncertain issuance with unavailable ${failingLookup} enters recovery without a second issuer call`, async () => {
+    const f = fixture();
+    await f.worker.configure(f.config);
+    let attempts = 0, promotions = 0, unavailable = true;
+    f.env.ISSUER.issue = async () => {
+      attempts++;
+      f.setItem({ itemId: 'staged-after-response-loss' });
+      throw Error('provider response lost');
+    };
+    f.env.ADAPTER.findStagedVersion = async () => {
+      if (unavailable && failingLookup === 'adapter') throw Error('sensitive upstream details');
+      return { itemId: 'staged-after-response-loss' };
+    };
+    f.env.KV.getReceipt = async () => {
+      if (unavailable && failingLookup === 'receipt') throw Error('sensitive upstream details');
+      return 'receipt';
+    };
+    f.env.KV.promoteRotation = async () => { promotions++; };
+    const job = await f.worker.start({ path: f.config.path });
+    const errors = [], originalError = console.error;
+    try {
+      console.error = value => errors.push(value);
+      assert.equal((await f.workflow.run({ payload: { jobId: job.jobId } }, f.step)).state, 'needs_recovery');
+    } finally { console.error = originalError; }
+    assert.equal((await f.worker.status({ jobId: job.jobId })).state, 'needs_recovery');
+    assert.equal(attempts, 1);
+    assert.equal(promotions, 0);
+    const alert = errors.map(value => JSON.parse(value)).find(value => value.event === 'rotation_needs_recovery');
+    assert.equal(alert.jobId, job.jobId);
+    assert.ok(alert.previousExpiresAt > Date.now());
+    assert.doesNotMatch(JSON.stringify(errors), /sensitive upstream details/);
+    unavailable = false;
+    assert.equal((await f.worker.recover({ jobId: job.jobId })).state, 'complete');
+    assert.equal(attempts, 1);
+    assert.equal(promotions, 1);
+  });
+}
+
+for (const concurrentState of ['complete', 'quarantining', 'superseded']) {
+  test(`reconciliation reports concurrent ${concurrentState} instead of a stale recovery state`, async () => {
+    const f = fixture();
+    await f.worker.configure(f.config);
+    f.env.ISSUER.issue = async () => { throw Error('provider response lost'); };
+    f.env.ADAPTER.findStagedVersion = async () => { throw Error('adapter unavailable'); };
+    const job = await f.worker.start({ path: f.config.path });
+    const setState = f.sched.setState.bind(f.sched);
+    f.sched.setState = async (...args) => {
+      const row = f.db.prepare('SELECT job FROM jobs WHERE id = ?').get(job.jobId);
+      const actual = { ...JSON.parse(row.job), state: concurrentState };
+      f.db.prepare('UPDATE jobs SET state = ?, job = ? WHERE id = ?').run(concurrentState, JSON.stringify(actual), job.jobId);
+      return setState(...args);
+    };
+    const errors = [], originalError = console.error;
+    try {
+      console.error = value => errors.push(value);
+      assert.equal((await f.workflow.run({ payload: { jobId: job.jobId } }, f.step)).state, concurrentState);
+    } finally { console.error = originalError; }
+    assert.equal((await f.worker.status({ jobId: job.jobId })).state, concurrentState);
+    assert.equal(errors.map(value => JSON.parse(value)).some(value => value.event === 'rotation_needs_recovery'), false);
+  });
+}
 
 test('quarantine converges through retries and fences stale scheduler completion', async () => {
   const f = fixture();
