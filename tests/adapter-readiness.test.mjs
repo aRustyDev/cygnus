@@ -11,6 +11,19 @@ const javascript = ts.transpileModule(source.replace('import { DurableObject, Wo
 const { default: Adapter, PasswordBridge } = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
 const capacityError = 'There is no container instance that can be provided to this Durable Object, try again later';
 
+test('bridge uses default-policy startup options and supplies its runtime secrets', async () => {
+  let started;
+  let probes = 0;
+  const container = { running: false, start(options) { started = options; }, async setInactivityTimeout() {}, getTcpPort() {
+    return { async fetch() { probes++; return new Response(null, {status:200}); } };
+  } };
+  const bridge = new PasswordBridge({ container }, { OP_SERVICE_ACCOUNT_TOKEN:'test-token', OP_VAULT_ID:'test-vault' });
+  const response = await bridge.fetch(new Request('http://container/health'));
+  assert.equal(response.status, 200);
+  assert.deepEqual(started, { enableInternet:true, env:{ OP_SERVICE_ACCOUNT_TOKEN:'test-token', OP_VAULT_ID:'test-vault' } });
+  assert.equal(probes, 2);
+});
+
 test('bridge propagates explicit capacity errors from its internal readiness probe', async () => {
   let health = 0;
   const container = { running: true, async setInactivityTimeout() {}, getTcpPort() {

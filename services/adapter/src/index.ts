@@ -44,8 +44,8 @@ export class PasswordBridge extends DurableObject<Env> {
         throw new Error("1Password adapter is not configured");
       }
       container.start({
-        image: container.images.base,
-        instance: "lite",
+        // The default scheduling policy supplies the image and instance type
+        // from the Container application, rather than from this start call.
         enableInternet: true,
         env: {
           OP_SERVICE_ACCOUNT_TOKEN: this.env.OP_SERVICE_ACCOUNT_TOKEN,

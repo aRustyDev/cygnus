@@ -115,8 +115,7 @@ async function json(request: Request): Promise<Record<string, unknown>> {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('invalid body');
   return body as Record<string, unknown>;
 }
-async function handle(request: Request, env: Env): Promise<Response> {
-    const requestId = crypto.randomUUID();
+async function handle(request: Request, env: Env, requestId: string): Promise<Response> {
     const rejectEarly = async (status: number, message: string) => {
       try { await env.AUDIT.record({ requestId, path: 'invalid-request', phase: 'failure', status }); }
       catch { return error(503, 'service unavailable'); }
@@ -792,19 +791,41 @@ async function operatorRequest(request: Request, env: Env): Promise<Response> {
   }
 }
 
+// These routes only read vault and identity state. Audit writes have their own
+// admissions, so a failed read cannot leave a late untracked mutation.
+function isVaultRead(request: Request, env: Env): boolean {
+  try {
+    const url = new URL(request.url);
+    const path = canonicalPath(url.pathname);
+    const mount = env.KV_MOUNT || 'secret';
+    if (request.method === 'GET' && path.startsWith(`v1/${mount}/data/`)) return true;
+    const metadata = `v1/${mount}/metadata`;
+    return (path === metadata || path.startsWith(`${metadata}/`)) &&
+      (request.method === 'LIST' || (request.method === 'GET' && url.searchParams.get('list') === 'true'));
+  } catch { return false; }
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     if (new URL(request.url).pathname.startsWith('/v1/operations/')) return operatorRequest(request, env);
     const id = crypto.randomUUID();
+    const readOnly = isVaultRead(request, env);
     let admission: { id: string; epoch: number };
-    try { admission = await env.OPERATIONS.begin({ id, kind: 'gateway' }); }
+    try { admission = await env.OPERATIONS.begin({ id, kind: readOnly ? 'gateway-read' : 'gateway' }); }
     catch { return error(503, 'service unavailable'); }
     let result: Response;
-    try { result = await handle(request, env); }
-    catch { return error(503, 'service unavailable'); }
+    try { result = await handle(request, env, id); }
+    catch {
+      if (readOnly) { try { await env.OPERATIONS.finish({ id }); } catch { /* remain fenced */ } }
+      return error(503, 'service unavailable');
+    }
     // A failed RPC can leave downstream work in flight. Keep its admission
-    // outstanding for reconciliation instead of allowing a premature restore.
-    if (result.status >= 500) return error(503, 'service unavailable');
+    // outstanding for reconciliation unless this is a read with independently
+    // fenced audit writes. The returned error carries no secret data.
+    if (result.status >= 500) {
+      if (readOnly) { try { await env.OPERATIONS.finish({ id }); } catch { /* remain fenced */ } }
+      return error(503, 'service unavailable');
+    }
     try {
       await env.OPERATIONS.assertEpoch(admission);
       await env.OPERATIONS.finish({ id });

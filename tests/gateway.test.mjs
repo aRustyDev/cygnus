@@ -38,6 +38,96 @@ test('reads preserve KV envelope and disable caching', async () => {
   assert.equal(result.headers.get('cache-control'),'no-store');
   assert.equal((await result.json()).data.data.password,'value');
 });
+
+test('failed KV reads release only the read admission and correlate audit IDs', async () => {
+  const active = new Map(), events = []; let admission;
+  const operations = {
+    async begin(input) { admission = input; active.set(input.id, input.kind); return {id:input.id,epoch:1}; },
+    async assertEpoch() {},
+    async finish({id}) { assert.ok(active.delete(id)); },
+  };
+  const tested = { ...env, OPERATIONS:operations,
+    AUDIT:{async record(event) { events.push(event); }},
+    KV:{...env.KV, async read() { throw Error('private capacity error'); }} };
+  const result = await gateway.fetch(req('secret/data/app'), tested);
+  assert.equal(result.status,503);
+  assert.doesNotMatch(JSON.stringify(await result.json()), /private capacity error/);
+  assert.equal(active.size,0);
+  assert.equal(admission.kind,'gateway-read');
+  assert.ok(events.length);
+  assert.ok(events.every(event => event.requestId === admission.id));
+});
+
+test('a read audit failure drains only the outer admission while a late audit remains fenced', async () => {
+  const active = new Map(); let paused = false, release;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const operations = {
+    async begin(input) { if (paused) throw Error('maintenance'); active.set(input.id,input.kind); return {id:input.id,epoch:1}; },
+    async assertEpoch() {}, async finish({id}) { assert.ok(active.delete(id)); },
+  };
+  let late;
+  const tested = { ...env, OPERATIONS:operations, AUDIT:{async record() {
+    late ??= blocked.then(() => operations.begin({id:'late-audit',kind:'audit-append'}));
+    throw Error('audit delivery uncertain');
+  }} };
+  const result = await gateway.fetch(req('secret/data/app'), tested);
+  assert.equal(result.status,503);
+  assert.equal(active.size,0);
+  paused = true;
+  release();
+  await assert.rejects(late, /maintenance/);
+  assert.equal(active.size,0);
+});
+
+test('a read does not clear an already admitted uncertain audit write', async () => {
+  const active = new Map(); let started = false;
+  const operations = {
+    async begin(input) { active.set(input.id,input.kind); return {id:input.id,epoch:1}; },
+    async assertEpoch() {}, async finish({id}) { assert.ok(active.delete(id)); },
+  };
+  const tested = { ...env, OPERATIONS:operations, AUDIT:{async record() {
+    if (!started) { started = true; await operations.begin({id:'audit-inflight',kind:'audit-append'}); }
+    throw Error('audit acknowledgement unknown');
+  }} };
+  assert.equal((await gateway.fetch(req('secret/data/app'),tested)).status,503);
+  assert.deepEqual([...active.entries()],[['audit-inflight','audit-append']]);
+});
+
+test('only canonical KV reads and metadata lists receive a read admission', async () => {
+  let admission;
+  const tested = { ...env, OPERATIONS:{
+    async begin(input) { admission = input; return {id:input.id,epoch:1}; },
+    async assertEpoch() {}, async finish() {},
+  }};
+  for (const [request, kind] of [
+    [req('secret/data/app'), 'gateway-read'],
+    [req('secret/metadata?list=true'), 'gateway-read'],
+    [req('secret/metadata/sub',{method:'LIST'}), 'gateway-read'],
+    [req('secret/data/app',{method:'POST',body:JSON.stringify({data:{x:1}})}), 'gateway'],
+    [req('secret/data/app%2Fother'), 'gateway'],
+    [req('rotation/jobs/job'), 'gateway'],
+  ]) {
+    await gateway.fetch(request, tested);
+    assert.equal(admission.kind,kind);
+  }
+});
+
+test('failed writes keep generic admissions and failed read completion stays fenced', async () => {
+  const active = new Map(); let failFinish = false;
+  const operations = {
+    async begin(input) { active.set(input.id,input.kind); return {id:input.id,epoch:1}; },
+    async assertEpoch() {}, async finish({id}) { if (failFinish) throw Error('finish outcome unknown'); active.delete(id); },
+  };
+  const tested = { ...env, OPERATIONS:operations,
+    KV:{...env.KV, async write() { throw Error('write outcome unknown'); }, async read() { throw Error('read unavailable'); }} };
+  const write = await gateway.fetch(req('secret/data/app',{method:'POST',body:JSON.stringify({data:{x:1}})}),tested);
+  assert.equal(write.status,503);
+  assert.deepEqual([...active.values()],['gateway']);
+  failFinish = true;
+  const read = await gateway.fetch(req('secret/data/app'),tested);
+  assert.equal(read.status,503);
+  assert.deepEqual([...active.values()],['gateway','gateway-read']);
+});
 test('write passes CAS and rejects bad requests and paths', async () => {
   const result = await gateway.fetch(req('secret/data/app',{method:'POST',body:JSON.stringify({data:{password:'x'},options:{cas:1}})}),env);
   assert.equal((await result.json()).data.version,2);
@@ -193,8 +283,10 @@ test('maintenance fencing drains successful requests and retains uncertain opera
   const tested = { ...env, OPERATIONS: operations };
   assert.equal((await gateway.fetch(req('secret/data/app'), tested)).status, 200);
   assert.equal(active.size, 0);
-  const unavailable = { ...tested, KV: { ...env.KV, read: async () => { throw Error('RPC lost'); } } };
+  const unavailable = { ...tested, KV: { ...env.KV, read: async () => { throw Error('RPC lost'); }, write: async () => { throw Error('RPC lost'); } } };
   assert.equal((await gateway.fetch(req('secret/data/app'), unavailable)).status, 503);
+  assert.equal(active.size, 0);
+  assert.equal((await gateway.fetch(req('secret/data/app',{method:'POST',body:JSON.stringify({data:{x:1}})}), unavailable)).status, 503);
   assert.equal(active.size, 1);
   paused = true;
   assert.equal((await gateway.fetch(req('secret/data/app'), tested)).status, 503);
