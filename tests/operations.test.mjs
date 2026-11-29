@@ -82,6 +82,10 @@ test('source recovery manifest anchors the pre-restore roster and is unavailable
   assert.equal(manifest.oldVersion, 2);
   assert.equal(manifest.attested, true);
   assert.deepEqual(await state.recoveryManifest({ id }), manifest);
+  const readArchive = state.env.OPERATIONS_ARCHIVE.get;
+  state.env.OPERATIONS_ARCHIVE.get = async key => key.startsWith('recovery-manifests/') ? { text: async () => 'corrupted' } : readArchive(key);
+  await assert.rejects(state.recoveryManifest({ id }), /archive differs/);
+  state.env.OPERATIONS_ARCHIVE.get = readArchive;
   const restore = { id: '22222222-2222-4222-8222-222222222222', target: 'vault', bookmark: 'target', undoBookmark: 'undo', reason: 'drill', operator: 'admin:op', requestId: 'r2' };
   await state.createRestorePreview(restore);
   await assert.rejects(state.recoveryManifest({ id }), /unavailable/);
@@ -116,6 +120,18 @@ test('manifest capture rejects a schedule retargeted after the previous job was 
   state.pause();
   state.beginRecoveryManifest({ id, path: config.path, evidence: 'reviewed', operator: 'admin:op', requestId: 'r', attested: true });
   await assert.rejects(state.completeRecoveryManifest({ id, scheduler: { revision: 1, snapshot, pending: 0, rebased: false }, bookmark: 'bookmark' }), /adopted source target differs/);
+  state.cancelRecoveryManifest({ id });
+});
+
+test('manifest capture rejects a schedule without an adopted source credential', async () => {
+  const state = fixture();
+  const id = crypto.randomUUID();
+  const config = { path: 'access/old', accountId: 'a'.repeat(32), serviceTokenId: 'b'.repeat(36), probeUrl: 'https://probe.example/', consumers: [{ role: 'reader', subject: 'workload' }] };
+  const snapshot = JSON.stringify({ schedules: [{ path: config.path, config: JSON.stringify(config) }], pendingSchedules: [], jobs: [], adoption: [] });
+  await state.recordSchedulerHistory({ revision: 1, snapshot });
+  state.pause();
+  state.beginRecoveryManifest({ id, path: config.path, evidence: 'reviewed', operator: 'admin:op', requestId: 'r', attested: true });
+  await assert.rejects(state.completeRecoveryManifest({ id, scheduler: { revision: 1, snapshot, pending: 0, rebased: false }, bookmark: 'bookmark' }), /adoption invalid/);
   state.cancelRecoveryManifest({ id });
 });
 

@@ -264,8 +264,11 @@ export class RotationScheduler extends DurableObject<Env> {
   async alarm(): Promise<void> {
     const id = crypto.randomUUID();
     await this.env.OPERATIONS.begin({ id, kind: 'rotation-alarm' });
-    await this.drainAlarm();
-    await this.env.OPERATIONS.finish({ id });
+    // Nested scheduler mutations and external audit/history writes carry their
+    // own admissions. Once this invocation stops, release its outer fence even
+    // if a pause rejected a nested admission or a nested result is uncertain.
+    try { await this.drainAlarm(); }
+    finally { await this.env.OPERATIONS.finish({ id }); }
   }
 
   private async drainAlarm(): Promise<void> {

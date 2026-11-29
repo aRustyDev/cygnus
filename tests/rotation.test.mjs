@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { readFile } from 'node:fs/promises';
 import ts from 'typescript';
+import gateway from '../services/gateway/src/index.ts';
 
 globalThis.RotationBase = class { constructor(ctx, env) { this.ctx = ctx; this.env = env; } };
 const source = await readFile(new URL('../services/rotation/src/index.ts', import.meta.url), 'utf8');
@@ -11,6 +12,31 @@ const js = ts.transpileModule(source.replace(
   'const DurableObject = globalThis.RotationBase, WorkerEntrypoint = globalThis.RotationBase, WorkflowEntrypoint = globalThis.RotationBase;',
 ), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
 const { RotationScheduler, RotationWorkflow, SchedulerRecovery, RecoveryTarget, default: Rotation } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+globalThis.OperationsIntegrationBase = class { constructor(ctx, env) { this.ctx = ctx; this.env = env; } };
+const opsSource = (await readFile(new URL('../services/operations/src/index.ts', import.meta.url), 'utf8')).replace(
+  "import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.OperationsIntegrationBase, WorkerEntrypoint = globalThis.OperationsIntegrationBase;',
+);
+const opsJs = ts.transpileModule(opsSource, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
+const { OperationsState } = await import(`data:text/javascript;base64,${Buffer.from(opsJs).toString('base64')}`);
+
+function integrationOperations() {
+  const db = new DatabaseSync(':memory:');
+  const objects = new Map();
+  const storage = {
+    sql: { exec(query, ...params) {
+      const statement = db.prepare(query);
+      const rows = statement.columns().length ? statement.all(...params) : (statement.run(...params), []);
+      return { toArray: () => rows, one: () => { if (rows.length !== 1) throw Error('expected one row'); return rows[0]; } };
+    } },
+    transactionSync(fn) { db.exec('BEGIN'); try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; } },
+  };
+  const OPERATIONS_ARCHIVE = {
+    async put(key, value) { if (objects.has(key)) return null; objects.set(key,value); return {}; },
+    async get(key) { return objects.has(key) ? { text: async () => objects.get(key) } : null; },
+    async head(key) { return objects.has(key) ? {} : null; },
+  };
+  return { state:new OperationsState({storage,blockConcurrencyWhile: fn => fn()},{OPERATIONS_ARCHIVE}), objects };
+}
 
 function fixture() {
   const db = new DatabaseSync(':memory:');
@@ -70,6 +96,65 @@ function fixture() {
   return { worker, workflow, sched, env, config, step, jobs, db, auditEvents,
     setFailVerify(value) { failVerify = value; }, setItem(value) { item = value; }, get issueCount() { return issueCount; } };
 }
+
+test('clean namespace validates authenticated adoption after a simulated source rollback', async () => {
+  const source = fixture(), target = fixture();
+  const sourceOps = integrationOperations(), targetOps = integrationOperations();
+  source.env.OPERATIONS = sourceOps.state;
+  source.sched.env = source.env;
+  source.sched.ctx.storage.getCurrentBookmark = async () => 'source-bookmark';
+  source.env.ISSUER.issue = async () => { source.setItem({itemId:'source-item'}); return {itemId:'source-item',digest:'source-digest'}; };
+  source.env.KV.promoteRotation = async ({path,jobId,itemId,digest}) => {
+    const publication = {operationId:jobId,path,version:1,itemId,digest};
+    await sourceOps.state.preparePublication(publication);
+    await sourceOps.state.completePublication(publication);
+  };
+  await source.worker.configure(source.config);
+  const old = await source.worker.start({path:source.config.path});
+  await source.workflow.run({payload:{jobId:old.jobId}},source.step);
+  await source.worker.acknowledge({path:source.config.path,version:1,role:'reader',subject:'workload',requestId:'source-ack'});
+  await source.sched.drainHistory();
+  assert.equal(source.sched.historyState().pending,0);
+  sourceOps.state.pause();
+  const manifestId = crypto.randomUUID();
+  sourceOps.state.beginRecoveryManifest({id:manifestId,path:source.config.path,evidence:'verified test roster',operator:'operator:test',requestId:'capture',attested:true});
+  const manifest = await sourceOps.state.completeRecoveryManifest({id:manifestId,scheduler:source.sched.historyState(),bookmark:'source-bookmark'});
+  // Model an older Scheduler snapshot in local SQLite. This is not Cloudflare PITR.
+  source.db.prepare('DELETE FROM adoption WHERE path = ?').run(source.config.path);
+  assert.equal(source.sched.adoption(source.config.path),null);
+  assert.deepEqual(await sourceOps.state.recoveryManifest({id:manifestId}),manifest);
+
+  target.env.OPERATIONS = targetOps.state;
+  target.env.EVIDENCE_OPERATIONS = targetOps.state;
+  target.env.SOURCE_MANIFEST = sourceOps.state;
+  target.sched.env = target.env;
+  target.sched.ctx.storage.getCurrentBookmark = async () => 'target-scheduler';
+  target.env.VAULT_RECOVERY = { async currentBookmark() { return 'target-vault'; }, async verifyActive() { return {version:1,itemId:'target-item'}; } };
+  target.env.ISSUER.issue = async () => { target.setItem({itemId:'target-item'}); return {itemId:'target-item',digest:'target-digest'}; };
+  target.env.ISSUER.verify = async () => ({digest:'target-digest'});
+  // Provider creation time and credential verification are simulated in this local test.
+  target.env.ISSUER.inspectToken = async () => ({createdAt:new Date(Date.parse(manifest.createdAt)+1000).toISOString(),expiresAt:null});
+  const config = {...target.config,path:'access/replacement',serviceTokenId:'c'.repeat(36)};
+  await target.worker.configure(config);
+  const job = await target.worker.start({path:config.path});
+  await target.workflow.run({payload:{jobId:job.jobId}},target.step);
+  const verifier = new RecoveryTarget({},target.env);
+  const input = {manifestId,replacementJobId:job.jobId};
+  await assert.rejects(verifier.verifyReplacement(input),/adoption is incomplete/);
+
+  const gatewayEnv = { OPERATIONS:targetOps.state, ROTATION:target.worker, AUDIT:{async record(){}},
+    IDENTITY:{async lookup(token) { return token === 'consumer-token' ? {role:'reader',subject:'workload',expiresAt:Date.now()+60000} : null; }},
+    POLICY:{async authorize(role,path,capability) { return role === 'reader' && path === `secret/data/${config.path}` && capability === 'read'; }} };
+  const acknowledge = token => gateway.fetch(new Request('https://example.test/v1/rotation/ack', {method:'POST',headers:{'x-vault-token':token},body:JSON.stringify({path:config.path,version:1,subject:'untrusted-input'})}), gatewayEnv);
+  assert.equal((await acknowledge('wrong-token')).status,403);
+  assert.equal((await acknowledge('consumer-token')).status,200);
+  const report = await verifier.verifyReplacement(input);
+  assert.deepEqual(report.acknowledged,[{role:'reader',subject:'workload'}]);
+  assert.equal(report.sourceResumeAuthorized,false);
+  assert.equal(sourceOps.state.status().maintenance,true);
+  assert.equal(targetOps.state.status().outstanding,0);
+  assert.ok(targetOps.objects.has(`replacement-evidence/${manifestId}/${job.jobId}/${report.evidenceId}.json`));
+});
 
 test('replacement verification binds fresh provider token and authenticated adoption to sealed source manifest', async () => {
   const f = fixture();
@@ -581,6 +666,32 @@ test('scheduler alarm leaves storage unchanged during maintenance and cron drain
   await f.worker.scheduled();
   assert.deepEqual(await f.sched.auditEvents(), []);
   assert.ok(f.auditEvents.has('maintenance-test:rotation-configured'));
+});
+
+test('alarm releases its outer admission if maintenance rejects a nested history drain', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config);
+  const open = new Map();
+  f.env.OPERATIONS.begin = async ({id,kind}) => {
+    if (kind === 'scheduler-history-drain') throw Error('maintenance');
+    open.set(id,kind); return {id,epoch:1};
+  };
+  f.env.OPERATIONS.finish = async ({id}) => { assert.ok(open.delete(id)); };
+  await assert.rejects(f.sched.alarm(), /maintenance/);
+  assert.equal(open.size,0);
+  assert.ok(f.sched.historyState().pending > 0);
+});
+
+test('alarm releases its outer admission while uncertain nested history remains fenced', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config);
+  const open = new Map();
+  f.env.OPERATIONS.begin = async ({id,kind}) => { open.set(id,kind); return {id,epoch:1}; };
+  f.env.OPERATIONS.finish = async ({id}) => { assert.ok(open.delete(id)); };
+  f.env.OPERATIONS.recordSchedulerHistory = async () => { throw Error('history archive outcome unknown'); };
+  await assert.rejects(f.sched.alarm(), /outcome unknown/);
+  assert.deepEqual([...open.values()], ['scheduler-history-drain']);
+  assert.ok(f.sched.historyState().pending > 0);
 });
 
 test('scheduler history captures post-transaction state and retries failed archive', async () => {
