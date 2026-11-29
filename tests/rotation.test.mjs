@@ -62,7 +62,7 @@ function fixture() {
   let failVerify = false;
   const auditEvents = new Map();
   const env = {
-    OPERATIONS: { async begin({ id }) { return { id, epoch: 1 }; }, async finish() {}, async recordSchedulerHistory() {} },
+    OPERATIONS: { async begin({ id }) { return { id, epoch: 1 }; }, async assertEpoch() {}, async finish() {}, async recordSchedulerHistory() {} },
     ALLOWED_PROBE_HOSTS: 'probe.example.com',
     SCHEDULER: { getByName: () => sched },
     ROTATION_WORKFLOW: {
@@ -85,6 +85,7 @@ function fixture() {
       auditEvents.set(key, event);
     } },
   };
+  env.OPERATIONS.beginWorkflowLaunch = async ({ id, jobId }) => env.OPERATIONS.begin({ id, kind: `rotation-workflow-launch:${jobId}` });
   env.RECOVERY_OPERATIONS = env.OPERATIONS;
   const config = { path: 'access/test', accountId: 'a'.repeat(32), serviceTokenId: 'b'.repeat(36),
     probeUrl: 'https://probe.example.com/check', intervalSeconds: 8000, graceSeconds: 4000, refreshSeconds: 600,
@@ -415,6 +416,137 @@ test('workflow and cron finish normal admissions through the normal binding', as
   assert.equal(active.size, 0);
 });
 
+test('a known existing Workflow converges without a second create', async () => {
+  const f = fixture();
+  let creates = 0;
+  const create = f.env.ROTATION_WORKFLOW.create;
+  f.env.ROTATION_WORKFLOW.create = async input => { creates++; return create(input); };
+  await f.worker.configure(f.config);
+  const first = await f.worker.start({ path: f.config.path });
+  const again = await f.worker.start({ path: f.config.path });
+  assert.equal(again.jobId, first.jobId);
+  assert.equal(creates, 1);
+});
+
+test('an older Operations binding fails closed before Workflow creation', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config);
+  delete f.env.OPERATIONS.beginWorkflowLaunch;
+  await assert.rejects(f.worker.start({ path: f.config.path }), /beginWorkflowLaunch/);
+  assert.equal(f.jobs.size, 0);
+});
+
+test('pause before Workflow create releases only the unused launch admission', async () => {
+  const f = fixture(), operations = integrationOperations();
+  f.env.OPERATIONS = {
+    async begin(input) { return operations.state.begin(input); },
+    async beginWorkflowLaunch(input) { return operations.state.beginWorkflowLaunch(input); },
+    async assertEpoch(input) { return operations.state.assertEpoch(input); },
+    async finish(input) { return operations.state.finish(input); },
+    async recordSchedulerHistory() {},
+  };
+  await f.worker.configure(f.config);
+  f.env.ROTATION_WORKFLOW.get = async () => {
+    operations.state.pause();
+    return { async status() { return { status: undefined }; }, async restart() {} };
+  };
+  await assert.rejects(f.worker.start({ path: f.config.path }), /no longer valid/);
+  assert.equal(f.jobs.size, 0);
+  assert.deepEqual(operations.state.status(), { epoch: 2, maintenance: true, outstanding: 0 });
+});
+
+test('uncertain Workflow create fences retries for that job without retrying create', async () => {
+  const f = fixture(), operations = integrationOperations();
+  f.env.OPERATIONS = {
+    async begin(input) { return operations.state.begin(input); },
+    async beginWorkflowLaunch(input) { return operations.state.beginWorkflowLaunch(input); },
+    async assertEpoch(input) { return operations.state.assertEpoch(input); },
+    async finish(input) { return operations.state.finish(input); },
+    async recordSchedulerHistory() {},
+  };
+  await f.worker.configure(f.config);
+  let creates = 0;
+  f.env.ROTATION_WORKFLOW.create = async () => { creates++; throw Error('create acknowledgement lost'); };
+  await assert.rejects(f.worker.start({ path: f.config.path }), /acknowledgement lost/);
+  await assert.rejects(f.worker.start({ path: f.config.path }), /launch outcome is unresolved/);
+  assert.equal(creates, 1);
+  const admissions = operations.state.outstandingAdmissions({ limit: 100 });
+  assert.equal(admissions.length, 1);
+  assert.match(admissions[0].kind, /^rotation-workflow-launch:/);
+  operations.state.pause();
+  assert.throws(() => operations.state.resume(), /not drained/);
+});
+
+test('an unconfirmed lookup followed by duplicate create retains the launch fence', async () => {
+  const f = fixture(), operations = integrationOperations();
+  f.env.OPERATIONS = {
+    async begin(input) { return operations.state.begin(input); },
+    async beginWorkflowLaunch(input) { return operations.state.beginWorkflowLaunch(input); },
+    async assertEpoch(input) { return operations.state.assertEpoch(input); },
+    async finish(input) { return operations.state.finish(input); },
+    async recordSchedulerHistory() {},
+  };
+  await f.worker.configure(f.config);
+  let creates = 0;
+  f.env.ROTATION_WORKFLOW.get = async () => { throw Error('transient lookup failure'); };
+  f.env.ROTATION_WORKFLOW.create = async () => { creates++; throw Error('duplicate workflow id'); };
+  await assert.rejects(f.worker.start({ path: f.config.path }), /duplicate workflow id/);
+  await assert.rejects(f.worker.start({ path: f.config.path }), /launch outcome is unresolved/);
+  assert.equal(creates, 1);
+  const admissions = operations.state.outstandingAdmissions({ limit: 100 });
+  assert.equal(admissions.length, 1);
+  assert.match(admissions[0].kind, /^rotation-workflow-launch:/);
+});
+
+test('pause while Workflow create is in flight retains the launch admission until acknowledgement', async () => {
+  const f = fixture(), operations = integrationOperations();
+  f.env.OPERATIONS = {
+    async begin(input) { return operations.state.begin(input); },
+    async beginWorkflowLaunch(input) { return operations.state.beginWorkflowLaunch(input); },
+    async assertEpoch(input) { return operations.state.assertEpoch(input); },
+    async finish(input) { return operations.state.finish(input); },
+    async recordSchedulerHistory() {},
+  };
+  await f.worker.configure(f.config);
+  let started, release;
+  const startedPromise = new Promise(resolve => { started = resolve; });
+  const blocked = new Promise(resolve => { release = resolve; });
+  f.env.ROTATION_WORKFLOW.create = async ({id}) => { started(); await blocked; f.jobs.set(id, 'running'); };
+  const result = f.worker.start({ path: f.config.path });
+  await startedPromise;
+  assert.deepEqual(operations.state.pause(), { epoch: 2, maintenance: true, outstanding: 1 });
+  assert.throws(() => operations.state.resume(), /not drained/);
+  release();
+  await result;
+  assert.deepEqual(operations.state.status(), { epoch: 2, maintenance: true, outstanding: 0 });
+});
+
+test('an uncertain scheduled Workflow restart does not issue a second mutation', async () => {
+  const f = fixture(), operations = integrationOperations();
+  f.env.OPERATIONS = {
+    async begin(input) { return operations.state.begin(input); },
+    async beginWorkflowLaunch(input) { return operations.state.beginWorkflowLaunch(input); },
+    async assertEpoch(input) { return operations.state.assertEpoch(input); },
+    async finish(input) { return operations.state.finish(input); },
+    async recordSchedulerHistory() {},
+  };
+  await f.worker.configure(f.config);
+  const job = await f.worker.start({ path: f.config.path });
+  f.jobs.set(job.jobId, 'errored');
+  let restarts = 0, creates = 0;
+  f.env.ROTATION_WORKFLOW.get = async () => ({ async status() { return { status: 'errored' }; },
+    async restart() { restarts++; throw Error('restart outcome unknown'); } });
+  f.env.ROTATION_WORKFLOW.create = async () => { creates++; };
+  await assert.rejects(f.worker.scheduled(), /outcome uncertain/);
+  assert.equal(restarts, 1);
+  assert.equal(creates, 0);
+  const admissions = operations.state.outstandingAdmissions({ limit: 100 });
+  assert.ok(admissions.some(row => row.kind === `rotation-workflow-launch:${job.jobId}`));
+  await assert.rejects(f.worker.scheduled(), /outcome uncertain/);
+  assert.equal(restarts, 1);
+  assert.equal(creates, 0);
+});
+
 test('cron skips an unacknowledged rotation without leaving an admission open', async () => {
   const f = fixture();
   const active = new Map();
@@ -437,13 +569,19 @@ test('cron skips an unacknowledged rotation without leaving an admission open', 
 test('cron retains its admission when workflow creation has an uncertain outcome', async () => {
   const f = fixture();
   const active = new Map();
-  f.env.OPERATIONS.begin = async ({ id, kind }) => { active.set(id, kind); return { id, epoch: 1 }; };
+  f.env.OPERATIONS.begin = async ({ id, kind }) => {
+    if (kind.startsWith('rotation-workflow-launch:') && [...active.values()].includes(kind)) throw Error('conflict: workflow launch outcome is unresolved');
+    active.set(id, kind); return { id, epoch: 1 };
+  };
   f.env.OPERATIONS.finish = async ({ id }) => { assert.ok(active.delete(id)); };
   await f.worker.configure(f.config);
   f.db.prepare('UPDATE schedules SET next_due = 0 WHERE path = ?').run(f.config.path);
-  f.env.ROTATION_WORKFLOW.create = async () => { throw Error('creation outcome unknown'); };
+  let calls = 0;
+  f.env.ROTATION_WORKFLOW.create = async () => { calls++; throw Error('creation outcome unknown'); };
   await assert.rejects(f.worker.scheduled(), /outcome uncertain/);
-  assert.deepEqual([...active.values()], ['rotation-cron']);
+  assert.equal(calls, 1);
+  assert.equal([...active.values()].filter(kind => kind === 'rotation-cron').length, 1);
+  assert.equal([...active.values()].filter(kind => kind.startsWith('rotation-workflow-launch:')).length, 1);
 });
 
 test('cron treats a schedule disabled after due discovery as a known no-op', async () => {

@@ -30,6 +30,9 @@ export class OperationsState extends DurableObject<Env> {
       ctx.storage.sql.exec("INSERT OR IGNORE INTO token_replay (id, cursor, next_generation) VALUES (1, '', 0)");
       ctx.storage.sql.exec('UPDATE token_replay SET next_generation = MAX(next_generation, COALESCE((SELECT MAX(generation) FROM token_registry), 0)) WHERE id = 1');
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS admissions (id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, kind TEXT NOT NULL, completed INTEGER NOT NULL DEFAULT 0)');
+      // A timed-out Workflow create/restart must fence any further attempt for
+      // that job until its outcome has been reconciled.
+      ctx.storage.sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS active_workflow_launch ON admissions(kind) WHERE completed = 0 AND kind GLOB 'rotation-workflow-launch:*'");
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS issuer_attempts (job_id TEXT PRIMARY KEY, path TEXT NOT NULL, account_id TEXT NOT NULL, token_id TEXT NOT NULL, admission_id TEXT NOT NULL, created_at TEXT NOT NULL)');
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS quarantined_targets (path TEXT PRIMARY KEY, account_id TEXT NOT NULL, token_id TEXT NOT NULL, job_id TEXT NOT NULL UNIQUE, UNIQUE(account_id, token_id))');
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS vault_publications (operation_id TEXT PRIMARY KEY, path TEXT NOT NULL, version INTEGER NOT NULL, item_id TEXT NOT NULL, digest TEXT NOT NULL, completed INTEGER NOT NULL DEFAULT 0, UNIQUE(path, version))');
@@ -866,14 +869,25 @@ export class OperationsState extends DurableObject<Env> {
     if (!input.id || !input.kind) throw new Error('invalid admission');
     const normalizedKind = input.kind.toLowerCase();
     if (normalizedKind.startsWith('quarantine-reapply:') || normalizedKind === 'scheduler-history-recovery' || normalizedKind === 'recovery-manifest') throw new Error('invalid reserved admission kind');
+    const launch = normalizedKind.startsWith('rotation-workflow-launch:');
+    if (launch && !/^rotation-workflow-launch:[0-9a-f-]{36}$/.test(normalizedKind)) throw new Error('invalid workflow launch admission');
+    const kind = launch ? normalizedKind : input.kind;
     return this.ctx.storage.transactionSync(() => {
       const state = this.status();
       if (state.maintenance) throw new Error('maintenance: service unavailable');
       const old = this.ctx.storage.sql.exec<Admission & { completed: number }>('SELECT id, epoch, kind, completed FROM admissions WHERE id = ?', input.id).toArray()[0];
       if (old) throw new Error('conflict: admission ID already used');
-      this.ctx.storage.sql.exec('INSERT INTO admissions (id, epoch, kind) VALUES (?, ?, ?)', input.id, state.epoch, input.kind);
-      return { id: input.id, epoch: state.epoch, kind: input.kind };
+      if (launch && this.ctx.storage.sql.exec('SELECT id FROM admissions WHERE kind = ? AND completed = 0', kind).toArray().length) {
+        throw new Error('conflict: workflow launch outcome is unresolved');
+      }
+      this.ctx.storage.sql.exec('INSERT INTO admissions (id, epoch, kind) VALUES (?, ?, ?)', input.id, state.epoch, kind);
+      return { id: input.id, epoch: state.epoch, kind };
     });
+  }
+
+  beginWorkflowLaunch(input: { id: string; jobId: string }): Admission {
+    if (!input || typeof input.jobId !== 'string' || !/^[0-9a-f-]{36}$/i.test(input.jobId)) throw new Error('invalid workflow launch admission');
+    return this.begin({ id: input.id, kind: `rotation-workflow-launch:${input.jobId}` });
   }
 
   assertEpoch(input: { id: string; epoch: number }): void {
@@ -1070,6 +1084,7 @@ export default class Operations extends WorkerEntrypoint<Env> {
   removeTokenIfIdle(input: { id: string; generation: number }) { return this.state().removeTokenIfIdle(input); }
   nextTokenBatch() { return this.state().nextTokenBatch(); }
   begin(input: { id: string; kind: string }) { return this.state().begin(input); }
+  beginWorkflowLaunch(input: { id: string; jobId: string }) { return this.state().beginWorkflowLaunch(input); }
   assertEpoch(input: { id: string; epoch: number }) { return this.state().assertEpoch(input); }
   finish(input: { id: string }) { return this.state().finish(input); }
   claimIssue(input: Issue) { return this.state().claimIssue(input); }

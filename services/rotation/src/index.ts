@@ -43,6 +43,7 @@ type SourceManifest = { id: string; epoch: number; createdAt: string; path: stri
 interface Env {
   OPERATIONS: {
     begin(input: { id: string; kind: string }): Promise<{ id: string; epoch: number }>;
+    beginWorkflowLaunch(input: { id: string; jobId: string }): Promise<{ id: string; epoch: number }>;
     assertEpoch(input: { id: string; epoch: number }): Promise<void>;
     finish(input: { id: string }): Promise<void>;
     quarantineTarget(input: { path: string; jobId: string; accountId: string; serviceTokenId: string }): Promise<void>;
@@ -814,14 +815,35 @@ export default class RotationWorker extends WorkerEntrypoint<Env> {
   }
 
   private async launch(job: Job): Promise<void> {
-    if (job.state === 'reserved') {
-      try { await this.env.ROTATION_WORKFLOW.create({ id: job.jobId, params: { jobId: job.jobId } }); }
-      catch (error) {
-        // A repeated trigger can race the creation of the same workflow ID.
-        const instance = await this.env.ROTATION_WORKFLOW.get(job.jobId);
-        const status = await instance.status();
-        if (!status?.status) throw error;
+    if (job.state === 'reserved') await this.ensureWorkflow(job, false);
+  }
+
+  private async ensureWorkflow(job: Job, restartErrored: boolean): Promise<void> {
+    const id = crypto.randomUUID();
+    // This explicit RPC is absent in older Operations deployments, so a
+    // mixed-version rollout fails closed rather than skipping per-job fencing.
+    const admission = await this.env.OPERATIONS.beginWorkflowLaunch({ id, jobId: job.jobId });
+    let mutationStarted = false;
+    try {
+      // A successful lookup converges on an existing Workflow without another
+      // create. A failed lookup cannot establish absence: if the subsequent
+      // create fails for any reason, including a duplicate ID, retain the fence.
+      let instance: Awaited<ReturnType<Env['ROTATION_WORKFLOW']['get']>> | undefined;
+      let status: Awaited<ReturnType<NonNullable<typeof instance>['status']>> | undefined;
+      try { instance = await this.env.ROTATION_WORKFLOW.get(job.jobId); status = await instance.status(); }
+      catch { /* The attempted create below remains independently fenced. */ }
+      if (!status?.status || (restartErrored && status.status === 'errored')) {
+        await this.env.OPERATIONS.assertEpoch(admission);
+        mutationStarted = true;
+        if (status?.status === 'errored' && instance) await instance.restart();
+        else await this.env.ROTATION_WORKFLOW.create({ id: job.jobId, params: { jobId: job.jobId } });
       }
+      await this.env.OPERATIONS.finish({ id });
+    } catch (error) {
+      // Once create/restart has been dispatched, a failed reply cannot prove
+      // the remote side stopped. Its admission remains until reconciliation.
+      if (!mutationStarted) await this.env.OPERATIONS.finish({ id });
+      throw error;
     }
   }
 
@@ -910,16 +932,8 @@ export default class RotationWorker extends WorkerEntrypoint<Env> {
     }
     for (const job of await scheduler(this.env).active()) {
       if (job.state === 'issuing' || job.state === 'reserved') {
-        try {
-          const instance = await this.env.ROTATION_WORKFLOW.get(job.jobId);
-          const status = await instance.status();
-          if (!status?.status) await this.env.ROTATION_WORKFLOW.create({ id: job.jobId, params: { jobId: job.jobId } });
-          else if (status.status === 'errored') await instance.restart();
-        } catch {
-          uncertain = true;
-          try { await this.env.ROTATION_WORKFLOW.create({ id: job.jobId, params: { jobId: job.jobId } }); }
-          catch { console.error(JSON.stringify({ event: 'rotation_restart_failed', jobId: job.jobId, path: job.path })); }
-        }
+        try { await this.ensureWorkflow(job, true); }
+        catch { uncertain = true; console.error(JSON.stringify({ event: 'rotation_restart_failed', jobId: job.jobId, path: job.path })); }
       }
       if (job.state === 'issuing' || job.state === 'needs_recovery' || job.state === 'recovering') alertIfRefreshDeadlineMissed(job);
     }

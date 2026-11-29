@@ -51,6 +51,28 @@ test('maintenance blocks new admissions and cannot resume while admitted work re
   assert.throws(() => state.begin({ id: 'request-1', kind: 'read' }), /already used/);
 });
 
+test('an unresolved Workflow launch exclusively fences further launches for that job', () => {
+  const state = fixture();
+  const job = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const other = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const first = state.begin({ id: 'launch-1', kind: `rotation-workflow-launch:${job}` });
+  assert.throws(() => state.begin({ id: 'launch-2', kind: `ROTATION-WORKFLOW-LAUNCH:${job.toUpperCase()}` }), /unresolved/);
+  const independent = state.begin({ id: 'launch-other', kind: `rotation-workflow-launch:${other}` });
+  state.finish(first);
+  const retry = state.begin({ id: 'launch-3', kind: `rotation-workflow-launch:${job}` });
+  assert.equal(retry.kind, `rotation-workflow-launch:${job}`);
+  state.finish(independent);
+  state.finish(retry);
+  assert.throws(() => state.begin({ id: 'bad-launch', kind: 'rotation-workflow-launch:not-a-uuid' }), /invalid/);
+});
+
+test('launch acquisition fails closed if a deferred Operations object lacks the new RPC', () => {
+  let genericBegins = 0;
+  const ordinary = new Operations({}, { OPERATIONS: { getByName() { return { begin() { genericBegins++; } }; } } });
+  assert.throws(() => ordinary.beginWorkflowLaunch({ id: 'one', jobId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }), /beginWorkflowLaunch/);
+  assert.equal(genericBegins, 0);
+});
+
 test('maintenance capabilities are exposed only by the recovery service entrypoint', () => {
   const ordinary = new Operations({}, {});
   const recovery = new OperationsRecovery({}, {});
