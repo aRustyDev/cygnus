@@ -12,6 +12,20 @@ const env = {
 };
 function req(path, options={}) { return new Request(`https://example.test/v1/${path}`, { ...options, headers:{'x-vault-token':'good', ...options.headers} }); }
 
+test('operator sees explicit incomplete adoption while verifier failures remain masked', async () => {
+  const tested = { ...env, IDENTITY:{...env.IDENTITY, verifyOperator:async () => ({role:'admin',subject:'operator'})},
+    AUDIT_OPERATOR:{async record(){}}, RECOVERY_TARGET:{ async verifyReplacement() { return {ready:false,reason:'consumer_adoption_incomplete',sourceResumeAuthorized:false}; } } };
+  const request = () => req('operations/verify-replacement', {method:'POST', headers:{authorization:'Bearer jwt','x-cygnus-operator-role':'admin'},
+    body:JSON.stringify({manifestId:'11111111-1111-4111-8111-111111111111',replacementJobId:'22222222-2222-4222-8222-222222222222'})});
+  const blocked = await gateway.fetch(request(),tested);
+  assert.equal(blocked.status,200);
+  assert.deepEqual((await blocked.json()).data,{ready:false,reason:'consumer_adoption_incomplete',sourceResumeAuthorized:false});
+  tested.RECOVERY_TARGET.verifyReplacement = async () => { throw Error('private upstream failure'); };
+  const failed = await gateway.fetch(request(),tested);
+  assert.equal(failed.status,503);
+  assert.doesNotMatch(JSON.stringify(await failed.json()),/private upstream failure/);
+});
+
 test('mount discovery checks actual secret policy and reports KV v2', async () => {
   const result = await gateway.fetch(req('sys/internal/ui/mounts/secret/app'),env);
   assert.equal(result.status,200);
