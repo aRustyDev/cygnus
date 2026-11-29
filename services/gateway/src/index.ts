@@ -31,6 +31,10 @@ interface Operations {
 }
 interface OperationsAdmin {
   currentBookmark(): Promise<string>;
+  beginRecoveryManifest(input: { id: string; path: string; evidence: string; operator: string; requestId: string; attested: boolean }): Promise<void>;
+  completeRecoveryManifest(input: { id: string; scheduler: { revision: number; snapshot: string; pending: number; rebased: boolean }; bookmark: string }): Promise<unknown>;
+  recoveryManifestStatus(input: { id?: string }): Promise<{ id: string; state: string; path: string } | null>;
+  cancelRecoveryManifest(input: { id: string }): Promise<void>;
   recoveryPaths(input: { after?: string; limit: number }): Promise<string[]>;
   recoveryPathState(input: { path: string }): Promise<{ unresolvedIssuance: number; quarantined: boolean; quarantineJobId: string | null; pendingBootstraps: number }>;
   recoveryVersions(input: { path: string; afterVersion?: number; limit: number }): Promise<Array<{ version: number; publication: { item_id: string; digest: string; completed: number } | null; deletion: { deletedAt: string; completed: boolean } | null; publicationArchiveVerified: boolean; deletionArchiveVerified: boolean }>>;
@@ -77,7 +81,7 @@ interface SchedulerRecovery {
   applyRestore(input: { id: string }): Promise<void>;
   verifyRestore(input: { id: string; operator: string; requestId: string }): Promise<void>;
 }
-interface Env { IDENTITY: Identity; POLICY: Policy; KV: KV; ROTATION: Rotation; AUDIT: Audit; AUDIT_OPERATOR: Audit; OPERATIONS: Operations; OPERATIONS_ADMIN: OperationsAdmin; VAULT_RECOVERY: VaultRecovery; SCHEDULER_RECOVERY: SchedulerRecovery; KV_MOUNT?: string }
+interface Env { IDENTITY: Identity; POLICY: Policy; KV: KV; ROTATION: Rotation; AUDIT: Audit; AUDIT_OPERATOR: Audit; OPERATIONS: Operations; OPERATIONS_ADMIN: OperationsAdmin; VAULT_RECOVERY: VaultRecovery; SCHEDULER_RECOVERY: SchedulerRecovery; RECOVERY_TARGET: { verifyReplacement(input: { manifestId: string; replacementJobId: string }): Promise<unknown> }; KV_MOUNT?: string }
 
 function response(status: number, body?: unknown): Response {
   return new Response(body === undefined ? null : JSON.stringify(body), {
@@ -281,7 +285,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
 async function operatorRequest(request: Request, env: Env): Promise<Response> {
   const path = new URL(request.url).pathname;
   const operation = path.slice('/v1/operations/'.length);
-  if (!((['status', 'reconcile', 'readiness', 'inventory-paths', 'inventory-versions', 'reconcile-versions', 'reconcile-scheduler', 'quarantines', 'admissions', 'restore-status', 'bootstrap-status'].includes(operation) && request.method === 'GET') || (['pause', 'restore-preview', 'restore-retry', 'restore-apply', 'restore-cancel', 'restore-verify', 'restore-undo-preview', 'quarantine-reapply', 'reconcile-scheduler-drain', 'reconcile-scheduler-rebase', 'inventory-paths', 'inventory-versions', 'bootstrap-preview', 'bootstrap-retry', 'bootstrap-commit', 'bootstrap-cancel'].includes(operation) && request.method === 'POST'))) return error(404, 'unsupported path');
+  if (!((['status', 'reconcile', 'readiness', 'inventory-paths', 'inventory-versions', 'reconcile-versions', 'reconcile-scheduler', 'quarantines', 'admissions', 'restore-status', 'bootstrap-status', 'recovery-manifest-status'].includes(operation) && request.method === 'GET') || (['pause', 'restore-preview', 'restore-retry', 'restore-apply', 'restore-cancel', 'restore-verify', 'restore-undo-preview', 'quarantine-reapply', 'reconcile-scheduler-drain', 'reconcile-scheduler-rebase', 'inventory-paths', 'inventory-versions', 'bootstrap-preview', 'bootstrap-retry', 'bootstrap-commit', 'bootstrap-cancel', 'recovery-manifest', 'recovery-manifest-retry', 'recovery-manifest-cancel', 'verify-replacement'].includes(operation) && request.method === 'POST'))) return error(404, 'unsupported path');
   const role = request.headers.get('x-cygnus-operator-role');
   const auth = request.headers.get('authorization');
   if (!role || !auth?.startsWith('Bearer ')) {
@@ -297,6 +301,42 @@ async function operatorRequest(request: Request, env: Env): Promise<Response> {
     let result: unknown;
     if (operation === 'status') result = await env.OPERATIONS_ADMIN.status();
     else if (operation === 'pause') result = await env.OPERATIONS_ADMIN.pause();
+    else if (operation === 'recovery-manifest-status') {
+      const id = new URL(request.url).searchParams.get('id');
+      if (id !== null && !/^[0-9a-f-]{36}$/i.test(id)) { await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 400 }); return error(400, 'invalid manifest id'); }
+      result = await env.OPERATIONS_ADMIN.recoveryManifestStatus({ id: id ?? undefined });
+    }
+    else if (operation === 'verify-replacement') {
+      const body = await json(request);
+      if (typeof body.manifestId !== 'string' || !/^[0-9a-f-]{36}$/i.test(body.manifestId) || typeof body.replacementJobId !== 'string' || !/^[0-9a-f-]{36}$/i.test(body.replacementJobId)) { await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 400 }); return error(400, 'invalid replacement request'); }
+      event = { ...event, jobId: body.replacementJobId };
+      result = await env.RECOVERY_TARGET.verifyReplacement({ manifestId: body.manifestId, replacementJobId: body.replacementJobId });
+    }
+    else if (['recovery-manifest', 'recovery-manifest-retry', 'recovery-manifest-cancel'].includes(operation)) {
+      const body = await json(request);
+      let id: string;
+      if (operation === 'recovery-manifest') {
+        if (typeof body.path !== 'string' || !body.path || body.path.includes('%') || canonicalPath(body.path) !== body.path || typeof body.evidence !== 'string' || !body.evidence.trim() || body.evidence.length > 2048 || body.attested !== true) { await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 400 }); return error(400, 'explicit completeness attestation and evidence required'); }
+        id = crypto.randomUUID();
+        event = { ...event, jobId: id };
+        await env.OPERATIONS_ADMIN.beginRecoveryManifest({ id, path: body.path, evidence: body.evidence, attested: true, operator: `${identity.role}:${identity.subject}`, requestId });
+      } else {
+        if (typeof body.id !== 'string' || !/^[0-9a-f-]{36}$/i.test(body.id)) { await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 400 }); return error(400, 'invalid manifest id'); }
+        id = body.id;
+        event = { ...event, jobId: id };
+      }
+      if (operation === 'recovery-manifest-cancel') {
+        await env.OPERATIONS_ADMIN.cancelRecoveryManifest({ id });
+        result = { id, state: 'cancelled', resumeAuthorized: false };
+      } else {
+        const first = await env.SCHEDULER_RECOVERY.currentBookmark();
+        const scheduler = await env.SCHEDULER_RECOVERY.historyState();
+        const second = await env.SCHEDULER_RECOVERY.currentBookmark();
+        if (first !== second) throw new Error('conflict: scheduler changed during manifest capture');
+        const manifest = await env.OPERATIONS_ADMIN.completeRecoveryManifest({ id, scheduler, bookmark: first });
+        result = { manifest, resumeAuthorized: false };
+      }
+    }
     else if (operation === 'bootstrap-status') {
       const id = new URL(request.url).searchParams.get('id');
       if (id !== null && !/^[0-9a-f-]{36}$/i.test(id)) {

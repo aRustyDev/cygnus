@@ -34,10 +34,13 @@ interface Adapter { findStagedVersion(input: { operationId: string }): Promise<{
 interface Issuer {
   issue(input: Issuance): Promise<{ itemId: string; digest: string }>;
   verify(input: Issuance, itemId: string): Promise<{ digest: string }>;
+  inspectToken(input: { accountId: string; serviceTokenId: string }): Promise<{ createdAt: string; expiresAt: string | null }>;
 }
+type SourceManifest = { id: string; epoch: number; createdAt: string; path: string; accountId: string; serviceTokenId: string; probeUrl: string; consumers: Consumer[]; schedulerRevision: number; schedulerBookmark: string };
 interface Env {
   OPERATIONS: {
     begin(input: { id: string; kind: string }): Promise<{ id: string; epoch: number }>;
+    assertEpoch(input: { id: string; epoch: number }): Promise<void>;
     finish(input: { id: string }): Promise<void>;
     quarantineTarget(input: { path: string; jobId: string; accountId: string; serviceTokenId: string }): Promise<void>;
     recordSchedulerHistory(input: { revision: number; snapshot: string }): Promise<void>;
@@ -61,6 +64,9 @@ interface Env {
   KV: KV;
   ADAPTER: Adapter;
   ISSUER: Issuer;
+  SOURCE_MANIFEST: { recoveryManifest(input: { id: string }): Promise<SourceManifest> };
+  EVIDENCE_OPERATIONS: { recordReplacementEvidence(input: { id: string; epoch: number; evidence: { manifestId: string; replacementJobId: string; version: number; sourceEpoch: number; schedulerBookmark: string; vaultBookmark: string; checkedAt: string; acknowledged: Consumer[] } }): Promise<void> };
+  VAULT_RECOVERY: { currentBookmark(): Promise<string>; verifyActive(input: { path: string }): Promise<{ version: number; itemId: string }> };
   AUDIT: { record(input: Record<string, unknown>): Promise<void> };
   ALLOWED_PROBE_HOSTS: string;
 }
@@ -593,6 +599,64 @@ export class SchedulerRecovery extends WorkerEntrypoint<Env> {
   async applyRestore(input: { id: string }): Promise<void> { return scheduler(this.env).applyRestore(input); }
   async verifyRestore(input: { id: string; operator: string; requestId: string }): Promise<void> { return scheduler(this.env).verifyRestore(input); }
   async bookmarkForTime(input: { timestamp: number }): Promise<string> { return scheduler(this.env).bookmarkForTime(input.timestamp); }
+}
+
+/** Read-only cutover evidence for a fresh namespace, bound only to its operator gateway. */
+export class RecoveryTarget extends WorkerEntrypoint<Env> {
+  async verifyReplacement(input: { manifestId: string; replacementJobId: string }) {
+    if (!input.manifestId || !input.replacementJobId) throw new Error('invalid recovery verification');
+    const admissionId = crypto.randomUUID();
+    // The target must be operational: if source and target refer to the same
+    // sealed Operations object this fails before any evidence can be returned.
+    const admission = await this.env.OPERATIONS.begin({ id: admissionId, kind: 'recovery-replacement-verification' });
+    try {
+      const manifest = await this.env.SOURCE_MANIFEST.recoveryManifest({ id: input.manifestId });
+      if (!manifest || manifest.id !== input.manifestId || !validConsumers(manifest.consumers) || !Number.isFinite(Date.parse(manifest.createdAt))) throw new Error('conflict: source manifest invalid');
+      const [schedulerBookmark, vaultBookmark] = await Promise.all([scheduler(this.env).currentBookmark(), this.env.VAULT_RECOVERY.currentBookmark()]);
+      const job = await scheduler(this.env).get(input.replacementJobId);
+      if (!job || job.state !== 'complete' || job.path === manifest.path ||
+          job.accountId.toLowerCase() !== manifest.accountId.toLowerCase() ||
+          job.serviceTokenId.toLowerCase() === manifest.serviceTokenId.toLowerCase() || job.probeUrl !== manifest.probeUrl ||
+          !validConsumers(job.consumers)) throw new Error('conflict: replacement target differs from source requirements');
+      const key = (c: Consumer) => JSON.stringify([c.role, c.subject]);
+      const required = new Set(manifest.consumers.map(key));
+      if (job.consumers.length !== required.size || job.consumers.some(c => !required.has(key(c)))) throw new Error('conflict: replacement consumer roster differs');
+      const adoption = await scheduler(this.env).adoption(job.path);
+      if (!adoption || adoption.jobId !== job.jobId || !validConsumers(adoption.consumers) ||
+          adoption.consumers.length !== required.size || adoption.consumers.some(c => !required.has(key(c))) ||
+          adoption.acknowledgements.length !== required.size || new Set(adoption.acknowledgements.map(key)).size !== required.size ||
+          adoption.acknowledgements.some(c => !required.has(key(c)))) throw new Error('conflict: replacement consumer adoption is incomplete');
+      const provider = await this.env.ISSUER.inspectToken(job);
+      const providerCreated = Date.parse(provider.createdAt);
+      if (!Number.isFinite(providerCreated) || providerCreated <= Date.parse(manifest.createdAt)) throw new Error('conflict: replacement token was not created after source manifest');
+      const requiredLifetime = Date.now() + (job.intervalSeconds + job.graceSeconds) * 1000;
+      const expires = provider.expiresAt === null ? Infinity : Date.parse(provider.expiresAt);
+      if (!Number.isSafeInteger(requiredLifetime) || (provider.expiresAt !== null && !Number.isFinite(expires)) || expires <= requiredLifetime) throw new Error('conflict: replacement token expires before its next rotation and grace period');
+      const active = await this.env.VAULT_RECOVERY.verifyActive({ path: job.path });
+      if (active.version !== adoption.version) throw new Error('conflict: replacement is not the active credential');
+      await this.env.ISSUER.verify({ ...job, version: active.version }, active.itemId);
+      const [sourceAfter, schedulerAfter, vaultAfter] = await Promise.all([
+        this.env.SOURCE_MANIFEST.recoveryManifest({ id: input.manifestId }), scheduler(this.env).currentBookmark(), this.env.VAULT_RECOVERY.currentBookmark(),
+      ]);
+      if (JSON.stringify(sourceAfter) !== JSON.stringify(manifest) || schedulerAfter !== schedulerBookmark || vaultAfter !== vaultBookmark) throw new Error('conflict: recovery state changed during verification');
+      await this.env.OPERATIONS.assertEpoch(admission);
+      const checkedAt = new Date().toISOString();
+      await this.env.EVIDENCE_OPERATIONS.recordReplacementEvidence({ id: admissionId, epoch: admission.epoch, evidence: {
+        manifestId: manifest.id, replacementJobId: job.jobId, version: active.version, sourceEpoch: manifest.epoch,
+        schedulerBookmark, vaultBookmark, checkedAt, acknowledged: adoption.acknowledgements,
+      } });
+      const [sourceFinal, schedulerFinal, vaultFinal] = await Promise.all([
+        this.env.SOURCE_MANIFEST.recoveryManifest({ id: input.manifestId }), scheduler(this.env).currentBookmark(), this.env.VAULT_RECOVERY.currentBookmark(),
+      ]);
+      if (JSON.stringify(sourceFinal) !== JSON.stringify(manifest) || schedulerFinal !== schedulerBookmark || vaultFinal !== vaultBookmark) throw new Error('conflict: recovery state changed during archival');
+      await this.env.OPERATIONS.assertEpoch(admission);
+      return { evidenceId: admissionId, manifestId: manifest.id, sourceEpoch: manifest.epoch, sourcePath: manifest.path, replacementJobId: job.jobId,
+        replacementPath: job.path, version: active.version, acknowledged: adoption.acknowledgements,
+        checkedAt, providerRevocationRequired: true, sourceResumeAuthorized: false };
+    } finally {
+      await this.env.OPERATIONS.finish({ id: admissionId });
+    }
+  }
 }
 
 function scheduler(env: Env) { return env.SCHEDULER.getByName('rotation-scheduler'); }

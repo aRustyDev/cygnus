@@ -548,6 +548,26 @@ test('bootstrap validation and missing sessions durably record failure outcomes'
   assert.equal((await gateway.fetch(req('operations/bootstrap-cancel', { headers, method: 'POST', body: JSON.stringify({ id }) }), tested)).status, 503);
 });
 
+test('manifest capture requires operator identity and attestation and fences scheduler bookmarks', async () => {
+  const events = [];
+  let begins = 0, completes = 0, bookmark = 'stable';
+  const tested = { ...env, IDENTITY: { ...env.IDENTITY, verifyOperator: async () => ({ role: 'admin', subject: 'operator' }) },
+    AUDIT_OPERATOR: { record: async event => events.push(event) },
+    OPERATIONS_ADMIN: { beginRecoveryManifest: async input => { begins++; assert.equal(input.operator, 'admin:operator'); }, completeRecoveryManifest: async input => { completes++; return { id: input.id }; } },
+    SCHEDULER_RECOVERY: { currentBookmark: async () => bookmark, historyState: async () => ({ revision: 1, snapshot: '{}', pending: 0, rebased: false }) } };
+  const headers = { authorization: 'Bearer jwt', 'x-cygnus-operator-role': 'admin' };
+  const post = (body, hdrs = headers) => gateway.fetch(req('operations/recovery-manifest', { method: 'POST', headers: hdrs, body: JSON.stringify(body) }), tested);
+  assert.equal((await post({ path: 'app', evidence: 'reviewed', attested: true }, {})).status, 403);
+  assert.equal((await post({ path: 'app', evidence: 'reviewed' })).status, 400);
+  assert.ok(events.some(event => event.phase === 'failure' && event.status === 400));
+  assert.equal((await post({ path: 'app', evidence: 'reviewed', attested: true })).status, 200);
+  assert.equal(begins, 1); assert.equal(completes, 1);
+  tested.SCHEDULER_RECOVERY.historyState = async () => { bookmark = 'changed'; return { revision: 1, snapshot: '{}', pending: 0, rebased: false }; };
+  bookmark = 'stable';
+  assert.equal((await post({ path: 'app', evidence: 'reviewed', attested: true })).status, 503);
+  assert.equal(begins, 2); assert.equal(completes, 1);
+});
+
 test('inventory pages include ledger-only paths and versions and reject changed snapshots', async () => {
   let bookmark = 'ops1';
   const tested = { ...env, IDENTITY: { ...env.IDENTITY, verifyOperator: async () => ({ role: 'admin', subject: 'operator' }) },

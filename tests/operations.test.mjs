@@ -60,6 +60,104 @@ test('maintenance capabilities are exposed only by the recovery service entrypoi
   }
 });
 
+test('source recovery manifest anchors the pre-restore roster and is unavailable across epoch changes', async () => {
+  const state = fixture();
+  const id = '11111111-1111-4111-8111-111111111111';
+  const config = { path: 'access/old', accountId: 'a'.repeat(32), serviceTokenId: 'b'.repeat(36), probeUrl: 'https://probe.example/', consumers: [{ role: 'reader', subject: 'workload' }] };
+  const job = { ...config, jobId: 'old-job', state: 'complete' };
+  const snapshot = JSON.stringify({ schedules: [{ path: config.path, config: JSON.stringify(config) }], pendingSchedules: [], jobs: [{ id: job.jobId, path: config.path, state: job.state, job: JSON.stringify(job) }], adoption: [{ path: config.path, job_id: job.jobId, version: 2, consumers: JSON.stringify(config.consumers) }] });
+  const scheduler = { revision: 1, snapshot, pending: 0, rebased: false };
+  await state.recordSchedulerHistory({ revision: 1, snapshot });
+  const publication = { operationId: job.jobId, path: config.path, version: 2, itemId: 'item', digest: 'digest' };
+  await state.preparePublication(publication); await state.completePublication(publication);
+  state.pause();
+  assert.throws(() => state.beginRecoveryManifest({ id, path: config.path, evidence: 'reviewed', operator: 'admin:op', requestId: 'r', attested: false }), /invalid/);
+  state.beginRecoveryManifest({ id, path: config.path, evidence: 'reviewed consumer inventory', operator: 'admin:op', requestId: 'r', attested: true });
+  assert.throws(() => state.finish({ id }), /recovery admission/);
+  await assert.rejects(state.completeRecoveryManifest({ id, scheduler: { ...scheduler, pending: 1 }, bookmark: 'bookmark' }), /anchored/);
+  assert.equal(state.status().outstanding, 1);
+  const manifest = await state.completeRecoveryManifest({ id, scheduler, bookmark: 'bookmark' });
+  assert.deepEqual(manifest.consumers, config.consumers);
+  assert.equal(manifest.oldJobId, 'old-job');
+  assert.equal(manifest.oldVersion, 2);
+  assert.equal(manifest.attested, true);
+  assert.deepEqual(await state.recoveryManifest({ id }), manifest);
+  const restore = { id: '22222222-2222-4222-8222-222222222222', target: 'vault', bookmark: 'target', undoBookmark: 'undo', reason: 'drill', operator: 'admin:op', requestId: 'r2' };
+  await state.createRestorePreview(restore);
+  await assert.rejects(state.recoveryManifest({ id }), /unavailable/);
+  await state.cancelRestorePreview({ id: restore.id, operator: 'admin:op', requestId: 'r3' });
+  assert.deepEqual(await state.recoveryManifest({ id }), manifest);
+  state.resume();
+  state.pause();
+  await assert.rejects(state.recoveryManifest({ id }), /unavailable/);
+});
+
+test('manifest capture rejects removed old consumers and unresolved active jobs', async () => {
+  for (const activeJob of [false, true]) {
+    const state = fixture();
+    const id = crypto.randomUUID();
+    const config = { path: 'access/old', accountId: 'a'.repeat(32), serviceTokenId: 'b'.repeat(36), probeUrl: 'https://probe.example/', consumers: [{ role: 'reader', subject: 'current' }] };
+    const snapshot = JSON.stringify({ schedules: [{ path: config.path, config: JSON.stringify(config) }], pendingSchedules: [], jobs: activeJob ? [{ path: config.path, state: 'issuing' }] : [], adoption: [{ path: config.path, job_id: 'old-job', version: 1, consumers: JSON.stringify([{ role: 'reader', subject: 'removed' }]) }] });
+    await state.recordSchedulerHistory({ revision: 1, snapshot });
+    state.pause();
+    state.beginRecoveryManifest({ id, path: config.path, evidence: 'reviewed', operator: 'admin:op', requestId: 'r', attested: true });
+    await assert.rejects(state.completeRecoveryManifest({ id, scheduler: { revision: 1, snapshot, pending: 0, rebased: false }, bookmark: 'bookmark' }), activeJob ? /active job/ : /rosters differ/);
+    state.cancelRecoveryManifest({ id });
+  }
+});
+
+test('manifest capture rejects a schedule retargeted after the previous job was adopted', async () => {
+  const state = fixture();
+  const id = crypto.randomUUID();
+  const config = { path: 'access/old', accountId: 'a'.repeat(32), serviceTokenId: 'b'.repeat(36), probeUrl: 'https://probe.example/', consumers: [{ role: 'reader', subject: 'workload' }] };
+  const oldJob = { ...config, serviceTokenId: 'c'.repeat(36), jobId: 'old-job', state: 'complete' };
+  const snapshot = JSON.stringify({ schedules: [{ path: config.path, config: JSON.stringify(config) }], pendingSchedules: [], jobs: [{ id: oldJob.jobId, path: config.path, state: oldJob.state, job: JSON.stringify(oldJob) }], adoption: [{ path: config.path, job_id: oldJob.jobId, version: 1, consumers: JSON.stringify(config.consumers) }] });
+  await state.recordSchedulerHistory({ revision: 1, snapshot });
+  state.pause();
+  state.beginRecoveryManifest({ id, path: config.path, evidence: 'reviewed', operator: 'admin:op', requestId: 'r', attested: true });
+  await assert.rejects(state.completeRecoveryManifest({ id, scheduler: { revision: 1, snapshot, pending: 0, rebased: false }, bookmark: 'bookmark' }), /adopted source target differs/);
+  state.cancelRecoveryManifest({ id });
+});
+
+test('replacement evidence only accepts its fenced verification admission and is immutable', async () => {
+  const state = fixture();
+  const evidence = { manifestId: crypto.randomUUID(), replacementJobId: crypto.randomUUID(), version: 1, sourceEpoch: 2, schedulerBookmark: 'scheduler', vaultBookmark: 'vault', checkedAt: new Date().toISOString(), acknowledged: [{ role: 'reader', subject: 'workload' }] };
+  const wrong = state.begin({ id: crypto.randomUUID(), kind: 'request' });
+  await assert.rejects(state.recordReplacementEvidence({ ...wrong, evidence }), /verification admission/);
+  state.finish(wrong);
+  const admission = state.begin({ id: crypto.randomUUID(), kind: 'recovery-replacement-verification' });
+  await state.recordReplacementEvidence({ ...admission, evidence });
+  await state.recordReplacementEvidence({ ...admission, evidence });
+  await assert.rejects(state.recordReplacementEvidence({ ...admission, evidence: { ...evidence, version: 2 } }), /archive differs/);
+  state.pause();
+  await assert.rejects(state.recordReplacementEvidence({ ...admission, evidence }), /no longer valid/);
+});
+
+test('cancelled manifest capture cannot become exportable after a delayed archive write', async () => {
+  const state = fixture();
+  const id = '11111111-1111-4111-8111-111111111111';
+  const config = { path: 'access/old', accountId: 'a'.repeat(32), serviceTokenId: 'b'.repeat(36), probeUrl: 'https://probe.example/', consumers: [{ role: 'reader', subject: 'workload' }] };
+  const job = { ...config, jobId: 'old-job', state: 'complete' };
+  const snapshot = JSON.stringify({ schedules: [{ path: config.path, config: JSON.stringify(config) }], pendingSchedules: [], jobs: [{ id: job.jobId, path: config.path, state: job.state, job: JSON.stringify(job) }], adoption: [{ path: config.path, job_id: job.jobId, version: 1, consumers: JSON.stringify(config.consumers) }] });
+  await state.recordSchedulerHistory({ revision: 1, snapshot });
+  const publication = { operationId: job.jobId, path: config.path, version: 1, itemId: 'item', digest: 'digest' };
+  await state.preparePublication(publication); await state.completePublication(publication);
+  state.pause();
+  state.beginRecoveryManifest({ id, path: config.path, evidence: 'reviewed', operator: 'admin:op', requestId: 'r', attested: true });
+  let release, entered;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  const original = state.env.OPERATIONS_ARCHIVE.put;
+  state.env.OPERATIONS_ARCHIVE.put = async (key, ...args) => { if (key.startsWith('recovery-manifests/')) { entered(); await blocked; } return original(key, ...args); };
+  const capture = state.completeRecoveryManifest({ id, scheduler: { revision: 1, snapshot, pending: 0, rebased: false }, bookmark: 'bookmark' });
+  await started;
+  state.cancelRecoveryManifest({ id });
+  release();
+  await assert.rejects(capture, /unavailable/);
+  await assert.rejects(state.recoveryManifest({ id }), /unavailable/);
+  assert.equal(state.status().outstanding, 0);
+});
+
 test('restore preview and one-time apply require drained maintenance and archive both undo bookmarks', async () => {
   const state = fixture();
   const input = { id: '11111111-1111-4111-8111-111111111111', target: 'vault', bookmark: 'target', undoBookmark: 'preview-undo', reason: 'drill', operator: 'admin:operator', requestId: 'preview-request' };

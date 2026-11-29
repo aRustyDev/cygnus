@@ -9,6 +9,8 @@ type BootstrapSnapshot = { path: string; currentVersion: number; managed: boolea
 type BootstrapActor = { id: string; operator: string; requestId: string };
 type RestorePreview = { id: string; target: 'vault' | 'scheduler'; bookmark: string; undoBookmark: string; reason: string; operator: string; requestId: string; undoOf?: string };
 type RestoreActor = { id: string; operator: string; requestId: string };
+type RecoveryManifest = { id: string; epoch: number; createdAt: string; path: string; accountId: string; serviceTokenId: string; probeUrl: string; consumers: Array<{ role: string; subject: string }>; schedulerRevision: number; schedulerBookmark: string; oldJobId: string | null; oldVersion: number | null; evidence: string; operator: string; attested: true };
+type ReplacementEvidence = { manifestId: string; replacementJobId: string; version: number; sourceEpoch: number; schedulerBookmark: string; vaultBookmark: string; checkedAt: string; acknowledged: Array<{ role: string; subject: string }> };
 interface Env { OPERATIONS: DurableObjectNamespace<OperationsState>; OPERATIONS_ARCHIVE: R2Bucket }
 
 /** State in this namespace must never be included in a vault or scheduler restore. */
@@ -34,6 +36,7 @@ export class OperationsState extends DurableObject<Env> {
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS vault_deletions (operation_id TEXT PRIMARY KEY, path TEXT NOT NULL, version INTEGER NOT NULL, deleted_at TEXT NOT NULL, completed INTEGER NOT NULL DEFAULT 0, UNIQUE(path, version))');
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS bootstrap_sessions (id TEXT PRIMARY KEY, path TEXT NOT NULL, evidence TEXT NOT NULL, reason TEXT NOT NULL, operator TEXT NOT NULL, request_id TEXT NOT NULL, epoch INTEGER NOT NULL, state TEXT NOT NULL, snapshot TEXT, commit_operator TEXT, commit_request_id TEXT)');
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS scheduler_history (revision INTEGER PRIMARY KEY, snapshot TEXT NOT NULL)');
+      ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS recovery_manifests (id TEXT PRIMARY KEY, path TEXT NOT NULL, evidence TEXT NOT NULL, operator TEXT NOT NULL, request_id TEXT NOT NULL, epoch INTEGER NOT NULL, created_at TEXT NOT NULL, state TEXT NOT NULL, manifest TEXT)');
       ctx.storage.sql.exec('CREATE UNIQUE INDEX IF NOT EXISTS vault_publication_pending ON vault_publications(path) WHERE completed = 0');
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS restore_previews (id TEXT PRIMARY KEY, target TEXT NOT NULL, bookmark TEXT NOT NULL, undo_bookmark TEXT NOT NULL, reason TEXT NOT NULL, operator TEXT NOT NULL, epoch INTEGER NOT NULL, state TEXT NOT NULL, actual_undo_bookmark TEXT)');
       const restoreColumns = ctx.storage.sql.exec<{ name: string }>('PRAGMA table_info(restore_previews)').toArray();
@@ -572,6 +575,115 @@ export class OperationsState extends DurableObject<Env> {
     return { revision: latest?.revision ?? 0, snapshot: latest?.snapshot ?? null, complete: !!latest && count === latest.revision };
   }
 
+  beginRecoveryManifest(input: { id: string; path: string; evidence: string; operator: string; requestId: string; attested: boolean }): void {
+    if (!/^[0-9a-f-]{36}$/i.test(input.id) || !input.path || !input.evidence?.trim() || input.evidence.length > 2048 || !input.operator || !input.requestId || input.attested !== true) throw new Error('invalid recovery manifest request');
+    this.ctx.storage.transactionSync(() => {
+      const epoch = this.restoreReady();
+      if (this.ctx.storage.sql.exec("SELECT id FROM restore_previews WHERE state != 'cancelled' LIMIT 1").toArray().length) throw new Error('conflict: manifest must precede restore');
+      if (this.ctx.storage.sql.exec("SELECT id FROM bootstrap_sessions WHERE state NOT IN ('committed', 'cancelled') LIMIT 1").toArray().length) throw new Error('conflict: bootstrap is pending');
+      this.ctx.storage.sql.exec('INSERT INTO admissions (id, epoch, kind) VALUES (?, ?, ?)', input.id, epoch, 'recovery-manifest');
+      this.ctx.storage.sql.exec('INSERT INTO recovery_manifests (id, path, evidence, operator, request_id, epoch, created_at, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', input.id, input.path, input.evidence, input.operator, input.requestId, epoch, new Date().toISOString(), 'capturing');
+    });
+  }
+
+  recoveryManifestStatus(input: { id?: string }): { id: string; state: string; path: string } | null {
+    return this.ctx.storage.sql.exec<{ id: string; state: string; path: string }>(input.id ? 'SELECT id, state, path FROM recovery_manifests WHERE id = ?' : "SELECT id, state, path FROM recovery_manifests WHERE state = 'capturing' ORDER BY rowid DESC LIMIT 1", ...(input.id ? [input.id] : [])).toArray()[0] ?? null;
+  }
+
+  cancelRecoveryManifest(input: { id: string }): void {
+    this.ctx.storage.transactionSync(() => {
+      const changed = this.ctx.storage.sql.exec("UPDATE recovery_manifests SET state = 'cancelled' WHERE id = ? AND state = 'capturing' RETURNING id", input.id).toArray();
+      if (!changed.length) throw new Error('conflict: manifest capture is not pending');
+      this.ctx.storage.sql.exec('UPDATE admissions SET completed = 1 WHERE id = ? AND kind = ?', input.id, 'recovery-manifest');
+    });
+  }
+
+  async completeRecoveryManifest(input: { id: string; scheduler: { revision: number; snapshot: string; pending: number; rebased: boolean }; bookmark: string }): Promise<RecoveryManifest> {
+    const getCapture = () => {
+      const row = this.ctx.storage.sql.exec<{ id: string; path: string; evidence: string; operator: string; epoch: number; created_at: string; state: string }>('SELECT id, path, evidence, operator, epoch, created_at, state FROM recovery_manifests WHERE id = ?', input.id).toArray()[0];
+      const admission = this.ctx.storage.sql.exec<{ epoch: number; kind: string; completed: number }>('SELECT epoch, kind, completed FROM admissions WHERE id = ?', input.id).toArray()[0];
+      const status = this.status();
+      if (!row || row.state !== 'capturing' || !status.maintenance || status.epoch !== row.epoch || status.outstanding !== 1 || !admission || admission.kind !== 'recovery-manifest' || admission.completed || admission.epoch !== row.epoch) throw new Error('conflict: manifest capture unavailable');
+      if (this.ctx.storage.sql.exec("SELECT id FROM restore_previews WHERE state != 'cancelled' LIMIT 1").toArray().length) throw new Error('conflict: manifest must precede restore');
+      return row;
+    };
+    const row = getCapture();
+    const history = this.schedulerHistoryStatus();
+    if (!input.bookmark || input.scheduler.pending !== 0 || input.scheduler.rebased || !history.complete || history.revision !== input.scheduler.revision || history.snapshot !== input.scheduler.snapshot) throw new Error('conflict: scheduler history is not anchored');
+    const archive = await this.env.OPERATIONS_ARCHIVE.get(`scheduler-history/${history.revision}.json`);
+    if (!archive || await archive.text() !== JSON.stringify({ revision: history.revision, snapshot: history.snapshot })) throw new Error('conflict: scheduler history archive differs');
+    const snapshot = JSON.parse(input.scheduler.snapshot) as { schedules: Array<{ path: string; config: string }>; pendingSchedules: Array<{ path: string }>; jobs: Array<{ id: string; path: string; state: string; job: string }>; adoption: Array<{ path: string; job_id: string; version: number; consumers: string }> };
+    if (!Array.isArray(snapshot.schedules) || !Array.isArray(snapshot.pendingSchedules) || !Array.isArray(snapshot.jobs) || !Array.isArray(snapshot.adoption) || snapshot.pendingSchedules.some(item => item.path === row.path) || snapshot.jobs.some(item => item.path === row.path && !['complete', 'superseded'].includes(item.state))) throw new Error('conflict: scheduler snapshot invalid or active job exists');
+    const schedules = snapshot.schedules.filter(item => item.path === row.path);
+    if (schedules.length !== 1) throw new Error('conflict: source schedule unavailable');
+    const config = JSON.parse(schedules[0].config) as { path: string; accountId: string; serviceTokenId: string; probeUrl: string; consumers: Array<{ role: string; subject: string }> };
+    if (config.path !== row.path || !/^[0-9a-f]{32}$/i.test(config.accountId) || !/^[0-9a-f-]{36}$/i.test(config.serviceTokenId) || typeof config.probeUrl !== 'string' || !config.probeUrl || !Array.isArray(config.consumers) || !config.consumers.length || config.consumers.some(c => !c || typeof c.role !== 'string' || !c.role || typeof c.subject !== 'string' || !c.subject) || new Set(config.consumers.map(c => JSON.stringify([c.role, c.subject]))).size !== config.consumers.length) throw new Error('conflict: source schedule invalid');
+    const adoption = snapshot.adoption.filter(item => item.path === row.path);
+    if (adoption.length !== 1 || !adoption[0].job_id || !Number.isSafeInteger(adoption[0].version) || adoption[0].version < 1) throw new Error('conflict: source adoption invalid');
+    {
+      const consumers = JSON.parse(adoption[0].consumers) as Array<{ role: string; subject: string }>;
+      if (!Array.isArray(consumers) || consumers.length !== config.consumers.length || consumers.some(c => !c || !config.consumers.some(expected => expected.role === c.role && expected.subject === c.subject)) || new Set(consumers.map(c => JSON.stringify([c.role, c.subject]))).size !== consumers.length) throw new Error('conflict: current and adopted consumer rosters differ');
+    }
+    const jobs = snapshot.jobs.filter(item => item.id === adoption[0].job_id && item.path === row.path && item.state === 'complete');
+    if (jobs.length !== 1) throw new Error('conflict: adopted source job unavailable');
+    const oldJob = JSON.parse(jobs[0].job) as { jobId: string; path: string; state: string; accountId: string; serviceTokenId: string; probeUrl: string; consumers: Array<{ role: string; subject: string }> };
+    if (oldJob.jobId !== adoption[0].job_id || oldJob.path !== row.path || oldJob.state !== 'complete' || oldJob.accountId?.toLowerCase() !== config.accountId.toLowerCase() || oldJob.serviceTokenId?.toLowerCase() !== config.serviceTokenId.toLowerCase() || oldJob.probeUrl !== config.probeUrl || !Array.isArray(oldJob.consumers) || oldJob.consumers.length !== config.consumers.length || oldJob.consumers.some(c => !c || !config.consumers.some(expected => expected.role === c.role && expected.subject === c.subject)) || new Set(oldJob.consumers.map(c => JSON.stringify([c.role, c.subject]))).size !== oldJob.consumers.length) throw new Error('conflict: adopted source target differs');
+    const publication = this.publicationPath({ path: row.path });
+    if (!publication.latest || publication.latest.operation_id !== adoption[0].job_id || publication.latest.version !== adoption[0].version || !publication.latest.completed || publication.unresolvedIssuance) throw new Error('conflict: adopted source publication differs');
+    const versions = await this.recoveryVersions({ path: row.path, afterVersion: adoption[0].version - 1, limit: 1 });
+    if (versions.length !== 1 || versions[0].version !== adoption[0].version || versions[0].publication?.operation_id !== adoption[0].job_id || !versions[0].publicationArchiveVerified || versions[0].deletion) throw new Error('conflict: source publication archive differs');
+    const manifest: RecoveryManifest = { id: row.id, epoch: row.epoch, createdAt: row.created_at, path: row.path, accountId: config.accountId.toLowerCase(), serviceTokenId: config.serviceTokenId.toLowerCase(), probeUrl: config.probeUrl, consumers: config.consumers, schedulerRevision: history.revision, schedulerBookmark: input.bookmark, oldJobId: adoption[0]?.job_id ?? null, oldVersion: adoption[0]?.version ?? null, evidence: row.evidence, operator: row.operator, attested: true };
+    const content = JSON.stringify(manifest);
+    const key = `recovery-manifests/${row.id}.json`;
+    let written: R2Object | null = null;
+    try { written = await this.env.OPERATIONS_ARCHIVE.put(key, content, { onlyIf: new Headers({ 'If-None-Match': '*' }), httpMetadata: { contentType: 'application/json' } }); }
+    catch (error) { if (!await this.env.OPERATIONS_ARCHIVE.head(key)) throw error; }
+    if (!written) { const prior = await this.env.OPERATIONS_ARCHIVE.get(key); if (!prior || await prior.text() !== content) throw new Error('conflict: recovery manifest archive differs'); }
+    this.ctx.storage.transactionSync(() => {
+      getCapture();
+      const current = this.schedulerHistoryStatus();
+      if (!current.complete || current.revision !== history.revision || current.snapshot !== history.snapshot) throw new Error('conflict: scheduler history changed');
+      this.ctx.storage.sql.exec("UPDATE recovery_manifests SET state = 'complete', manifest = ? WHERE id = ?", content, row.id);
+      this.ctx.storage.sql.exec('UPDATE admissions SET completed = 1 WHERE id = ?', row.id);
+    });
+    return manifest;
+  }
+
+  async recoveryManifest(input: { id: string }): Promise<RecoveryManifest> {
+    const check = () => {
+      const row = this.ctx.storage.sql.exec<{ epoch: number; state: string; manifest: string | null }>('SELECT epoch, state, manifest FROM recovery_manifests WHERE id = ?', input.id).toArray()[0];
+      const status = this.status();
+      if (!row || row.state !== 'complete' || !row.manifest || !status.maintenance || status.epoch !== row.epoch || status.outstanding !== 0 || this.ctx.storage.sql.exec("SELECT id FROM restore_previews WHERE state NOT IN ('cancelled', 'verified') LIMIT 1").toArray().length) throw new Error('conflict: recovery manifest unavailable');
+      const manifest = JSON.parse(row.manifest) as RecoveryManifest;
+      const history = this.schedulerHistoryStatus();
+      if (!history.complete || history.revision !== manifest.schedulerRevision) throw new Error('conflict: scheduler history changed');
+      return { row, manifest };
+    };
+    const first = check();
+    const archive = await this.env.OPERATIONS_ARCHIVE.get(`recovery-manifests/${input.id}.json`);
+    if (!archive || await archive.text() !== first.row.manifest) throw new Error('conflict: recovery manifest archive differs');
+    check();
+    return first.manifest;
+  }
+
+  async recordReplacementEvidence(input: { id: string; epoch: number; evidence: ReplacementEvidence }): Promise<void> {
+    const e = input.evidence;
+    if (!e || !/^[0-9a-f-]{36}$/i.test(e.manifestId) || !/^[0-9a-f-]{36}$/i.test(e.replacementJobId) || !Number.isSafeInteger(e.version) || e.version < 1 || !Number.isSafeInteger(e.sourceEpoch) || e.sourceEpoch < 1 || typeof e.schedulerBookmark !== 'string' || !e.schedulerBookmark || e.schedulerBookmark.length > 2048 || typeof e.vaultBookmark !== 'string' || !e.vaultBookmark || e.vaultBookmark.length > 2048 || typeof e.checkedAt !== 'string' || !Number.isFinite(Date.parse(e.checkedAt)) || !Array.isArray(e.acknowledged) || !e.acknowledged.length || e.acknowledged.length > 100 || e.acknowledged.some(a => !a || typeof a.role !== 'string' || !a.role || a.role.length > 512 || typeof a.subject !== 'string' || !a.subject || a.subject.length > 512)) throw new Error('invalid replacement evidence');
+    const assertVerificationAdmission = () => {
+      this.assertEpoch(input);
+      const row = this.ctx.storage.sql.exec<{ kind: string }>('SELECT kind FROM admissions WHERE id = ?', input.id).toArray()[0];
+      if (!row || row.kind !== 'recovery-replacement-verification') throw new Error('conflict: replacement verification admission unavailable');
+    };
+    assertVerificationAdmission();
+    const content = JSON.stringify({ manifestId: e.manifestId, replacementJobId: e.replacementJobId, version: e.version, sourceEpoch: e.sourceEpoch, schedulerBookmark: e.schedulerBookmark, vaultBookmark: e.vaultBookmark, checkedAt: e.checkedAt, acknowledged: e.acknowledged.map(({ role, subject }) => ({ role, subject })) });
+    const key = `replacement-evidence/${e.manifestId}/${e.replacementJobId}/${input.id}.json`;
+    let written: R2Object | null = null;
+    try { written = await this.env.OPERATIONS_ARCHIVE.put(key, content, { onlyIf: new Headers({ 'If-None-Match': '*' }), httpMetadata: { contentType: 'application/json' } }); }
+    catch (error) { if (!await this.env.OPERATIONS_ARCHIVE.head(key)) throw error; }
+    if (!written) { const prior = await this.env.OPERATIONS_ARCHIVE.get(key); if (!prior || await prior.text() !== content) throw new Error('conflict: replacement evidence archive differs'); }
+    assertVerificationAdmission();
+  }
+
   async preparePublication(input: Publication): Promise<void> {
     if (!input.operationId || !input.path || !Number.isSafeInteger(input.version) || input.version < 1 || !input.itemId || !input.digest) throw new Error('invalid vault publication');
     const admissionId = crypto.randomUUID();
@@ -752,7 +864,7 @@ export class OperationsState extends DurableObject<Env> {
   begin(input: { id: string; kind: string }): Admission {
     if (!input.id || !input.kind) throw new Error('invalid admission');
     const normalizedKind = input.kind.toLowerCase();
-    if (normalizedKind.startsWith('quarantine-reapply:') || normalizedKind === 'scheduler-history-recovery') throw new Error('invalid reserved admission kind');
+    if (normalizedKind.startsWith('quarantine-reapply:') || normalizedKind === 'scheduler-history-recovery' || normalizedKind === 'recovery-manifest') throw new Error('invalid reserved admission kind');
     return this.ctx.storage.transactionSync(() => {
       const state = this.status();
       if (state.maintenance) throw new Error('maintenance: service unavailable');
@@ -774,7 +886,7 @@ export class OperationsState extends DurableObject<Env> {
   finish(input: { id: string }): void {
     this.ctx.storage.transactionSync(() => {
       const row = this.ctx.storage.sql.exec<{ kind: string }>('SELECT kind FROM admissions WHERE id = ?', input.id).toArray()[0];
-      if (row && (row.kind.toLowerCase().startsWith('quarantine-reapply:') || row.kind.toLowerCase() === 'scheduler-history-recovery')) throw new Error('conflict: recovery admission requires recovery entrypoint');
+      if (row && (row.kind.toLowerCase().startsWith('quarantine-reapply:') || row.kind.toLowerCase() === 'scheduler-history-recovery' || row.kind.toLowerCase() === 'recovery-manifest')) throw new Error('conflict: recovery admission requires recovery entrypoint');
       this.ctx.storage.sql.exec('UPDATE admissions SET completed = 1 WHERE id = ?', input.id);
     });
   }
@@ -984,11 +1096,25 @@ export class OperationsRecovery extends WorkerEntrypoint<Env> {
   finish(input: { id: string }) { return this.state().finishRecovery(input); }
 }
 
+/** Read-only binding for a separately deployed replacement namespace. */
+export class OperationsManifest extends WorkerEntrypoint<Env> {
+  recoveryManifest(input: { id: string }) { return this.env.OPERATIONS.getByName('control').recoveryManifest(input); }
+}
+
+/** Target-side append-only record of a verified replacement observation. */
+export class OperationsEvidence extends WorkerEntrypoint<Env> {
+  recordReplacementEvidence(input: { id: string; epoch: number; evidence: ReplacementEvidence }) { return this.env.OPERATIONS.getByName('control').recordReplacementEvidence(input); }
+}
+
 /** Only an authenticated administrative entrypoint should be bound to this service. */
 export class OperationsAdmin extends WorkerEntrypoint<Env> {
   private state() { return this.env.OPERATIONS.getByName('control'); }
   status() { return this.state().status(); }
   currentBookmark() { return this.state().currentBookmark(); }
+  beginRecoveryManifest(input: { id: string; path: string; evidence: string; operator: string; requestId: string; attested: boolean }) { return this.state().beginRecoveryManifest(input); }
+  completeRecoveryManifest(input: { id: string; scheduler: { revision: number; snapshot: string; pending: number; rebased: boolean }; bookmark: string }) { return this.state().completeRecoveryManifest(input); }
+  recoveryManifestStatus(input: { id?: string }) { return this.state().recoveryManifestStatus(input); }
+  cancelRecoveryManifest(input: { id: string }) { return this.state().cancelRecoveryManifest(input); }
   beginBootstrap(input: BootstrapActor & { path: string; evidence: string; reason: string }) { return this.state().beginBootstrap(input); }
   bootstrapStatus(input: { id?: string }) { return this.state().bootstrapStatus(input); }
   saveBootstrapPreview(input: { id: string; snapshot: BootstrapSnapshot }) { return this.state().saveBootstrapPreview(input); }

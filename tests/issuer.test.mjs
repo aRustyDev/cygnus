@@ -13,6 +13,35 @@ const javascript = ts.transpileModule(source
   { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
 const { default: Issuer } = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
 
+test('recovery token inspection requires matching live provider creation metadata', async () => {
+  const originalFetch = globalThis.fetch;
+  const id = 'b'.repeat(36);
+  const issuer = new Issuer({}, { CLOUDFLARE_API_TOKEN:'test' });
+  const input = { accountId:'a'.repeat(32), serviceTokenId:id };
+  try {
+    const expiresAt = new Date(Date.now()+3600000).toISOString();
+    globalThis.fetch = async (_url, options) => {
+      assert.equal(options.method,'GET'); assert.equal(options.redirect,'manual');
+      return Response.json({success:true,result:{id,created_at:'2026-01-01T00:00:00Z',enabled:true,expires_at:expiresAt}});
+    };
+    assert.deepEqual(await issuer.inspectToken(input), {createdAt:'2026-01-01T00:00:00Z',expiresAt});
+    globalThis.fetch = async () => Response.json({success:true,result:{id,created_at:'2026-01-01T00:00:00Z',enabled:true,duration:'forever'}});
+    assert.deepEqual(await issuer.inspectToken(input), {createdAt:'2026-01-01T00:00:00Z',expiresAt:null});
+    for (const metadata of [
+      {id:'c'.repeat(36),created_at:'2026-01-01T00:00:00Z',duration:'forever'},
+      {id,created_at:'',duration:'forever'},
+      {id,created_at:'2026-01-01T00:00:00Z',duration:'forever'},
+      {id,created_at:'2026-01-01T00:00:00Z',enabled:false,duration:'forever'},
+      {id,created_at:'2026-01-01T00:00:00Z',expires_at:new Date(Date.now()-1000).toISOString()},
+    ]) {
+      globalThis.fetch = async () => Response.json({success:true,result:metadata});
+      await assert.rejects(issuer.inspectToken(input), /invalid service token metadata/);
+    }
+    globalThis.fetch = async () => new Response(null,{status:302});
+    await assert.rejects(issuer.inspectToken(input), /cannot inspect/);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test('issuer prevents redirected API requests from forwarding authorization', async () => {
   const originalFetch = globalThis.fetch;
   let calls = 0;

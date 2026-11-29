@@ -48,6 +48,24 @@ function probeAllowed(url: string, allowedHosts: string): boolean {
 export default class IssuerWorker extends WorkerEntrypoint<Env> {
   fetch(): Response { return new Response(null, { status: 404 }); }
 
+  // Read only provider metadata; never return the management credential or secret.
+  async inspectToken(input: { accountId: string; serviceTokenId: string }): Promise<{ createdAt: string; expiresAt: string | null }> {
+    if (!/^[0-9a-f]{32}$/i.test(input.accountId) || !/^[0-9a-f-]{36}$/i.test(input.serviceTokenId)) throw new Error('invalid issuer target');
+    const response = await fetch(`https://api.cloudflare.com/client/v4/accounts/${input.accountId}/access/service_tokens/${input.serviceTokenId}`, {
+      method: 'GET', headers: { Authorization: `Bearer ${this.env.CLOUDFLARE_API_TOKEN}` }, redirect: 'manual', signal: AbortSignal.timeout(15000),
+    });
+    if (!response.ok) throw new Error('issuer call failed: cannot inspect service token');
+    const body = await response.json() as { success?: boolean; result?: { id?: string; created_at?: string; enabled?: boolean; expires_at?: string; duration?: string; leak_reported_at?: string } };
+    const token = body.result;
+    const created = Date.parse(token?.created_at ?? '');
+    const expires = Date.parse(token?.expires_at ?? '');
+    if (!body.success || !token || token.id?.toLowerCase() !== input.serviceTokenId.toLowerCase() || token.enabled !== true || token.leak_reported_at ||
+        !Number.isFinite(created) || created > Date.now() || (!Number.isFinite(expires) && token.duration !== 'forever') || (Number.isFinite(expires) && expires <= Date.now())) {
+      throw new Error('issuer call failed: invalid service token metadata');
+    }
+    return { createdAt: token.created_at!, expiresAt: Number.isFinite(expires) ? token.expires_at! : null };
+  }
+
   async issue(input: Issuance): Promise<{ itemId: string; digest: string }> {
     if (!/^[0-9a-f]{32}$/i.test(input.accountId) || !/^[0-9a-f-]{36}$/i.test(input.serviceTokenId) ||
         !probeAllowed(input.probeUrl, this.env.ALLOWED_PROBE_HOSTS) || input.previousExpiresAt <= Date.now()) {

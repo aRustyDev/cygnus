@@ -10,7 +10,7 @@ const js = ts.transpileModule(source.replace(
   "import { DurableObject, WorkerEntrypoint, WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';",
   'const DurableObject = globalThis.RotationBase, WorkerEntrypoint = globalThis.RotationBase, WorkflowEntrypoint = globalThis.RotationBase;',
 ), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-const { RotationScheduler, RotationWorkflow, SchedulerRecovery, default: Rotation } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+const { RotationScheduler, RotationWorkflow, SchedulerRecovery, RecoveryTarget, default: Rotation } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 
 function fixture() {
   const db = new DatabaseSync(':memory:');
@@ -70,6 +70,56 @@ function fixture() {
   return { worker, workflow, sched, env, config, step, jobs, db, auditEvents,
     setFailVerify(value) { failVerify = value; }, setItem(value) { item = value; }, get issueCount() { return issueCount; } };
 }
+
+test('replacement verification binds fresh provider token and authenticated adoption to sealed source manifest', async () => {
+  const f = fixture();
+  const manifest = { id:'manifest', epoch:2, createdAt:'2026-01-01T00:00:00Z', path:'old/path', accountId:f.config.accountId,
+    serviceTokenId:'c'.repeat(36), probeUrl:f.config.probeUrl, consumers:f.config.consumers, schedulerRevision:4, schedulerBookmark:'source' };
+  f.env.SOURCE_MANIFEST = { async recoveryManifest() { return structuredClone(manifest); } };
+  f.env.EVIDENCE_OPERATIONS = { async recordReplacementEvidence() {} };
+  f.env.OPERATIONS.assertEpoch = async () => {};
+  f.env.VAULT_RECOVERY = { async currentBookmark() { return 'vault'; }, async verifyActive() { return { version:1, itemId:'item' }; } };
+  f.sched.ctx.storage.getCurrentBookmark = async () => 'scheduler';
+  f.env.ISSUER.inspectToken = async () => ({ createdAt:'2026-01-02T00:00:00Z', expiresAt:null });
+  f.env.ISSUER.verify = async () => ({ digest:'ok' });
+  await f.worker.configure(f.config);
+  const job = await f.worker.start({path:f.config.path});
+  await f.workflow.run({payload:{jobId:job.jobId}},f.step);
+  const verifier = new RecoveryTarget({},f.env);
+  const input = {manifestId:'manifest',replacementJobId:job.jobId};
+  await assert.rejects(verifier.verifyReplacement(input), /adoption is incomplete/);
+  await f.worker.acknowledge({path:f.config.path,version:1,role:'reader',subject:'workload',requestId:'ack'});
+  const result = await verifier.verifyReplacement(input);
+  assert.equal(result.version,1);
+  assert.equal(result.sourceResumeAuthorized,false);
+  assert.equal(result.providerRevocationRequired,true);
+  manifest.serviceTokenId = f.config.serviceTokenId;
+  await assert.rejects(verifier.verifyReplacement(input), /replacement target differs/);
+  manifest.serviceTokenId = 'c'.repeat(36);
+  manifest.consumers = [{role:'reader',subject:'another'}];
+  await assert.rejects(verifier.verifyReplacement(input), /roster differs/);
+  manifest.consumers = f.config.consumers;
+  f.env.ISSUER.inspectToken = async () => ({createdAt:'2026-01-01T00:00:00Z',expiresAt:null});
+  await assert.rejects(verifier.verifyReplacement(input), /not created after/);
+  f.env.ISSUER.inspectToken = async () => ({createdAt:'2026-01-02T00:00:00Z',expiresAt:new Date(Date.now()+60000).toISOString()});
+  await assert.rejects(verifier.verifyReplacement(input), /expires before its next rotation/);
+  f.env.ISSUER.inspectToken = async () => ({createdAt:'2026-01-02T00:00:00Z',expiresAt:new Date(Date.now()+100000000).toISOString()});
+  assert.equal((await verifier.verifyReplacement(input)).sourceResumeAuthorized,false);
+  f.env.VAULT_RECOVERY.verifyActive = async () => ({version:2,itemId:'item'});
+  await assert.rejects(verifier.verifyReplacement(input), /not the active credential/);
+  f.env.VAULT_RECOVERY.verifyActive = async () => ({version:1,itemId:'item'});
+  let reads = 0;
+  f.env.SOURCE_MANIFEST.recoveryManifest = async () => { if (++reads === 2) throw Error('source no longer sealed'); return structuredClone(manifest); };
+  await assert.rejects(verifier.verifyReplacement(input), /source no longer sealed/);
+  f.env.SOURCE_MANIFEST.recoveryManifest = async () => structuredClone(manifest);
+  f.env.EVIDENCE_OPERATIONS.recordReplacementEvidence = async () => { throw Error('archive unavailable'); };
+  await assert.rejects(verifier.verifyReplacement(input), /archive unavailable/);
+  f.env.EVIDENCE_OPERATIONS.recordReplacementEvidence = async () => {};
+  f.env.OPERATIONS.assertEpoch = async () => { throw Error('target epoch changed'); };
+  await assert.rejects(verifier.verifyReplacement(input), /target epoch changed/);
+  f.env.OPERATIONS.begin = async () => { throw Error('maintenance'); };
+  await assert.rejects(verifier.verifyReplacement(input), /maintenance/);
+});
 
 test('scheduler restore archives baseline before scheduling and aborts on undo archival failure', async () => {
   const f = fixture();
