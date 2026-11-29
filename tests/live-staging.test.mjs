@@ -120,7 +120,7 @@ test('live staging validates 1Password-backed KV and optionally Access rotation'
       'const DurableObject = globalThis.LiveTestEntrypoint, WorkerEntrypoint = globalThis.LiveTestEntrypoint, WorkflowEntrypoint = globalThis.LiveTestEntrypoint;'));
   const integrityKey = randomBytes(32).toString('base64');
   const operations = { async begin({ id }) { return { id, epoch: 1 }; }, async finish() {},
-    async claimIssue() { return true; }, async recordReceipt() {}, async completeIssue() {} };
+    async claimIssue() { return true; }, async recordReceipt() {}, async completeIssue() {}, async preparePublication() {}, async completePublication() {}, async publicationRecord() { return {}; }, async publicationHighWater() { return 0; } };
   const vaultEnv = { ADAPTER: adapter, INTEGRITY_KEY: integrityKey, OPERATIONS: operations };
   const vault = new Vault(sqliteContext(), vaultEnv);
   const kvEnv = { ...vaultEnv, VAULT: { getByName: () => vault } };

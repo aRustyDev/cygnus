@@ -51,7 +51,7 @@ function fixture() {
     async readVersion({ itemId }) { return { data: structuredClone(items.get(itemId)) }; },
   };
   const INTEGRITY_KEY = Buffer.alloc(32, 7).toString('base64');
-  const operations = { begin: async ({ id }) => ({ id, epoch: 1 }), finish: async () => {} };
+  const operations = { begin: async ({ id }) => ({ id, epoch: 1 }), finish: async () => {}, preparePublication: async () => {}, completePublication: async () => {}, publicationRecord: async () => ({}), publicationHighWater: async () => 0 };
   const vault = new Vault(context, { ADAPTER: adapter, INTEGRITY_KEY, OPERATIONS: operations });
   const worker = new KV({}, { VAULT: { getByName: () => vault }, ADAPTER: adapter, INTEGRITY_KEY, OPERATIONS: operations });
   const rotation = new RotationKV({}, { VAULT: { getByName: () => vault }, ADAPTER: adapter, INTEGRITY_KEY });
@@ -113,6 +113,64 @@ test('a confirmed 1Password create releases its stage admission', async () => {
   assert.equal(active.size, 0);
 });
 
+test('publication failures leave a retryable reservation or committed version', async () => {
+  const f = fixture();
+  const input = { path: 'key', data: { secret: 'value' }, requestId: 'publication' };
+  f.operations.preparePublication = async () => { throw new Error('prepare unavailable'); };
+  await assert.rejects(f.worker.write(input), /prepare unavailable/);
+  assert.throws(() => f.vault.get({ path: 'key' }), /not_found/);
+  assert.equal(f.vault.pending({ path: 'key' }).operation_id, input.requestId);
+  f.operations.preparePublication = async () => {};
+  f.operations.completePublication = async () => { throw new Error('completion unavailable'); };
+  await assert.rejects(f.worker.write(input), /completion unavailable/);
+  assert.equal(f.vault.get({ path: 'key' }).version, 1);
+  assert.equal(f.attempts, 1);
+  let completionCalls = 0;
+  f.operations.completePublication = async () => { completionCalls++; };
+  assert.equal((await f.worker.write(input)).version, 1);
+  assert.equal(completionCalls, 1);
+  assert.equal(f.attempts, 1);
+});
+
+test('publication outbox retries a committed version without the original request id', async () => {
+  const f = fixture();
+  let failCompletion = true;
+  const archived = [];
+  f.operations.completePublication = async input => {
+    if (failCompletion) throw new Error('archive unavailable');
+    archived.push(input.operationId);
+  };
+  await assert.rejects(f.worker.write({ path: 'key', data: { secret: 'first' }, requestId: 'first' }), /archive unavailable/);
+  assert.equal(f.vault.get({ path: 'key' }).version, 1);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM publication_outbox').get().count, 1);
+  failCompletion = false;
+  await f.vault.alarm();
+  assert.deepEqual(archived, ['first']);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM publication_outbox').get().count, 0);
+  assert.equal((await f.worker.write({ path: 'key', data: { secret: 'second' }, requestId: 'new', cas: 1 })).version, 2);
+});
+
+test('restored version below independent high-water fails before staging or issuer reservation', async () => {
+  const f = fixture();
+  f.operations.publicationHighWater = async () => 4;
+  f.operations.publicationRecord = async () => null;
+  await assert.rejects(f.worker.write({ path: 'key', data: { secret: 'value' }, requestId: 'write' }), /high-water/);
+  assert.equal(f.attempts, 0);
+  await f.vault.markManaged({ path: 'managed', requestId: 'manage' });
+  await assert.rejects(f.rotation.reserveRotation({ path: 'managed', jobId: 'job' }), /high-water/);
+  assert.equal(f.vault.pending({ path: 'managed' }), null);
+});
+
+test('replay of a pre-ledger version remains compatible with later versions', async () => {
+  const f = fixture();
+  const first = { path: 'key', data: { secret: 'first' }, requestId: 'legacy' };
+  await f.worker.write(first);
+  await f.worker.write({ path: 'key', data: { secret: 'second' }, requestId: 'current' });
+  f.operations.publicationRecord = async () => null;
+  f.operations.preparePublication = async () => { throw new Error('must not bootstrap on replay'); };
+  assert.equal((await f.worker.write(first)).version, 1);
+});
+
 test('recovery entrypoint exposes read-only bookmarks and validates time', async () => {
   const { vault } = fixture();
   assert.equal(await vault.currentBookmark(), 'current-bookmark');
@@ -141,7 +199,7 @@ test('recovery inventory pages metadata and detects altered active item contents
 
 test('rotation receipt authenticates staged data through verification, promotion and lost acknowledgement recovery', async () => {
   const f = fixture();
-  const issuer = new Issuer({}, { ADAPTER:f.adapter, RECEIPTS:f.receipts, INTEGRITY_KEY:f.INTEGRITY_KEY, CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example', OPERATIONS: { async begin({id}) { return {id, epoch:1}; }, async claimIssue() { return true; }, async recordReceipt() {}, async completeIssue() {} } });
+  const issuer = new Issuer({}, { ADAPTER:f.adapter, RECEIPTS:f.receipts, INTEGRITY_KEY:f.INTEGRITY_KEY, CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example', OPERATIONS: { async publicationHighWater() { return 0; }, async begin({id}) { return {id, epoch:1}; }, async claimIssue() { return true; }, async recordReceipt() {}, async completeIssue() {} } });
   const input = { path:'managed', jobId:'job', version:1, accountId:'a'.repeat(32), serviceTokenId:'b'.repeat(36), probeUrl:'https://probe.example/', previousExpiresAt:Date.now()+3600000, refreshSeconds:300 };
   await f.rotation.markManaged({path:input.path});
   await f.rotation.reserveRotation({path:input.path,jobId:input.jobId});

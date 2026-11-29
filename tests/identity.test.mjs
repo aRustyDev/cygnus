@@ -23,7 +23,7 @@ const { default: Policy } = await load('../services/policy/src/index.ts', (sourc
 
 test('JWT claims, expiry and token revocation control access', async () => {
   let epoch = 1;
-  const OPERATIONS = { status: async () => ({ epoch }), begin: async () => {}, finish: async () => {}, registerToken: async () => {} };
+  const OPERATIONS = { status: async () => ({ epoch }), begin: async () => {}, finish: async () => {}, registerToken: async () => {}, endTokenWrite: async () => {}, removeTokenIfIdle: async () => true };
   const records = new Map();
   const events = new Map();
   let failAfterRecord = false;
@@ -116,6 +116,7 @@ test('token issue, revoke, and alarms do not mutate when maintenance refuses adm
     async begin({ id }) { if (paused) throw Error('maintenance'); admissions.add(id); },
     async finish({ id }) { admissions.delete(id); },
     async registerToken() {},
+    async endTokenWrite() {},
   };
   const storage = {
     async setAlarm() { alarmChanges++; },
@@ -147,10 +148,12 @@ test('token outbox is indexed before mutation and can be rearmed after alarm exh
   let indexAvailable = false;
   let alarm = null;
   let paused = false;
+  let removed = 0;
   const OPERATIONS = {
     begin: async () => { if (paused) throw Error('maintenance'); },
     finish: async () => {},
     registerToken: async () => { if (!indexAvailable) throw Error('index unavailable'); },
+    endTokenWrite: async () => {}, removeTokenIfIdle: async () => { removed++; return true; },
   };
   const storage = {
     getAlarm: async () => alarm,
@@ -167,9 +170,66 @@ test('token outbox is indexed before mutation and can be rearmed after alarm exh
   await record.issue(identity, 'index-test');
   alarm = null;
   paused = true;
-  await assert.rejects(record.rearmOutbox(), /maintenance/);
+  await assert.rejects(record.rearmOutbox(1), /maintenance/);
   assert.equal(alarm, null);
   paused = false;
-  await record.rearmOutbox();
+  await record.rearmOutbox(1);
   assert.ok(alarm > Date.now());
+  assert.equal(removed, 0);
+  db.exec('DELETE FROM audit_outbox');
+  await record.rearmOutbox(1);
+  assert.equal(removed, 0);
+  db.exec('UPDATE token SET expires_at = 0');
+  await record.rearmOutbox(1);
+  assert.equal(removed, 1);
+});
+
+test('delayed token index writes prevent cleanup while a token mutation is in flight', async () => {
+  globalThis.IndexOperationsBase = class { constructor(ctx, env) { this.ctx = ctx; this.env = env; } };
+  const { OperationsState } = await load('../services/operations/src/index.ts', source => source.replace(
+    "import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';",
+    'const DurableObject = globalThis.IndexOperationsBase, WorkerEntrypoint = globalThis.IndexOperationsBase;',
+  ));
+  function sqliteStorage() {
+    const db = new DatabaseSync(':memory:');
+    let alarm = null;
+    return {
+      db,
+      async getAlarm() { return alarm; },
+      async setAlarm(value) { alarm = value; },
+      transactionSync(fn) { db.exec('BEGIN'); try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; } },
+      sql: { exec(query, ...params) { const stmt = db.prepare(query); const rows = stmt.columns().length ? stmt.all(...params) : (stmt.run(...params), []); return { toArray: () => rows, one: () => { assert.equal(rows.length, 1); return rows[0]; } }; } },
+    };
+  }
+  const control = new OperationsState({ storage: sqliteStorage(), blockConcurrencyWhile: fn => fn() }, {});
+  let releaseRegister, releaseEnd, registerEntered, endEntered;
+  const registerReady = new Promise(resolve => { registerEntered = resolve; });
+  const registerReleased = new Promise(resolve => { releaseRegister = resolve; });
+  const endReady = new Promise(resolve => { endEntered = resolve; });
+  const endReleased = new Promise(resolve => { releaseEnd = resolve; });
+  const operations = {
+    begin: async value => control.begin(value),
+    finish: async value => control.finish(value),
+    registerToken: async value => { control.registerToken(value); registerEntered(); await registerReleased; },
+    endTokenWrite: async value => { endEntered(); await endReleased; control.endTokenWrite(value); },
+    removeTokenIfIdle: async value => control.removeTokenIfIdle(value),
+  };
+  const storage = sqliteStorage();
+  const objectId = 'a'.repeat(64);
+  const record = new TokenRecord({ storage, id: { toString: () => objectId } }, { OPERATIONS: operations });
+  const write = record.issue({ role: 'ops', subject: 'worker', expiresAt: Date.now() + 60000, epoch: 1 }, 'delayed');
+  await registerReady;
+  const generation = control.nextTokenBatch()[0].generation;
+  await record.rearmOutbox(generation);
+  assert.equal(control.nextTokenBatch().length, 1, 'registered writer prevents removal before outbox commit');
+  releaseRegister();
+  await endReady;
+  await record.rearmOutbox(generation);
+  assert.equal(control.nextTokenBatch().length, 1, 'index persists while writer acknowledgement is delayed');
+  releaseEnd();
+  await write;
+  storage.db.exec('DELETE FROM audit_outbox');
+  storage.db.exec('DELETE FROM token');
+  await record.rearmOutbox(generation);
+  assert.equal(control.nextTokenBatch().length, 0);
 });

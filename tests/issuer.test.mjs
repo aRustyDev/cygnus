@@ -71,7 +71,7 @@ test('issuer persists the original credential receipt before staging and rejects
   let stages = 0;
   const key = Buffer.alloc(32, 5).toString('base64');
   const issuer = new Issuer({}, { INTEGRITY_KEY: key, CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example.com',
-    OPERATIONS: { async begin({ id }) { return { id, epoch:1 }; }, async claimIssue() { return true; }, async recordReceipt() {}, async completeIssue() {} },
+    OPERATIONS: { async publicationHighWater() { return 0; }, async begin({ id }) { return { id, epoch:1 }; }, async claimIssue() { return true; }, async recordReceipt() {}, async completeIssue() {} },
     RECEIPTS: { async recordReceipt(input) { stored.set(input.jobId, input.digest); }, async getReceipt(input) { return stored.get(input.jobId) ?? null; } },
     ADAPTER: { async stageVersion(input) { assert.ok(stored.has(input.operationId)); stages++; data = input.data; return {itemId:'item'}; }, async readVersion() { return {data}; } },
   });
@@ -112,11 +112,27 @@ test('issuer checks token status and grace before making a rotation request', as
   } finally { globalThis.fetch = originalFetch; }
 });
 
+test('issuer rejects a replayed reservation at the publication high-water mark', async () => {
+  const originalFetch = globalThis.fetch;
+  let posts = 0;
+  const issuer = new Issuer({}, { INTEGRITY_KEY: Buffer.alloc(32, 5).toString('base64'), CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example.com',
+    OPERATIONS: { async publicationHighWater() { return 3; } } });
+  const input = { accountId:'a'.repeat(32), serviceTokenId:'b'.repeat(36), probeUrl:'https://probe.example.com/', previousExpiresAt:Date.now()+3600000, refreshSeconds:300, path:'staging/test', jobId:'job', version:3 };
+  try {
+    globalThis.fetch = async (_url, options) => {
+      if (options.method === 'POST') posts++;
+      return Response.json({success:true,result:{enabled:true,expires_at:new Date(Date.now()+7200000).toISOString()}});
+    };
+    await assert.rejects(issuer.issue(input), /high-water/);
+    assert.equal(posts, 0);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test('ambiguous rotation leaves its independent issuer claim outstanding', async () => {
   const originalFetch = globalThis.fetch;
   let claims = 0, completed = 0, finished = 0, posts = 0;
   const issuer = new Issuer({}, { INTEGRITY_KEY: Buffer.alloc(32, 5).toString('base64'), CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example.com',
-    OPERATIONS: { async begin({id}) { return {id,epoch:1}; }, async claimIssue() { claims++; return true; }, async completeIssue() { completed++; }, async finish() { finished++; } } });
+    OPERATIONS: { async publicationHighWater() { return 0; }, async begin({id}) { return {id,epoch:1}; }, async claimIssue() { claims++; return true; }, async completeIssue() { completed++; }, async finish() { finished++; } } });
   const input = { accountId:'a'.repeat(32), serviceTokenId:'b'.repeat(36), probeUrl:'https://probe.example.com/', previousExpiresAt:Date.now()+3600000, refreshSeconds:300, path:'staging/test', jobId:'job', version:1 };
   try {
     globalThis.fetch = async (_url, options) => {
@@ -137,7 +153,7 @@ test('a receipt archive failure prevents staging and keeps the issuer claim', as
   let staged = 0, completed = 0, finished = 0, receipt = null;
   const issuer = new Issuer({}, { INTEGRITY_KEY: Buffer.alloc(32, 5).toString('base64'), CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example.com',
     RECEIPTS: { async recordReceipt(input) { receipt = input.digest; } }, ADAPTER: { async stageVersion() { staged++; } },
-    OPERATIONS: { async begin({id}) { return {id,epoch:1}; }, async claimIssue() { return true; },
+    OPERATIONS: { async publicationHighWater() { return 0; }, async begin({id}) { return {id,epoch:1}; }, async claimIssue() { return true; },
       async recordReceipt() { throw Error('archive unavailable'); }, async completeIssue() { completed++; }, async finish() { finished++; } } });
   const input = { accountId:'a'.repeat(32), serviceTokenId:'b'.repeat(36), probeUrl:'https://probe.example.com/', previousExpiresAt:Date.now()+3600000, refreshSeconds:300, path:'staging/test', jobId:'job', version:1 };
   try {

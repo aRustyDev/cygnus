@@ -19,7 +19,7 @@ export interface Identity {
 interface Env {
   JWT_ROLES: string;
   OPERATOR_ROLES: string;
-  OPERATIONS: { status(): Promise<{ epoch: number }>; begin(input: { id: string; kind: string }): Promise<unknown>; finish(input: { id: string }): Promise<void>; registerToken(input: { id: string }): Promise<void>; nextTokenBatch(): Promise<string[]> };
+  OPERATIONS: { status(): Promise<{ epoch: number }>; begin(input: { id: string; kind: string }): Promise<unknown>; finish(input: { id: string }): Promise<void>; registerToken(input: { id: string; admissionId: string }): Promise<void>; endTokenWrite(input: { id: string; admissionId: string }): Promise<void>; removeTokenIfIdle(input: { id: string; generation: number }): Promise<boolean>; nextTokenBatch(): Promise<Array<{ id: string; generation: number }>> };
   TOKENS: DurableObjectNamespace<TokenRecord>;
   AUDIT: { record(input: Record<string, unknown>): Promise<void> };
 }
@@ -70,7 +70,7 @@ export class TokenRecord extends DurableObject<Env> {
     const id = crypto.randomUUID();
     await this.env.OPERATIONS.begin({ id, kind: 'identity-issue' });
     try {
-      await this.env.OPERATIONS.registerToken({ id: this.ctx.id.toString() });
+      await this.env.OPERATIONS.registerToken({ id: this.ctx.id.toString(), admissionId: id });
       // The independent index is committed before the local outbox.
       // Schedule first so a crash after the transaction cannot strand the outbox.
       await this.ctx.storage.setAlarm(Date.now() + 1000);
@@ -82,6 +82,7 @@ export class TokenRecord extends DurableObject<Env> {
         }));
       });
     } finally {
+      await this.env.OPERATIONS.endTokenWrite({ id: this.ctx.id.toString(), admissionId: id });
       await this.env.OPERATIONS.finish({ id });
     }
   }
@@ -105,12 +106,14 @@ export class TokenRecord extends DurableObject<Env> {
     await this.env.OPERATIONS.finish({ id });
   }
 
-  async rearmOutbox(): Promise<void> {
+  async rearmOutbox(generation: number): Promise<void> {
     const id = crypto.randomUUID();
     await this.env.OPERATIONS.begin({ id, kind: 'identity-rearm' });
     try {
       const pending = this.ctx.storage.sql.exec('SELECT id FROM audit_outbox LIMIT 1').toArray().length;
       if (pending && await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(Date.now() + 1000);
+      const active = this.ctx.storage.sql.exec('SELECT id FROM token WHERE expires_at > ? LIMIT 1', Date.now()).toArray().length;
+      if (!pending && !active) await this.env.OPERATIONS.removeTokenIfIdle({ id: this.ctx.id.toString(), generation });
     } finally { await this.env.OPERATIONS.finish({ id }); }
   }
 
@@ -124,7 +127,7 @@ export class TokenRecord extends DurableObject<Env> {
     const id = crypto.randomUUID();
     await this.env.OPERATIONS.begin({ id, kind: 'identity-revoke' });
     try {
-      await this.env.OPERATIONS.registerToken({ id: this.ctx.id.toString() });
+      await this.env.OPERATIONS.registerToken({ id: this.ctx.id.toString(), admissionId: id });
       await this.ctx.storage.setAlarm(Date.now() + 1000);
       return this.ctx.storage.transactionSync(() => {
         const row = this.ctx.storage.sql.exec<{ role: string; subject: string }>(
@@ -136,6 +139,7 @@ export class TokenRecord extends DurableObject<Env> {
         return true;
       });
     } finally {
+      await this.env.OPERATIONS.endTokenWrite({ id: this.ctx.id.toString(), admissionId: id });
       await this.env.OPERATIONS.finish({ id });
     }
   }
@@ -190,8 +194,8 @@ export default class IdentityWorker extends WorkerEntrypoint<Env> {
 
   async scheduled(): Promise<void> {
     const ids = await this.env.OPERATIONS.nextTokenBatch();
-    for (const id of ids) {
-      try { await this.env.TOKENS.get(this.env.TOKENS.idFromString(id)).rearmOutbox(); }
+    for (const { id, generation } of ids) {
+      try { await this.env.TOKENS.get(this.env.TOKENS.idFromString(id)).rearmOutbox(generation); }
       catch { console.error(JSON.stringify({ event: 'identity_outbox_rearm_failed', objectId: id })); }
     }
   }

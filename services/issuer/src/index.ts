@@ -9,9 +9,10 @@ interface Env {
   OPERATIONS: {
     begin(input: { id: string; kind: string }): Promise<{ id: string; epoch: number }>;
     finish(input: { id: string }): Promise<void>;
-    claimIssue(input: { jobId: string; path: string; accountId: string; serviceTokenId: string; epoch: number; admissionId: string }): Promise<boolean>;
+    claimIssue(input: { jobId: string; path: string; version: number; accountId: string; serviceTokenId: string; epoch: number; admissionId: string }): Promise<boolean>;
     recordReceipt(input: { jobId: string; digest: string }): Promise<void>;
     completeIssue(input: { jobId: string; admissionId: string }): Promise<void>;
+    publicationHighWater(input: { path: string }): Promise<number>;
   };
   ADAPTER: Adapter;
   RECEIPTS: {
@@ -77,9 +78,13 @@ export default class IssuerWorker extends WorkerEntrypoint<Env> {
     if (input.previousExpiresAt <= Date.now() + (input.refreshSeconds + 30) * 1000) {
       throw new Error('issuer grace period does not cover consumer refresh interval');
     }
+    // A Workflow can replay an old reservation after a storage rollback.
+    if (input.version <= await this.env.OPERATIONS.publicationHighWater({ path: input.path })) {
+      throw new Error('conflict: issuer version is at or below the independent publication high-water mark');
+    }
     const admissionId = `issuer:${input.jobId}`;
     const admission = await this.env.OPERATIONS.begin({ id: admissionId, kind: 'issuer' });
-    const claimed = await this.env.OPERATIONS.claimIssue({ jobId: input.jobId, path: input.path, accountId: input.accountId,
+    const claimed = await this.env.OPERATIONS.claimIssue({ jobId: input.jobId, path: input.path, version: input.version, accountId: input.accountId,
       serviceTokenId: input.serviceTokenId, epoch: admission.epoch, admissionId });
     if (!claimed) {
       await this.env.OPERATIONS.finish({ id: admissionId });
