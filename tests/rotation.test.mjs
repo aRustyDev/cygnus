@@ -140,7 +140,7 @@ test('clean namespace validates authenticated adoption after a simulated source 
   await target.workflow.run({payload:{jobId:job.jobId}},target.step);
   const verifier = new RecoveryTarget({},target.env);
   const input = {manifestId,replacementJobId:job.jobId};
-  await assert.rejects(verifier.verifyReplacement(input),/adoption is incomplete/);
+  assert.deepEqual(await verifier.verifyReplacement(input), {ready:false,reason:'consumer_adoption_incomplete',sourceResumeAuthorized:false});
 
   const gatewayEnv = { OPERATIONS:targetOps.state, ROTATION:target.worker, AUDIT:{async record(){}},
     IDENTITY:{async lookup(token) { return token === 'consumer-token' ? {role:'reader',subject:'workload',expiresAt:Date.now()+60000} : null; }},
@@ -149,6 +149,7 @@ test('clean namespace validates authenticated adoption after a simulated source 
   assert.equal((await acknowledge('wrong-token')).status,403);
   assert.equal((await acknowledge('consumer-token')).status,200);
   const report = await verifier.verifyReplacement(input);
+  assert.equal(report.ready,true);
   assert.deepEqual(report.acknowledged,[{role:'reader',subject:'workload'}]);
   assert.equal(report.sourceResumeAuthorized,false);
   assert.equal(sourceOps.state.status().maintenance,true);
@@ -172,9 +173,13 @@ test('replacement verification binds fresh provider token and authenticated adop
   await f.workflow.run({payload:{jobId:job.jobId}},f.step);
   const verifier = new RecoveryTarget({},f.env);
   const input = {manifestId:'manifest',replacementJobId:job.jobId};
-  await assert.rejects(verifier.verifyReplacement(input), /adoption is incomplete/);
+  assert.deepEqual(await verifier.verifyReplacement(input), {ready:false,reason:'consumer_adoption_incomplete',sourceResumeAuthorized:false});
+  f.db.prepare('UPDATE adoption SET acknowledgements = ? WHERE path = ?').run(JSON.stringify([{role:'reader',subject:'unknown'}]),f.config.path);
+  await assert.rejects(verifier.verifyReplacement(input), /adoption state is invalid/);
+  f.db.prepare('UPDATE adoption SET acknowledgements = ? WHERE path = ?').run('[]',f.config.path);
   await f.worker.acknowledge({path:f.config.path,version:1,role:'reader',subject:'workload',requestId:'ack'});
   const result = await verifier.verifyReplacement(input);
+  assert.equal(result.ready,true);
   assert.equal(result.version,1);
   assert.equal(result.sourceResumeAuthorized,false);
   assert.equal(result.providerRevocationRequired,true);

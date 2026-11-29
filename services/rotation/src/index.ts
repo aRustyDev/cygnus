@@ -627,8 +627,11 @@ export class RecoveryTarget extends WorkerEntrypoint<Env> {
       const adoption = await scheduler(this.env).adoption(job.path);
       if (!adoption || adoption.jobId !== job.jobId || !validConsumers(adoption.consumers) ||
           adoption.consumers.length !== required.size || adoption.consumers.some(c => !required.has(key(c))) ||
-          adoption.acknowledgements.length !== required.size || new Set(adoption.acknowledgements.map(key)).size !== required.size ||
-          adoption.acknowledgements.some(c => !required.has(key(c)))) throw new Error('conflict: replacement consumer adoption is incomplete');
+          !Array.isArray(adoption.acknowledgements) || adoption.acknowledgements.some(c => !c || typeof c.role !== 'string' || typeof c.subject !== 'string' || !required.has(key(c))) ||
+          new Set(adoption.acknowledgements.map(key)).size !== adoption.acknowledgements.length) throw new Error('conflict: replacement adoption state is invalid');
+      if (adoption.acknowledgements.length !== required.size) {
+        return { ready: false as const, reason: 'consumer_adoption_incomplete' as const, sourceResumeAuthorized: false as const };
+      }
       const provider = await this.env.ISSUER.inspectToken(job);
       const providerCreated = Date.parse(provider.createdAt);
       if (!Number.isFinite(providerCreated) || providerCreated <= Date.parse(manifest.createdAt)) throw new Error('conflict: replacement token was not created after source manifest');
@@ -653,7 +656,7 @@ export class RecoveryTarget extends WorkerEntrypoint<Env> {
       ]);
       if (JSON.stringify(sourceFinal) !== JSON.stringify(manifest) || schedulerFinal !== schedulerBookmark || vaultFinal !== vaultBookmark) throw new Error('conflict: recovery state changed during archival');
       await this.env.OPERATIONS.assertEpoch(admission);
-      return { evidenceId: admissionId, manifestId: manifest.id, sourceEpoch: manifest.epoch, sourcePath: manifest.path, replacementJobId: job.jobId,
+      return { ready: true as const, evidenceId: admissionId, manifestId: manifest.id, sourceEpoch: manifest.epoch, sourcePath: manifest.path, replacementJobId: job.jobId,
         replacementPath: job.path, version: active.version, acknowledged: adoption.acknowledgements,
         checkedAt, providerRevocationRequired: true, sourceResumeAuthorized: false };
     } finally {
