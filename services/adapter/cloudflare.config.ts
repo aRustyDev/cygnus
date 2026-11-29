@@ -1,0 +1,3 @@
+import { bindings, defineConfig, exports, triggers, defineContainer } from "cf/config";
+const bridge = defineContainer({name:"cygnus-1password-bridge",image:{dockerfile:"./container/Dockerfile"},instanceType:"lite",maxInstances:1});
+export default defineConfig({containers:[bridge],worker:{name:"cygnus-adapter",entrypoint:"./src/index.ts",compatibilityDate:"2026-11-28",workersDev:false,previewUrls:false,observability:{enabled:true,redactQueryString:true,traces:{enabled:true}},exports:{PasswordBridge:exports.durableObject({storage:"sqlite",container:bridge})},env:{BRIDGE:bindings.durableObject({worker:"cygnus-adapter",exportName:"PasswordBridge"}),OP_SERVICE_ACCOUNT_TOKEN:bindings.secret(),OP_VAULT_ID:bindings.text("")}}});

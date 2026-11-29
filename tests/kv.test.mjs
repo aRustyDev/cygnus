@@ -1,0 +1,204 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { readFile } from 'node:fs/promises';
+import ts from 'typescript';
+
+globalThis.TestDurableObject = class {
+  constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+};
+globalThis.TestWorkerEntrypoint = class {
+  constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+};
+
+const integritySource = await readFile(new URL('../services/shared/integrity.ts', import.meta.url), 'utf8');
+const integrityJs = ts.transpileModule(integritySource, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
+const integrityUrl = `data:text/javascript;base64,${Buffer.from(integrityJs).toString('base64')}`;
+const source = (await readFile(new URL('../services/kv/src/index.ts', import.meta.url), 'utf8')).replace("'../../shared/integrity'", JSON.stringify(integrityUrl));
+const js = ts.transpileModule(source.replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.TestDurableObject; const WorkerEntrypoint = globalThis.TestWorkerEntrypoint;'), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
+const { Vault, default: KV, RotationKV, IssuerKV } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+const issuerSource = (await readFile(new URL('../services/issuer/src/index.ts', import.meta.url), 'utf8')).replace("'../../shared/integrity'", JSON.stringify(integrityUrl));
+const issuerJs = ts.transpileModule(issuerSource.replace("import { WorkerEntrypoint } from 'cloudflare:workers';", 'const WorkerEntrypoint = globalThis.TestWorkerEntrypoint;'), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
+const { default: Issuer } = await import(`data:text/javascript;base64,${Buffer.from(issuerJs).toString('base64')}`);
+const { signSecret } = await import(integrityUrl);
+
+function fixture() {
+  const db = new DatabaseSync(':memory:');
+  let alarmAt = null;
+  const storage = {
+    sql: { exec(query, ...params) {
+      const statement = db.prepare(query);
+      if (statement.columns().length) return { toArray: () => statement.all(...params) };
+      statement.run(...params);
+      return { toArray: () => [] };
+    } },
+    transactionSync(callback) {
+      db.exec('BEGIN');
+      try { const value = callback(); db.exec('COMMIT'); return value; }
+      catch (error) { db.exec('ROLLBACK'); throw error; }
+    },
+    async getAlarm() { return alarmAt; },
+    async setAlarm(value) { alarmAt = value; },
+  };
+  const context = { storage, blockConcurrencyWhile(callback) { return callback(); } };
+  const items = new Map();
+  let attempts = 0;
+  const adapter = {
+    async stageVersion({ operationId, data }) { attempts++; items.set(operationId, structuredClone(data)); return { itemId: operationId }; },
+    async findStagedVersion({ operationId }) { return items.has(operationId) ? { itemId: operationId } : null; },
+    async readVersion({ itemId }) { return { data: structuredClone(items.get(itemId)) }; },
+  };
+  const INTEGRITY_KEY = Buffer.alloc(32, 7).toString('base64');
+  const vault = new Vault(context, { ADAPTER: adapter, INTEGRITY_KEY });
+  const worker = new KV({}, { VAULT: { getByName: () => vault }, ADAPTER: adapter, INTEGRITY_KEY });
+  const rotation = new RotationKV({}, { VAULT: { getByName: () => vault }, ADAPTER: adapter, INTEGRITY_KEY });
+  const receipts = new IssuerKV({}, { VAULT: { getByName: () => vault }, ADAPTER: adapter, INTEGRITY_KEY });
+  return { worker, vault, rotation, receipts, adapter, items, db, INTEGRITY_KEY, get attempts() { return attempts; } };
+}
+
+test('rotation receipt authenticates staged data through verification, promotion and lost acknowledgement recovery', async () => {
+  const f = fixture();
+  const issuer = new Issuer({}, { ADAPTER:f.adapter, RECEIPTS:f.receipts, INTEGRITY_KEY:f.INTEGRITY_KEY, CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example' });
+  const input = { path:'managed', jobId:'job', version:1, accountId:'a'.repeat(32), serviceTokenId:'b'.repeat(36), probeUrl:'https://probe.example/', previousExpiresAt:Date.now()+3600000, refreshSeconds:300 };
+  await f.rotation.markManaged({path:input.path});
+  await f.rotation.reserveRotation({path:input.path,jobId:input.jobId});
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => String(url).startsWith('https://api.cloudflare.com/')
+    ? Response.json({success:true,result:{client_id:'original',client_secret:'original-secret'}})
+    : options.headers?.['CF-Access-Client-Secret'] === 'original-secret' ? new Response('ok') : new Response(null,{status:403});
+  const stage = f.adapter.stageVersion;
+  try {
+    f.adapter.stageVersion = async input => { await stage(input); throw Error('acknowledgement lost'); };
+    await assert.rejects(issuer.issue(input), /acknowledgement lost/);
+    assert.ok(await f.receipts.getReceipt(input));
+    const item = await f.adapter.findStagedVersion({operationId:input.jobId});
+    const verified = await issuer.verify(input,item.itemId);
+    f.items.set(item.itemId,{client_id:'replacement',client_secret:'replacement-secret'});
+    await assert.rejects(issuer.verify(input,item.itemId), /staged credential differs/);
+    await assert.rejects(f.rotation.promoteRotation({path:input.path,jobId:input.jobId,itemId:item.itemId,digest:verified.digest}), /integrity/);
+    const substitutedDigest=await signSecret(f.INTEGRITY_KEY,input.path,f.items.get(item.itemId),input.version,item.itemId);
+    await assert.rejects(f.rotation.promoteRotation({path:input.path,jobId:input.jobId,itemId:item.itemId,digest:substitutedDigest}), /rotation receipt missing or content differs/);
+    f.items.set(item.itemId,{client_id:'original',client_secret:'original-secret'});
+    await f.rotation.promoteRotation({path:input.path,jobId:input.jobId,itemId:item.itemId,digest:verified.digest});
+    await f.rotation.promoteRotation({path:input.path,jobId:input.jobId,itemId:item.itemId,digest:verified.digest});
+    assert.equal((await f.worker.read({path:input.path})).data.client_id,'original');
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('rotation without a trusted issuer receipt cannot verify or promote a staged item', async () => {
+  const f = fixture();
+  const input={path:'managed',jobId:'unknown',version:1,probeUrl:'https://probe.example/'};
+  await f.rotation.markManaged({path:input.path});
+  await f.rotation.reserveRotation({path:input.path,jobId:input.jobId});
+  const data={client_id:'other',client_secret:'other-secret'}; f.items.set(input.jobId,data);
+  const issuer=new Issuer({}, {ADAPTER:f.adapter,RECEIPTS:f.receipts,INTEGRITY_KEY:f.INTEGRITY_KEY,ALLOWED_PROBE_HOSTS:'probe.example'});
+  await assert.rejects(issuer.verify(input,input.jobId), /receipt missing/);
+  const digest=await signSecret(f.INTEGRITY_KEY,input.path,data,input.version,input.jobId);
+  await assert.rejects(f.rotation.promoteRotation({path:input.path,jobId:input.jobId,itemId:input.jobId,digest}), /receipt missing/);
+});
+
+test('issuer receipt belongs to one live rotation reservation and cannot be replaced', async () => {
+  const f=fixture();
+  await f.rotation.markManaged({path:'managed'});
+  await f.rotation.reserveRotation({path:'managed',jobId:'job'});
+  const digest='hmac-sha256:v2:'+'a'.repeat(64);
+  const input={path:'managed',jobId:'job',version:1,digest};
+  await f.receipts.recordReceipt(input);
+  await f.receipts.recordReceipt(input);
+  await assert.rejects(f.receipts.recordReceipt({...input,digest:'hmac-sha256:v2:'+'b'.repeat(64)}), /receipt differs/);
+  await assert.rejects(f.receipts.recordReceipt({...input,version:2}), /reservation not found/);
+  await assert.rejects(f.receipts.recordReceipt({...input,jobId:'other'}), /reservation not found/);
+  assert.equal(await f.receipts.getReceipt(input),digest);
+});
+
+test('CAS, version reads and deletion preserve metadata and reject conflicts', async () => {
+  const { worker } = fixture();
+  const first = await worker.write({ path: 'app/key', data: { key: 'one' }, cas: 0, requestId: 'one' });
+  assert.equal(first.version, 1);
+  assert.equal((await worker.write({ path: 'app/key', data: { key: 'one' }, cas: 0, requestId: 'one' })).version, 1);
+  await assert.rejects(worker.write({ path: 'app/key', data: { key: 'other' }, cas: 0, requestId: 'two' }), /check-and-set/);
+  assert.equal((await worker.write({ path: 'app/key', data: { key: 'two' }, cas: 1, requestId: 'three' })).version, 2);
+  assert.deepEqual((await worker.read({ path: 'app/key', version: 1 })).data, { key: 'one' });
+  assert.deepEqual(await worker.list({ path: 'app' }), { keys: ['key'] });
+  await worker.delete({ path: 'app/key', requestId: 'delete' });
+  await assert.rejects(worker.read({ path: 'app/key' }), /not_found/);
+  assert.deepEqual((await worker.read({ path: 'app/key', version: 1 })).data, { key: 'one' });
+});
+
+test('uncertain stage is not retried and confirmed staged content can be recovered', async () => {
+  const f = fixture();
+  f.adapter.stageVersion = async () => { throw new Error('unknown outcome'); };
+  await assert.rejects(f.worker.write({ path: 'a', data: { key: 'value' }, requestId: 'op' }), /unknown outcome/);
+  await assert.rejects(f.worker.write({ path: 'a', data: { key: 'value' }, requestId: 'op' }), /needs_recovery/);
+  f.items.set('op', { key: 'value' });
+  await f.vault.alarm();
+  assert.deepEqual((await f.worker.read({ path: 'a' })).data, { key: 'value' });
+});
+
+test('concurrent CAS reservations choose exactly one writer', async () => {
+  const { worker } = fixture();
+  const results = await Promise.allSettled([
+    worker.write({ path: 'race', data: { value: 1 }, cas: 0, requestId: 'a' }),
+    worker.write({ path: 'race', data: { value: 2 }, cas: 0, requestId: 'b' }),
+  ]);
+  assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1);
+});
+
+test('rotation reservations replay after commit and cancellation targets only the matching job', async () => {
+  const { worker, vault } = fixture();
+  vault.markManaged({ path: 'managed', requestId: 'manage' });
+  await assert.rejects(worker.write({ path: 'managed', data: {}, requestId: 'writer' }), /managed credential/);
+  const first = await vault.reserve({ path: 'managed', operationId: 'job', digest: null, kind: 'rotation' });
+  assert.equal(first.version, 1);
+  assert.throws(() => vault.cancelRotation({ path: 'managed', jobId: 'wrong' }), /another operation/);
+  const receipt = 'hmac-sha256:v2:' + 'a'.repeat(64);
+  vault.recordRotationReceipt({ path: 'managed', jobId: 'job', version: 1, digest: receipt });
+  vault.commit({ path: 'managed', operationId: 'job', itemId: 'item', digest: 'hash', rotationReceipt: receipt });
+  const replay = await vault.reserve({ path: 'managed', operationId: 'job', digest: null, kind: 'rotation' });
+  assert.equal(replay.version, 1);
+  assert.equal(vault.pending({ path: 'managed' }), null);
+  assert.throws(() => vault.cancelRotation({ path: 'managed', jobId: 'job' }), /already committed/);
+});
+
+test('integrity tags are keyed, path-bound, and fail closed for missing or wrong keys', async () => {
+  const f = fixture();
+  await f.worker.write({ path: 'key', data: { password: '1234' }, requestId: 'first' });
+  const row = f.db.prepare('SELECT digest FROM versions WHERE path = ?').get('key');
+  assert.match(row.digest, /^hmac-sha256:v2:[0-9a-f]{64}$/);
+  const legacy = Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify({password:'1234'})))).toString('hex');
+  assert.notEqual(row.digest, legacy);
+  f.items.set('first', { password: '5678' });
+  await assert.rejects(f.worker.read({ path: 'key' }), /integrity/);
+  f.items.set('first', { password: '1234' });
+  f.worker.env.INTEGRITY_KEY = Buffer.alloc(32, 8).toString('base64');
+  await assert.rejects(f.worker.read({ path: 'key' }), /integrity/);
+  f.worker.env.INTEGRITY_KEY = '';
+  await assert.rejects(f.worker.write({ path:'other', data:{}, requestId:'missing' }), /integrity/);
+  assert.equal(f.items.has('missing'), false);
+});
+
+test('legacy digest downgrade and substitution of earlier versions fail closed', async () => {
+  const f = fixture();
+  await f.worker.write({ path: 'key', data: { value: 'one' }, requestId: 'one' });
+  const old = f.db.prepare('SELECT item_id,digest FROM versions WHERE path = ? AND version = 1').get('key');
+  await f.worker.write({ path: 'key', data: { value: 'two' }, requestId: 'two' });
+  const legacy = Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify({value:'one'})))).toString('hex');
+  f.db.prepare('UPDATE versions SET item_id = ?, digest = ? WHERE path = ? AND version = 2').run('one', legacy, 'key');
+  await assert.rejects(f.worker.read({ path:'key' }), /integrity/);
+  f.db.prepare('UPDATE versions SET item_id = ?, digest = ? WHERE path = ? AND version = 2').run(old.item_id, old.digest, 'key');
+  await assert.rejects(f.worker.read({ path:'key' }), /integrity/);
+});
+
+test('failed lookup before stage releases reservation, while ambiguous staging remains reserved', async () => {
+  const f = fixture();
+  const find = f.adapter.findStagedVersion;
+  f.adapter.findStagedVersion = async () => { throw new Error('lookup unavailable'); };
+  await assert.rejects(f.worker.write({ path:'key', data:{a:1}, requestId:'first' }), /lookup unavailable/);
+  assert.equal(f.vault.pending({path:'key'}), null);
+  f.adapter.findStagedVersion = find;
+  assert.equal((await f.worker.write({ path:'key', data:{a:2}, requestId:'second' })).version, 1);
+
+  const data = {a:3};
+  await f.vault.reserve({path:'abandoned', operationId:'abandoned-op', digest:'pending', kind:'write'});
+  assert.equal((await f.worker.write({path:'abandoned', data, requestId:'replacement'})).version, 1);
+});

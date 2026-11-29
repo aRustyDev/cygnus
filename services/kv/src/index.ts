@@ -1,0 +1,311 @@
+import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
+import { signSecret, verifySecret } from '../../shared/integrity';
+
+type SecretData = Record<string, unknown>;
+type VersionRow = { path: string; version: number; item_id: string; digest: string; created_at: string; deleted_at: string | null };
+type PendingRow = { path: string; version: number; operation_id: string; digest: string | null; kind: string; created_at: string };
+type VaultEnv = { INTEGRITY_KEY: string; VAULT: DurableObjectNamespace<Vault>; ADAPTER: Fetcher & {
+  stageVersion(input: { operationId: string; path: string; version: number; data: SecretData }): Promise<{ itemId: string }>;
+  findStagedVersion(input: { operationId: string }): Promise<{ itemId: string } | null>;
+  readVersion(input: { itemId: string }): Promise<{ data: SecretData }>;
+} };
+
+function fail(message: string): never { throw new Error(message); }
+
+/** One object owns the state and write ordering for a configured vault. */
+export class Vault extends DurableObject<VaultEnv> {
+  constructor(ctx: DurableObjectState, env: VaultEnv) {
+    super(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS paths (path TEXT PRIMARY KEY, current_version INTEGER NOT NULL DEFAULT 0, managed INTEGER NOT NULL DEFAULT 0)`);
+      ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS versions (path TEXT NOT NULL, version INTEGER NOT NULL, item_id TEXT NOT NULL, digest TEXT NOT NULL, created_at TEXT NOT NULL, deleted_at TEXT, PRIMARY KEY (path, version))`);
+      ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS pending (path TEXT PRIMARY KEY, version INTEGER NOT NULL, operation_id TEXT UNIQUE NOT NULL, digest TEXT, kind TEXT NOT NULL, created_at TEXT NOT NULL)`);
+      ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS audit_outbox (id TEXT PRIMARY KEY, action TEXT NOT NULL, path TEXT NOT NULL, version INTEGER, created_at TEXT NOT NULL)`);
+      ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS operations (operation_id TEXT PRIMARY KEY, path TEXT NOT NULL, version INTEGER NOT NULL, digest TEXT NOT NULL)`);
+      ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS stage_attempts (operation_id TEXT PRIMARY KEY)`);
+      ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS rotation_receipts (operation_id TEXT PRIMARY KEY, path TEXT NOT NULL, version INTEGER NOT NULL, digest TEXT NOT NULL)`);
+
+    });
+  }
+
+  async reserve(input: { path: string; cas?: number; operationId: string; digest: string | null; kind: 'write' | 'rotation' }): Promise<PendingRow> {
+    const reservation = this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const finished = sql.exec<{ path: string; version: number; digest: string }>('SELECT path, version, digest FROM operations WHERE operation_id = ?', input.operationId).toArray()[0];
+      if (finished) {
+        if (finished.path !== input.path) fail('conflict: operation ID reused');
+        const row = sql.exec<VersionRow>('SELECT * FROM versions WHERE path = ? AND version = ?', finished.path, finished.version).toArray()[0];
+        return { path: row.path, version: row.version, operation_id: input.operationId, digest: input.digest, kind: input.kind, created_at: row.created_at };
+      }
+      const current = sql.exec<{ current_version: number; managed: number }>('SELECT current_version, managed FROM paths WHERE path = ?', input.path).toArray()[0];
+      const existing = sql.exec<PendingRow>('SELECT * FROM pending WHERE path = ?', input.path).toArray()[0];
+      if (existing) {
+        if (existing.operation_id !== input.operationId || existing.digest !== input.digest || existing.kind !== input.kind) fail('conflict: a write is pending');
+        return existing;
+      }
+      if (input.kind === 'write' && current?.managed) fail('forbidden: managed credential');
+      if (input.kind === 'rotation' && !current?.managed) fail('forbidden: credential is not managed');
+      const version = current?.current_version ?? 0;
+      if (input.cas !== undefined && (!Number.isSafeInteger(input.cas) || input.cas < 0 || input.cas !== version)) fail('conflict: check-and-set failed');
+      const createdAt = new Date().toISOString();
+      sql.exec('INSERT OR IGNORE INTO paths (path) VALUES (?)', input.path);
+      sql.exec('INSERT INTO pending VALUES (?, ?, ?, ?, ?, ?)', input.path, version + 1, input.operationId, input.digest, input.kind, createdAt);
+      return { path: input.path, version: version + 1, operation_id: input.operationId, digest: input.digest, kind: input.kind, created_at: createdAt };
+    });
+    if (input.kind === 'write' && await this.ctx.storage.getAlarm() === null) {
+      await this.ctx.storage.setAlarm(Date.now() + 60_000);
+    }
+    return reservation;
+  }
+
+  async alarm(): Promise<void> {
+    const rows = this.ctx.storage.sql.exec<PendingRow>("SELECT * FROM pending WHERE kind = 'write'").toArray();
+    for (const row of rows) {
+      try {
+        if (this.cancelUnstarted({ path: row.path, operationId: row.operation_id })) continue;
+        const staged = await this.env.ADAPTER.findStagedVersion({ operationId: row.operation_id });
+        if (!staged || !row.digest) continue;
+        const actual = await this.env.ADAPTER.readVersion({ itemId: staged.itemId });
+        if (!await verifySecret(this.env.INTEGRITY_KEY, row.path, actual.data, row.digest, 0, row.operation_id)) fail('integrity: pending content differs');
+        const tag = await signSecret(this.env.INTEGRITY_KEY, row.path, actual.data, row.version, staged.itemId);
+        this.commit({ path: row.path, operationId: row.operation_id, itemId: staged.itemId, digest: tag, pendingDigest: row.digest });
+      } catch {
+        // Keep the reservation for the next reconciliation attempt.
+      }
+    }
+    if (this.ctx.storage.sql.exec("SELECT path FROM pending WHERE kind = 'write' LIMIT 1").toArray().length) {
+      await this.ctx.storage.setAlarm(Date.now() + 300_000);
+    }
+  }
+
+  commit(input: { path: string; operationId: string; itemId: string; digest: string; pendingDigest?: string; rotationReceipt?: string }): VersionRow {
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const finished = sql.exec<{ path: string; version: number; digest: string }>('SELECT path, version, digest FROM operations WHERE operation_id = ?', input.operationId).toArray()[0];
+      if (finished) {
+        const row = sql.exec<VersionRow>('SELECT * FROM versions WHERE path = ? AND version = ?', finished.path, finished.version).toArray()[0];
+        if (finished.path !== input.path || finished.digest !== input.digest || row.item_id !== input.itemId) fail('conflict: operation ID reused');
+        return row;
+      }
+      const pending = sql.exec<PendingRow>('SELECT * FROM pending WHERE path = ?', input.path).toArray()[0];
+      if (!pending || pending.operation_id !== input.operationId) fail('conflict: reservation not found');
+      if (pending.digest !== null && pending.digest !== input.pendingDigest) fail('conflict: content changed');
+      if (pending.kind === 'rotation') {
+        const receipt = sql.exec<{ digest: string }>('SELECT digest FROM rotation_receipts WHERE operation_id = ? AND path = ? AND version = ?', input.operationId, input.path, pending.version).toArray()[0];
+        if (!receipt || receipt.digest !== input.rotationReceipt) fail('integrity: rotation receipt missing or changed');
+      }
+      sql.exec('INSERT INTO versions VALUES (?, ?, ?, ?, ?, NULL)', input.path, pending.version, input.itemId, input.digest, pending.created_at);
+      sql.exec('INSERT INTO operations VALUES (?, ?, ?, ?)', input.operationId, input.path, pending.version, input.digest);
+      sql.exec('UPDATE paths SET current_version = ? WHERE path = ?', pending.version, input.path);
+      sql.exec('DELETE FROM pending WHERE path = ?', input.path);
+      sql.exec('INSERT INTO audit_outbox VALUES (?, ?, ?, ?, ?)', input.operationId, pending.kind, input.path, pending.version, new Date().toISOString());
+      return { path: input.path, version: pending.version, item_id: input.itemId, digest: input.digest, created_at: pending.created_at, deleted_at: null };
+    });
+  }
+
+  get(input: { path: string; version?: number }): VersionRow {
+    const sql = this.ctx.storage.sql;
+    const current = sql.exec<{ current_version: number }>('SELECT current_version FROM paths WHERE path = ?', input.path).toArray()[0];
+    const version = input.version ?? current?.current_version;
+    if (!version) fail('not_found: secret');
+    const row = sql.exec<VersionRow>('SELECT * FROM versions WHERE path = ? AND version = ?', input.path, version).toArray()[0];
+    if (!row || row.deleted_at) fail('not_found: secret version');
+    return row;
+  }
+
+  list(input: { path: string }): string[] {
+    const prefix = input.path ? input.path.replace(/\/+$/, '') + '/' : '';
+    const rows = this.ctx.storage.sql.exec<{ path: string }>('SELECT path FROM paths WHERE current_version > 0 ORDER BY path').toArray();
+    const keys = new Set<string>();
+    for (const row of rows) {
+      if (!row.path.startsWith(prefix)) continue;
+      const rest = row.path.slice(prefix.length);
+      if (!rest) continue;
+      const slash = rest.indexOf('/');
+      keys.add(slash < 0 ? rest : rest.slice(0, slash + 1));
+    }
+    return [...keys].sort();
+  }
+
+  delete(input: { path: string; requestId: string }): void {
+    this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const current = sql.exec<{ current_version: number; managed: number }>('SELECT current_version, managed FROM paths WHERE path = ?', input.path).toArray()[0];
+      if (!current?.current_version) return;
+      if (current.managed) fail('forbidden: managed credential');
+      if (sql.exec('SELECT path FROM pending WHERE path = ?', input.path).toArray().length) fail('conflict: a write is pending');
+      const now = new Date().toISOString();
+      sql.exec('UPDATE versions SET deleted_at = ? WHERE path = ? AND version = ? AND deleted_at IS NULL', now, input.path, current.current_version);
+      sql.exec('INSERT OR IGNORE INTO audit_outbox VALUES (?, ?, ?, ?, ?)', input.requestId, 'delete', input.path, current.current_version, now);
+    });
+  }
+
+  markManaged(input: { path: string; requestId: string }): void {
+    this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      sql.exec('INSERT OR IGNORE INTO paths (path) VALUES (?)', input.path);
+      if (sql.exec('SELECT path FROM pending WHERE path = ?', input.path).toArray().length) fail('conflict: a write is pending');
+      sql.exec('UPDATE paths SET managed = 1 WHERE path = ?', input.path);
+      sql.exec('INSERT OR IGNORE INTO audit_outbox VALUES (?, ?, ?, NULL, ?)', input.requestId, 'manage', input.path, new Date().toISOString());
+    });
+  }
+
+  pending(input: { path: string }): PendingRow | null {
+    return this.ctx.storage.sql.exec<PendingRow>('SELECT * FROM pending WHERE path = ?', input.path).toArray()[0] ?? null;
+  }
+
+  cancelRotation(input: { path: string; jobId: string }): void {
+    this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      if (sql.exec('SELECT operation_id FROM operations WHERE operation_id = ?', input.jobId).toArray().length) fail('conflict: rotation already committed');
+      const pending = sql.exec<PendingRow>('SELECT * FROM pending WHERE path = ?', input.path).toArray()[0];
+      if (!pending) return;
+      if (pending.operation_id !== input.jobId || pending.kind !== 'rotation') fail('conflict: another operation is pending');
+      sql.exec('DELETE FROM pending WHERE path = ? AND operation_id = ?', input.path, input.jobId);
+      sql.exec('INSERT OR IGNORE INTO audit_outbox VALUES (?, ?, ?, NULL, ?)', `${input.jobId}:cancel`, 'rotation_cancel', input.path, new Date().toISOString());
+    });
+  }
+
+  completed(input: { operationId: string }): { path: string; version: number; digest: string } | null {
+    return this.ctx.storage.sql.exec<{ path: string; version: number; digest: string }>('SELECT path, version, digest FROM operations WHERE operation_id = ?', input.operationId).toArray()[0] ?? null;
+  }
+
+  recordRotationReceipt(input: { path: string; jobId: string; version: number; digest: string }): void {
+    this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const pending = sql.exec<PendingRow>('SELECT * FROM pending WHERE path = ?', input.path).toArray()[0];
+      if (!pending || pending.kind !== 'rotation' || pending.operation_id !== input.jobId || pending.version !== input.version) fail('conflict: rotation reservation not found');
+      if (!/^hmac-sha256:v2:[0-9a-f]{64}$/.test(input.digest)) fail('integrity: invalid rotation receipt');
+      const old = sql.exec<{ path: string; version: number; digest: string }>('SELECT path, version, digest FROM rotation_receipts WHERE operation_id = ?', input.jobId).toArray()[0];
+      if (old && (old.path !== input.path || old.version !== input.version || old.digest !== input.digest)) fail('conflict: rotation receipt differs');
+      if (!old) sql.exec('INSERT INTO rotation_receipts VALUES (?, ?, ?, ?)', input.jobId, input.path, input.version, input.digest);
+    });
+  }
+
+  rotationReceipt(input: { path: string; jobId: string; version: number }): string | null {
+    return this.ctx.storage.sql.exec<{ digest: string }>('SELECT digest FROM rotation_receipts WHERE operation_id = ? AND path = ? AND version = ?', input.jobId, input.path, input.version).toArray()[0]?.digest ?? null;
+  }
+
+  cancelUnstarted(input: { path: string; operationId: string }): boolean {
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const pending = sql.exec<PendingRow>('SELECT * FROM pending WHERE path = ?', input.path).toArray()[0];
+      if (!pending || pending.operation_id !== input.operationId || pending.kind !== 'write') return false;
+      if (sql.exec('SELECT operation_id FROM stage_attempts WHERE operation_id = ?', input.operationId).toArray().length) return false;
+      sql.exec('DELETE FROM pending WHERE path = ? AND operation_id = ?', input.path, input.operationId);
+      return true;
+    });
+  }
+
+  beginStage(input: { path: string; operationId: string }): boolean {
+    return this.ctx.storage.transactionSync(() => {
+      const pending = this.ctx.storage.sql.exec<PendingRow>('SELECT * FROM pending WHERE path = ?', input.path).toArray()[0];
+      if (!pending || pending.operation_id !== input.operationId) fail('conflict: reservation not found');
+      const existing = this.ctx.storage.sql.exec('SELECT operation_id FROM stage_attempts WHERE operation_id = ?', input.operationId).toArray();
+      if (existing.length) return false;
+      this.ctx.storage.sql.exec('INSERT INTO stage_attempts VALUES (?)', input.operationId);
+      return true;
+    });
+  }
+
+  auditEvents(): Array<{ id: string; action: string; path: string; version: number | null; created_at: string }> {
+    return this.ctx.storage.sql.exec<{ id: string; action: string; path: string; version: number | null; created_at: string }>('SELECT * FROM audit_outbox ORDER BY created_at LIMIT 100').toArray();
+  }
+
+  ackAudit(input: { ids: string[] }): void {
+    this.ctx.storage.transactionSync(() => { for (const id of input.ids) this.ctx.storage.sql.exec('DELETE FROM audit_outbox WHERE id = ?', id); });
+  }
+}
+
+export default class KvWorker extends WorkerEntrypoint<VaultEnv> {
+  private vault() { return this.env.VAULT.getByName('default'); }
+
+  async write(input: { path: string; data: SecretData; cas?: number; requestId?: string }) {
+    const operationId = input.requestId ?? crypto.randomUUID();
+    const contentDigest = await signSecret(this.env.INTEGRITY_KEY, input.path, input.data, 0, operationId);
+    const completed = await this.vault().completed({ operationId });
+    if (completed) {
+      if (completed.path !== input.path) fail('conflict: operation ID reused');
+      const row = await this.vault().get({ path: input.path, version: completed.version });
+      if (!await verifySecret(this.env.INTEGRITY_KEY, row.path, input.data, row.digest, row.version, row.item_id)) fail('conflict: operation ID reused');
+      return { created_time: row.created_at, deletion_time: row.deleted_at ?? '', destroyed: false, version: row.version };
+    }
+    const previous = await this.vault().pending({ path: input.path });
+    if (previous?.kind === 'write' && previous.operation_id !== operationId) {
+      if (!await this.vault().cancelUnstarted({ path: input.path, operationId: previous.operation_id })) {
+        const staged = await this.env.ADAPTER.findStagedVersion({ operationId: previous.operation_id });
+        if (staged) await this.recover({ path: input.path });
+      }
+    }
+    const reservation = await this.vault().reserve({ path: input.path, cas: input.cas, operationId, digest: contentDigest, kind: 'write' });
+    let found: { itemId: string } | null;
+    try { found = await this.env.ADAPTER.findStagedVersion({ operationId }); }
+    catch (error) {
+      await this.vault().cancelUnstarted({ path: input.path, operationId });
+      throw error;
+    }
+    let staged = found;
+    if (!staged) {
+      const firstAttempt = await this.vault().beginStage({ path: input.path, operationId });
+      if (!firstAttempt) fail('needs_recovery: staged item not yet confirmed');
+      staged = await this.env.ADAPTER.stageVersion({ operationId, path: input.path, version: reservation.version, data: input.data });
+    }
+    const actual = await this.env.ADAPTER.readVersion({ itemId: staged.itemId });
+    if (!await verifySecret(this.env.INTEGRITY_KEY, input.path, actual.data, contentDigest, 0, operationId)) fail('integrity: staged content differs');
+    const digest = await signSecret(this.env.INTEGRITY_KEY, input.path, actual.data, reservation.version, staged.itemId);
+    const row = await this.vault().commit({ path: input.path, operationId, itemId: staged.itemId, digest, pendingDigest: contentDigest });
+    return { created_time: row.created_at, deletion_time: row.deleted_at ?? '', destroyed: false, version: row.version };
+  }
+
+  async read(input: { path: string; version?: number }) {
+    const row = await this.vault().get(input);
+    const result = await this.env.ADAPTER.readVersion({ itemId: row.item_id });
+    if (!await verifySecret(this.env.INTEGRITY_KEY, row.path, result.data, row.digest, row.version, row.item_id)) fail('integrity: secret content differs or requires trusted re-import');
+    return { data: result.data, metadata: { created_time: row.created_at, deletion_time: row.deleted_at ?? '', destroyed: false, version: row.version } };
+  }
+
+  async list(input: { path: string }) { return { keys: await this.vault().list(input) }; }
+  async delete(input: { path: string; requestId?: string }) { return this.vault().delete({ path: input.path, requestId: input.requestId ?? crypto.randomUUID() }); }
+  async recover(input: { path: string }) {
+    const pending = await this.vault().pending(input);
+    if (!pending || pending.kind !== 'write' || !pending.digest) fail('not_found: pending write');
+    const staged = await this.env.ADAPTER.findStagedVersion({ operationId: pending.operation_id });
+    if (!staged) fail('needs_recovery: staged item not yet confirmed');
+    const actual = await this.env.ADAPTER.readVersion({ itemId: staged.itemId });
+    if (!await verifySecret(this.env.INTEGRITY_KEY, input.path, actual.data, pending.digest, 0, pending.operation_id)) fail('integrity: pending content differs');
+    const digest = await signSecret(this.env.INTEGRITY_KEY, input.path, actual.data, pending.version, staged.itemId);
+    return this.vault().commit({ path: input.path, operationId: pending.operation_id, itemId: staged.itemId, digest, pendingDigest: pending.digest });
+  }
+}
+
+export class RotationKV extends WorkerEntrypoint<VaultEnv> {
+  private vault() { return this.env.VAULT.getByName('default'); }
+  async markManaged(input: { path: string; requestId?: string }) { return this.vault().markManaged({ path: input.path, requestId: input.requestId ?? crypto.randomUUID() }); }
+  async reserveRotation(input: { path: string; jobId: string }) { return this.vault().reserve({ path: input.path, operationId: input.jobId, digest: null, kind: 'rotation' }); }
+  async getReceipt(input: { path: string; jobId: string; version: number }) { return this.vault().rotationReceipt(input); }
+  async promoteRotation(input: { path: string; jobId: string; itemId: string; digest: string }) {
+    const actual = await this.env.ADAPTER.readVersion({ itemId: input.itemId });
+    const pending = await this.vault().pending({ path: input.path });
+    const completed = await this.vault().completed({ operationId: input.jobId });
+    const version = pending?.operation_id === input.jobId ? pending.version : completed?.path === input.path ? completed.version : undefined;
+    if (!version || !await verifySecret(this.env.INTEGRITY_KEY, input.path, actual.data, input.digest, version, input.itemId)) fail('integrity: staged rotation content differs');
+    const receipt = await this.vault().rotationReceipt({ path: input.path, jobId: input.jobId, version });
+    if (!receipt || !await verifySecret(this.env.INTEGRITY_KEY, input.path, actual.data, receipt, version, `rotation-receipt:${input.jobId}`)) fail('integrity: rotation receipt missing or content differs');
+    return this.vault().commit({ path: input.path, operationId: input.jobId, itemId: input.itemId, digest: input.digest, rotationReceipt: receipt });
+  }
+  async pending(input: { path: string }) { return this.vault().pending(input); }
+  async cancelRotation(input: { path: string; jobId: string }) { return this.vault().cancelRotation(input); }
+}
+
+// Exposes only receipt registration and lookup to the issuer, never KV promotion.
+export class IssuerKV extends WorkerEntrypoint<VaultEnv> {
+  private vault() { return this.env.VAULT.getByName('default'); }
+  async recordReceipt(input: { path: string; jobId: string; version: number; digest: string }) { return this.vault().recordRotationReceipt(input); }
+  async getReceipt(input: { path: string; jobId: string; version: number }) { return this.vault().rotationReceipt(input); }
+}
+
+export class AuditKV extends WorkerEntrypoint<VaultEnv> {
+  private vault() { return this.env.VAULT.getByName('default'); }
+  async auditEvents() { return this.vault().auditEvents(); }
+  async ackAudit(input: { ids: string[] }) { return this.vault().ackAudit(input); }
+}
