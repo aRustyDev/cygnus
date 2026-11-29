@@ -21,6 +21,21 @@ const { TokenRecord, default: Identity } = await load('../services/identity/src/
 const { default: Policy } = await load('../services/policy/src/index.ts', (source) => source
   .replace("import { WorkerEntrypoint } from 'cloudflare:workers';", 'const WorkerEntrypoint = globalThis.IdentityBase;'));
 
+test('bridge cutover detects each registered token outbox', async () => {
+  const db = new DatabaseSync(':memory:');
+  const storage = { async getCurrentBookmark(){return 'token-bookmark';}, sql:{exec(query,...args){
+    const stmt=db.prepare(query); if(stmt.columns().length) return {toArray:()=>stmt.all(...args)};
+    stmt.run(...args); return {toArray:()=>[]};
+  }}};
+  const record = new TokenRecord({storage}, {});
+  const worker = new Identity({}, {TOKENS:{idFromString:id=>id,get:()=>record}});
+  const tokens=[{id:'token',generation:1}];
+  assert.deepEqual(await worker.bridgeCutoverState(tokens),[{...tokens[0],pending:0,bookmark:'token-bookmark'}]);
+  db.prepare('INSERT INTO audit_outbox VALUES (?, ?)').run('event','{}');
+  assert.equal((await worker.bridgeCutoverState(tokens))[0].pending,1);
+  await assert.rejects(worker.bridgeCutoverState(Array(9).fill(tokens[0])),/invalid token inventory/);
+});
+
 test('JWT claims, expiry and token revocation control access', async () => {
   let epoch = 1;
   const OPERATIONS = { status: async () => ({ epoch }), begin: async () => {}, finish: async () => {}, registerToken: async () => {}, endTokenWrite: async () => {}, removeTokenIfIdle: async () => true };

@@ -126,6 +126,11 @@ export class TokenRecord extends DurableObject<Env> {
     return row ? { role: row.role, subject: row.subject, expiresAt: row.expires_at, epoch: row.epoch } : null;
   }
 
+  async bridgeCutoverState(): Promise<{ bookmark: string; pending: number }> {
+    const pending = this.ctx.storage.sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM audit_outbox').toArray()[0].count;
+    return { pending, bookmark: await this.ctx.storage.getCurrentBookmark() };
+  }
+
   async revoke(requestId: string): Promise<boolean> {
     const id = crypto.randomUUID();
     await this.env.OPERATIONS.begin({ id, kind: 'identity-revoke' });
@@ -149,6 +154,10 @@ export class TokenRecord extends DurableObject<Env> {
 }
 
 export default class IdentityWorker extends WorkerEntrypoint<Env> {
+  async bridgeCutoverState(tokens: Array<{ id: string; generation: number }>): Promise<Array<{ id: string; generation: number; pending: number; bookmark: string }>> {
+    if (!Array.isArray(tokens) || tokens.length > 8 || tokens.some(token => typeof token.id !== 'string' || !Number.isSafeInteger(token.generation))) throw new Error('invalid token inventory');
+    return Promise.all(tokens.map(async token => ({ ...token, ...await this.env.TOKENS.get(this.env.TOKENS.idFromString(token.id)).bridgeCutoverState() })));
+  }
   private async verifyWorkload(config: string, roleName: string, jwt: string) {
     const role = getRole(config, roleName);
     if (!role || typeof jwt !== 'string' || jwt.length > 16384) throw new Error('invalid credentials');

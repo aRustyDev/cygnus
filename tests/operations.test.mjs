@@ -79,6 +79,78 @@ test('retirement atomically freezes the exact unresolved admissions and prevents
   await assert.rejects(state.retire({ ...input, id: crypto.randomUUID() }), /already retired/);
 });
 
+test('pre-restore bridge cutover is a fenced, archived, one-time maintenance release', async () => {
+  const state = fixture(), id = crypto.randomUUID();
+  state.pause();
+  const input = { id, operator:'admin:operator', requestId:'prepare', evidence:'all service bindings checked', attested:true,registryComplete:true,noOutOfBandRestore:true };
+  assert.throws(() => state.beginBridgeCutover({...input,registryComplete:false}), /invalid/);
+  assert.throws(() => state.beginBridgeCutover({...input,noOutOfBandRestore:false}), /invalid/);
+  state.beginBridgeCutover(input);
+  assert.throws(() => state.beginBridgeCutover({...input,operator:'admin:other'}), /differs/);
+  assert.deepEqual(state.status(), {epoch:2, maintenance:true, outstanding:1});
+  assert.throws(() => state.begin({id:'new',kind:'gateway'}), /maintenance/);
+  assert.throws(() => state.finish({id}), /recovery entrypoint/);
+  await assert.rejects(state.createRestorePreview({id:crypto.randomUUID(),target:'vault',bookmark:'a',undoBookmark:'b',reason:'x',operator:'op',requestId:'r'}), /drained/);
+  const proof = JSON.stringify({epoch:2,vaultBookmark:'vault',schedulerBookmark:'scheduler',paths:[]});
+  await assert.rejects(state.prepareBridgeCutover({id,proof,operator:'admin:other'}), /operator changed/);
+  await state.prepareBridgeCutover({id,proof,operator:'admin:operator'});
+  const prepared = JSON.parse(await (await state.env.OPERATIONS_ARCHIVE.get(`bridge-cutovers/${id}/prepared.json`)).text());
+  assert.equal(prepared.operator,'admin:operator'); assert.equal(prepared.requestId,'prepare'); assert.equal(prepared.attested,true);
+  assert.equal(prepared.registryComplete,true); assert.equal(prepared.noOutOfBandRestore,true);
+  await assert.rejects(state.commitBridgeCutover({id,proof,operator:'op',requestId:'commit',attested:true,registryComplete:false,noOutOfBandRestore:true}), /invalid/);
+  await assert.rejects(state.commitBridgeCutover({id,proof,operator:'admin:other',requestId:'commit',attested:true,registryComplete:true,noOutOfBandRestore:true}), /operator differs/);
+  await assert.rejects(state.commitBridgeCutover({id,proof:JSON.stringify({changed:true}),operator:'admin:operator',requestId:'commit',attested:true,registryComplete:true,noOutOfBandRestore:true}), /proof or operator differs/);
+  assert.equal(state.status().maintenance,true);
+  await state.commitBridgeCutover({id,proof,operator:'admin:operator',requestId:'commit',attested:true,registryComplete:true,noOutOfBandRestore:true});
+  assert.deepEqual(state.status(), {epoch:2,maintenance:false,outstanding:0});
+  assert.equal(state.bridgeCutoverStatus({id}).state,'completed');
+  assert.throws(() => state.authorizeBridgeCutover({id}), /unavailable/);
+});
+
+test('bridge cutover remains fenced after archive failure and retries lost acknowledgements', async () => {
+  const state = fixture(), id = crypto.randomUUID();
+  state.pause();
+  state.beginBridgeCutover({id,operator:'op',requestId:'prepare',evidence:'bindings',attested:true,registryComplete:true,noOutOfBandRestore:true});
+  const proof = JSON.stringify({epoch:2,paths:[]});
+  await state.prepareBridgeCutover({id,proof,operator:'op'});
+  const archive = state.env.OPERATIONS_ARCHIVE, put = archive.put;
+  archive.put = async () => { throw Error('unavailable'); };
+  await assert.rejects(state.commitBridgeCutover({id,proof,operator:'op',requestId:'first',attested:true,registryComplete:true,noOutOfBandRestore:true}), /unavailable/);
+  assert.equal(state.bridgeCutoverStatus({id}).state,'committing');
+  assert.equal(state.status().maintenance,true);
+  await assert.rejects(state.commitBridgeCutover({id,proof,operator:'other',requestId:'retry',attested:true,registryComplete:true,noOutOfBandRestore:true}), /operator differs/);
+  assert.equal(state.status().maintenance,true);
+  assert.throws(() => state.cancelBridgeCutover({id}), /cannot be cancelled/);
+  archive.put = async (...args) => { await put(...args); throw Error('lost acknowledgement'); };
+  await state.commitBridgeCutover({id,proof,operator:'op',requestId:'retry',attested:true,registryComplete:true,noOutOfBandRestore:true});
+  assert.equal(state.status().maintenance,false);
+});
+
+test('bridge cutover rejects restore history, outstanding work, and retired namespaces', async () => {
+  const state = fixture(), id = crypto.randomUUID();
+  state.begin({id:'work',kind:'gateway'});
+  state.pause();
+  const request = {id,operator:'op',requestId:'r',evidence:'bindings',attested:true,registryComplete:true,noOutOfBandRestore:true};
+  assert.throws(() => state.beginBridgeCutover(request), /drained/);
+  state.finish({id:'work'});
+  await state.createRestorePreview({id:crypto.randomUUID(),target:'vault',bookmark:'a',undoBookmark:'b',reason:'x',operator:'op',requestId:'r'});
+  assert.throws(() => state.beginBridgeCutover(request), /pre-restore/);
+});
+
+test('bridge cutover token inventory rejects pending writers and incomplete coverage', () => {
+  const db = new DatabaseSync(':memory:');
+  const state = fixture(db), id = crypto.randomUUID();
+  state.pause();
+  state.beginBridgeCutover({id,operator:'op',requestId:'prepare',evidence:'bindings',attested:true,registryComplete:true,noOutOfBandRestore:true});
+  db.prepare('INSERT INTO token_registry VALUES (?, ?)').run('token',1);
+  assert.deepEqual(state.bridgeCutoverTokens({id}).map(row => ({...row})),[{id:'token',generation:1}]);
+  db.prepare('INSERT INTO token_writers VALUES (?, ?)').run('token','unknown');
+  assert.throws(()=>state.bridgeCutoverTokens({id}),/writers remain/);
+  db.exec('DELETE FROM token_writers');
+  for(let i=0;i<8;i++) db.prepare('INSERT INTO token_registry VALUES (?, ?)').run(`token-${i}`,i+2);
+  assert.throws(()=>state.bridgeCutoverTokens({id}),/exceeds cutover bound/);
+});
+
 test('retirement remains irreversible when archival fails, and can retry a lost acknowledgement', async () => {
   const state = fixture();
   const first = state.begin({ id: 'outstanding', kind: 'gateway' });

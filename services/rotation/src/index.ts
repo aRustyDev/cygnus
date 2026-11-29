@@ -204,6 +204,10 @@ export class RotationScheduler extends DurableObject<Env> {
       snapshot: this.snapshot(), pending: sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM history_outbox').toArray()[0].count };
   }
 
+  bridgeCutoverState(): { revision: number; snapshot: string; pending: number; rebased: boolean; auditPending: number } {
+    return { ...this.historyState(), auditPending: this.ctx.storage.sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM audit_outbox').toArray()[0].count };
+  }
+
   async drainHistory(): Promise<void> {
     return this.admitMutation('scheduler-history-drain', async () => {
       const rows = this.ctx.storage.sql.exec<{ revision: number; snapshot: string }>('SELECT revision, snapshot FROM history_outbox ORDER BY revision LIMIT 100').toArray();
@@ -581,6 +585,7 @@ export class RotationScheduler extends DurableObject<Env> {
 }
 
 export class SchedulerRecovery extends WorkerEntrypoint<Env> {
+  async bridgeCutoverState() { return scheduler(this.env).bridgeCutoverState(); }
   async historyState() { return scheduler(this.env).historyState(); }
   async currentBookmark(): Promise<string> { return scheduler(this.env).currentBookmark(); }
   async drainHistory(): Promise<{ pending: number }> {

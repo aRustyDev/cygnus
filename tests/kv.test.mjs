@@ -90,6 +90,36 @@ test('vault reconciliation alarm stays fenced for its complete lifetime and retr
   assert.equal(f.vault.pending({ path: 'key' }).operation_id, 'pending');
 });
 
+test('bridge cutover snapshot preserves item versions and rejects unresolved or managed state', async () => {
+  const f = fixture();
+  await f.worker.write({path:'migrate/key',data:{value:'one'},requestId:'operation-one'});
+  assert.throws(() => f.vault.bridgeCutoverSnapshot(), /unresolved work/); // audit outbox must drain first
+  f.db.prepare('DELETE FROM audit_outbox').run();
+  f.db.prepare('DELETE FROM publication_outbox').run();
+  const snapshot = f.vault.bridgeCutoverSnapshot();
+  assert.equal(snapshot.length,1);
+  assert.equal(snapshot[0].path,'migrate/key');
+  assert.equal(snapshot[0].currentVersion,1);
+  assert.equal(snapshot[0].versions[0].operationId,'operation-one');
+  assert.equal(snapshot[0].versions[0].itemId,'operation-one');
+  f.db.prepare('UPDATE paths SET managed = 1').run();
+  assert.throws(() => f.vault.bridgeCutoverSnapshot(), /unsupported/);
+});
+
+test('bridge cutover verifies each original item through its bound adapter', async () => {
+  const f = fixture();
+  await f.worker.write({path:'migrate/key',data:{value:'one'},requestId:'operation-one'});
+  f.db.prepare('DELETE FROM audit_outbox').run();
+  f.db.prepare('DELETE FROM publication_outbox').run();
+  f.operations.authorizeBridgeCutover = async () => {};
+  const recovery = new VaultRecovery({}, { VAULT:{getByName:() => f.vault}, ADAPTER:f.adapter,
+    INTEGRITY_KEY:f.INTEGRITY_KEY, RECOVERY_OPERATIONS:f.operations });
+  const result = await recovery.captureBridgeCutover({id:'cutover'});
+  assert.equal(result[0].versions[0].version,1);
+  f.items.set('operation-one',{value:'altered'});
+  await assert.rejects(recovery.captureBridgeCutover({id:'cutover'}), /integrity/);
+});
+
 test('a delayed Durable Object mutation cannot commit after maintenance starts', async () => {
   const f = fixture();
   await f.vault.reserve({ path: 'key', operationId: 'pending', digest: 'pending', kind: 'write' });

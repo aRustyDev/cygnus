@@ -98,6 +98,13 @@ function fixture() {
     setFailVerify(value) { failVerify = value; }, setItem(value) { item = value; }, get issueCount() { return issueCount; } };
 }
 
+test('scheduler cutover inspection includes undrained audit records', () => {
+  const f = fixture();
+  assert.equal(f.sched.bridgeCutoverState().auditPending, 0);
+  f.db.prepare('INSERT INTO audit_outbox(id, event) VALUES (?, ?)').run('event','{}');
+  assert.equal(f.sched.bridgeCutoverState().auditPending, 1);
+});
+
 test('Workflow retries read-only bridge readiness before claiming issuer', async () => {
   const f = fixture();
   await f.worker.configure(f.config);

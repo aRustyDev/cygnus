@@ -1,4 +1,5 @@
 interface Identity {
+  bridgeCutoverState(tokens: Array<{ id: string; generation: number }>): Promise<Array<{ id: string; generation: number; pending: number; bookmark: string }>>;
   login(role: string, jwt: string, requestId: string): Promise<Record<string, unknown>>;
   verifyOperator(role: string, jwt: string): Promise<{ role: string; subject: string }>;
   lookup(token: string): Promise<{ role: string; subject: string; expiresAt: number } | null>;
@@ -23,14 +24,20 @@ interface Rotation {
   recover(input: { jobId: string; requestId: string }): Promise<unknown>;
   quarantine(input: { jobId: string; requestId: string }): Promise<unknown>;
 }
-interface Audit { record(input: Record<string, unknown>): Promise<void> }
+interface Audit { record(input: Record<string, unknown>): Promise<void>; bridgeCutoverState(): Promise<{ bookmark: string; pending: number }> }
 interface Operations {
   begin(input: { id: string; kind: string }): Promise<{ id: string; epoch: number }>;
   finish(input: { id: string }): Promise<void>;
   assertEpoch(input: { id: string; epoch: number }): Promise<void>;
 }
 interface OperationsAdmin {
+  bridgeCutoverTokens(input: { id: string }): Promise<Array<{ id: string; generation: number }>>;
   currentBookmark(): Promise<string>;
+  bridgeCutoverStatus(input: { id: string }): Promise<{ id: string; epoch: number; state: string; evidence: string; proof: string | null } | null>;
+  beginBridgeCutover(input: { id: string; operator: string; requestId: string; evidence: string; attested: boolean; registryComplete: boolean; noOutOfBandRestore: boolean }): Promise<void>;
+  prepareBridgeCutover(input: { id: string; proof: string; operator: string }): Promise<void>;
+  commitBridgeCutover(input: { id: string; proof: string; operator: string; requestId: string; attested: boolean; registryComplete: boolean; noOutOfBandRestore: boolean }): Promise<void>;
+  cancelBridgeCutover(input: { id: string }): Promise<void>;
   retirementStatus(): Promise<unknown>;
   retire(input: { id: string; expectedAdmissionIds: string[]; reason: string; operator: string; requestId: string; confirm: boolean }): Promise<unknown>;
   beginRecoveryManifest(input: { id: string; path: string; evidence: string; operator: string; requestId: string; attested: boolean }): Promise<void>;
@@ -39,7 +46,7 @@ interface OperationsAdmin {
   cancelRecoveryManifest(input: { id: string }): Promise<void>;
   recoveryPaths(input: { after?: string; limit: number }): Promise<string[]>;
   recoveryPathState(input: { path: string }): Promise<{ unresolvedIssuance: number; quarantined: boolean; quarantineJobId: string | null; pendingBootstraps: number }>;
-  recoveryVersions(input: { path: string; afterVersion?: number; limit: number }): Promise<Array<{ version: number; publication: { item_id: string; digest: string; completed: number } | null; deletion: { deletedAt: string; completed: boolean } | null; publicationArchiveVerified: boolean; deletionArchiveVerified: boolean }>>;
+  recoveryVersions(input: { path: string; afterVersion?: number; limit: number }): Promise<Array<{ version: number; publication: { operation_id: string; item_id: string; digest: string; completed: number } | null; deletion: { deletedAt: string; completed: boolean } | null; publicationArchiveVerified: boolean; deletionArchiveVerified: boolean }>>;
   status(): Promise<{ epoch: number; maintenance: boolean; outstanding: number }>;
   quarantinePage(input: { after?: string; limit: number }): Promise<Array<{ path: string; accountId: string; serviceTokenId: string; jobId: string }>>;
   schedulerHistoryStatus(): Promise<{ revision: number; snapshot: string | null; complete: boolean }>;
@@ -61,6 +68,7 @@ interface OperationsAdmin {
 }
 type BootstrapSnapshot = { path: string; currentVersion: number; managed: boolean; versions: Array<{ operationId: string; version: number; itemId: string; digest: string; createdAt: string; deletedAt: string | null }> };
 interface VaultRecovery {
+  captureBridgeCutover(input: { id: string }): Promise<BootstrapSnapshot[]>;
   quarantineStatus(input: { path: string }): Promise<string | null>;
   paths(input: { after?: string; limit: number }): Promise<Array<{ path: string; current_version: number | null; managed: number | null }>>;
   reapplyQuarantine(input: { path: string; jobId: string; requestId: string }): Promise<void>;
@@ -74,6 +82,7 @@ interface VaultRecovery {
   verifyRestore(input: { id: string; operator: string; requestId: string }): Promise<void>;
 }
 interface SchedulerRecovery {
+  bridgeCutoverState(): Promise<{ revision: number; snapshot: string; pending: number; rebased: boolean; auditPending: number }>;
   resolveRebase(input: { requestId: string }): Promise<{ resolved: boolean; reason?: string }>;
   drainHistory(): Promise<{ pending: number }>;
   reapplyQuarantine(input: { path: string; jobId: string; requestId: string }): Promise<void>;
@@ -84,6 +93,48 @@ interface SchedulerRecovery {
   verifyRestore(input: { id: string; operator: string; requestId: string }): Promise<void>;
 }
 interface Env { IDENTITY: Identity; POLICY: Policy; KV: KV; ROTATION: Rotation; AUDIT: Audit; AUDIT_OPERATOR: Audit; OPERATIONS: Operations; OPERATIONS_ADMIN: OperationsAdmin; VAULT_RECOVERY: VaultRecovery; SCHEDULER_RECOVERY: SchedulerRecovery; RECOVERY_TARGET: { verifyReplacement(input: { manifestId: string; replacementJobId: string }): Promise<unknown> }; KV_MOUNT?: string }
+
+// The source remains paused under a dedicated cutover admission while this
+// bounded, complete inventory is compared with its independent archive.
+async function bridgeCutoverProof(env: Env, id: string): Promise<string> {
+  const before = await env.OPERATIONS_ADMIN.status();
+  if (!before.maintenance || before.outstanding !== 1) throw new Error('conflict: cutover is not isolated');
+  const [vaultBookmark, schedulerBookmark, operationsBookmark] = await Promise.all([
+    env.VAULT_RECOVERY.currentBookmark(), env.SCHEDULER_RECOVERY.currentBookmark(), env.OPERATIONS_ADMIN.currentBookmark(),
+  ]);
+  const [paths, independent, scheduler, schedulerLedger, tokens, audit] = await Promise.all([
+    env.VAULT_RECOVERY.captureBridgeCutover({ id }), env.OPERATIONS_ADMIN.recoveryPaths({ limit: 9 }),
+    env.SCHEDULER_RECOVERY.bridgeCutoverState(), env.OPERATIONS_ADMIN.schedulerHistoryStatus(),
+    env.OPERATIONS_ADMIN.bridgeCutoverTokens({ id }), env.AUDIT_OPERATOR.bridgeCutoverState(),
+  ]);
+  const tokenStates = await env.IDENTITY.bridgeCutoverState(tokens);
+  if (audit.pending !== 0 || !audit.bookmark || tokenStates.length !== tokens.length || tokenStates.some((token, index) => token.id !== tokens[index].id || token.generation !== tokens[index].generation || token.pending !== 0 || !token.bookmark)) throw new Error('conflict: audit or identity outbox is not drained');
+  if (!paths.length || paths.length > 8 || paths.some(row => !validStoredPath(row.path)) || paths.reduce((count, row) => count + row.versions.length, 0) > 8 || independent.length !== paths.length ||
+      JSON.stringify(independent) !== JSON.stringify(paths.map(row => row.path).sort(sqliteTextCompare))) throw new Error('conflict: cutover path inventory differs');
+  const history = JSON.parse(scheduler.snapshot) as { schedules?: unknown[]; pendingSchedules?: unknown[]; jobs?: unknown[]; adoption?: unknown[] };
+  if (scheduler.revision !== 0 || scheduler.pending !== 0 || scheduler.auditPending !== 0 || scheduler.rebased || schedulerLedger.revision !== 0 || schedulerLedger.snapshot !== null ||
+      !history || !['schedules', 'pendingSchedules', 'jobs', 'adoption'].every(key => Array.isArray(history[key as keyof typeof history]) && history[key as keyof typeof history]!.length === 0)) throw new Error('conflict: cutover requires an empty scheduler');
+  for (const path of paths) {
+    if (path.managed || !path.versions.length) throw new Error('conflict: managed path is unsupported');
+    const [state, ledger] = await Promise.all([
+      env.OPERATIONS_ADMIN.recoveryPathState({ path: path.path }), env.OPERATIONS_ADMIN.recoveryVersions({ path: path.path, limit: 8 }),
+    ]);
+    if (state.unresolvedIssuance || state.quarantined || state.pendingBootstraps || ledger.length !== path.versions.length) throw new Error('conflict: cutover ledger incomplete');
+    const extra = await env.OPERATIONS_ADMIN.recoveryVersions({ path: path.path, afterVersion: ledger[ledger.length - 1].version, limit: 1 });
+    if (extra.length) throw new Error('conflict: cutover ledger has additional versions');
+    for (let index = 0; index < path.versions.length; index++) {
+      const local = path.versions[index], archived = ledger[index], publication = archived.publication;
+      if (archived.version !== local.version || !publication || publication.operation_id !== local.operationId || publication.item_id !== local.itemId || publication.digest !== local.digest || publication.completed !== 1 || !archived.publicationArchiveVerified ||
+          (local.deletedAt === null ? Boolean(archived.deletion) : !archived.deletion || !archived.deletion.completed || archived.deletion.deletedAt !== local.deletedAt || !archived.deletionArchiveVerified)) throw new Error('conflict: cutover version ledger differs');
+    }
+  }
+  const [after, vaultAfter, schedulerAfter, operationsAfter, auditAfter, tokenAfter, registryAfter] = await Promise.all([
+    env.OPERATIONS_ADMIN.status(), env.VAULT_RECOVERY.currentBookmark(), env.SCHEDULER_RECOVERY.currentBookmark(), env.OPERATIONS_ADMIN.currentBookmark(),
+    env.AUDIT_OPERATOR.bridgeCutoverState(), env.IDENTITY.bridgeCutoverState(tokens), env.OPERATIONS_ADMIN.bridgeCutoverTokens({ id }),
+  ]);
+  if (!after.maintenance || after.outstanding !== 1 || after.epoch !== before.epoch || vaultAfter !== vaultBookmark || schedulerAfter !== schedulerBookmark || operationsAfter !== operationsBookmark || JSON.stringify(auditAfter) !== JSON.stringify(audit) || JSON.stringify(tokenAfter) !== JSON.stringify(tokenStates) || JSON.stringify(registryAfter) !== JSON.stringify(tokens)) throw new Error('conflict: cutover state changed');
+  return JSON.stringify({ epoch: before.epoch, vaultBookmark, schedulerBookmark, audit, tokens: tokenStates, paths });
+}
 
 function response(status: number, body?: unknown): Response {
   return new Response(body === undefined ? null : JSON.stringify(body), {
@@ -286,7 +337,7 @@ async function handle(request: Request, env: Env, requestId: string): Promise<Re
 async function operatorRequest(request: Request, env: Env): Promise<Response> {
   const path = new URL(request.url).pathname;
   const operation = path.slice('/v1/operations/'.length);
-  if (!((['status', 'retirement-status', 'reconcile', 'readiness', 'inventory-paths', 'inventory-versions', 'reconcile-versions', 'reconcile-scheduler', 'quarantines', 'admissions', 'restore-status', 'bootstrap-status', 'recovery-manifest-status'].includes(operation) && request.method === 'GET') || (['pause', 'retire', 'restore-preview', 'restore-retry', 'restore-apply', 'restore-cancel', 'restore-verify', 'restore-undo-preview', 'quarantine-reapply', 'reconcile-scheduler-drain', 'reconcile-scheduler-rebase', 'inventory-paths', 'inventory-versions', 'bootstrap-preview', 'bootstrap-retry', 'bootstrap-commit', 'bootstrap-cancel', 'recovery-manifest', 'recovery-manifest-retry', 'recovery-manifest-cancel', 'verify-replacement'].includes(operation) && request.method === 'POST'))) return error(404, 'unsupported path');
+  if (!((['status', 'retirement-status', 'bridge-cutover-status', 'reconcile', 'readiness', 'inventory-paths', 'inventory-versions', 'reconcile-versions', 'reconcile-scheduler', 'quarantines', 'admissions', 'restore-status', 'bootstrap-status', 'recovery-manifest-status'].includes(operation) && request.method === 'GET') || (['pause', 'retire', 'bridge-cutover-prepare', 'bridge-cutover-commit', 'bridge-cutover-cancel', 'restore-preview', 'restore-retry', 'restore-apply', 'restore-cancel', 'restore-verify', 'restore-undo-preview', 'quarantine-reapply', 'reconcile-scheduler-drain', 'reconcile-scheduler-rebase', 'inventory-paths', 'inventory-versions', 'bootstrap-preview', 'bootstrap-retry', 'bootstrap-commit', 'bootstrap-cancel', 'recovery-manifest', 'recovery-manifest-retry', 'recovery-manifest-cancel', 'verify-replacement'].includes(operation) && request.method === 'POST'))) return error(404, 'unsupported path');
   const role = request.headers.get('x-cygnus-operator-role');
   const auth = request.headers.get('authorization');
   if (!role || !auth?.startsWith('Bearer ')) {
@@ -303,6 +354,34 @@ async function operatorRequest(request: Request, env: Env): Promise<Response> {
     if (operation === 'status') result = await env.OPERATIONS_ADMIN.status();
     else if (operation === 'retirement-status') result = await env.OPERATIONS_ADMIN.retirementStatus();
     else if (operation === 'pause') result = await env.OPERATIONS_ADMIN.pause();
+    else if (operation === 'bridge-cutover-status') {
+      const id = new URL(request.url).searchParams.get('id');
+      if (!id || !/^[0-9a-f-]{36}$/i.test(id)) { await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 400 }); return error(400, 'invalid cutover id'); }
+      const state = await env.OPERATIONS_ADMIN.bridgeCutoverStatus({ id });
+      result = state ? { id: state.id, epoch: state.epoch, state: state.state, evidence: state.evidence } : null;
+    }
+    else if (['bridge-cutover-prepare', 'bridge-cutover-commit', 'bridge-cutover-cancel'].includes(operation)) {
+      const body = await json(request);
+      if (typeof body.id !== 'string' || !/^[0-9a-f-]{36}$/i.test(body.id)) { await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 400 }); return error(400, 'invalid cutover id'); }
+      const id = body.id;
+      event = { ...event, jobId: id };
+      if (operation === 'bridge-cutover-cancel') {
+        await env.OPERATIONS_ADMIN.cancelBridgeCutover({ id });
+        result = { id, state: 'cancelled', maintenanceRequired: true };
+      } else if (operation === 'bridge-cutover-prepare') {
+        if (body.attested !== true || body.registryComplete !== true || body.noOutOfBandRestore !== true || typeof body.evidence !== 'string' || !body.evidence.trim() || body.evidence.length > 2048) { await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 400 }); return error(400, 'explicit binding, registry and restore attestations with evidence required'); }
+        const operator = JSON.stringify([identity.role, identity.subject]);
+        await env.OPERATIONS_ADMIN.beginBridgeCutover({ id, operator, requestId, evidence: body.evidence, attested: true, registryComplete: true, noOutOfBandRestore: true });
+        const proof = await bridgeCutoverProof(env, id);
+        await env.OPERATIONS_ADMIN.prepareBridgeCutover({ id, proof, operator });
+        result = { id, state: 'prepared', maintenanceRequired: true };
+      } else {
+        if (body.attested !== true || body.registryComplete !== true || body.noOutOfBandRestore !== true) { await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 400 }); return error(400, 'explicit binding, registry and restore attestations required'); }
+        const proof = await bridgeCutoverProof(env, id);
+        await env.OPERATIONS_ADMIN.commitBridgeCutover({ id, proof, operator: JSON.stringify([identity.role, identity.subject]), requestId, attested: true, registryComplete: true, noOutOfBandRestore: true });
+        result = { id, state: 'completed', maintenanceRequired: false };
+      }
+    }
     else if (operation === 'retire') {
       const body = await json(request);
       if (typeof body.id !== 'string' || !/^[0-9a-f-]{36}$/i.test(body.id) || !Array.isArray(body.expectedAdmissionIds) || body.expectedAdmissionIds.length < 1 || body.expectedAdmissionIds.length > 100 || body.expectedAdmissionIds.some(id => typeof id !== 'string' || !id || id.length > 256) || new Set(body.expectedAdmissionIds).size !== body.expectedAdmissionIds.length || typeof body.reason !== 'string' || !body.reason.trim() || body.reason.length > 512 || body.confirm !== true) {

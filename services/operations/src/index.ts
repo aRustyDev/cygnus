@@ -32,6 +32,7 @@ export class OperationsState extends DurableObject<Env> {
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS admissions (id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, kind TEXT NOT NULL, completed INTEGER NOT NULL DEFAULT 0)');
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS retirement (id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, reason TEXT NOT NULL, operator TEXT NOT NULL, request_id TEXT NOT NULL, created_at TEXT NOT NULL, state TEXT NOT NULL, evidence TEXT NOT NULL)');
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS retirement_admissions (id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, kind TEXT NOT NULL)');
+      ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS bridge_cutovers (id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, operator TEXT NOT NULL, request_id TEXT NOT NULL, evidence TEXT NOT NULL, state TEXT NOT NULL, proof TEXT, commit_operator TEXT, commit_request_id TEXT)');
       // A timed-out Workflow create/restart must fence any further attempt for
       // that job until its outcome has been reconciled.
       ctx.storage.sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS active_workflow_launch ON admissions(kind) WHERE completed = 0 AND kind GLOB 'rotation-workflow-launch:*'");
@@ -65,8 +66,101 @@ export class OperationsState extends DurableObject<Env> {
 
   currentBookmark(): Promise<string> { return this.ctx.storage.getCurrentBookmark(); }
 
+  bridgeCutoverTokens(input: { id: string }): Array<{ id: string; generation: number }> {
+    this.authorizeBridgeCutover(input);
+    if (this.ctx.storage.sql.exec('SELECT token_id FROM token_writers LIMIT 1').toArray().length) throw new Error('conflict: token writers remain');
+    const tokens = this.ctx.storage.sql.exec<{ id: string; generation: number }>('SELECT id, generation FROM token_registry ORDER BY id LIMIT 9').toArray();
+    if (tokens.length > 8) throw new Error('conflict: token inventory exceeds cutover bound');
+    return tokens;
+  }
+
   private assertNotRetired(): void {
     if (this.ctx.storage.sql.exec('SELECT id FROM retirement LIMIT 1').toArray().length) throw new Error('conflict: namespace is retired');
+  }
+
+  bridgeCutoverStatus(input: { id: string }): { id: string; epoch: number; state: string; evidence: string; proof: string | null; operator: string; request_id: string } | null {
+    return this.ctx.storage.sql.exec<{ id: string; epoch: number; state: string; evidence: string; proof: string | null; operator: string; request_id: string }>(
+      'SELECT id, epoch, state, evidence, proof, operator, request_id FROM bridge_cutovers WHERE id = ?', input.id,
+    ).toArray()[0] ?? null;
+  }
+
+  beginBridgeCutover(input: { id: string; operator: string; requestId: string; evidence: string; attested: boolean; registryComplete: boolean; noOutOfBandRestore: boolean }): void {
+    if (!/^[0-9a-f-]{36}$/i.test(input.id) || !input.operator || !input.requestId || typeof input.evidence !== 'string' || !input.evidence.trim() || input.evidence.length > 2048 || input.attested !== true || input.registryComplete !== true || input.noOutOfBandRestore !== true) throw new Error('invalid bridge cutover');
+    this.ctx.storage.transactionSync(() => {
+      this.assertNotRetired();
+      const existing = this.bridgeCutoverStatus({ id: input.id });
+      if (existing) {
+        if (existing.operator !== input.operator || existing.evidence !== input.evidence || !['verifying', 'prepared', 'committing', 'completed'].includes(existing.state)) throw new Error('conflict: bridge cutover differs');
+        return;
+      }
+      const epoch = this.restoreReady();
+      if (this.ctx.storage.sql.exec("SELECT id FROM bridge_cutovers WHERE state != 'cancelled' LIMIT 1").toArray().length ||
+          this.ctx.storage.sql.exec("SELECT id FROM restore_previews WHERE state != 'cancelled' LIMIT 1").toArray().length ||
+          this.ctx.storage.sql.exec("SELECT id FROM bootstrap_sessions WHERE state NOT IN ('committed', 'cancelled') LIMIT 1").toArray().length) throw new Error('conflict: cutover requires pre-restore maintenance');
+      this.ctx.storage.sql.exec('INSERT INTO admissions (id, epoch, kind) VALUES (?, ?, ?)', input.id, epoch, 'bridge-cutover');
+      this.ctx.storage.sql.exec("INSERT INTO bridge_cutovers (id, epoch, operator, request_id, evidence, state) VALUES (?, ?, ?, ?, ?, 'verifying')", input.id, epoch, input.operator, input.requestId, input.evidence);
+    });
+  }
+
+  authorizeBridgeCutover(input: { id: string }): void {
+    this.assertNotRetired();
+    const row = this.bridgeCutoverStatus(input);
+    const admission = this.ctx.storage.sql.exec<{ epoch: number; kind: string; completed: number }>('SELECT epoch, kind, completed FROM admissions WHERE id = ?', input.id).toArray()[0];
+    const state = this.status();
+    if (!row || !['verifying', 'prepared', 'committing'].includes(row.state) || !state.maintenance || state.epoch !== row.epoch || state.outstanding !== 1 || !admission || admission.kind !== 'bridge-cutover' || admission.completed || admission.epoch !== row.epoch ||
+        this.ctx.storage.sql.exec("SELECT id FROM restore_previews WHERE state != 'cancelled' LIMIT 1").toArray().length) throw new Error('conflict: bridge cutover unavailable');
+  }
+
+  async prepareBridgeCutover(input: { id: string; proof: string; operator: string }): Promise<void> {
+    if (!input.operator || typeof input.proof !== 'string' || !input.proof || input.proof.length > 100000) throw new Error('invalid bridge cutover proof');
+    this.authorizeBridgeCutover(input);
+    const row = this.bridgeCutoverStatus(input)!;
+    if (row.operator !== input.operator || (row.proof && row.proof !== input.proof)) throw new Error('conflict: bridge cutover proof or operator changed');
+    const content = JSON.stringify({ id: row.id, epoch: row.epoch, operator: row.operator, requestId: row.request_id, evidence: row.evidence, proof: JSON.parse(input.proof), attested: true, registryComplete: true, noOutOfBandRestore: true });
+    const key = `bridge-cutovers/${encodeURIComponent(input.id)}/prepared.json`;
+    let written: R2Object | null = null;
+    try { written = await this.env.OPERATIONS_ARCHIVE.put(key, content, { onlyIf: new Headers({ 'If-None-Match': '*' }), httpMetadata: { contentType: 'application/json' } }); }
+    catch (error) { if (!await this.env.OPERATIONS_ARCHIVE.head(key)) throw error; }
+    if (!written) { const prior = await this.env.OPERATIONS_ARCHIVE.get(key); if (!prior || await prior.text() !== content) throw new Error('conflict: bridge cutover archive differs'); }
+    this.ctx.storage.transactionSync(() => {
+      this.authorizeBridgeCutover(input);
+      const changed = this.ctx.storage.sql.exec("UPDATE bridge_cutovers SET state = 'prepared', proof = ? WHERE id = ? AND state IN ('verifying', 'prepared') AND (proof IS NULL OR proof = ?) RETURNING id", input.proof, input.id, input.proof).toArray();
+      if (!changed.length) throw new Error('conflict: bridge cutover changed');
+    });
+  }
+
+  async commitBridgeCutover(input: { id: string; proof: string; operator: string; requestId: string; attested: boolean; registryComplete: boolean; noOutOfBandRestore: boolean }): Promise<void> {
+    if (!input.operator || !input.requestId || input.attested !== true || input.registryComplete !== true || input.noOutOfBandRestore !== true) throw new Error('invalid bridge cutover attestation');
+    const row = this.ctx.storage.transactionSync(() => {
+      this.authorizeBridgeCutover(input);
+      const current = this.bridgeCutoverStatus(input)!;
+      if (current.operator !== input.operator || !['prepared', 'committing'].includes(current.state) || current.proof !== input.proof) throw new Error('conflict: bridge cutover proof or operator differs');
+      this.ctx.storage.sql.exec("UPDATE bridge_cutovers SET state = 'committing', commit_operator = COALESCE(commit_operator, ?), commit_request_id = COALESCE(commit_request_id, ?) WHERE id = ?", input.operator, input.requestId, input.id);
+      const actor = this.ctx.storage.sql.exec<{ commit_operator: string; commit_request_id: string }>('SELECT commit_operator, commit_request_id FROM bridge_cutovers WHERE id = ?', input.id).one();
+      return { ...current, ...actor };
+    });
+    const content = JSON.stringify({ id: input.id, epoch: row.epoch, operator: row.commit_operator, requestId: row.commit_request_id, evidence: row.evidence, proof: JSON.parse(input.proof), attested: true, registryComplete: true, noOutOfBandRestore: true });
+    const key = `bridge-cutovers/${encodeURIComponent(input.id)}/committed.json`;
+    let written: R2Object | null = null;
+    try { written = await this.env.OPERATIONS_ARCHIVE.put(key, content, { onlyIf: new Headers({ 'If-None-Match': '*' }), httpMetadata: { contentType: 'application/json' } }); }
+    catch (error) { if (!await this.env.OPERATIONS_ARCHIVE.head(key)) throw error; }
+    if (!written) { const prior = await this.env.OPERATIONS_ARCHIVE.get(key); if (!prior || await prior.text() !== content) throw new Error('conflict: bridge cutover archive differs'); }
+    this.ctx.storage.transactionSync(() => {
+      this.authorizeBridgeCutover(input);
+      const changed = this.ctx.storage.sql.exec("UPDATE bridge_cutovers SET state = 'completed' WHERE id = ? AND state = 'committing' AND proof = ? RETURNING id", input.id, input.proof).toArray();
+      if (!changed.length) throw new Error('conflict: bridge cutover changed');
+      this.ctx.storage.sql.exec('UPDATE admissions SET completed = 1 WHERE id = ? AND kind = ?', input.id, 'bridge-cutover');
+      this.ctx.storage.sql.exec('UPDATE control SET maintenance = 0 WHERE id = 1');
+    });
+  }
+
+  cancelBridgeCutover(input: { id: string }): void {
+    this.ctx.storage.transactionSync(() => {
+      this.authorizeBridgeCutover(input);
+      const changed = this.ctx.storage.sql.exec("UPDATE bridge_cutovers SET state = 'cancelled' WHERE id = ? AND state IN ('verifying', 'prepared') RETURNING id", input.id).toArray();
+      if (!changed.length) throw new Error('conflict: bridge cutover cannot be cancelled');
+      this.ctx.storage.sql.exec('UPDATE admissions SET completed = 1 WHERE id = ? AND kind = ?', input.id, 'bridge-cutover');
+    });
   }
 
   beginBootstrap(input: BootstrapActor & { path: string; evidence: string; reason: string }): void {
@@ -930,7 +1024,7 @@ export class OperationsState extends DurableObject<Env> {
   begin(input: { id: string; kind: string }): Admission {
     if (!input.id || !input.kind) throw new Error('invalid admission');
     const normalizedKind = input.kind.toLowerCase();
-    if (normalizedKind.startsWith('quarantine-reapply:') || normalizedKind === 'scheduler-history-recovery' || normalizedKind === 'recovery-manifest') throw new Error('invalid reserved admission kind');
+    if (normalizedKind.startsWith('quarantine-reapply:') || normalizedKind === 'scheduler-history-recovery' || normalizedKind === 'recovery-manifest' || normalizedKind === 'bridge-cutover') throw new Error('invalid reserved admission kind');
     const launch = normalizedKind.startsWith('rotation-workflow-launch:');
     if (launch && !/^rotation-workflow-launch:[0-9a-f-]{36}$/.test(normalizedKind)) throw new Error('invalid workflow launch admission');
     const kind = launch ? normalizedKind : input.kind;
@@ -965,7 +1059,7 @@ export class OperationsState extends DurableObject<Env> {
     this.ctx.storage.transactionSync(() => {
       if (this.ctx.storage.sql.exec('SELECT id FROM retirement_admissions WHERE id = ?', input.id).toArray().length) throw new Error('conflict: retired admission is preserved');
       const row = this.ctx.storage.sql.exec<{ kind: string }>('SELECT kind FROM admissions WHERE id = ?', input.id).toArray()[0];
-      if (row && (row.kind.toLowerCase().startsWith('quarantine-reapply:') || row.kind.toLowerCase() === 'scheduler-history-recovery' || row.kind.toLowerCase() === 'recovery-manifest')) throw new Error('conflict: recovery admission requires recovery entrypoint');
+      if (row && (row.kind.toLowerCase().startsWith('quarantine-reapply:') || row.kind.toLowerCase() === 'scheduler-history-recovery' || row.kind.toLowerCase() === 'recovery-manifest' || row.kind.toLowerCase() === 'bridge-cutover')) throw new Error('conflict: recovery admission requires recovery entrypoint');
       this.ctx.storage.sql.exec('UPDATE admissions SET completed = 1 WHERE id = ?', input.id);
     });
   }
@@ -1166,6 +1260,7 @@ export default class Operations extends WorkerEntrypoint<Env> {
 /** Maintenance capabilities are bound only to private Vault and Scheduler recovery services. */
 export class OperationsRecovery extends WorkerEntrypoint<Env> {
   private state() { return this.env.OPERATIONS.getByName('control'); }
+  authorizeBridgeCutover(input: { id: string }) { return this.state().authorizeBridgeCutover(input); }
   authorizeBootstrap(input: { id: string; path: string }) { return this.state().authorizeBootstrap(input); }
   consumeRestore(input: { id: string; target: 'vault' | 'scheduler' }) { return this.state().consumeRestore(input); }
   recordRestoreBaseline(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string }) { return this.state().recordRestoreBaseline(input); }
@@ -1193,6 +1288,12 @@ export class OperationsEvidence extends WorkerEntrypoint<Env> {
 /** Only an authenticated administrative entrypoint should be bound to this service. */
 export class OperationsAdmin extends WorkerEntrypoint<Env> {
   private state() { return this.env.OPERATIONS.getByName('control'); }
+  bridgeCutoverTokens(input: { id: string }) { return this.state().bridgeCutoverTokens(input); }
+  bridgeCutoverStatus(input: { id: string }) { return this.state().bridgeCutoverStatus(input); }
+  beginBridgeCutover(input: { id: string; operator: string; requestId: string; evidence: string; attested: boolean; registryComplete: boolean; noOutOfBandRestore: boolean }) { return this.state().beginBridgeCutover(input); }
+  prepareBridgeCutover(input: { id: string; proof: string; operator: string }) { return this.state().prepareBridgeCutover(input); }
+  commitBridgeCutover(input: { id: string; proof: string; operator: string; requestId: string; attested: boolean; registryComplete: boolean; noOutOfBandRestore: boolean }) { return this.state().commitBridgeCutover(input); }
+  cancelBridgeCutover(input: { id: string }) { return this.state().cancelBridgeCutover(input); }
   status() { return this.state().status(); }
   retirementStatus() { return this.state().retirementStatus(); }
   retire(input: { id: string; expectedAdmissionIds: string[]; reason: string; operator: string; requestId: string; confirm: boolean }) { return this.state().retire(input); }

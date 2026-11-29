@@ -12,6 +12,76 @@ const env = {
 };
 function req(path, options={}) { return new Request(`https://example.test/v1/${path}`, { ...options, headers:{'x-vault-token':'good', ...options.headers} }); }
 
+function cutoverFixture() {
+  const id = '11111111-1111-4111-8111-111111111111';
+  const path = {path:'migrate/key',currentVersion:1,managed:false,versions:[{operationId:'op',version:1,itemId:'item',digest:'hmac',createdAt:'2026-01-01T00:00:00Z',deletedAt:null}]};
+  let session = null, maintenance = true, bookmark = 'vault', ledgerMismatch = false, pendingAudit = 0, pendingToken = 0;
+  const admin = {
+    async status() { return {epoch:2,maintenance,outstanding:session && session.state !== 'completed' ? 1 : 0}; },
+    async currentBookmark() { return 'operations'; },
+    async beginBridgeCutover(input) { session ??= {id:input.id,epoch:2,state:'verifying',evidence:input.evidence,proof:null}; },
+    async bridgeCutoverStatus() { return session; },
+    async prepareBridgeCutover({proof}) { session.proof = proof; session.state = 'prepared'; },
+    async commitBridgeCutover({proof}) { if (proof !== session.proof) throw Error('proof changed'); session.state='completed'; maintenance=false; },
+    async cancelBridgeCutover() { session.state='cancelled'; },
+    async recoveryPaths() { return ['migrate/key']; },
+    async recoveryPathState() { return {unresolvedIssuance:0,quarantined:false,pendingBootstraps:0}; },
+    async recoveryVersions({afterVersion}) { return afterVersion ? [] : [{version:1,publication:{operation_id:'op',item_id:'item',digest:ledgerMismatch?'different':'hmac',completed:1},deletion:null,publicationArchiveVerified:true}]; },
+    async schedulerHistoryStatus() { return {revision:0,snapshot:null,complete:false}; },
+    async bridgeCutoverTokens() { return [{id:'token',generation:1}]; },
+  };
+  const tested = {...env, IDENTITY:{...env.IDENTITY,verifyOperator:async () => ({role:'admin',subject:'operator'}),async bridgeCutoverState(tokens){return tokens.map(token=>({...token,pending:pendingToken,bookmark:'token-bookmark'}));}},
+    AUDIT_OPERATOR:{async record(){},async bridgeCutoverState(){return {pending:pendingAudit,bookmark:'audit-bookmark'};}}, OPERATIONS_ADMIN:admin,
+    VAULT_RECOVERY:{async currentBookmark(){return bookmark;},async captureBridgeCutover(){return structuredClone([path]);}},
+    SCHEDULER_RECOVERY:{async currentBookmark(){return 'scheduler';},async bridgeCutoverState(){return {revision:0,pending:0,auditPending:0,rebased:false,snapshot:JSON.stringify({schedules:[],pendingSchedules:[],jobs:[],adoption:[]})};}} };
+  const headers = {authorization:'Bearer jwt','x-cygnus-operator-role':'admin'};
+  const call = (action, body) => gateway.fetch(req(`operations/bridge-cutover-${action}`,{method:'POST',headers,body:JSON.stringify({id,registryComplete:true,noOutOfBandRestore:true,...body})}),tested);
+  return {id,call,path,admin,get session(){return session;},setBookmark(value){bookmark=value;},setLedgerMismatch(){ledgerMismatch=true;},setPendingAudit(){pendingAudit=1;},setPendingToken(){pendingToken=1;}};
+}
+
+test('operator bridge cutover verifies complete metadata before its single-use release', async () => {
+  const f = cutoverFixture();
+  assert.equal((await f.call('prepare',{evidence:'bindings'})).status,400);
+  assert.equal((await f.call('prepare',{evidence:'bindings',attested:true,registryComplete:false})).status,400);
+  assert.equal((await f.call('prepare',{evidence:'bindings',attested:true,noOutOfBandRestore:false})).status,400);
+  assert.equal((await f.call('prepare',{evidence:'bindings',attested:true})).status,200);
+  assert.equal(f.session.state,'prepared');
+  assert.equal((await f.call('commit',{attested:true,registryComplete:false})).status,400);
+  assert.equal((await f.call('commit',{attested:true})).status,200);
+  assert.equal(f.session.state,'completed');
+});
+
+test('bridge cutover refuses a ninth ledger version when the local inventory has eight', async () => {
+  for (const count of [8,9]) {
+    const f = cutoverFixture();
+    f.path.currentVersion = 8;
+    f.path.versions = Array.from({length:8},(_,index) => ({operationId:`op-${index+1}`,version:index+1,itemId:`item-${index+1}`,digest:`digest-${index+1}`,createdAt:'2026-01-01T00:00:00Z',deletedAt:null}));
+    f.admin.recoveryVersions = async ({afterVersion,limit}) => Array.from({length:count},(_,index) => ({version:index+1,publication:{operation_id:`op-${index+1}`,item_id:`item-${index+1}`,digest:`digest-${index+1}`,completed:1},deletion:null,publicationArchiveVerified:true})).filter(row=>row.version>(afterVersion??0)).slice(0,limit);
+    assert.equal((await f.call('prepare',{evidence:'bindings',attested:true})).status,count === 8 ? 200 : 503);
+    assert.equal(f.session.state,count === 8 ? 'prepared' : 'verifying');
+  }
+});
+
+test('bridge cutover rejects changed or independently inconsistent metadata', async () => {
+  const f = cutoverFixture();
+  f.setLedgerMismatch();
+  assert.equal((await f.call('prepare',{evidence:'bindings',attested:true})).status,503);
+  assert.equal(f.session.state,'verifying');
+  const g = cutoverFixture();
+  assert.equal((await g.call('prepare',{evidence:'bindings',attested:true})).status,200);
+  g.setBookmark('changed');
+  assert.equal((await g.call('commit',{attested:true})).status,503);
+  assert.equal(g.session.state,'prepared');
+});
+
+test('bridge cutover refuses undrained journal and token outboxes', async () => {
+  for (const setter of ['setPendingAudit', 'setPendingToken']) {
+    const f = cutoverFixture(); f[setter]();
+    assert.equal((await f.call('prepare',{evidence:'bindings',attested:true})).status,503);
+    assert.equal(f.session.state,'verifying');
+  }
+});
+
 test('retirement requires operator authentication and exact explicit confirmation', async () => {
   let retired = 0, captured;
   const tested = { ...env, IDENTITY:{...env.IDENTITY, verifyOperator:async () => ({role:'admin',subject:'operator'})},

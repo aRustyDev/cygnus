@@ -13,6 +13,7 @@ const { AuditJournal, AuditOperator } = await import(`data:text/javascript;base6
 function fixture() {
   const db = new DatabaseSync(':memory:');
   const storage = {
+    async getCurrentBookmark() { return 'audit-bookmark'; },
     alarmTime: null,
     async getAlarm() { return this.alarmTime; },
     async setAlarm(value) { this.alarmTime = value; },
@@ -49,6 +50,13 @@ function fixture() {
   const journal = new AuditJournal({ storage, blockConcurrencyWhile(fn) { return fn(); } }, env);
   return { journal, env, db, objects, storage, admissions, setFailure(value) { fail = value; }, setMaintenance(value) { maintenance = value; }, get acknowledgements() { return acknowledgements; } };
 }
+
+test('bridge cutover observes unexported audit journal records', async () => {
+  const f = fixture();
+  assert.deepEqual(await f.journal.bridgeCutoverState(), {bookmark:'audit-bookmark',pending:0});
+  f.db.prepare('INSERT INTO events VALUES (?, ?, ?, ?)').run('event','{}','now',0);
+  assert.deepEqual(await f.journal.bridgeCutoverState(), {bookmark:'audit-bookmark',pending:1});
+});
 
 test('operator audit remains available during maintenance and rejects conflicting replay', async () => {
   const f = fixture();

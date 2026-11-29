@@ -39,6 +39,11 @@ export class AuditJournal extends DurableObject<Env> {
     finally { await this.env.OPERATIONS.finish({ id }); }
   }
 
+  async bridgeCutoverState(): Promise<{ bookmark: string; pending: number }> {
+    const pending = this.ctx.storage.sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM events WHERE exported = 0').toArray()[0].count;
+    return { pending, bookmark: await this.ctx.storage.getCurrentBookmark() };
+  }
+
   private async appendAdmitted(input: { id: string; payload: string }): Promise<void> {
     // Arm before committing the local record so a failed export is retried.
     const alarm = await this.ctx.storage.getAlarm();
@@ -147,6 +152,7 @@ export default class Audit extends WorkerEntrypoint<Env> {
 // Operator audit remains available during maintenance without touching the
 // journal object that may itself be subject to recovery.
 export class AuditOperator extends WorkerEntrypoint<Env> {
+  bridgeCutoverState() { return this.env.JOURNAL.getByName('journal').bridgeCutoverState(); }
   async record(input: { requestId: string; role: string; subject: string; path: string; phase: string; jobId?: string; status?: number }): Promise<void> {
     if (!input.requestId || !input.role || !input.subject || !input.path || !input.phase) throw new Error('invalid operator audit event');
     const event = JSON.stringify({ type: 'operator', requestId: input.requestId, role: input.role,

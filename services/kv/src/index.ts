@@ -28,6 +28,7 @@ type VaultEnv = { INTEGRITY_KEY: string; VAULT: DurableObjectNamespace<Vault>; A
   beginQuarantineReapply(input: { id: string; target: 'vault' | 'scheduler'; path: string; jobId: string }): Promise<{ id: string; epoch: number }>;
   authorizeQuarantineReapply(input: { id: string; target: 'vault' | 'scheduler'; path: string; jobId: string; epoch: number }): Promise<{ schedulerRevision: number }>;
   authorizeBootstrap(input: { id: string; path: string }): Promise<void>;
+  authorizeBridgeCutover(input: { id: string }): Promise<void>;
   consumeRestore(input: { id: string; target: 'vault' | 'scheduler' }): Promise<{ bookmark: string }>;
   recordRestoreBaseline(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string }): Promise<void>;
   recordRestoreUndo(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string }): Promise<void>;
@@ -243,6 +244,24 @@ export class Vault extends DurableObject<VaultEnv> {
         rows.some((row, index) => !row.operation_id || row.operation_digest !== row.digest || (index > 0 && rows[index - 1].version >= row.version))) fail('integrity: incomplete version metadata');
     return { path: input.path, currentVersion: path.current_version, managed: !!path.managed,
       versions: rows.map(row => ({ operationId: row.operation_id!, version: row.version, itemId: row.item_id, digest: row.digest, createdAt: row.created_at, deletedAt: row.deleted_at })) };
+  }
+
+  bridgeCutoverSnapshot(): BootstrapSnapshot[] {
+    const sql = this.ctx.storage.sql;
+    // V1 is deliberately bounded and accepts only fully settled ordinary KV.
+    for (const table of ['pending', 'publication_outbox', 'deletion_outbox', 'quarantined_paths', 'audit_outbox']) {
+      if (sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).toArray().length) fail('conflict: vault has unresolved work');
+    }
+    const paths = sql.exec<{ path: string; managed: number }>('SELECT path, managed FROM paths ORDER BY path LIMIT 9').toArray();
+    if (!paths.length || paths.length > 8 || paths.some(row => row.managed)) fail('conflict: cutover inventory unsupported');
+    const versionCount = sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM versions').toArray()[0].count;
+    if (versionCount > 8) fail('conflict: cutover inventory exceeds limit');
+    if (sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM operations').toArray()[0].count !== versionCount ||
+        sql.exec('SELECT s.operation_id FROM stage_attempts s LEFT JOIN operations o ON o.operation_id = s.operation_id WHERE o.operation_id IS NULL LIMIT 1').toArray().length ||
+        sql.exec('SELECT operation_id FROM rotation_receipts LIMIT 1').toArray().length) fail('conflict: cutover operation inventory differs');
+    const snapshots = paths.map(row => this.bootstrapSnapshot({ path: row.path }));
+    if (snapshots.reduce((total, snapshot) => total + snapshot.versions.length, 0) !== versionCount) fail('conflict: cutover version inventory differs');
+    return snapshots;
   }
 
   async commit(input: { path: string; operationId: string; itemId: string; digest: string; pendingDigest?: string; rotationReceipt?: string }): Promise<VersionRow> {
@@ -614,6 +633,18 @@ export class AuditKV extends WorkerEntrypoint<VaultEnv> {
 export class VaultRecovery extends WorkerEntrypoint<VaultEnv> {
   private vault() { return this.env.VAULT.getByName('default'); }
   currentBookmark() { return this.vault().currentBookmark(); }
+  async captureBridgeCutover(input: { id: string }): Promise<BootstrapSnapshot[]> {
+    await this.env.RECOVERY_OPERATIONS.authorizeBridgeCutover(input);
+    const snapshot = await this.vault().bridgeCutoverSnapshot();
+    for (const path of snapshot) for (const row of path.versions) {
+      const { data } = await this.env.ADAPTER.readVersion({ itemId: row.itemId });
+      if (!await verifySecret(this.env.INTEGRITY_KEY, path.path, data, row.digest, row.version, row.itemId)) fail('integrity: cutover item mismatch');
+    }
+    await this.env.RECOVERY_OPERATIONS.authorizeBridgeCutover(input);
+    const after = await this.vault().bridgeCutoverSnapshot();
+    if (JSON.stringify(after) !== JSON.stringify(snapshot)) fail('conflict: cutover inventory changed');
+    return snapshot;
+  }
   async reapplyQuarantine(input: { path: string; jobId: string; requestId: string }): Promise<void> {
     const id = crypto.randomUUID();
     const admission = await this.env.RECOVERY_OPERATIONS.beginQuarantineReapply({ id, target: 'vault', path: input.path, jobId: input.jobId });
