@@ -27,7 +27,12 @@ function fixture() {
       catch (error) { db.exec('ROLLBACK'); throw error; }
     },
   };
-  return new OperationsState({ storage, blockConcurrencyWhile: (fn) => fn() }, {});
+  const archived = new Map();
+  const OPERATIONS_ARCHIVE = {
+    async put(key, value) { if (archived.has(key)) return null; archived.set(key, value); return {}; },
+    async get(key) { const value = archived.get(key); return value === undefined ? null : { text: async () => value }; },
+  };
+  return new OperationsState({ storage, blockConcurrencyWhile: (fn) => fn() }, { OPERATIONS_ARCHIVE });
 }
 
 test('maintenance blocks new admissions and cannot resume while admitted work remains', () => {
@@ -43,17 +48,52 @@ test('maintenance blocks new admissions and cannot resume while admitted work re
   assert.throws(() => state.begin({ id: 'request-1', kind: 'read' }), /already used/);
 });
 
-test('issuer claims are durable and cannot be reused after an epoch changes', () => {
+test('issuer claims are durable and cannot be reused after an epoch changes', async () => {
   const state = fixture();
   const first = state.begin({ id: 'request-1', kind: 'issue' });
   const issue = { jobId: 'job', path: 'key', accountId: 'ACCOUNT', serviceTokenId: 'TOKEN', epoch: first.epoch, admissionId: first.id };
-  assert.equal(state.claimIssue(issue), true);
-  assert.equal(state.claimIssue(issue), false);
-  assert.throws(() => state.claimIssue({ ...issue, jobId: 'different', accountId: 'account', serviceTokenId: 'token' }), /previous attempt/);
+  assert.equal(await state.claimIssue(issue), true);
+  assert.equal(await state.claimIssue(issue), false);
+  await assert.rejects(state.claimIssue({ ...issue, jobId: 'different', accountId: 'account', serviceTokenId: 'token' }), /previous attempt/);
   state.pause();
-  assert.throws(() => state.claimIssue({ ...issue, jobId: 'other' }), /no longer valid/);
+  await assert.rejects(state.claimIssue({ ...issue, jobId: 'other' }), /no longer valid/);
   state.finish(first);
   state.resume();
   const next = state.begin({ id: 'request-2', kind: 'issue' });
-  assert.equal(state.claimIssue({ ...issue, epoch: next.epoch, admissionId: next.id }), false);
+  assert.equal(await state.claimIssue({ ...issue, epoch: next.epoch, admissionId: next.id }), false);
+});
+
+test('a confirmed staged issuer call settles its admission and permits the next job', async () => {
+  const state = fixture();
+  const first = state.begin({ id: 'issuer-1', kind: 'issuer' });
+  const input = { jobId: 'job-1', path: 'key', accountId: 'ACCOUNT', serviceTokenId: 'TOKEN', epoch: first.epoch, admissionId: first.id };
+  assert.equal(await state.claimIssue(input), true);
+  assert.throws(() => state.completeIssue({ jobId: 'job-1', admissionId: 'other' }), /does not match/);
+  state.completeIssue({ jobId: 'job-1', admissionId: first.id });
+  assert.equal(state.status().outstanding, 0);
+  const second = state.begin({ id: 'issuer-2', kind: 'issuer' });
+  assert.equal(await state.claimIssue({ ...input, jobId: 'job-2', epoch: second.epoch, admissionId: second.id }), true);
+  assert.equal(await state.claimIssue({ ...input, epoch: second.epoch, admissionId: second.id }), false);
+});
+
+test('issuer receipt archive is immutable and requires an existing attempt', async () => {
+  const state = fixture();
+  const digest = `hmac-sha256:v2:${'a'.repeat(64)}`;
+  await assert.rejects(state.recordReceipt({ jobId: 'missing', digest }), /attempt missing/);
+  const admission = state.begin({ id: 'issuer-archive', kind: 'issuer' });
+  await state.claimIssue({ jobId: 'archive-job', path: 'key', accountId: 'account', serviceTokenId: 'token', epoch: admission.epoch, admissionId: admission.id });
+  await state.recordReceipt({ jobId: 'archive-job', digest });
+  await state.recordReceipt({ jobId: 'archive-job', digest });
+  await assert.rejects(state.recordReceipt({ jobId: 'archive-job', digest: `hmac-sha256:v2:${'b'.repeat(64)}` }), /differs/);
+});
+
+test('token outbox registry pages without skipping and cycles after the last page', () => {
+  const state = fixture();
+  const ids = Array.from({ length: 102 }, (_, n) => n.toString(16).padStart(64, '0'));
+  for (const id of ids) state.registerToken({ id });
+  state.registerToken({ id: ids[0] });
+  assert.deepEqual(state.nextTokenBatch(), ids.slice(0, 100));
+  assert.deepEqual(state.nextTokenBatch(), ids.slice(100));
+  assert.deepEqual(state.nextTokenBatch(), ids.slice(0, 100));
+  assert.throws(() => state.registerToken({ id: 'invalid' }), /invalid token/);
 });

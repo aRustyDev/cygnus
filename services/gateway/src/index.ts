@@ -1,5 +1,6 @@
 interface Identity {
   login(role: string, jwt: string, requestId: string): Promise<Record<string, unknown>>;
+  verifyOperator(role: string, jwt: string): Promise<{ role: string; subject: string }>;
   lookup(token: string): Promise<{ role: string; subject: string; expiresAt: number } | null>;
   revoke(token: string, requestId: string): Promise<boolean>;
 }
@@ -21,7 +22,13 @@ interface Rotation {
   recover(input: { jobId: string; requestId: string }): Promise<unknown>;
 }
 interface Audit { record(input: Record<string, unknown>): Promise<void> }
-interface Env { IDENTITY: Identity; POLICY: Policy; KV: KV; ROTATION: Rotation; AUDIT: Audit; KV_MOUNT?: string }
+interface Operations {
+  begin(input: { id: string; kind: string }): Promise<{ id: string; epoch: number }>;
+  finish(input: { id: string }): Promise<void>;
+  assertEpoch(input: { id: string; epoch: number }): Promise<void>;
+}
+interface OperationsAdmin { status(): Promise<unknown>; pause(): Promise<unknown> }
+interface Env { IDENTITY: Identity; POLICY: Policy; KV: KV; ROTATION: Rotation; AUDIT: Audit; AUDIT_OPERATOR: Audit; OPERATIONS: Operations; OPERATIONS_ADMIN: OperationsAdmin; KV_MOUNT?: string }
 
 function response(status: number, body?: unknown): Response {
   return new Response(body === undefined ? null : JSON.stringify(body), {
@@ -42,8 +49,7 @@ async function json(request: Request): Promise<Record<string, unknown>> {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('invalid body');
   return body as Record<string, unknown>;
 }
-export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+async function handle(request: Request, env: Env): Promise<Response> {
     const requestId = crypto.randomUUID();
     const rejectEarly = async (status: number, message: string) => {
       try { await env.AUDIT.record({ requestId, path: 'invalid-request', phase: 'failure', status }); }
@@ -195,6 +201,51 @@ export default {
         return error(503, 'service unavailable');
       }
       return error(status, status === 503 ? 'service unavailable' : message);
+    }
+}
+
+async function operatorRequest(request: Request, env: Env): Promise<Response> {
+  const path = new URL(request.url).pathname;
+  const operation = path.slice('/v1/operations/'.length);
+  if (!((operation === 'status' && request.method === 'GET') || (operation === 'pause' && request.method === 'POST'))) return error(404, 'unsupported path');
+  const role = request.headers.get('x-cygnus-operator-role');
+  const auth = request.headers.get('authorization');
+  if (!role || !auth?.startsWith('Bearer ')) return error(403, 'permission denied');
+  const requestId = crypto.randomUUID();
+  try {
+    const identity = await env.IDENTITY.verifyOperator(role, auth.slice(7));
+    const event = { requestId, role: identity.role, subject: identity.subject, path: `operations/${operation}`, capability: 'operator' };
+    await env.AUDIT_OPERATOR.record({ ...event, phase: 'request' });
+    const result = operation === 'status' ? await env.OPERATIONS_ADMIN.status() : await env.OPERATIONS_ADMIN.pause();
+    await env.AUDIT_OPERATOR.record({ ...event, phase: 'success' });
+    return response(200, envelope(requestId, result));
+  } catch (cause) {
+    return error(cause instanceof Error && /invalid credentials/.test(cause.message) ? 403 : 503, 'operator request failed');
+  }
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    if (new URL(request.url).pathname.startsWith('/v1/operations/')) return operatorRequest(request, env);
+    const id = crypto.randomUUID();
+    let admission: { id: string; epoch: number };
+    try { admission = await env.OPERATIONS.begin({ id, kind: 'gateway' }); }
+    catch { return error(503, 'service unavailable'); }
+    let result: Response;
+    try { result = await handle(request, env); }
+    catch { return error(503, 'service unavailable'); }
+    // A failed RPC can leave downstream work in flight. Keep its admission
+    // outstanding for reconciliation instead of allowing a premature restore.
+    if (result.status >= 500) return error(503, 'service unavailable');
+    try {
+      await env.OPERATIONS.assertEpoch(admission);
+      await env.OPERATIONS.finish({ id });
+      return result;
+    } catch {
+      // If the epoch changed, the completed handler can safely drain. An RPC
+      // failure still leaves the admission in place unless finish succeeds.
+      try { await env.OPERATIONS.finish({ id }); } catch { /* remain fenced */ }
+      return error(503, 'service unavailable');
     }
   },
 };

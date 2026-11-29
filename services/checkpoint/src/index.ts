@@ -40,6 +40,7 @@ export default {
   async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
     try {
       await capture(env);
+      console.log(JSON.stringify({ event: 'checkpoint_heartbeat' }));
     } catch (error) {
       console.error(JSON.stringify({ event: 'checkpoint_failed' }));
       throw error;

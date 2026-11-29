@@ -4,15 +4,17 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const required = ['STAGING_OP_VAULT_ID', 'STAGING_PROBE_HOST', 'STAGING_JWT_ROLES', 'STAGING_POLICIES'];
+const required = ['STAGING_OP_VAULT_ID', 'STAGING_PROBE_HOST', 'STAGING_JWT_ROLES', 'STAGING_OPERATOR_ROLES', 'STAGING_POLICIES'];
 for (const name of required) {
   if (!process.env[name]) throw new Error(`${name} is required`);
 }
 const roles = JSON.parse(process.env.STAGING_JWT_ROLES);
+const operatorRoles = JSON.parse(process.env.STAGING_OPERATOR_ROLES);
 const policies = JSON.parse(process.env.STAGING_POLICIES);
 if (!roles || typeof roles !== 'object' || Array.isArray(roles) ||
+    !operatorRoles || typeof operatorRoles !== 'object' || Array.isArray(operatorRoles) ||
     !policies || typeof policies !== 'object' || Array.isArray(policies)) {
-  throw new Error('STAGING_JWT_ROLES and STAGING_POLICIES must be JSON objects');
+  throw new Error('Staging role and policy settings must be JSON objects');
 }
 const probe = new URL(`https://${process.env.STAGING_PROBE_HOST}`);
 if (probe.hostname !== process.env.STAGING_PROBE_HOST || probe.port || probe.username || probe.password || probe.pathname !== '/') {
@@ -59,6 +61,10 @@ for (const service of services) {
     const placeholder = 'bindings.text("' + (service === 'identity' || service === 'policy' ? '{}' : '') + '")';
     if (!content.includes(placeholder)) throw new Error(`Cannot find configuration placeholder for ${service}`);
     content = content.replace(placeholder, `bindings.text(${JSON.stringify(value)})`);
+    if (service === 'identity') {
+      if (!content.includes('OPERATOR_ROLES: bindings.text("{}")')) throw new Error('Cannot find operator role placeholder');
+      content = content.replace('OPERATOR_ROLES: bindings.text("{}")', `OPERATOR_ROLES: bindings.text(${JSON.stringify(JSON.stringify(operatorRoles))})`);
+    }
   }
   writeFileSync(config, content);
 }

@@ -16,6 +16,7 @@ interface Env {
   JOURNAL: DurableObjectNamespace<AuditJournal>;
   AUDIT_BUCKET: R2Bucket;
   KV: Service<AuditKV>;
+  OPERATIONS: { begin(input: { id: string; kind: string }): Promise<unknown>; finish(input: { id: string }): Promise<void> };
 }
 
 export class AuditJournal extends DurableObject<Env> {
@@ -29,6 +30,13 @@ export class AuditJournal extends DurableObject<Env> {
   }
 
   async append(input: { id: string; payload: string }): Promise<void> {
+    const id = crypto.randomUUID();
+    await this.env.OPERATIONS.begin({ id, kind: 'audit-append' });
+    await this.appendAdmitted(input);
+    await this.env.OPERATIONS.finish({ id });
+  }
+
+  private async appendAdmitted(input: { id: string; payload: string }): Promise<void> {
     // Arm before committing the local record so a failed export is retried.
     const alarm = await this.ctx.storage.getAlarm();
     if (alarm === null || alarm > Date.now() + 1000) await this.ctx.storage.setAlarm(Date.now() + 1000);
@@ -69,10 +77,17 @@ export class AuditJournal extends DurableObject<Env> {
   }
 
   async drain(): Promise<void> {
+    const id = crypto.randomUUID();
+    await this.env.OPERATIONS.begin({ id, kind: 'audit-drain' });
+    await this.drainAdmitted();
+    await this.env.OPERATIONS.finish({ id });
+  }
+
+  private async drainAdmitted(): Promise<void> {
     const events = await this.env.KV.auditEvents();
     for (const event of events) {
       const payload = JSON.stringify({ type: "mutation", ...event });
-      await this.append({ id: `mutation:${event.id}`, payload });
+      await this.appendAdmitted({ id: `mutation:${event.id}`, payload });
     }
     if (events.length) await this.env.KV.ackAudit({ ids: events.map((event) => event.id) });
     const pending = this.ctx.storage.sql.exec<{ id: string; payload: string; recorded_at: string }>(
@@ -84,9 +99,9 @@ export class AuditJournal extends DurableObject<Env> {
 
   async alarm(): Promise<void> {
     try { await this.drain(); }
-    catch {
+    catch (error) {
       console.error(JSON.stringify({ event: "audit_export_failed" }));
-      await this.ctx.storage.setAlarm(Date.now() + 60_000);
+      throw error;
     }
   }
 }
@@ -122,6 +137,24 @@ export default class Audit extends WorkerEntrypoint<Env> {
     } catch (error) {
       console.error(JSON.stringify({ event: "audit_export_failed" }));
       throw error;
+    }
+  }
+}
+
+// Operator audit remains available during maintenance without touching the
+// journal object that may itself be subject to recovery.
+export class AuditOperator extends WorkerEntrypoint<Env> {
+  async record(input: { requestId: string; role: string; subject: string; path: string; phase: string }): Promise<void> {
+    if (!input.requestId || !input.role || !input.subject || !input.path || !input.phase) throw new Error('invalid operator audit event');
+    const event = JSON.stringify({ type: 'operator', requestId: input.requestId, role: input.role,
+      subject: input.subject, path: input.path, phase: input.phase });
+    const key = `operator/${encodeURIComponent(input.requestId)}-${encodeURIComponent(input.phase)}.json`;
+    const result = await this.env.AUDIT_BUCKET.put(key, event, {
+      onlyIf: new Headers({ 'If-None-Match': '*' }), httpMetadata: { contentType: 'application/json' },
+    });
+    if (!result) {
+      const existing = await this.env.AUDIT_BUCKET.get(key);
+      if (!existing || await existing.text() !== event) throw new Error('operator audit event conflict');
     }
   }
 }

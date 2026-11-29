@@ -26,6 +26,8 @@ Rotation configuration requires a nonempty `consumers` array of `{role, subject}
 
 Before deploying this version, stop new rotations and drain old Workflow invocations because already-running old code cannot enforce the new checks. Existing schedules remain paused until configured with consumers. For a legacy in-flight job, an authorized rotation operator can call `POST /v1/rotation/enroll` with `{jobId, consumers}`. This updates the job and schedule together. A reserved or issuing job resumes through the scheduler; a job in `needs_recovery` uses the existing `rotation/recover` operation, which verifies the trusted receipt and replays an already-committed promotion idempotently. Enrollment cannot reconstruct a missing issuer receipt. Handle that case using the new-token recovery procedure above.
 
+Rotation checks the Access token's enabled status and expiry before requesting a replacement. An uncertain issuer request keeps its operation admission and target claim. Workflow suspension, retry, or termination can also leave an admission outstanding. There is no verified automatic procedure to settle an orphaned admission, so maintenance cannot safely resume until operators establish that every outstanding operation has stopped and its effects have been reconciled.
+
 1Password create outcomes that cannot be confirmed leave the affected KV path reserved. The DO periodically reconciles confirmed staged items. Operators must investigate unresolved reservations. Rotation logs identify jobs that need recovery and the previous secret's expiry. After restoring DO state, disable rotation and reconcile every active version with 1Password and Cloudflare Access before resuming.
 
 The gateway requires an audit intent before authenticated operations and a recorded outcome before returning read data, a denial, or a rejected request. Token issue and revocation commit redacted events in each token Durable Object's outbox; its alarm retries delivery to the Audit journal with stable event IDs. KV pointer mutations and rotation state changes likewise commit audit outbox events. After a committed mutation, a journal outage does not change a successful response into a failure; the associated state-change event is delivered from the outbox. Monitor Audit availability and investigate incomplete request records. No tokens, JWTs, or secret values belong in audit events.
@@ -52,8 +54,15 @@ Provide `OP_SERVICE_ACCOUNT_TOKEN`, `OP_VAULT_ID`, `CLOUDFLARE_API_TOKEN`, `CYGN
 export STAGING_OP_VAULT_ID='<staging-vault-id>'
 export STAGING_PROBE_HOST='<access-protected-staging-hostname>'
 export STAGING_JWT_ROLES='<JSON role configuration>'
+export STAGING_OPERATOR_ROLES='<JSON operator role configuration>'
 export STAGING_POLICIES='<JSON policy configuration>'
 node scripts/prepare-staging.mjs
 ```
 
 The command prints the temporary workspace path. Build and deploy its services using `cf` and a Cloudflare account scoped for staging. Provide secrets through protected files or the Cloudflare secret manager, with the same `INTEGRITY_KEY` for KV and issuer. Keep the signing key for a temporary test JWT issuer private and restrict its policy to test paths. Rotation operations require `rotate` on the operation route, `secret/data/<path>`, and `providers/access/<account-id>/<service-token-id>` (provider IDs must be lowercase in policy rules). Scope all three rules to the intended staging paths and provider token; remove the test role after testing. Replace the test issuer with the intended workload identity provider for continued use.
+
+## Maintenance controls
+
+Provision separate `cygnus-recovery` and `cygnus-checkpoints` R2 buckets with restricted access. Configure `OPERATOR_ROLES` independently from `JWT_ROLES`, using the same issuer, audience, JWKS, bound-claims, and TTL role schema. An operator supplies a signed JWT in the `Authorization: Bearer` header and its configured role in `X-Cygnus-Operator-Role`. `GET /v1/operations/status` reports the maintenance state and outstanding admissions. `POST /v1/operations/pause` fences new work and invalidates existing Bao tokens by advancing the token epoch. Both actions produce redacted audit records.
+
+Maintenance fencing and checkpoints are under development. A successful pause does not establish a complete restoration procedure. There is no supported restore or resume operation yet. Uncertain provider calls and failed RPCs retain their admissions, which require future reconciliation and cannot safely be cleared just because a timeout elapsed. Do not pause a deployment that needs to continue serving until a supported recovery and resume procedure has been implemented and validated.

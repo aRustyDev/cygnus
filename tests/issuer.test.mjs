@@ -71,13 +71,14 @@ test('issuer persists the original credential receipt before staging and rejects
   let stages = 0;
   const key = Buffer.alloc(32, 5).toString('base64');
   const issuer = new Issuer({}, { INTEGRITY_KEY: key, CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example.com',
+    OPERATIONS: { async begin({ id }) { return { id, epoch:1 }; }, async claimIssue() { return true; }, async recordReceipt() {}, async completeIssue() {} },
     RECEIPTS: { async recordReceipt(input) { stored.set(input.jobId, input.digest); }, async getReceipt(input) { return stored.get(input.jobId) ?? null; } },
     ADAPTER: { async stageVersion(input) { assert.ok(stored.has(input.operationId)); stages++; data = input.data; return {itemId:'item'}; }, async readVersion() { return {data}; } },
   });
   const input = { accountId:'a'.repeat(32), serviceTokenId:'b'.repeat(36), probeUrl:'https://probe.example.com/', previousExpiresAt:Date.now()+3600000, refreshSeconds:300, path:'staging/test', jobId:'job', version:1 };
   try {
     globalThis.fetch = async (url, options) => String(url).startsWith('https://api.cloudflare.com/')
-      ? Response.json({success:true,result:{client_id:'original',client_secret:'original-secret'}})
+      ? Response.json({success:true,result:options.method === 'GET' ? {enabled:true,expires_at:new Date(Date.now()+7200000).toISOString()} : {client_id:'original',client_secret:'original-secret'}})
       : options.headers?.['CF-Access-Client-Secret'] === data.client_secret ? new Response('ok') : new Response(null,{status:403});
     const issued = await issuer.issue(input);
     assert.equal(stages,1);
@@ -89,5 +90,64 @@ test('issuer persists the original credential receipt before staging and rejects
     issuer.env.RECEIPTS.recordReceipt = async () => { throw Error('storage unavailable'); };
     await assert.rejects(issuer.issue(input), /storage unavailable/);
     assert.equal(stages,1);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('issuer checks token status and grace before making a rotation request', async () => {
+  const originalFetch = globalThis.fetch;
+  const issuer = new Issuer({}, { INTEGRITY_KEY: Buffer.alloc(32, 5).toString('base64'), CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example.com' });
+  const input = { accountId:'a'.repeat(32), serviceTokenId:'b'.repeat(36), probeUrl:'https://probe.example.com/', previousExpiresAt:Date.now()+3600000, refreshSeconds:300, path:'staging/test', jobId:'job', version:1 };
+  try {
+    for (const result of [
+      { enabled: false, expires_at: new Date(Date.now()+7200000).toISOString() },
+      { enabled: true, expires_at: new Date(Date.now()+1800000).toISOString() },
+      { enabled: true, leak_reported_at: new Date().toISOString(), expires_at: new Date(Date.now()+7200000).toISOString() },
+      { enabled: true },
+    ]) {
+      let posts = 0;
+      globalThis.fetch = async (_url, options) => { if (options.method === 'POST') posts++; return Response.json({success:true,result}); };
+      await assert.rejects(issuer.issue(input), /service token unavailable/);
+      assert.equal(posts, 0);
+    }
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('ambiguous rotation leaves its independent issuer claim outstanding', async () => {
+  const originalFetch = globalThis.fetch;
+  let claims = 0, completed = 0, finished = 0, posts = 0;
+  const issuer = new Issuer({}, { INTEGRITY_KEY: Buffer.alloc(32, 5).toString('base64'), CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example.com',
+    OPERATIONS: { async begin({id}) { return {id,epoch:1}; }, async claimIssue() { claims++; return true; }, async completeIssue() { completed++; }, async finish() { finished++; } } });
+  const input = { accountId:'a'.repeat(32), serviceTokenId:'b'.repeat(36), probeUrl:'https://probe.example.com/', previousExpiresAt:Date.now()+3600000, refreshSeconds:300, path:'staging/test', jobId:'job', version:1 };
+  try {
+    globalThis.fetch = async (_url, options) => {
+      if (options.method === 'GET') return Response.json({success:true,result:{enabled:true,expires_at:new Date(Date.now()+7200000).toISOString()}});
+      posts++;
+      throw Error('response lost');
+    };
+    await assert.rejects(issuer.issue(input), /response lost/);
+    assert.equal(posts, 1);
+    assert.equal(claims, 1);
+    assert.equal(completed, 0);
+    assert.equal(finished, 0);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('a receipt archive failure prevents staging and keeps the issuer claim', async () => {
+  const originalFetch = globalThis.fetch;
+  let staged = 0, completed = 0, finished = 0, receipt = null;
+  const issuer = new Issuer({}, { INTEGRITY_KEY: Buffer.alloc(32, 5).toString('base64'), CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example.com',
+    RECEIPTS: { async recordReceipt(input) { receipt = input.digest; } }, ADAPTER: { async stageVersion() { staged++; } },
+    OPERATIONS: { async begin({id}) { return {id,epoch:1}; }, async claimIssue() { return true; },
+      async recordReceipt() { throw Error('archive unavailable'); }, async completeIssue() { completed++; }, async finish() { finished++; } } });
+  const input = { accountId:'a'.repeat(32), serviceTokenId:'b'.repeat(36), probeUrl:'https://probe.example.com/', previousExpiresAt:Date.now()+3600000, refreshSeconds:300, path:'staging/test', jobId:'job', version:1 };
+  try {
+    globalThis.fetch = async (_url, options) => options.method === 'GET'
+      ? Response.json({success:true,result:{enabled:true,expires_at:new Date(Date.now()+7200000).toISOString()}})
+      : Response.json({success:true,result:{client_id:'client',client_secret:'secret'}});
+    await assert.rejects(issuer.issue(input), /archive unavailable/);
+    assert.match(receipt, /^hmac-sha256:/);
+    assert.equal(staged, 0);
+    assert.equal(completed, 0);
+    assert.equal(finished, 0);
   } finally { globalThis.fetch = originalFetch; }
 });

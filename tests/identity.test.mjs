@@ -22,6 +22,8 @@ const { default: Policy } = await load('../services/policy/src/index.ts', (sourc
   .replace("import { WorkerEntrypoint } from 'cloudflare:workers';", 'const WorkerEntrypoint = globalThis.IdentityBase;'));
 
 test('JWT claims, expiry and token revocation control access', async () => {
+  let epoch = 1;
+  const OPERATIONS = { status: async () => ({ epoch }), begin: async () => {}, finish: async () => {}, registerToken: async () => {} };
   const records = new Map();
   const events = new Map();
   let failAfterRecord = false;
@@ -40,16 +42,16 @@ test('JWT claims, expiry and token revocation control access', async () => {
         stmt.run(...args);
         return { toArray: () => [] };
       } } };
-      records.set(name, new TokenRecord({ storage }, { AUDIT: audit }));
+      records.set(name, new TokenRecord({ storage, id: { toString: () => name } }, { AUDIT: audit, OPERATIONS }));
     }
     return records.get(name);
   } };
   const role = { issuer: 'https://issuer.example', audience: 'cygnus', jwksUri: 'https://issuer.example/keys', boundClaims: { team: 'ops' }, ttlSeconds: 300 };
-  const identity = new Identity({}, { TOKENS: namespace, JWT_ROLES: JSON.stringify({ ops: role }) });
+  const identity = new Identity({}, { TOKENS: namespace, OPERATIONS, JWT_ROLES: JSON.stringify({ ops: role }), OPERATOR_ROLES: JSON.stringify({ admin: role }) });
   const makeJwt = (team) => new jose.SignJWT({ team }).setProtectedHeader({ alg: 'ES256', kid: 'test-key' })
     .setIssuer(role.issuer).setAudience(role.audience).setSubject('workload').setExpirationTime('5m').sign(privateKey);
   await assert.rejects(identity.login('ops', await makeJwt('other')), /invalid credentials/);
-  const unavailable = new Identity({}, { TOKENS: {getByName: () => ({issue: async () => { throw Error('token storage unavailable'); }})}, JWT_ROLES: JSON.stringify({ ops: role }) });
+  const unavailable = new Identity({}, { OPERATIONS, TOKENS: {getByName: () => ({issue: async () => { throw Error('token storage unavailable'); }})}, JWT_ROLES: JSON.stringify({ ops: role }) });
   await assert.rejects(unavailable.login('ops', await makeJwt('ops')), /token storage unavailable/);
   const validJwt = await makeJwt('ops');
   const localJwks = globalThis.identityJose.createRemoteJWKSet;
@@ -61,11 +63,16 @@ test('JWT claims, expiry and token revocation control access', async () => {
       const { default: UnavailableIdentity } = await load('../services/identity/src/index.ts', (source) => source
         .replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.IdentityBase, WorkerEntrypoint = globalThis.IdentityBase;')
         .replace("import { createRemoteJWKSet, jwtVerify } from 'jose';", 'const { createRemoteJWKSet, jwtVerify } = globalThis.identityJose;') + `\n// ${failure.constructor.name}`);
-      await assert.rejects(new UnavailableIdentity({}, { TOKENS: namespace, JWT_ROLES: JSON.stringify({ ops: role }) }).login('ops', validJwt), /identity provider unavailable/);
+      await assert.rejects(new UnavailableIdentity({}, { TOKENS: namespace, OPERATIONS, JWT_ROLES: JSON.stringify({ ops: role }) }).login('ops', validJwt), /identity provider unavailable/);
     }
   } finally { globalThis.identityJose.createRemoteJWKSet = localJwks; }
   const login = await identity.login('ops', validJwt);
   assert.equal((await identity.lookup(login.client_token)).subject, 'workload');
+  assert.deepEqual(await identity.verifyOperator('admin', validJwt), { role: 'admin', subject: 'workload' });
+  await assert.rejects(identity.verifyOperator('ops', validJwt), /invalid credentials/);
+  epoch = 2;
+  assert.equal(await identity.lookup(login.client_token), null);
+  epoch = 1;
   assert.equal(await identity.revoke(login.client_token), true);
   assert.equal(await identity.lookup(login.client_token), null);
   const record = [...records.values()][0];
@@ -98,4 +105,71 @@ test('mount discovery permits only mounts granted to a role', async () => {
   assert.equal(await policy.authorizeMount('ops', 'other'), true);
   assert.equal(await policy.authorizeMount('ops', 'unknown'), false);
   assert.equal(await policy.authorizeMount('missing', 'secret'), false);
+});
+
+test('token issue, revoke, and alarms do not mutate when maintenance refuses admission', async () => {
+  const db = new DatabaseSync(':memory:');
+  let paused = false;
+  let alarmChanges = 0;
+  const admissions = new Set();
+  const OPERATIONS = {
+    async begin({ id }) { if (paused) throw Error('maintenance'); admissions.add(id); },
+    async finish({ id }) { admissions.delete(id); },
+    async registerToken() {},
+  };
+  const storage = {
+    async setAlarm() { alarmChanges++; },
+    transactionSync(fn) { db.exec('BEGIN'); try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; } },
+    sql: { exec(query, ...params) { const statement = db.prepare(query); const rows = statement.columns().length ? statement.all(...params) : (statement.run(...params), []); return { toArray: () => rows }; } },
+  };
+  const record = new TokenRecord({ storage, id: { toString: () => 'a'.repeat(64) } }, { OPERATIONS, AUDIT: { record: async () => {} } });
+  const identity = { role: 'ops', subject: 'workload', expiresAt: Date.now() + 60000, epoch: 1 };
+  paused = true;
+  await assert.rejects(record.issue(identity, 'request-1'), /maintenance/);
+  assert.equal(await record.lookup(), null);
+  assert.equal(alarmChanges, 0);
+  paused = false;
+  await record.issue(identity, 'request-1');
+  assert.equal(admissions.size, 0);
+  const alarmsBeforePause = alarmChanges;
+  paused = true;
+  await assert.rejects(record.revoke('request-2'), /maintenance/);
+  await assert.rejects(record.alarm(), /maintenance/);
+  assert.equal(alarmChanges, alarmsBeforePause);
+  assert.equal((await record.lookup()).subject, 'workload');
+  paused = false;
+  assert.equal(await record.revoke('request-2'), true);
+  assert.equal(admissions.size, 0);
+});
+
+test('token outbox is indexed before mutation and can be rearmed after alarm exhaustion', async () => {
+  const db = new DatabaseSync(':memory:');
+  let indexAvailable = false;
+  let alarm = null;
+  let paused = false;
+  const OPERATIONS = {
+    begin: async () => { if (paused) throw Error('maintenance'); },
+    finish: async () => {},
+    registerToken: async () => { if (!indexAvailable) throw Error('index unavailable'); },
+  };
+  const storage = {
+    getAlarm: async () => alarm,
+    setAlarm: async value => { alarm = value; },
+    transactionSync(fn) { db.exec('BEGIN'); try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; } },
+    sql: { exec(query, ...params) { const statement = db.prepare(query); const rows = statement.columns().length ? statement.all(...params) : (statement.run(...params), []); return { toArray: () => rows }; } },
+  };
+  const record = new TokenRecord({ storage, id: { toString: () => 'a'.repeat(64) } }, { OPERATIONS, AUDIT: { record: async () => {} } });
+  const identity = { role: 'ops', subject: 'workload', expiresAt: Date.now() + 60000, epoch: 1 };
+  await assert.rejects(record.issue(identity, 'index-test'), /index unavailable/);
+  assert.equal(await record.lookup(), null);
+  assert.equal(alarm, null);
+  indexAvailable = true;
+  await record.issue(identity, 'index-test');
+  alarm = null;
+  paused = true;
+  await assert.rejects(record.rearmOutbox(), /maintenance/);
+  assert.equal(alarm, null);
+  paused = false;
+  await record.rearmOutbox();
+  assert.ok(alarm > Date.now());
 });

@@ -36,6 +36,7 @@ function fixture() {
   let failVerify = false;
   const auditEvents = new Map();
   const env = {
+    OPERATIONS: { async begin({ id }) { return { id, epoch: 1 }; }, async finish() {} },
     ALLOWED_PROBE_HOSTS: 'probe.example.com',
     SCHEDULER: { getByName: () => sched },
     ROTATION_WORKFLOW: {
@@ -277,6 +278,52 @@ test('cron attempts to drain audit events even when schedule lookup fails', asyn
   await assert.rejects(f.worker.scheduled(), /scheduler unavailable/);
   assert.ok(f.auditEvents.has('request:rotation-configured'));
   assert.deepEqual(await f.sched.auditEvents(), []);
+});
+
+test('maintenance admission fences cron, workflow, and scheduler alarms', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config);
+  const job = await f.worker.start({ path: f.config.path });
+  f.env.OPERATIONS.begin = async () => { throw Error('maintenance'); };
+  await assert.rejects(f.worker.scheduled(), /maintenance/);
+  await assert.rejects(f.workflow.run({ payload: { jobId: job.jobId } }, f.step), /maintenance/);
+  await assert.rejects(f.sched.alarm(), /maintenance/);
+  assert.equal(f.issueCount, 0);
+  assert.ok((await f.sched.auditEvents()).length);
+});
+
+test('scheduler alarm leaves storage unchanged during maintenance and cron drains later', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config, 'maintenance-test');
+  const before = f.sched.ctx.storage.alarmTime;
+  const entries = await f.sched.auditEvents();
+  const begin = f.env.OPERATIONS.begin;
+  f.env.OPERATIONS.begin = async () => { throw Error('maintenance'); };
+  await assert.rejects(f.sched.alarm(), /maintenance/);
+  assert.equal(f.sched.ctx.storage.alarmTime, before);
+  assert.deepEqual(await f.sched.auditEvents(), entries);
+  f.env.OPERATIONS.begin = begin;
+  await f.worker.scheduled();
+  assert.deepEqual(await f.sched.auditEvents(), []);
+  assert.ok(f.auditEvents.has('maintenance-test:rotation-configured'));
+});
+
+test('scheduler mutations have independent admissions and retain uncertain failures', async () => {
+  const f = fixture();
+  const open = new Set();
+  f.env.OPERATIONS = {
+    async begin({ id }) { open.add(id); return { id, epoch: 1 }; },
+    async finish({ id }) { open.delete(id); },
+  };
+  await f.worker.configure(f.config);
+  assert.equal(open.size, 0);
+  await assert.rejects(f.sched.start('missing'), /schedule not found/);
+  assert.equal(open.size, 0);
+  f.sched.ctx.storage.getAlarm = async () => { throw Error('storage outcome unknown'); };
+  await assert.rejects(f.sched.start(f.config.path), /storage outcome unknown/);
+  assert.equal(open.size, 1);
+  f.env.OPERATIONS.begin = async () => { throw Error('maintenance'); };
+  await assert.rejects(f.sched.start(f.config.path), /maintenance/);
 });
 
 test('schedule disable is idempotent and rejects an active rotation', async () => {

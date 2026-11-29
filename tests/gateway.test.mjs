@@ -7,6 +7,7 @@ const env = {
   IDENTITY: { login: async () => ({client_token:'token'}), lookup: async token => token === 'good' ? {role:'test',subject:'workload',expiresAt:Date.now()+1000} : null, revoke: async () => true },
   POLICY: { authorize: async (_role, path, operation) => { calls.push([path,operation]); return path === 'secret/data/app' && ['read','write'].includes(operation); } },
   KV: { read: async () => ({data:{password:'value'},metadata:{version:1}}), write: async input => ({version:input.cas+1}), list: async () => ({keys:[]}), delete: async () => {} },
+  OPERATIONS: { begin: async ({id}) => ({ id, epoch: 1 }), assertEpoch: async () => {}, finish: async () => {} },
   ROTATION: {}, AUDIT: { record: async () => {} }
 };
 function req(path, options={}) { return new Request(`https://example.test/v1/${path}`, { ...options, headers:{'x-vault-token':'good', ...options.headers} }); }
@@ -148,4 +149,43 @@ test('malformed requests and rejected logins fail closed when failure audit is u
   const invalidLogin = await gateway.fetch(req('auth/jwt/login', { method:'POST', body: JSON.stringify({ role:'test', jwt:'invalid' }) }), tested);
   assert.equal(malformed.status, 503);
   assert.equal(invalidLogin.status, 503);
+});
+
+test('maintenance fencing drains successful requests and retains uncertain operations', async () => {
+  const active = new Map();
+  let paused = false;
+  const operations = {
+    begin: async ({ id }) => { if (paused) throw Error('maintenance'); active.set(id, true); return { id, epoch: 1 }; },
+    assertEpoch: async () => { if (paused) throw Error('maintenance'); },
+    finish: async ({ id }) => { active.delete(id); },
+  };
+  const tested = { ...env, OPERATIONS: operations };
+  assert.equal((await gateway.fetch(req('secret/data/app'), tested)).status, 200);
+  assert.equal(active.size, 0);
+  const unavailable = { ...tested, KV: { ...env.KV, read: async () => { throw Error('RPC lost'); } } };
+  assert.equal((await gateway.fetch(req('secret/data/app'), unavailable)).status, 503);
+  assert.equal(active.size, 1);
+  paused = true;
+  assert.equal((await gateway.fetch(req('secret/data/app'), tested)).status, 503);
+  assert.equal(active.size, 1);
+});
+
+test('operator endpoint uses separate JWT identity and audits maintenance actions', async () => {
+  const events = [];
+  let pauses = 0;
+  const tested = { ...env,
+    IDENTITY: { ...env.IDENTITY, verifyOperator: async (role, jwt) => {
+      if (role !== 'admin' || jwt !== 'workload-jwt') throw Error('invalid credentials');
+      return { role, subject: 'operator' };
+    } },
+    OPERATIONS_ADMIN: { status: async () => ({ maintenance: false }), pause: async () => { pauses++; return { maintenance: true }; } },
+    AUDIT_OPERATOR: { record: async event => events.push(event) },
+  };
+  const request = (jwt) => req('operations/pause', { method: 'POST', headers: { authorization: `Bearer ${jwt}`, 'x-cygnus-operator-role': 'admin' } });
+  assert.equal((await gateway.fetch(request('wrong'), tested)).status, 403);
+  assert.equal(pauses, 0);
+  assert.equal((await gateway.fetch(request('workload-jwt'), tested)).status, 200);
+  assert.equal(pauses, 1);
+  assert.deepEqual(events.map(event => event.phase), ['request', 'success']);
+  assert.doesNotMatch(JSON.stringify(events), /workload-jwt/);
 });

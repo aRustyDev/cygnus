@@ -32,6 +32,10 @@ interface Issuer {
   verify(input: Issuance, itemId: string): Promise<{ digest: string }>;
 }
 interface Env {
+  OPERATIONS: {
+    begin(input: { id: string; kind: string }): Promise<{ id: string; epoch: number }>;
+    finish(input: { id: string }): Promise<void>;
+  };
   SCHEDULER: DurableObjectNamespace<RotationScheduler>;
   ROTATION_WORKFLOW: Workflow<{ jobId: string }>;
   KV: KV;
@@ -80,6 +84,22 @@ export class RotationScheduler extends DurableObject<Env> {
     return this.ctx.storage.getBookmarkForTime(timestamp);
   }
 
+  private async admitMutation<T>(kind: string, operation: () => Promise<T>): Promise<T> {
+    const id = crypto.randomUUID();
+    await this.env.OPERATIONS.begin({ id, kind });
+    try {
+      const result = await operation();
+      await this.env.OPERATIONS.finish({ id });
+      return result;
+    } catch (cause) {
+      // These errors are raised by local validation before an external mutation.
+      if (cause instanceof Error && /^(invalid|conflict|forbidden|rotation schedule not found)/.test(cause.message)) {
+        await this.env.OPERATIONS.finish({ id });
+      }
+      throw cause;
+    }
+  }
+
   private audit(requestId: string, path: string, phase: string, jobId?: string): void {
     const event = { requestId, path, phase, ...(jobId ? { jobId } : {}) };
     this.ctx.storage.sql.exec('INSERT OR IGNORE INTO audit_outbox(id, event) VALUES(?, ?)', `${requestId}:${phase}`, JSON.stringify(event));
@@ -90,10 +110,18 @@ export class RotationScheduler extends DurableObject<Env> {
   }
 
   async ackAudit(ids: string[]): Promise<void> {
+    return this.admitMutation('scheduler-ackAudit', () => this.ackAuditAdmitted(ids));
+  }
+
+  private async ackAuditAdmitted(ids: string[]): Promise<void> {
     this.ctx.storage.transactionSync(() => { for (const id of ids) this.ctx.storage.sql.exec('DELETE FROM audit_outbox WHERE id = ?', id); });
   }
 
   async ensureAuditDrain(): Promise<void> {
+    return this.admitMutation('scheduler-ensureAuditDrain', () => this.ensureAuditDrainAdmitted());
+  }
+
+  private async ensureAuditDrainAdmitted(): Promise<void> {
     if ((await this.auditEvents()).length) await this.scheduleAudit(1000);
   }
 
@@ -104,6 +132,13 @@ export class RotationScheduler extends DurableObject<Env> {
   }
 
   async alarm(): Promise<void> {
+    const id = crypto.randomUUID();
+    await this.env.OPERATIONS.begin({ id, kind: 'rotation-alarm' });
+    await this.drainAlarm();
+    await this.env.OPERATIONS.finish({ id });
+  }
+
+  private async drainAlarm(): Promise<void> {
     const events = await this.auditEvents();
     for (const entry of events) {
       try {
@@ -112,13 +147,17 @@ export class RotationScheduler extends DurableObject<Env> {
       } catch {
         console.error(JSON.stringify({ event: 'rotation_audit_drain_failed' }));
         await this.scheduleAudit(60_000);
-        return;
+        throw new Error('audit delivery outcome uncertain');
       }
     }
     if ((await this.auditEvents()).length) await this.scheduleAudit(1000);
   }
 
   async configure(config: Configuration, requestId: string = crypto.randomUUID()): Promise<void> {
+    return this.admitMutation('scheduler-configure', () => this.configureAdmitted(config, requestId));
+  }
+
+  private async configureAdmitted(config: Configuration, requestId: string = crypto.randomUUID()): Promise<void> {
     await this.scheduleAudit(1000);
     this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
@@ -144,6 +183,10 @@ export class RotationScheduler extends DurableObject<Env> {
   }
 
   async activate(config: Configuration, requestId: string = crypto.randomUUID()): Promise<void> {
+    return this.admitMutation('scheduler-activate', () => this.activateAdmitted(config, requestId));
+  }
+
+  private async activateAdmitted(config: Configuration, requestId: string = crypto.randomUUID()): Promise<void> {
     await this.scheduleAudit(1000);
     this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
@@ -171,6 +214,10 @@ export class RotationScheduler extends DurableObject<Env> {
   }
 
   async acknowledge(input: { path: string; version: number; role: string; subject: string; requestId: string }): Promise<Adoption> {
+    return this.admitMutation('scheduler-acknowledge', () => this.acknowledgeAdmitted(input));
+  }
+
+  private async acknowledgeAdmitted(input: { path: string; version: number; role: string; subject: string; requestId: string }): Promise<Adoption> {
     await this.scheduleAudit(1000);
     return this.ctx.storage.transactionSync(() => {
       const adoption = this.adoption(input.path);
@@ -187,6 +234,10 @@ export class RotationScheduler extends DurableObject<Env> {
   }
 
   async disable(path: string, expected: { accountId: string; serviceTokenId: string } | undefined = undefined, requestId: string = crypto.randomUUID()): Promise<void> {
+    return this.admitMutation('scheduler-disable', () => this.disableAdmitted(path, expected, requestId));
+  }
+
+  private async disableAdmitted(path: string, expected: { accountId: string; serviceTokenId: string } | undefined = undefined, requestId: string = crypto.randomUUID()): Promise<void> {
     await this.scheduleAudit(1000);
     this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
@@ -218,6 +269,10 @@ export class RotationScheduler extends DurableObject<Env> {
   }
 
   async start(path: string, expected: { accountId: string; serviceTokenId: string } | undefined = undefined, requestId: string = crypto.randomUUID()): Promise<Job> {
+    return this.admitMutation('scheduler-start', () => this.startAdmitted(path, expected, requestId));
+  }
+
+  private async startAdmitted(path: string, expected: { accountId: string; serviceTokenId: string } | undefined = undefined, requestId: string = crypto.randomUUID()): Promise<Job> {
     await this.scheduleAudit(1000);
     return this.ctx.storage.transactionSync(() => {
     if (this.ctx.storage.sql.exec('SELECT path FROM pending_schedules WHERE path = ?', path).toArray().length)
@@ -261,6 +316,10 @@ export class RotationScheduler extends DurableObject<Env> {
   }
 
   async enrollLegacy(input: { jobId: string; consumers: Consumer[]; requestId: string }): Promise<Job> {
+    return this.admitMutation('scheduler-enrollLegacy', () => this.enrollLegacyAdmitted(input));
+  }
+
+  private async enrollLegacyAdmitted(input: { jobId: string; consumers: Consumer[]; requestId: string }): Promise<Job> {
     if (!validConsumers(input.consumers)) throw new Error('invalid consumers');
     await this.scheduleAudit(1000);
     return this.ctx.storage.transactionSync(() => {
@@ -283,6 +342,10 @@ export class RotationScheduler extends DurableObject<Env> {
   }
 
   async claimIssuer(jobId: string): Promise<Job | null> {
+    return this.admitMutation('scheduler-claimIssuer', () => this.claimIssuerAdmitted(jobId));
+  }
+
+  private async claimIssuerAdmitted(jobId: string): Promise<Job | null> {
     await this.scheduleAudit(1000);
     return this.ctx.storage.transactionSync(() => {
     const row = this.ctx.storage.sql.exec<{ job: string }>('SELECT job FROM jobs WHERE id = ?', jobId).toArray()[0];
@@ -301,6 +364,10 @@ export class RotationScheduler extends DurableObject<Env> {
   }
 
   async setState(jobId: string, state: 'needs_recovery' | 'recovering' | 'complete' | 'superseded', requestId = jobId, version?: number): Promise<void> {
+    return this.admitMutation('scheduler-setState', () => this.setStateAdmitted(jobId, state, requestId, version));
+  }
+
+  private async setStateAdmitted(jobId: string, state: 'needs_recovery' | 'recovering' | 'complete' | 'superseded', requestId = jobId, version?: number): Promise<void> {
     await this.scheduleAudit(1000);
     const row = this.ctx.storage.sql.exec<{ job: string }>('SELECT job FROM jobs WHERE id = ?', jobId).toArray()[0];
     const job = row ? JSON.parse(row.job) as Job : null;
@@ -343,6 +410,14 @@ function alertIfRefreshDeadlineMissed(job: Job): void {
 
 export class RotationWorkflow extends WorkflowEntrypoint<Env, { jobId: string }> {
   async run(event: WorkflowEvent<{ jobId: string }>, step: WorkflowStep) {
+    const id = crypto.randomUUID();
+    await this.env.OPERATIONS.begin({ id, kind: 'rotation-workflow' });
+    const result = await this.runAdmitted(event, step);
+    await this.env.OPERATIONS.finish({ id });
+    return result;
+  }
+
+  private async runAdmitted(event: WorkflowEvent<{ jobId: string }>, step: WorkflowStep) {
     const jobId = event.payload.jobId;
     const job = await step.do('load job', async () => {
       const found = await scheduler(this.env).get(jobId);
@@ -449,10 +524,18 @@ export default class RotationWorker extends WorkerEntrypoint<Env> {
   }
 
   async scheduled(): Promise<void> {
+    const id = crypto.randomUUID();
+    await this.env.OPERATIONS.begin({ id, kind: 'rotation-cron' });
+    await this.runScheduled();
+    await this.env.OPERATIONS.finish({ id });
+  }
+
+  private async runScheduled(): Promise<void> {
+    let uncertain = false;
     try {
     for (const path of await scheduler(this.env).due()) {
       try { await this.start({ path }); }
-      catch { console.error(JSON.stringify({ event: 'rotation_schedule_failed', path })); }
+      catch { uncertain = true; console.error(JSON.stringify({ event: 'rotation_schedule_failed', path })); }
     }
     for (const path of await scheduler(this.env).adoptionDeadlines()) {
       console.error(JSON.stringify({ event: 'rotation_adoption_deadline', path }));
@@ -462,9 +545,10 @@ export default class RotationWorker extends WorkerEntrypoint<Env> {
         try {
           const instance = await this.env.ROTATION_WORKFLOW.get(job.jobId);
           const status = await instance.status();
-          if (!status?.status) throw new Error('workflow instance missing');
-          if (status.status === 'errored') await instance.restart();
+          if (!status?.status) await this.env.ROTATION_WORKFLOW.create({ id: job.jobId, params: { jobId: job.jobId } });
+          else if (status.status === 'errored') await instance.restart();
         } catch {
+          uncertain = true;
           try { await this.env.ROTATION_WORKFLOW.create({ id: job.jobId, params: { jobId: job.jobId } }); }
           catch { console.error(JSON.stringify({ event: 'rotation_restart_failed', jobId: job.jobId, path: job.path })); }
         }
@@ -472,21 +556,25 @@ export default class RotationWorker extends WorkerEntrypoint<Env> {
       if (job.state === 'issuing' || job.state === 'needs_recovery' || job.state === 'recovering') alertIfRefreshDeadlineMissed(job);
     }
     } finally {
-      await this.drainAudit();
+      if (await this.drainAudit()) uncertain = true;
     }
+    if (uncertain) throw new Error('rotation cron outcome uncertain');
   }
 
-  async drainAudit(): Promise<void> {
+  async drainAudit(): Promise<boolean> {
     const events = await scheduler(this.env).auditEvents();
+    let uncertain = false;
     for (const entry of events) {
       try {
         await this.env.AUDIT.record(JSON.parse(entry.event) as Record<string, unknown>);
         await scheduler(this.env).ackAudit([entry.id]);
       } catch {
+        uncertain = true;
         console.error(JSON.stringify({ event: 'rotation_audit_drain_failed' }));
         break;
       }
     }
     await scheduler(this.env).ensureAuditDrain();
+    return uncertain;
   }
 }

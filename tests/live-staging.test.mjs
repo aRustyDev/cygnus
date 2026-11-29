@@ -119,7 +119,9 @@ test('live staging validates 1Password-backed KV and optionally Access rotation'
     .replace("import { DurableObject, WorkerEntrypoint, WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';",
       'const DurableObject = globalThis.LiveTestEntrypoint, WorkerEntrypoint = globalThis.LiveTestEntrypoint, WorkflowEntrypoint = globalThis.LiveTestEntrypoint;'));
   const integrityKey = randomBytes(32).toString('base64');
-  const vaultEnv = { ADAPTER: adapter, INTEGRITY_KEY: integrityKey };
+  const operations = { async begin({ id }) { return { id, epoch: 1 }; }, async finish() {},
+    async claimIssue() { return true; }, async recordReceipt() {}, async completeIssue() {} };
+  const vaultEnv = { ADAPTER: adapter, INTEGRITY_KEY: integrityKey, OPERATIONS: operations };
   const vault = new Vault(sqliteContext(), vaultEnv);
   const kvEnv = { ...vaultEnv, VAULT: { getByName: () => vault } };
   const kv = new KV({}, kvEnv);
@@ -143,15 +145,16 @@ test('live staging validates 1Password-backed KV and optionally Access rotation'
   requireValue(!unauthenticated.ok, 'Staging probe accepted an unauthenticated request');
   await unauthenticated.body?.cancel();
   const issuer = new Issuer({}, { ADAPTER: adapter, RECEIPTS: receipts, INTEGRITY_KEY: integrityKey,
-    CLOUDFLARE_API_TOKEN: process.env.CLOUDFLARE_API_TOKEN, ALLOWED_PROBE_HOSTS: probe.hostname });
+    CLOUDFLARE_API_TOKEN: process.env.CLOUDFLARE_API_TOKEN, ALLOWED_PROBE_HOSTS: probe.hostname, OPERATIONS: operations });
   const scheduler = new RotationScheduler(sqliteContext(), {});
   const state = new Map();
-  const workflowEnv = { SCHEDULER: { getByName: () => scheduler }, KV: rotationKV, ADAPTER: adapter,
+  const workflowEnv = { SCHEDULER: { getByName: () => scheduler }, KV: rotationKV, ADAPTER: adapter, OPERATIONS: operations,
     ISSUER: issuer, ALLOWED_PROBE_HOSTS: probe.hostname,
     ROTATION_WORKFLOW: {
       async create({ id }) { state.set(id, 'running'); },
       async get(id) { return { async status() { return { status: state.get(id) }; } }; },
     } };
+  scheduler.env = workflowEnv;
   const rotation = new Rotation({}, workflowEnv);
   const rotationPath = `staging/rotation/${randomUUID()}`;
   await rotation.configure({ path: rotationPath, accountId: process.env.CYGNUS_ACCESS_ACCOUNT_ID,
