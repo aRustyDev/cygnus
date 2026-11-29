@@ -637,6 +637,56 @@ export class OperationsState extends DurableObject<Env> {
     ).toArray();
   }
 
+  recoveryPaths(input: { after?: string; limit: number }): string[] {
+    if (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 100 || (input.after !== undefined && typeof input.after !== 'string')) throw new Error('invalid recovery page');
+    return this.ctx.storage.sql.exec<{ path: string }>(`SELECT path FROM (
+      SELECT path FROM vault_publications UNION SELECT path FROM vault_deletions
+      UNION SELECT path FROM issuer_attempts UNION SELECT path FROM quarantined_targets UNION SELECT path FROM bootstrap_sessions
+    ) WHERE path > ? ORDER BY path LIMIT ?`, input.after ?? '', input.limit).toArray().map(row => row.path);
+  }
+
+  recoveryPathState(input: { path: string }): { unresolvedIssuance: number; quarantined: boolean; quarantineJobId: string | null; pendingBootstraps: number } {
+    if (!input.path) throw new Error('invalid recovery path');
+    const sql = this.ctx.storage.sql;
+    const row = sql.exec<{ unresolvedIssuance: number; quarantined: number; pendingBootstraps: number }>(`SELECT
+      (SELECT COUNT(*) FROM issuer_attempts WHERE path = ? AND settled = 0) AS unresolvedIssuance,
+      (SELECT COUNT(*) FROM quarantined_targets WHERE path = ?) AS quarantined,
+      (SELECT COUNT(*) FROM bootstrap_sessions WHERE path = ? AND state NOT IN ('committed', 'cancelled')) AS pendingBootstraps`, input.path, input.path, input.path).one();
+    const quarantineJobId = sql.exec<{ job_id: string }>('SELECT job_id FROM quarantined_targets WHERE path = ?', input.path).toArray()[0]?.job_id ?? null;
+    return { unresolvedIssuance: row.unresolvedIssuance, quarantined: row.quarantined > 0, quarantineJobId, pendingBootstraps: row.pendingBootstraps };
+  }
+
+  async recoveryVersions(input: { path: string; afterVersion?: number; limit: number }) {
+    if (!input.path || !Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 8 ||
+        !Number.isSafeInteger(input.afterVersion ?? 0) || (input.afterVersion ?? 0) < 0) throw new Error('invalid recovery versions');
+    const sql = this.ctx.storage.sql;
+    const versions = sql.exec<{ version: number }>(`SELECT version FROM (
+      SELECT version FROM vault_publications WHERE path = ? UNION SELECT version FROM vault_deletions WHERE path = ?
+    ) WHERE version > ? ORDER BY version LIMIT ?`, input.path, input.path, input.afterVersion ?? 0, input.limit).toArray();
+    return Promise.all(versions.map(async ({ version }) => {
+      const pub = sql.exec<{ operation_id: string; item_id: string; digest: string; completed: number }>('SELECT operation_id, item_id, digest, completed FROM vault_publications WHERE path = ? AND version = ?', input.path, version).toArray()[0];
+      const del = this.deletionStatus({ path: input.path, version });
+      const checkArchive = async (key: string, expected: unknown) => {
+        const object = await this.env.OPERATIONS_ARCHIVE.get(key);
+        return !!object && await object.text() === JSON.stringify(expected);
+      };
+      let publicationArchiveVerified = false, deletionArchiveVerified = false;
+      if (pub?.completed) {
+        const value = { operationId: pub.operation_id, path: input.path, version, itemId: pub.item_id, digest: pub.digest };
+        publicationArchiveVerified = await checkArchive(`publications/${encodeURIComponent(pub.operation_id)}/prepared.json`, { ...value, phase: 'prepared' }) &&
+          await checkArchive(`publications/${encodeURIComponent(pub.operation_id)}/completed.json`, { ...value, phase: 'completed' });
+      }
+      if (del?.completed) {
+        const value = { operationId: del.operationId, path: del.path, version: del.version, deletedAt: del.deletedAt };
+        deletionArchiveVerified = await checkArchive(`deletions/${encodeURIComponent(del.operationId)}/prepared.json`, { ...value, phase: 'prepared' }) &&
+          await checkArchive(`deletions/${encodeURIComponent(del.operationId)}/completed.json`, { ...value, phase: 'completed' });
+      }
+      // Bootstrapped records currently have a different archive format. Treat them
+      // as unverified until the attestation and snapshot are independently checked.
+      return { version, publication: pub ?? null, deletion: del, publicationArchiveVerified, deletionArchiveVerified };
+    }));
+  }
+
   publicationPath(input: { path: string }): { latest: { operation_id: string; version: number; item_id: string; completed: number } | null; unresolvedIssuance: number } {
     if (typeof input.path !== 'string' || !input.path) throw new Error('invalid publication path');
     const sql = this.ctx.storage.sql;
@@ -955,5 +1005,8 @@ export class OperationsAdmin extends WorkerEntrypoint<Env> {
   restoreStatus(input: { id?: string }) { return this.state().restoreStatus(input); }
   verifiedRestoreEvidence(input: { id: string; target: 'vault' | 'scheduler' }) { return this.state().verifiedRestoreEvidence(input); }
   isLatestVerifiedRestore(input: { id: string }) { return this.state().isLatestVerifiedRestore(input); }
+  recoveryPaths(input: { after?: string; limit: number }) { return this.state().recoveryPaths(input); }
+  recoveryPathState(input: { path: string }) { return this.state().recoveryPathState(input); }
+  recoveryVersions(input: { path: string; afterVersion?: number; limit: number }) { return this.state().recoveryVersions(input); }
   publicationPath(input: { path: string }) { return this.state().publicationPath(input); }
 }

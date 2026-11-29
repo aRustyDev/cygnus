@@ -31,6 +31,9 @@ interface Operations {
 }
 interface OperationsAdmin {
   currentBookmark(): Promise<string>;
+  recoveryPaths(input: { after?: string; limit: number }): Promise<string[]>;
+  recoveryPathState(input: { path: string }): Promise<{ unresolvedIssuance: number; quarantined: boolean; quarantineJobId: string | null; pendingBootstraps: number }>;
+  recoveryVersions(input: { path: string; afterVersion?: number; limit: number }): Promise<Array<{ version: number; publication: { item_id: string; digest: string; completed: number } | null; deletion: { deletedAt: string; completed: boolean } | null; publicationArchiveVerified: boolean; deletionArchiveVerified: boolean }>>;
   status(): Promise<{ epoch: number; maintenance: boolean; outstanding: number }>;
   quarantinePage(input: { after?: string; limit: number }): Promise<Array<{ path: string; accountId: string; serviceTokenId: string; jobId: string }>>;
   schedulerHistoryStatus(): Promise<{ revision: number; snapshot: string | null; complete: boolean }>;
@@ -52,6 +55,8 @@ interface OperationsAdmin {
 }
 type BootstrapSnapshot = { path: string; currentVersion: number; managed: boolean; versions: Array<{ operationId: string; version: number; itemId: string; digest: string; createdAt: string; deletedAt: string | null }> };
 interface VaultRecovery {
+  quarantineStatus(input: { path: string }): Promise<string | null>;
+  paths(input: { after?: string; limit: number }): Promise<Array<{ path: string; current_version: number | null; managed: number | null }>>;
   reapplyQuarantine(input: { path: string; jobId: string; requestId: string }): Promise<void>;
   inspect(input: { path: string }): Promise<{ currentVersion: number; managed: boolean; pending: unknown | null; tombstone: { operationId: string; version: number; deletedAt: string; completed?: boolean } | null } | null>;
   versions(input: { path: string; afterVersion?: number; limit: number }): Promise<unknown[]>;
@@ -83,10 +88,23 @@ function envelope(requestId: string, data: unknown) {
   return { request_id: requestId, lease_id: '', renewable: false, lease_duration: 0, data, wrap_info: null, warnings: null, auth: null };
 }
 function error(status: number, message: string): Response { return response(status, { errors: [message] }); }
+// SQLite orders TEXT by UTF-8 bytes. Match that order when merging two pages.
+function sqliteTextCompare(a: string, b: string): number {
+  const encoder = new TextEncoder(), left = encoder.encode(a), right = encoder.encode(b);
+  for (let i = 0; i < Math.min(left.length, right.length); i++) {
+    if (left[i] !== right[i]) return left[i] - right[i];
+  }
+  return left.length - right.length;
+}
 function canonicalPath(encoded: string): string {
   const parts = encoded.split('/').map((part) => decodeURIComponent(part));
   if (parts.some((part) => part === '.' || part === '..' || part.includes('/') || part.includes('\\') || /[\x00-\x1f]/.test(part))) throw new Error('invalid path');
   return parts.filter(Boolean).join('/');
+}
+// Inventory keys are already decoded; decoding again would change literal '%' keys.
+function validStoredPath(path: string): boolean {
+  return Boolean(path) && path.split('/').every(part => Boolean(part) && part !== '.' && part !== '..' &&
+    !part.includes('\\') && !/[\x00-\x1f]/.test(part));
 }
 async function json(request: Request): Promise<Record<string, unknown>> {
   const body = await request.json();
@@ -263,7 +281,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
 async function operatorRequest(request: Request, env: Env): Promise<Response> {
   const path = new URL(request.url).pathname;
   const operation = path.slice('/v1/operations/'.length);
-  if (!((['status', 'reconcile', 'readiness', 'reconcile-versions', 'reconcile-scheduler', 'quarantines', 'admissions', 'restore-status', 'bootstrap-status'].includes(operation) && request.method === 'GET') || (['pause', 'restore-preview', 'restore-retry', 'restore-apply', 'restore-cancel', 'restore-verify', 'restore-undo-preview', 'quarantine-reapply', 'reconcile-scheduler-drain', 'reconcile-scheduler-rebase', 'bootstrap-preview', 'bootstrap-retry', 'bootstrap-commit', 'bootstrap-cancel'].includes(operation) && request.method === 'POST'))) return error(404, 'unsupported path');
+  if (!((['status', 'reconcile', 'readiness', 'inventory-paths', 'inventory-versions', 'reconcile-versions', 'reconcile-scheduler', 'quarantines', 'admissions', 'restore-status', 'bootstrap-status'].includes(operation) && request.method === 'GET') || (['pause', 'restore-preview', 'restore-retry', 'restore-apply', 'restore-cancel', 'restore-verify', 'restore-undo-preview', 'quarantine-reapply', 'reconcile-scheduler-drain', 'reconcile-scheduler-rebase', 'inventory-paths', 'inventory-versions', 'bootstrap-preview', 'bootstrap-retry', 'bootstrap-commit', 'bootstrap-cancel'].includes(operation) && request.method === 'POST'))) return error(404, 'unsupported path');
   const role = request.headers.get('x-cygnus-operator-role');
   const auth = request.headers.get('authorization');
   if (!role || !auth?.startsWith('Bearer ')) {
@@ -376,6 +394,99 @@ async function operatorRequest(request: Request, env: Env): Promise<Response> {
       const source = body.target === 'vault' ? env.VAULT_RECOVERY : env.SCHEDULER_RECOVERY;
       await source.reapplyQuarantine({ path: body.path, jobId: body.jobId, requestId });
       result = { target: body.target, path: body.path, jobId: body.jobId, maintenanceRequired: true };
+    }
+    else if (operation === 'inventory-paths' || operation === 'inventory-versions') {
+      let params = new URL(request.url).searchParams;
+      if (request.method === 'POST') {
+        const body = await json(request);
+        if (Object.values(body).some(value => typeof value !== 'string' && typeof value !== 'number')) {
+          await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 400 });
+          return error(400, 'invalid inventory page');
+        }
+        params = new URLSearchParams(Object.entries(body).map(([key, value]) => [key, String(value)]));
+      }
+      const limit = params.has('limit') ? Number(params.get('limit')) : (operation === 'inventory-versions' ? 8 : 10);
+      const after = params.get('after') ?? '';
+      const path = params.get('path');
+      const afterVersion = params.has('afterVersion') ? Number(params.get('afterVersion')) : 0;
+      const expectedVault = params.get('vaultBookmark');
+      const expectedOperations = params.get('operationsBookmark');
+      const expectedEpoch = params.get('epoch');
+      let validPath = operation === 'inventory-paths';
+      if (path) validPath = validStoredPath(path);
+      const hasSnapshot = expectedVault !== null || expectedOperations !== null || expectedEpoch !== null;
+      if (!validPath || !Number.isSafeInteger(limit) || limit < 1 || limit > (operation === 'inventory-versions' ? 8 : 20) ||
+          !Number.isSafeInteger(afterVersion) || afterVersion < 0 || ((!hasSnapshot) && (after !== '' || afterVersion !== 0)) || (hasSnapshot && (!expectedVault || !expectedOperations ||
+          !expectedEpoch || !Number.isSafeInteger(Number(expectedEpoch)) || expectedVault.length > 4096 || expectedOperations.length > 4096))) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 400 });
+        return error(400, 'invalid inventory page');
+      }
+      const before = await env.OPERATIONS_ADMIN.status();
+      if (!before.maintenance || before.outstanding !== 0) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 409 });
+        return error(409, 'maintenance must be active and admissions drained');
+      }
+      const [vaultBookmark, operationsBookmark] = await Promise.all([env.VAULT_RECOVERY.currentBookmark(), env.OPERATIONS_ADMIN.currentBookmark()]);
+      if (hasSnapshot && (expectedVault !== vaultBookmark || expectedOperations !== operationsBookmark || Number(expectedEpoch) !== before.epoch)) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 409 });
+        return error(409, 'inventory snapshot changed; restart traversal');
+      }
+      let page: unknown, next: string | number | null;
+      if (operation === 'inventory-paths') {
+        const [local, independent] = await Promise.all([
+          env.VAULT_RECOVERY.paths({ after, limit }), env.OPERATIONS_ADMIN.recoveryPaths({ after, limit }),
+        ]);
+        const names = [...new Set([...local.map(row => row.path), ...independent])].sort(sqliteTextCompare).slice(0, limit);
+        page = await Promise.all(names.map(async name => {
+          const localPath = local.find(row => row.path === name);
+          const [state, vault, ledger, localQuarantine] = await Promise.all([
+            env.OPERATIONS_ADMIN.recoveryPathState({ path: name }), env.VAULT_RECOVERY.inspect({ path: name }),
+            env.OPERATIONS_ADMIN.publicationPath({ path: name }), env.VAULT_RECOVERY.quarantineStatus({ path: name }),
+          ]);
+          const findings: string[] = [];
+          if (!vault && independent.includes(name)) findings.push('path_missing_from_vault');
+          if (localPath?.current_version !== null && localPath && (!vault || vault.currentVersion !== localPath.current_version || vault.managed !== !!localPath.managed)) findings.push('vault_path_metadata_changed');
+          if (vault?.pending) findings.push('vault_write_pending');
+          if (state.unresolvedIssuance) findings.push('issuer_outcome_unresolved');
+          if (state.pendingBootstraps) findings.push('bootstrap_pending');
+          if (localQuarantine !== state.quarantineJobId) findings.push('quarantine_state_disagrees');
+          if (vault?.currentVersion && (!ledger.latest || ledger.latest.version !== vault.currentVersion || ledger.latest.completed !== 1)) findings.push('publication_high_water_disagrees');
+          if (ledger.latest && (!vault || ledger.latest.version !== vault.currentVersion || ledger.latest.completed !== 1)) findings.push('publication_high_water_disagrees');
+          return { path: name, inVault: !!vault, inIndependentLedger: independent.includes(name),
+            currentVersion: vault?.currentVersion ?? null, managed: vault?.managed ?? null, pending: Boolean(vault?.pending),
+            ledgerVersion: ledger.latest?.version ?? null, quarantineApplied: localQuarantine !== null, ...state, findings: [...new Set(findings)] };
+        }));
+        next = names.length === limit ? names[names.length - 1] : null;
+      } else {
+        const [rawLocal, independent] = await Promise.all([
+          env.VAULT_RECOVERY.versions({ path: path!, afterVersion, limit }), env.OPERATIONS_ADMIN.recoveryVersions({ path: path!, afterVersion, limit }),
+        ]);
+        const local = rawLocal as Array<{ version: number; item_id: string; digest: string; deleted_at: string | null }>;
+        const numbers = [...new Set([...local.map(row => row.version), ...independent.map(row => row.version)])].sort((a, b) => a - b).slice(0, limit);
+        page = numbers.map(version => {
+          const a = local.find(row => row.version === version), b = independent.find(row => row.version === version);
+          const findings: string[] = [];
+          if (!a) findings.push('version_missing_from_vault');
+          if (!b?.publication) findings.push('publication_missing_from_ledger');
+          else {
+            if (b.publication.completed !== 1 || !a || a.item_id !== b.publication.item_id || a.digest !== b.publication.digest) findings.push('publication_disagrees_with_vault');
+            if (!b.publicationArchiveVerified) findings.push('publication_archive_unverified');
+          }
+          if ((a?.deleted_at ?? null) !== (b?.deletion?.deletedAt ?? null) || (b?.deletion && !b.deletion.completed)) findings.push('deletion_disagrees_with_vault');
+          if (b?.deletion && !b.deletionArchiveVerified) findings.push('deletion_archive_unverified');
+          return { version, findings };
+        });
+        next = numbers.length === limit ? numbers[numbers.length - 1] : null;
+      }
+      const [afterStatus, vaultAfter, operationsAfter] = await Promise.all([
+        env.OPERATIONS_ADMIN.status(), env.VAULT_RECOVERY.currentBookmark(), env.OPERATIONS_ADMIN.currentBookmark(),
+      ]);
+      if (!afterStatus.maintenance || afterStatus.outstanding !== 0 || afterStatus.epoch !== before.epoch || vaultAfter !== vaultBookmark || operationsAfter !== operationsBookmark) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 409 });
+        return error(409, 'inventory changed during observation');
+      }
+      result = { page, next, snapshot: { epoch: before.epoch, vaultBookmark, operationsBookmark }, resumeAuthorized: false,
+        limitations: ['independent_bootstrap_archive_not_verified', 'provider_and_issuer_state_not_verified', 'cross_page_coverage_not_attested'] };
     }
     else if (operation === 'readiness') {
       // This is an observational, path-scoped report, never permission to resume.

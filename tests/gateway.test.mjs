@@ -547,3 +547,50 @@ test('bootstrap validation and missing sessions durably record failure outcomes'
   failAudit = true;
   assert.equal((await gateway.fetch(req('operations/bootstrap-cancel', { headers, method: 'POST', body: JSON.stringify({ id }) }), tested)).status, 503);
 });
+
+test('inventory pages include ledger-only paths and versions and reject changed snapshots', async () => {
+  let bookmark = 'ops1';
+  const tested = { ...env, IDENTITY: { ...env.IDENTITY, verifyOperator: async () => ({ role: 'admin', subject: 'operator' }) },
+    OPERATIONS_ADMIN: { status: async () => ({ maintenance: true, outstanding: 0, epoch: 7 }), currentBookmark: async () => bookmark,
+      recoveryPaths: async ({ after }) => ['a', 'c'].filter(path => path > after),
+      recoveryPathState: async ({ path }) => ({ unresolvedIssuance: path === 'a' ? 1 : 0, quarantined: path === 'a', quarantineJobId: path === 'a' ? 'job' : null, pendingBootstraps: 0 }),
+      publicationPath: async ({ path }) => ({ latest: path === 'c' ? { operation_id: 'write', version: 2, item_id: 'item', completed: 1 } : null, unresolvedIssuance: 0 }),
+      recoveryVersions: async () => [{ version: 1, publication: { item_id: 'item', digest: 'digest', completed: 1 }, deletion: null, publicationArchiveVerified: true, deletionArchiveVerified: false },
+        { version: 3, publication: { item_id: 'other', digest: 'digest', completed: 1 }, deletion: null, publicationArchiveVerified: true, deletionArchiveVerified: false }] },
+    VAULT_RECOVERY: { currentBookmark: async () => 'vault1', quarantineStatus: async () => null, inspect: async ({ path }) => path === 'a' ? null : ({ currentVersion: 1, managed: false, pending: path === 'c' ? {} : null, tombstone: null }), paths: async ({ after }) => ['b', 'c'].filter(path => path > after).map(path => ({ path, current_version: 1, managed: 0 })),
+      versions: async () => [{ version: 1, item_id: 'item', digest: 'digest', deleted_at: null }, { version: 2, item_id: 'missing', digest: 'digest', deleted_at: null }] },
+    AUDIT_OPERATOR: { record: async () => {} } };
+  const request = path => req(path, { headers: { authorization: 'Bearer jwt', 'x-cygnus-operator-role': 'admin' } });
+  let response = await gateway.fetch(request('operations/inventory-paths?limit=2'), tested);
+  const first = (await response.json()).data;
+  assert.equal(first.page[0].path, 'a'); assert.equal(first.page[0].inVault, false);
+  assert.ok(first.page[0].findings.includes('quarantine_state_disagrees'));
+  assert.equal(first.page[1].path, 'b'); assert.equal(first.page[1].inIndependentLedger, false);
+  assert.ok(first.page[1].findings.includes('publication_high_water_disagrees'));
+  assert.equal(first.next, 'b'); assert.equal(first.resumeAuthorized, false);
+  assert.equal((await gateway.fetch(request('operations/inventory-paths?after=b'), tested)).status, 400);
+  assert.equal((await gateway.fetch(request('operations/inventory-versions?path=app&limit=9'), tested)).status, 400);
+  const base = '&vaultBookmark=vault1&operationsBookmark=ops1&epoch=7';
+  const second = (await (await gateway.fetch(request(`operations/inventory-paths?limit=2&after=b${base}`), tested)).json()).data;
+  assert.equal(second.page[0].path, 'c'); assert.equal(second.page[0].currentVersion, 1); assert.equal(second.page[0].ledgerVersion, 2);
+  assert.equal(second.page[0].pending, true); assert.ok(second.page[0].findings.includes('publication_high_water_disagrees'));
+  assert.ok(second.page[0].findings.includes('vault_write_pending')); assert.equal(second.next, null);
+  response = await gateway.fetch(request(`operations/inventory-versions?path=app&limit=3${base}`), tested);
+  const versions = (await response.json()).data;
+  assert.deepEqual(versions.page[0], { version: 1, findings: [] });
+  assert.ok(versions.page[1].findings.includes('publication_missing_from_ledger'));
+  assert.ok(versions.page[2].findings.includes('version_missing_from_vault'));
+  assert.doesNotMatch(JSON.stringify(versions), /digest|item/);
+  const percentResponse = await gateway.fetch(req('operations/inventory-versions', { method: 'POST', headers: { authorization: 'Bearer jwt', 'x-cygnus-operator-role': 'admin' }, body: JSON.stringify({ path: 'a%b' }) }), tested);
+  assert.equal(percentResponse.status, 200);
+  const traversalResponse = await gateway.fetch(req('operations/inventory-versions', { method: 'POST', headers: { authorization: 'Bearer jwt', 'x-cygnus-operator-role': 'admin' }, body: JSON.stringify({ path: 'a/../b' }) }), tested);
+  assert.equal(traversalResponse.status, 400);
+  const longPath = 'x'.repeat(2500);
+  tested.OPERATIONS_ADMIN.recoveryPaths = async ({ after }) => after === longPath ? ['z'] : [];
+  tested.VAULT_RECOVERY.paths = async () => [];
+  const longResponse = await gateway.fetch(req('operations/inventory-paths', { method: 'POST', headers: { authorization: 'Bearer jwt', 'x-cygnus-operator-role': 'admin' },
+    body: JSON.stringify({ after: longPath, vaultBookmark: 'vault1', operationsBookmark: 'ops1', epoch: 7 }) }), tested);
+  assert.equal(longResponse.status, 200); assert.equal((await longResponse.json()).data.page[0].path, 'z');
+  bookmark = 'ops2';
+  assert.equal((await gateway.fetch(request(`operations/inventory-paths?limit=2&after=b${base}`), tested)).status, 409);
+});

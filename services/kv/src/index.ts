@@ -200,11 +200,18 @@ export class Vault extends DurableObject<VaultEnv> {
     return this.ctx.storage.getBookmarkForTime(input.timestamp);
   }
 
-  recoveryPaths(input: { after?: string; limit: number }): Array<{ path: string; current_version: number; managed: number }> {
+  recoveryPaths(input: { after?: string; limit: number }): Array<{ path: string; current_version: number | null; managed: number | null }> {
     if (!Number.isInteger(input.limit) || input.limit < 1 || input.limit > 100 || (input.after !== undefined && typeof input.after !== 'string')) fail('invalid recovery page');
-    return this.ctx.storage.sql.exec<{ path: string; current_version: number; managed: number }>(
-      'SELECT path, current_version, managed FROM paths WHERE path > ? ORDER BY path LIMIT ?', input.after ?? '', input.limit,
+    return this.ctx.storage.sql.exec<{ path: string; current_version: number | null; managed: number | null }>(
+      `SELECT inventory.path, paths.current_version, paths.managed FROM
+       (SELECT path FROM paths UNION SELECT path FROM quarantined_paths) inventory
+       LEFT JOIN paths ON paths.path = inventory.path WHERE inventory.path > ? ORDER BY inventory.path LIMIT ?`, input.after ?? '', input.limit,
     ).toArray();
+  }
+
+  recoveryQuarantine(input: { path: string }): string | null {
+    if (!input.path) fail('invalid recovery path');
+    return this.ctx.storage.sql.exec<{ job_id: string }>('SELECT job_id FROM quarantined_paths WHERE path = ?', input.path).toArray()[0]?.job_id ?? null;
   }
 
   recoveryPath(input: { path: string }): { currentVersion: number; managed: boolean; pending: PendingRow | null } | null {
@@ -617,6 +624,7 @@ export class VaultRecovery extends WorkerEntrypoint<VaultEnv> {
   verifyRestore(input: { id: string; operator: string; requestId: string }) { return this.vault().verifyRestore(input); }
   bookmarkForTime(input: { timestamp: number }) { return this.vault().bookmarkForTime(input); }
   paths(input: { after?: string; limit: number }) { return this.vault().recoveryPaths(input); }
+  quarantineStatus(input: { path: string }) { return this.vault().recoveryQuarantine(input); }
   async inspect(input: { path: string }) {
     const row = await this.vault().recoveryPath(input);
     if (!row) return null;

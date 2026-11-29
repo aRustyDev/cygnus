@@ -576,3 +576,10 @@ test('a rearm already admitted remains tracked until its alarm write finishes', 
   assert.ok(f.alarmAt);
   await assert.rejects(f.vault.ensureRecoveryAlarm(), /maintenance/);
 });
+
+test('recovery path inventory retains a local quarantine even when its path was rolled back', () => {
+  const f = fixture();
+  f.db.prepare('INSERT INTO quarantined_paths (path, job_id) VALUES (?, ?)').run('orphan', 'job');
+  assert.deepEqual(f.vault.recoveryPaths({ limit: 10 }).map(row => ({ ...row })), [{ path: 'orphan', current_version: null, managed: null }]);
+  assert.equal(f.vault.recoveryQuarantine({ path: 'orphan' }), 'job');
+});

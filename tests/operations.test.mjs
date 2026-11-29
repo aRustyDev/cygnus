@@ -736,3 +736,33 @@ test('undo preview is atomically restricted to the latest verified restore and i
   assert.equal(archived.undoOf, second);
   assert.equal(archived.bookmark, 'm-undo-second');
 });
+
+test('recovery ledger inventories missing paths and verifies immutable version archives', async () => {
+  const state = fixture();
+  const pub = { operationId: 'inventory-pub', path: 'ledger-only', version: 1, itemId: 'item', digest: 'hmac' };
+  const del = { operationId: 'inventory-del', path: pub.path, version: 1, deletedAt: '2026-01-01T00:00:00.000Z' };
+  await state.preparePublication(pub); await state.completePublication(pub);
+  await state.prepareDeletion(del); await state.completeDeletion(del);
+  state.pause();
+  assert.deepEqual(state.recoveryPaths({ limit: 1 }), ['ledger-only']);
+  const [result] = await state.recoveryVersions({ path: pub.path, limit: 1 });
+  assert.equal(result.publicationArchiveVerified, true); assert.equal(result.deletionArchiveVerified, true);
+  assert.equal(result.publication.item_id, 'item'); assert.equal(result.deletion.deletedAt, del.deletedAt);
+  const archivedGet = state.env.OPERATIONS_ARCHIVE.get;
+  state.env.OPERATIONS_ARCHIVE.get = async key => key.includes('completed') ? null : archivedGet(key);
+  const [missing] = await state.recoveryVersions({ path: pub.path, limit: 1 });
+  assert.equal(missing.publicationArchiveVerified, false); assert.equal(missing.deletionArchiveVerified, false);
+});
+
+test('recovery inventory includes issuer, quarantine, and bootstrap-only paths after vault rollback', async () => {
+  const state = fixture();
+  const sql = state.ctx.storage.sql;
+  sql.exec("INSERT INTO issuer_attempts (job_id,path,account_id,token_id,admission_id,created_at,settled) VALUES ('issue','issue-only','a','t','admission','2026-01-01',0)");
+  sql.exec("INSERT INTO quarantined_targets (path,account_id,token_id,job_id) VALUES ('quarantine-only','b','u','job')");
+  sql.exec("INSERT INTO bootstrap_sessions (id,path,evidence,reason,operator,request_id,epoch,state) VALUES ('bootstrap','bootstrap-only','e','r','o','request',1,'preparing')");
+  assert.deepEqual(state.recoveryPaths({ limit: 10 }), ['bootstrap-only', 'issue-only', 'quarantine-only']);
+  assert.deepEqual(state.recoveryPathState({ path: 'issue-only' }), { unresolvedIssuance: 1, quarantined: false, quarantineJobId: null, pendingBootstraps: 0 });
+  assert.deepEqual(state.recoveryPathState({ path: 'quarantine-only' }), { unresolvedIssuance: 0, quarantined: true, quarantineJobId: 'job', pendingBootstraps: 0 });
+  assert.deepEqual(state.recoveryPathState({ path: 'bootstrap-only' }), { unresolvedIssuance: 0, quarantined: false, quarantineJobId: null, pendingBootstraps: 1 });
+  await assert.rejects(state.recoveryVersions({ path: 'issue-only', limit: 9 }), /invalid/);
+});
