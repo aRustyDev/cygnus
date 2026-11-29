@@ -1,5 +1,5 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
-import { signSecret } from '../../shared/integrity';
+import { signSecret, verifySecret } from '../../shared/integrity';
 
 interface Adapter {
   stageVersion(input: { operationId: string; path: string; version: number; data: Record<string, string> }): Promise<{ itemId: string }>;
@@ -7,6 +7,10 @@ interface Adapter {
 }
 interface Env {
   ADAPTER: Adapter;
+  RECEIPTS: {
+    recordReceipt(input: { path: string; jobId: string; version: number; digest: string }): Promise<void>;
+    getReceipt(input: { path: string; jobId: string; version: number }): Promise<string | null>;
+  };
   CLOUDFLARE_API_TOKEN: string;
   INTEGRITY_KEY: string;
   ALLOWED_PROBE_HOSTS: string;
@@ -60,6 +64,10 @@ export default class IssuerWorker extends WorkerEntrypoint<Env> {
       throw new Error('issuer response did not contain a credential');
     }
     const data = { client_id: result.result.client_id, client_secret: result.result.client_secret };
+    // Persist a keyed commitment before any external staging call. It binds
+    // the provider response to this exact reservation even if the RPC reply is lost.
+    const digest = await signSecret(this.env.INTEGRITY_KEY, input.path, data, input.version, `rotation-receipt:${input.jobId}`);
+    await this.env.RECEIPTS.recordReceipt({ path: input.path, jobId: input.jobId, version: input.version, digest });
     const staged = await this.env.ADAPTER.stageVersion({ operationId: input.jobId, path: input.path, version: input.version, data });
     return { itemId: staged.itemId, digest: await signSecret(this.env.INTEGRITY_KEY, input.path, data, input.version, staged.itemId) };
   }
@@ -69,6 +77,10 @@ export default class IssuerWorker extends WorkerEntrypoint<Env> {
     const { data } = await this.env.ADAPTER.readVersion({ itemId });
     if (typeof data.client_id !== 'string' || typeof data.client_secret !== 'string') {
       throw new Error('staged credential is invalid');
+    }
+    const receipt = await this.env.RECEIPTS.getReceipt({ path: input.path, jobId: input.jobId, version: input.version });
+    if (!receipt || !await verifySecret(this.env.INTEGRITY_KEY, input.path, data, receipt, input.version, `rotation-receipt:${input.jobId}`)) {
+      throw new Error('integrity: rotation receipt missing or staged credential differs');
     }
     // An open or bypassed endpoint cannot prove that this credential works.
     // Reject transient upstream failures as well: they are not evidence of access enforcement.

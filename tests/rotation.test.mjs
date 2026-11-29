@@ -44,6 +44,7 @@ function fixture() {
     },
     KV: {
       async markManaged() {}, async reserveRotation() { return { version: 1 }; },
+      async getReceipt() { return item ? 'receipt' : null; },
       async promoteRotation() {}, async cancelRotation() {},
     },
     ADAPTER: { async findStagedVersion() { return item; } },
@@ -93,6 +94,29 @@ test('unknown issuance never starts a second call, even if the original workflow
   f.setItem({ itemId: 'late-item' });
   assert.equal((await f.worker.recover({ jobId: job.jobId })).state, 'complete');
   assert.equal(f.issueCount, 0);
+});
+
+test('staged item without trusted receipt remains blocked and is never verified', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config);
+  f.env.ISSUER.issue = async () => { throw Error('response lost before receipt'); };
+  f.env.KV.getReceipt = async () => null;
+  f.env.ISSUER.verify = async () => { throw Error('unexpected verification'); };
+  f.setItem({itemId:'untrusted-item'});
+  const job = await f.worker.start({path:f.config.path});
+  assert.equal((await f.workflow.run({payload:{jobId:job.jobId}},f.step)).state,'needs_recovery');
+  assert.equal((await f.worker.status({jobId:job.jobId})).state,'needs_recovery');
+});
+
+test('workflow reconciles a staged item with a durable receipt after the issuer acknowledgement is lost', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config);
+  let attempts=0, promotions=0;
+  f.env.ISSUER.issue = async () => { attempts++; f.setItem({itemId:'staged-item'}); throw Error('acknowledgement lost'); };
+  f.env.KV.promoteRotation = async input => { assert.equal(input.itemId,'staged-item'); promotions++; };
+  const job=await f.worker.start({path:f.config.path});
+  assert.equal((await f.workflow.run({payload:{jobId:job.jobId}},f.step)).state,'complete');
+  assert.equal(attempts,1); assert.equal(promotions,1);
 });
 
 test('one provider token cannot be configured for two paths or changed while active', async () => {

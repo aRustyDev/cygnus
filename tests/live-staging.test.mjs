@@ -109,7 +109,7 @@ test('live staging validates 1Password-backed KV and optionally Access rotation'
   const integrity = ts.transpileModule(integritySource, options).outputText;
   const integrityUrl = `data:text/javascript;base64,${Buffer.from(integrity).toString('base64')}`;
   const baseImport = "import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';";
-  const { Vault, default: KV, RotationKV } = await load('../services/kv/src/index.ts', source => source
+  const { Vault, default: KV, RotationKV, IssuerKV } = await load('../services/kv/src/index.ts', source => source
     .replace(baseImport, 'const DurableObject = globalThis.LiveTestEntrypoint, WorkerEntrypoint = globalThis.LiveTestEntrypoint;')
     .replace("'../../shared/integrity'", JSON.stringify(integrityUrl)));
   const { default: Issuer } = await load('../services/issuer/src/index.ts', source => source
@@ -124,28 +124,8 @@ test('live staging validates 1Password-backed KV and optionally Access rotation'
   const kvEnv = { ...vaultEnv, VAULT: { getByName: () => vault } };
   const kv = new KV({}, kvEnv);
   const rotationKV = new RotationKV({}, kvEnv);
-  if (process.env.CYGNUS_RECONCILE_OPERATION_ID) {
-    requireValue(accessEnabled, 'Reconciliation requires Access staging configuration');
-    const operationId = process.env.CYGNUS_RECONCILE_OPERATION_ID;
-    const path = process.env.CYGNUS_RECONCILE_PATH;
-    requireValue(path && path.startsWith('staging/rotation/'), 'Reconciliation requires the staging rotation path');
-    const staged = await adapter.findStagedVersion({ operationId });
-    requireValue(staged?.itemId, 'Staged replacement could not be found');
-    await rotationKV.markManaged({ path });
-    const reservation = await rotationKV.reserveRotation({ path, jobId: operationId });
-    requireValue(reservation.version === 1, 'Unexpected reconstruction version');
-    const issuer = new Issuer({}, { ADAPTER: adapter, INTEGRITY_KEY: integrityKey,
-      CLOUDFLARE_API_TOKEN: process.env.CLOUDFLARE_API_TOKEN, ALLOWED_PROBE_HOSTS: probe.hostname });
-    const verified = await issuer.verify({ jobId: operationId, path, version: 1,
-      accountId: process.env.CYGNUS_ACCESS_ACCOUNT_ID,
-      serviceTokenId: process.env.CYGNUS_ACCESS_SERVICE_TOKEN_ID, probeUrl: probe.href,
-      previousExpiresAt: 0 }, staged.itemId);
-    await rotationKV.promoteRotation({ path, jobId: operationId, itemId: staged.itemId, digest: verified.digest });
-    const credential = (await kv.read({ path })).data;
-    requireValue(typeof credential.client_id === 'string' && typeof credential.client_secret === 'string',
-      'Reconciled credential is incomplete');
-    return;
-  }
+  const receipts = new IssuerKV({}, kvEnv);
+  if (process.env.CYGNUS_RECONCILE_OPERATION_ID) fail('Ephemeral local SQLite cannot reconstruct a trusted issuer receipt; recover through the original deployed namespace');
   const testPath = `staging/${randomUUID()}`;
   const value = randomBytes(32).toString('base64');
   const stored = await kv.write({ path: testPath, data: { value } });
@@ -162,7 +142,7 @@ test('live staging validates 1Password-backed KV and optionally Access rotation'
   const unauthenticated = await fetch(probe.href, { redirect: 'manual', signal: AbortSignal.timeout(15_000) });
   requireValue(!unauthenticated.ok, 'Staging probe accepted an unauthenticated request');
   await unauthenticated.body?.cancel();
-  const issuer = new Issuer({}, { ADAPTER: adapter, INTEGRITY_KEY: integrityKey,
+  const issuer = new Issuer({}, { ADAPTER: adapter, RECEIPTS: receipts, INTEGRITY_KEY: integrityKey,
     CLOUDFLARE_API_TOKEN: process.env.CLOUDFLARE_API_TOKEN, ALLOWED_PROBE_HOSTS: probe.hostname });
   const scheduler = new RotationScheduler(sqliteContext(), {});
   const state = new Map();

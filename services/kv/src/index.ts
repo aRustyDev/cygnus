@@ -23,6 +23,7 @@ export class Vault extends DurableObject<VaultEnv> {
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS audit_outbox (id TEXT PRIMARY KEY, action TEXT NOT NULL, path TEXT NOT NULL, version INTEGER, created_at TEXT NOT NULL)`);
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS operations (operation_id TEXT PRIMARY KEY, path TEXT NOT NULL, version INTEGER NOT NULL, digest TEXT NOT NULL)`);
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS stage_attempts (operation_id TEXT PRIMARY KEY)`);
+      ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS rotation_receipts (operation_id TEXT PRIMARY KEY, path TEXT NOT NULL, version INTEGER NOT NULL, digest TEXT NOT NULL)`);
 
     });
   }
@@ -77,7 +78,7 @@ export class Vault extends DurableObject<VaultEnv> {
     }
   }
 
-  commit(input: { path: string; operationId: string; itemId: string; digest: string; pendingDigest?: string }): VersionRow {
+  commit(input: { path: string; operationId: string; itemId: string; digest: string; pendingDigest?: string; rotationReceipt?: string }): VersionRow {
     return this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
       const finished = sql.exec<{ path: string; version: number; digest: string }>('SELECT path, version, digest FROM operations WHERE operation_id = ?', input.operationId).toArray()[0];
@@ -89,6 +90,10 @@ export class Vault extends DurableObject<VaultEnv> {
       const pending = sql.exec<PendingRow>('SELECT * FROM pending WHERE path = ?', input.path).toArray()[0];
       if (!pending || pending.operation_id !== input.operationId) fail('conflict: reservation not found');
       if (pending.digest !== null && pending.digest !== input.pendingDigest) fail('conflict: content changed');
+      if (pending.kind === 'rotation') {
+        const receipt = sql.exec<{ digest: string }>('SELECT digest FROM rotation_receipts WHERE operation_id = ? AND path = ? AND version = ?', input.operationId, input.path, pending.version).toArray()[0];
+        if (!receipt || receipt.digest !== input.rotationReceipt) fail('integrity: rotation receipt missing or changed');
+      }
       sql.exec('INSERT INTO versions VALUES (?, ?, ?, ?, ?, NULL)', input.path, pending.version, input.itemId, input.digest, pending.created_at);
       sql.exec('INSERT INTO operations VALUES (?, ?, ?, ?)', input.operationId, input.path, pending.version, input.digest);
       sql.exec('UPDATE paths SET current_version = ? WHERE path = ?', pending.version, input.path);
@@ -163,6 +168,22 @@ export class Vault extends DurableObject<VaultEnv> {
 
   completed(input: { operationId: string }): { path: string; version: number; digest: string } | null {
     return this.ctx.storage.sql.exec<{ path: string; version: number; digest: string }>('SELECT path, version, digest FROM operations WHERE operation_id = ?', input.operationId).toArray()[0] ?? null;
+  }
+
+  recordRotationReceipt(input: { path: string; jobId: string; version: number; digest: string }): void {
+    this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const pending = sql.exec<PendingRow>('SELECT * FROM pending WHERE path = ?', input.path).toArray()[0];
+      if (!pending || pending.kind !== 'rotation' || pending.operation_id !== input.jobId || pending.version !== input.version) fail('conflict: rotation reservation not found');
+      if (!/^hmac-sha256:v2:[0-9a-f]{64}$/.test(input.digest)) fail('integrity: invalid rotation receipt');
+      const old = sql.exec<{ path: string; version: number; digest: string }>('SELECT path, version, digest FROM rotation_receipts WHERE operation_id = ?', input.jobId).toArray()[0];
+      if (old && (old.path !== input.path || old.version !== input.version || old.digest !== input.digest)) fail('conflict: rotation receipt differs');
+      if (!old) sql.exec('INSERT INTO rotation_receipts VALUES (?, ?, ?, ?)', input.jobId, input.path, input.version, input.digest);
+    });
+  }
+
+  rotationReceipt(input: { path: string; jobId: string; version: number }): string | null {
+    return this.ctx.storage.sql.exec<{ digest: string }>('SELECT digest FROM rotation_receipts WHERE operation_id = ? AND path = ? AND version = ?', input.jobId, input.path, input.version).toArray()[0]?.digest ?? null;
   }
 
   cancelUnstarted(input: { path: string; operationId: string }): boolean {
@@ -261,16 +282,26 @@ export class RotationKV extends WorkerEntrypoint<VaultEnv> {
   private vault() { return this.env.VAULT.getByName('default'); }
   async markManaged(input: { path: string; requestId?: string }) { return this.vault().markManaged({ path: input.path, requestId: input.requestId ?? crypto.randomUUID() }); }
   async reserveRotation(input: { path: string; jobId: string }) { return this.vault().reserve({ path: input.path, operationId: input.jobId, digest: null, kind: 'rotation' }); }
+  async getReceipt(input: { path: string; jobId: string; version: number }) { return this.vault().rotationReceipt(input); }
   async promoteRotation(input: { path: string; jobId: string; itemId: string; digest: string }) {
     const actual = await this.env.ADAPTER.readVersion({ itemId: input.itemId });
     const pending = await this.vault().pending({ path: input.path });
     const completed = await this.vault().completed({ operationId: input.jobId });
     const version = pending?.operation_id === input.jobId ? pending.version : completed?.path === input.path ? completed.version : undefined;
     if (!version || !await verifySecret(this.env.INTEGRITY_KEY, input.path, actual.data, input.digest, version, input.itemId)) fail('integrity: staged rotation content differs');
-    return this.vault().commit({ path: input.path, operationId: input.jobId, itemId: input.itemId, digest: input.digest });
+    const receipt = await this.vault().rotationReceipt({ path: input.path, jobId: input.jobId, version });
+    if (!receipt || !await verifySecret(this.env.INTEGRITY_KEY, input.path, actual.data, receipt, version, `rotation-receipt:${input.jobId}`)) fail('integrity: rotation receipt missing or content differs');
+    return this.vault().commit({ path: input.path, operationId: input.jobId, itemId: input.itemId, digest: input.digest, rotationReceipt: receipt });
   }
   async pending(input: { path: string }) { return this.vault().pending(input); }
   async cancelRotation(input: { path: string; jobId: string }) { return this.vault().cancelRotation(input); }
+}
+
+// Exposes only receipt registration and lookup to the issuer, never KV promotion.
+export class IssuerKV extends WorkerEntrypoint<VaultEnv> {
+  private vault() { return this.env.VAULT.getByName('default'); }
+  async recordReceipt(input: { path: string; jobId: string; version: number; digest: string }) { return this.vault().recordRotationReceipt(input); }
+  async getReceipt(input: { path: string; jobId: string; version: number }) { return this.vault().rotationReceipt(input); }
 }
 
 export class AuditKV extends WorkerEntrypoint<VaultEnv> {

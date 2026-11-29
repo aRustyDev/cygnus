@@ -16,7 +16,11 @@ const integrityJs = ts.transpileModule(integritySource, { compilerOptions: { mod
 const integrityUrl = `data:text/javascript;base64,${Buffer.from(integrityJs).toString('base64')}`;
 const source = (await readFile(new URL('../services/kv/src/index.ts', import.meta.url), 'utf8')).replace("'../../shared/integrity'", JSON.stringify(integrityUrl));
 const js = ts.transpileModule(source.replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.TestDurableObject; const WorkerEntrypoint = globalThis.TestWorkerEntrypoint;'), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-const { Vault, default: KV } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+const { Vault, default: KV, RotationKV, IssuerKV } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+const issuerSource = (await readFile(new URL('../services/issuer/src/index.ts', import.meta.url), 'utf8')).replace("'../../shared/integrity'", JSON.stringify(integrityUrl));
+const issuerJs = ts.transpileModule(issuerSource.replace("import { WorkerEntrypoint } from 'cloudflare:workers';", 'const WorkerEntrypoint = globalThis.TestWorkerEntrypoint;'), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
+const { default: Issuer } = await import(`data:text/javascript;base64,${Buffer.from(issuerJs).toString('base64')}`);
+const { signSecret } = await import(integrityUrl);
 
 function fixture() {
   const db = new DatabaseSync(':memory:');
@@ -47,8 +51,65 @@ function fixture() {
   const INTEGRITY_KEY = Buffer.alloc(32, 7).toString('base64');
   const vault = new Vault(context, { ADAPTER: adapter, INTEGRITY_KEY });
   const worker = new KV({}, { VAULT: { getByName: () => vault }, ADAPTER: adapter, INTEGRITY_KEY });
-  return { worker, vault, adapter, items, db, INTEGRITY_KEY, get attempts() { return attempts; } };
+  const rotation = new RotationKV({}, { VAULT: { getByName: () => vault }, ADAPTER: adapter, INTEGRITY_KEY });
+  const receipts = new IssuerKV({}, { VAULT: { getByName: () => vault }, ADAPTER: adapter, INTEGRITY_KEY });
+  return { worker, vault, rotation, receipts, adapter, items, db, INTEGRITY_KEY, get attempts() { return attempts; } };
 }
+
+test('rotation receipt authenticates staged data through verification, promotion and lost acknowledgement recovery', async () => {
+  const f = fixture();
+  const issuer = new Issuer({}, { ADAPTER:f.adapter, RECEIPTS:f.receipts, INTEGRITY_KEY:f.INTEGRITY_KEY, CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example' });
+  const input = { path:'managed', jobId:'job', version:1, accountId:'a'.repeat(32), serviceTokenId:'b'.repeat(36), probeUrl:'https://probe.example/', previousExpiresAt:Date.now()+3600000, refreshSeconds:300 };
+  await f.rotation.markManaged({path:input.path});
+  await f.rotation.reserveRotation({path:input.path,jobId:input.jobId});
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => String(url).startsWith('https://api.cloudflare.com/')
+    ? Response.json({success:true,result:{client_id:'original',client_secret:'original-secret'}})
+    : options.headers?.['CF-Access-Client-Secret'] === 'original-secret' ? new Response('ok') : new Response(null,{status:403});
+  const stage = f.adapter.stageVersion;
+  try {
+    f.adapter.stageVersion = async input => { await stage(input); throw Error('acknowledgement lost'); };
+    await assert.rejects(issuer.issue(input), /acknowledgement lost/);
+    assert.ok(await f.receipts.getReceipt(input));
+    const item = await f.adapter.findStagedVersion({operationId:input.jobId});
+    const verified = await issuer.verify(input,item.itemId);
+    f.items.set(item.itemId,{client_id:'replacement',client_secret:'replacement-secret'});
+    await assert.rejects(issuer.verify(input,item.itemId), /staged credential differs/);
+    await assert.rejects(f.rotation.promoteRotation({path:input.path,jobId:input.jobId,itemId:item.itemId,digest:verified.digest}), /integrity/);
+    const substitutedDigest=await signSecret(f.INTEGRITY_KEY,input.path,f.items.get(item.itemId),input.version,item.itemId);
+    await assert.rejects(f.rotation.promoteRotation({path:input.path,jobId:input.jobId,itemId:item.itemId,digest:substitutedDigest}), /rotation receipt missing or content differs/);
+    f.items.set(item.itemId,{client_id:'original',client_secret:'original-secret'});
+    await f.rotation.promoteRotation({path:input.path,jobId:input.jobId,itemId:item.itemId,digest:verified.digest});
+    await f.rotation.promoteRotation({path:input.path,jobId:input.jobId,itemId:item.itemId,digest:verified.digest});
+    assert.equal((await f.worker.read({path:input.path})).data.client_id,'original');
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('rotation without a trusted issuer receipt cannot verify or promote a staged item', async () => {
+  const f = fixture();
+  const input={path:'managed',jobId:'unknown',version:1,probeUrl:'https://probe.example/'};
+  await f.rotation.markManaged({path:input.path});
+  await f.rotation.reserveRotation({path:input.path,jobId:input.jobId});
+  const data={client_id:'other',client_secret:'other-secret'}; f.items.set(input.jobId,data);
+  const issuer=new Issuer({}, {ADAPTER:f.adapter,RECEIPTS:f.receipts,INTEGRITY_KEY:f.INTEGRITY_KEY,ALLOWED_PROBE_HOSTS:'probe.example'});
+  await assert.rejects(issuer.verify(input,input.jobId), /receipt missing/);
+  const digest=await signSecret(f.INTEGRITY_KEY,input.path,data,input.version,input.jobId);
+  await assert.rejects(f.rotation.promoteRotation({path:input.path,jobId:input.jobId,itemId:input.jobId,digest}), /receipt missing/);
+});
+
+test('issuer receipt belongs to one live rotation reservation and cannot be replaced', async () => {
+  const f=fixture();
+  await f.rotation.markManaged({path:'managed'});
+  await f.rotation.reserveRotation({path:'managed',jobId:'job'});
+  const digest='hmac-sha256:v2:'+'a'.repeat(64);
+  const input={path:'managed',jobId:'job',version:1,digest};
+  await f.receipts.recordReceipt(input);
+  await f.receipts.recordReceipt(input);
+  await assert.rejects(f.receipts.recordReceipt({...input,digest:'hmac-sha256:v2:'+'b'.repeat(64)}), /receipt differs/);
+  await assert.rejects(f.receipts.recordReceipt({...input,version:2}), /reservation not found/);
+  await assert.rejects(f.receipts.recordReceipt({...input,jobId:'other'}), /reservation not found/);
+  assert.equal(await f.receipts.getReceipt(input),digest);
+});
 
 test('CAS, version reads and deletion preserve metadata and reject conflicts', async () => {
   const { worker } = fixture();
@@ -90,7 +151,9 @@ test('rotation reservations replay after commit and cancellation targets only th
   const first = await vault.reserve({ path: 'managed', operationId: 'job', digest: null, kind: 'rotation' });
   assert.equal(first.version, 1);
   assert.throws(() => vault.cancelRotation({ path: 'managed', jobId: 'wrong' }), /another operation/);
-  vault.commit({ path: 'managed', operationId: 'job', itemId: 'item', digest: 'hash' });
+  const receipt = 'hmac-sha256:v2:' + 'a'.repeat(64);
+  vault.recordRotationReceipt({ path: 'managed', jobId: 'job', version: 1, digest: receipt });
+  vault.commit({ path: 'managed', operationId: 'job', itemId: 'item', digest: 'hash', rotationReceipt: receipt });
   const replay = await vault.reserve({ path: 'managed', operationId: 'job', digest: null, kind: 'rotation' });
   assert.equal(replay.version, 1);
   assert.equal(vault.pending({ path: 'managed' }), null);

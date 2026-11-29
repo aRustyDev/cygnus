@@ -19,6 +19,7 @@ interface Job extends Configuration {
 interface KV {
   markManaged(input: { path: string; requestId?: string }): Promise<void>;
   reserveRotation(input: { path: string; jobId: string }): Promise<{ version: number }>;
+  getReceipt(input: { path: string; jobId: string; version: number }): Promise<string | null>;
   promoteRotation(input: { path: string; jobId: string; itemId: string; digest: string }): Promise<unknown>;
   cancelRotation(input: { path: string; jobId: string }): Promise<void>;
 }
@@ -266,11 +267,13 @@ export class RotationWorkflow extends WorkflowEntrypoint<Env, { jobId: string }>
     const reservation = await step.do('reserve version', () => this.env.KV.reserveRotation({ path: job.path, jobId }));
     const staged = await step.do('issue or reconcile', async () => {
       const claimed = await scheduler(this.env).claimIssuer(jobId);
+      let item: { itemId: string } | null = null;
       if (claimed) {
-        try { return await this.env.ISSUER.issue({ ...claimed, version: reservation.version }); } catch { /* Reconcile an unknown outcome below. */ }
+        try { item = await this.env.ISSUER.issue({ ...claimed, version: reservation.version }); } catch { /* Reconcile an unknown outcome below. */ }
       }
-      const item = await this.env.ADAPTER.findStagedVersion({ operationId: jobId });
-      if (item) return { itemId: item.itemId };
+      if (!item) item = await this.env.ADAPTER.findStagedVersion({ operationId: jobId });
+      const receipt = await this.env.KV.getReceipt({ path: job.path, jobId, version: reservation.version });
+      if (item && receipt) return { itemId: item.itemId };
       await scheduler(this.env).setState(jobId, 'needs_recovery');
       const current = await scheduler(this.env).get(jobId);
       console.error(JSON.stringify({ event: 'rotation_needs_recovery', jobId, path: job.path, previousExpiresAt: current?.previousExpiresAt }));

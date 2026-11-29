@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import ts from 'typescript';
+import { signSecret } from '../services/shared/integrity.ts';
 
 globalThis.IssuerTestBase = class { constructor(ctx, env) { this.ctx = ctx; this.env = env; } };
 const source = await readFile(new URL('../services/issuer/src/index.ts', import.meta.url), 'utf8');
@@ -40,6 +41,7 @@ test('issuer rejects a public probe and accepts only a protected successful prob
   const issuer = new Issuer({}, {
     INTEGRITY_KEY: Buffer.alloc(32, 3).toString('base64'), ALLOWED_PROBE_HOSTS: 'probe.example.com',
     ADAPTER: { async readVersion() { return {data: {client_id: 'id', client_secret: 'secret'}}; } },
+    RECEIPTS: { async getReceipt() { return signSecret(Buffer.alloc(32, 3).toString('base64'), 'staging/test', {client_id:'id',client_secret:'secret'}, 1, 'rotation-receipt:job'); } },
   });
   const input = { accountId: 'a'.repeat(32), serviceTokenId: 'b'.repeat(36), probeUrl: 'https://probe.example.com/',
     previousExpiresAt: Date.now() + 3600_000, path: 'staging/test', jobId: 'job', version: 1 };
@@ -59,5 +61,33 @@ test('issuer rejects a public probe and accepts only a protected successful prob
     await assert.rejects(issuer.verify(input, 'item'), /accepts invalid credentials/);
     globalThis.fetch = async () => new Response(null, {status: 503});
     await assert.rejects(issuer.verify(input, 'item'), /does not enforce authentication/);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('issuer persists the original credential receipt before staging and rejects substitution', async () => {
+  const originalFetch = globalThis.fetch;
+  const stored = new Map();
+  let data;
+  let stages = 0;
+  const key = Buffer.alloc(32, 5).toString('base64');
+  const issuer = new Issuer({}, { INTEGRITY_KEY: key, CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example.com',
+    RECEIPTS: { async recordReceipt(input) { stored.set(input.jobId, input.digest); }, async getReceipt(input) { return stored.get(input.jobId) ?? null; } },
+    ADAPTER: { async stageVersion(input) { assert.ok(stored.has(input.operationId)); stages++; data = input.data; return {itemId:'item'}; }, async readVersion() { return {data}; } },
+  });
+  const input = { accountId:'a'.repeat(32), serviceTokenId:'b'.repeat(36), probeUrl:'https://probe.example.com/', previousExpiresAt:Date.now()+3600000, refreshSeconds:300, path:'staging/test', jobId:'job', version:1 };
+  try {
+    globalThis.fetch = async (url, options) => String(url).startsWith('https://api.cloudflare.com/')
+      ? Response.json({success:true,result:{client_id:'original',client_secret:'original-secret'}})
+      : options.headers?.['CF-Access-Client-Secret'] === data.client_secret ? new Response('ok') : new Response(null,{status:403});
+    const issued = await issuer.issue(input);
+    assert.equal(stages,1);
+    assert.equal((await issuer.verify(input,issued.itemId)).digest,issued.digest);
+    data = {client_id:'replacement',client_secret:'replacement-secret'};
+    await assert.rejects(issuer.verify(input,issued.itemId), /staged credential differs/);
+    stored.clear();
+    await assert.rejects(issuer.verify(input,issued.itemId), /receipt missing/);
+    issuer.env.RECEIPTS.recordReceipt = async () => { throw Error('storage unavailable'); };
+    await assert.rejects(issuer.issue(input), /storage unavailable/);
+    assert.equal(stages,1);
   } finally { globalThis.fetch = originalFetch; }
 });
