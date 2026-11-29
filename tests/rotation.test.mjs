@@ -121,6 +121,87 @@ test('workflow and cron finish normal admissions through the normal binding', as
   assert.equal(active.size, 0);
 });
 
+test('cron skips an unacknowledged rotation without leaving an admission open', async () => {
+  const f = fixture();
+  const active = new Map();
+  f.env.OPERATIONS.begin = async ({ id, kind }) => { active.set(id, kind); return { id, epoch: 1 }; };
+  f.env.OPERATIONS.finish = async ({ id }) => { assert.ok(active.delete(id)); };
+  await f.worker.configure(f.config);
+  const job = await f.worker.start({ path: f.config.path });
+  await f.workflow.run({ payload: { jobId: job.jobId } }, f.step);
+  f.db.prepare('UPDATE schedules SET next_due = 0 WHERE path = ?').run(f.config.path);
+  const priorJobs = f.jobs.size;
+  await f.worker.scheduled();
+  assert.equal(f.jobs.size, priorJobs);
+  assert.equal(active.size, 0);
+  await f.worker.acknowledge({ path: f.config.path, version: 1, role: 'reader', subject: 'workload', requestId: 'ack' });
+  await f.worker.scheduled();
+  assert.equal(f.jobs.size, priorJobs + 1);
+  assert.equal(active.size, 0);
+});
+
+test('cron retains its admission when workflow creation has an uncertain outcome', async () => {
+  const f = fixture();
+  const active = new Map();
+  f.env.OPERATIONS.begin = async ({ id, kind }) => { active.set(id, kind); return { id, epoch: 1 }; };
+  f.env.OPERATIONS.finish = async ({ id }) => { assert.ok(active.delete(id)); };
+  await f.worker.configure(f.config);
+  f.db.prepare('UPDATE schedules SET next_due = 0 WHERE path = ?').run(f.config.path);
+  f.env.ROTATION_WORKFLOW.create = async () => { throw Error('creation outcome unknown'); };
+  await assert.rejects(f.worker.scheduled(), /outcome uncertain/);
+  assert.deepEqual([...active.values()], ['rotation-cron']);
+});
+
+test('cron treats a schedule disabled after due discovery as a known no-op', async () => {
+  const f = fixture();
+  const active = new Map();
+  f.env.OPERATIONS.begin = async ({ id, kind }) => { active.set(id, kind); return { id, epoch: 1 }; };
+  f.env.OPERATIONS.finish = async ({ id }) => { assert.ok(active.delete(id)); };
+  await f.worker.configure(f.config);
+  f.sched.due = async () => {
+    await f.worker.disable({ path: f.config.path });
+    return [f.config.path];
+  };
+  await f.worker.scheduled();
+  assert.equal(f.jobs.size, 0);
+  assert.equal(active.size, 0);
+});
+
+test('cron does not start a schedule postponed after due discovery', async () => {
+  const f = fixture();
+  const active = new Map();
+  f.env.OPERATIONS.begin = async ({ id, kind }) => { active.set(id, kind); return { id, epoch: 1 }; };
+  f.env.OPERATIONS.finish = async ({ id }) => { assert.ok(active.delete(id)); };
+  await f.worker.configure(f.config);
+  f.db.prepare('UPDATE schedules SET next_due = 0 WHERE path = ?').run(f.config.path);
+  f.sched.due = async () => {
+    await f.worker.configure({ ...f.config, intervalSeconds: 9000 });
+    return [f.config.path];
+  };
+  await f.worker.scheduled();
+  assert.equal(f.jobs.size, 0);
+  assert.equal(active.size, 0);
+  assert.equal((await f.worker.start({ path: f.config.path })).state, 'reserved');
+});
+
+test('cron reports legacy enrollment as blocked without stranding its admission', async () => {
+  const f = fixture();
+  const active = new Map(), events = [];
+  f.env.OPERATIONS.begin = async ({ id, kind }) => { active.set(id, kind); return { id, epoch: 1 }; };
+  f.env.OPERATIONS.finish = async ({ id }) => { assert.ok(active.delete(id)); };
+  await f.worker.configure(f.config);
+  const legacy = { ...f.config }; delete legacy.consumers;
+  f.db.prepare('UPDATE schedules SET config = ?, next_due = 0 WHERE path = ?').run(JSON.stringify(legacy), legacy.path);
+  const originalError = console.error;
+  try {
+    console.error = message => events.push(JSON.parse(message));
+    await f.worker.scheduled();
+  } finally { console.error = originalError; }
+  assert.ok(events.some(event => event.event === 'rotation_schedule_failed' && event.reason === 'legacy_enrollment'));
+  assert.equal(f.jobs.size, 0);
+  assert.equal(active.size, 0);
+});
+
 test('unknown issuance never starts a second call, even if the original workflow has finished', async () => {
   const f = fixture();
   await f.worker.configure(f.config);

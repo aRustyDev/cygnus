@@ -19,6 +19,9 @@ interface Job extends Configuration {
   createdAt: number;
   previousExpiresAt: number;
 }
+type StartBlocked = 'configuration_pending' | 'target_changed' | 'schedule_missing' | 'schedule_not_due' | 'legacy_enrollment' |
+  'waiting_for_adoption' | 'duplicate_target' | 'target_busy';
+type StartResult = { job: Job } | { blocked: StartBlocked };
 interface KV {
   markManaged(input: { path: string; requestId?: string }): Promise<void>;
   quarantineRotation(input: { path: string; jobId: string; requestId: string }): Promise<void>;
@@ -391,44 +394,61 @@ export class RotationScheduler extends DurableObject<Env> {
   }
 
   async start(path: string, expected: { accountId: string; serviceTokenId: string } | undefined = undefined, requestId: string = crypto.randomUUID()): Promise<Job> {
-    return this.admitMutation('scheduler-start', () => this.startAdmitted(path, expected, requestId));
+    const result = await this.admitMutation('scheduler-start', () => this.startAdmitted(path, expected, requestId, false));
+    if ('blocked' in result) throw new Error('rotation job unexpectedly blocked');
+    return result.job;
   }
 
-  private async startAdmitted(path: string, expected: { accountId: string; serviceTokenId: string } | undefined = undefined, requestId: string = crypto.randomUUID()): Promise<Job> {
+  async startDue(path: string): Promise<StartResult> {
+    return this.admitMutation('scheduler-start', () => this.startAdmitted(path, undefined, crypto.randomUUID(), true));
+  }
+
+  private async startAdmitted(path: string, expected: { accountId: string; serviceTokenId: string } | undefined, requestId: string, reportBlocked: boolean): Promise<StartResult> {
     await this.scheduleAudit(1000);
     return this.ctx.storage.transactionSync(() => {
+    const blocked = (reason: StartBlocked, message: string): StartResult => {
+      if (reportBlocked) return { blocked: reason };
+      throw new Error(message);
+    };
+    if (reportBlocked) {
+      const schedule = this.ctx.storage.sql.exec<{ next_due: number }>('SELECT next_due FROM schedules WHERE path = ?', path).toArray()[0];
+      if (!schedule) return blocked('schedule_missing', 'rotation schedule not found');
+      if (schedule.next_due > Date.now()) return blocked('schedule_not_due', 'conflict: rotation schedule is not due');
+    }
     if (this.ctx.storage.sql.exec('SELECT path FROM pending_schedules WHERE path = ?', path).toArray().length)
-      throw new Error('conflict: rotation configuration is not activated');
+      return blocked('configuration_pending', 'conflict: rotation configuration is not activated');
     const existing = this.ctx.storage.sql.exec<{ job: string }>("SELECT job FROM jobs WHERE path = ? AND state NOT IN ('complete', 'superseded')", path).toArray()[0];
     if (existing) {
       const job = JSON.parse(existing.job) as Job;
-      if (expected && !sameTarget(job, expected)) throw new Error('conflict: rotation target changed');
+      if (expected && !sameTarget(job, expected)) return blocked('target_changed', 'conflict: rotation target changed');
       this.audit(requestId, path, 'rotation-started', job.jobId);
-      return job;
+      return { job };
     }
     const row = this.ctx.storage.sql.exec<{ config: string }>('SELECT config FROM schedules WHERE path = ?', path).toArray()[0];
-    if (!row) throw new Error('rotation schedule not found');
+    if (!row) return blocked('schedule_missing', 'rotation schedule not found');
     const config = JSON.parse(row.config) as Configuration;
-    if (!Array.isArray(config.consumers) || config.consumers.length === 0) throw new Error('conflict: legacy schedule requires consumer enrollment');
+    if (!Array.isArray(config.consumers) || config.consumers.length === 0) return blocked('legacy_enrollment', 'conflict: legacy schedule requires consumer enrollment');
     const adoption = this.adoption(path);
-    if (adoption && adoption.acknowledgements.length !== adoption.consumers.length) throw new Error('conflict: waiting for consumer acknowledgements');
-    if (expected && !sameTarget(config, expected)) throw new Error('conflict: rotation target changed');
+    if (adoption && adoption.acknowledgements.length !== adoption.consumers.length) {
+      return blocked('waiting_for_adoption', 'conflict: waiting for consumer acknowledgements');
+    }
+    if (expected && !sameTarget(config, expected)) return blocked('target_changed', 'conflict: rotation target changed');
     // Fail closed for duplicate schedules created by an older deployment.
     const owners = this.ctx.storage.sql.exec<{ path: string }>(`SELECT path FROM schedules
       WHERE lower(json_extract(config, '$.accountId')) = lower(?) AND lower(json_extract(config, '$.serviceTokenId')) = lower(?)`,
     config.accountId, config.serviceTokenId).toArray();
-    if (owners.length !== 1) throw new Error('conflict: service token has multiple rotation schedules');
+    if (owners.length !== 1) return blocked('duplicate_target', 'conflict: service token has multiple rotation schedules');
     const otherJobs = this.ctx.storage.sql.exec<{ job: string }>("SELECT job FROM jobs WHERE state NOT IN ('complete', 'superseded')").toArray();
     if (otherJobs.some(({ job }) => {
       const active = JSON.parse(job) as Job;
       return active.accountId.toLowerCase() === config.accountId.toLowerCase() && active.serviceTokenId.toLowerCase() === config.serviceTokenId.toLowerCase();
-    })) throw new Error('conflict: service token has an active rotation');
+    })) return blocked('target_busy', 'conflict: service token has an active rotation');
     const createdAt = Date.now();
     const job: Job = { ...config, jobId: crypto.randomUUID(), state: 'reserved', createdAt,
       previousExpiresAt: 0 };
     this.ctx.storage.sql.exec('INSERT INTO jobs(id, path, state, job) VALUES(?, ?, ?, ?)', job.jobId, path, job.state, JSON.stringify(job));
     this.audit(requestId, path, 'rotation-started', job.jobId);
-    return job;
+    return { job };
     });
   }
 
@@ -672,6 +692,11 @@ export default class RotationWorker extends WorkerEntrypoint<Env> {
 
   async start(input: { path: string; accountId?: string; serviceTokenId?: string; requestId?: string }): Promise<Job> {
     const job = await scheduler(this.env).start(input.path, expectedTarget(input), input.requestId ?? crypto.randomUUID());
+    await this.launch(job);
+    return job;
+  }
+
+  private async launch(job: Job): Promise<void> {
     if (job.state === 'reserved') {
       try { await this.env.ROTATION_WORKFLOW.create({ id: job.jobId, params: { jobId: job.jobId } }); }
       catch (error) {
@@ -681,7 +706,6 @@ export default class RotationWorker extends WorkerEntrypoint<Env> {
         if (!status?.status) throw error;
       }
     }
-    return job;
   }
 
   async status(input: { jobId: string }): Promise<(Job & { adoption: Adoption | null }) | null> {
@@ -753,7 +777,15 @@ export default class RotationWorker extends WorkerEntrypoint<Env> {
     let uncertain = false;
     try {
     for (const path of await scheduler(this.env).due()) {
-      try { await this.start({ path }); }
+      try {
+        // The scheduler returns known pre-issuance conflicts as typed outcomes.
+        // RPC and Workflow failures remain uncertain and retain the admission.
+        const result = await scheduler(this.env).startDue(path);
+        if ('job' in result) await this.launch(result.job);
+        else if (result.blocked !== 'waiting_for_adoption' && result.blocked !== 'schedule_missing' && result.blocked !== 'schedule_not_due') {
+          console.error(JSON.stringify({ event: 'rotation_schedule_failed', path, reason: result.blocked }));
+        }
+      }
       catch { uncertain = true; console.error(JSON.stringify({ event: 'rotation_schedule_failed', path })); }
     }
     for (const path of await scheduler(this.env).adoptionDeadlines()) {
