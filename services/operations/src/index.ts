@@ -3,7 +3,8 @@ import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
 type Admission = { id: string; epoch: number; kind: string };
 type Issue = { jobId: string; path: string; version: number; accountId: string; serviceTokenId: string; epoch: number; admissionId: string };
 type Publication = { operationId: string; path: string; version: number; itemId: string; digest: string };
-type RestorePreview = { id: string; target: 'vault' | 'scheduler'; bookmark: string; undoBookmark: string; reason: string; operator: string; requestId: string };
+type Deletion = { operationId: string; path: string; version: number; deletedAt: string };
+type RestorePreview = { id: string; target: 'vault' | 'scheduler'; bookmark: string; undoBookmark: string; reason: string; operator: string; requestId: string; undoOf?: string };
 type RestoreActor = { id: string; operator: string; requestId: string };
 interface Env { OPERATIONS: DurableObjectNamespace<OperationsState>; OPERATIONS_ARCHIVE: R2Bucket }
 
@@ -27,10 +28,12 @@ export class OperationsState extends DurableObject<Env> {
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS issuer_attempts (job_id TEXT PRIMARY KEY, path TEXT NOT NULL, account_id TEXT NOT NULL, token_id TEXT NOT NULL, admission_id TEXT NOT NULL, created_at TEXT NOT NULL)');
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS quarantined_targets (path TEXT PRIMARY KEY, account_id TEXT NOT NULL, token_id TEXT NOT NULL, job_id TEXT NOT NULL UNIQUE, UNIQUE(account_id, token_id))');
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS vault_publications (operation_id TEXT PRIMARY KEY, path TEXT NOT NULL, version INTEGER NOT NULL, item_id TEXT NOT NULL, digest TEXT NOT NULL, completed INTEGER NOT NULL DEFAULT 0, UNIQUE(path, version))');
+      ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS vault_deletions (operation_id TEXT PRIMARY KEY, path TEXT NOT NULL, version INTEGER NOT NULL, deleted_at TEXT NOT NULL, completed INTEGER NOT NULL DEFAULT 0, UNIQUE(path, version))');
+      ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS scheduler_history (revision INTEGER PRIMARY KEY, snapshot TEXT NOT NULL)');
       ctx.storage.sql.exec('CREATE UNIQUE INDEX IF NOT EXISTS vault_publication_pending ON vault_publications(path) WHERE completed = 0');
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS restore_previews (id TEXT PRIMARY KEY, target TEXT NOT NULL, bookmark TEXT NOT NULL, undo_bookmark TEXT NOT NULL, reason TEXT NOT NULL, operator TEXT NOT NULL, epoch INTEGER NOT NULL, state TEXT NOT NULL, actual_undo_bookmark TEXT)');
       const restoreColumns = ctx.storage.sql.exec<{ name: string }>('PRAGMA table_info(restore_previews)').toArray();
-      for (const name of ['preview_request_id', 'claim_operator', 'claim_request_id', 'cancel_operator', 'cancel_request_id']) {
+      for (const name of ['preview_request_id', 'claim_operator', 'claim_request_id', 'cancel_operator', 'cancel_request_id', 'verify_operator', 'verify_request_id', 'undo_of']) {
         if (!restoreColumns.some(column => column.name === name)) ctx.storage.sql.exec(`ALTER TABLE restore_previews ADD COLUMN ${name} TEXT`);
       }
       const columns = ctx.storage.sql.exec<{ name: string }>('PRAGMA table_info(issuer_attempts)').toArray();
@@ -63,11 +66,18 @@ export class OperationsState extends DurableObject<Env> {
     if (!/^[0-9a-f-]{36}$/i.test(input.id) || !['vault', 'scheduler'].includes(input.target) ||
         !input.bookmark || input.bookmark.length > 512 || /\s/.test(input.bookmark) ||
         !input.undoBookmark || input.undoBookmark.length > 512 || /\s/.test(input.undoBookmark) ||
-        !input.reason || input.reason.length > 512 || !input.operator || input.operator.length > 512 || !input.requestId || input.requestId.length > 256) throw new Error('invalid restore preview');
+        !input.reason || input.reason.length > 512 || !input.operator || input.operator.length > 512 || !input.requestId || input.requestId.length > 256 ||
+        (input.undoOf !== undefined && !/^[0-9a-f-]{36}$/i.test(input.undoOf))) throw new Error('invalid restore preview');
     this.ctx.storage.transactionSync(() => {
       const current = this.restoreReady();
-      if (this.ctx.storage.sql.exec("SELECT id FROM restore_previews WHERE state IN ('preparing', 'preview', 'cancelling', 'claiming', 'claimed', 'consumed', 'baseline_recorded', 'undo_recorded') LIMIT 1").toArray().length) throw new Error('conflict: a restore is already pending');
-      this.ctx.storage.sql.exec('INSERT INTO restore_previews (id, target, bookmark, undo_bookmark, reason, operator, epoch, state, preview_request_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', input.id, input.target, input.bookmark, input.undoBookmark, input.reason, input.operator, current, 'preparing', input.requestId);
+      if (this.ctx.storage.sql.exec("SELECT id FROM restore_previews WHERE state IN ('preparing', 'preview', 'cancelling', 'claiming', 'claimed', 'consumed', 'baseline_recorded', 'undo_recorded', 'verifying') LIMIT 1").toArray().length) throw new Error('conflict: a restore is already pending');
+      if (input.undoOf) {
+        const original = this.ctx.storage.sql.exec<{ target: string; actual_undo_bookmark: string | null }>('SELECT target, actual_undo_bookmark FROM restore_previews WHERE id = ?', input.undoOf).toArray()[0];
+        if (!this.isLatestVerifiedRestore({ id: input.undoOf }) || !original || original.target !== input.target || original.actual_undo_bookmark !== input.bookmark) {
+          throw new Error('conflict: undo target is no longer the latest verified restore');
+        }
+      }
+      this.ctx.storage.sql.exec('INSERT INTO restore_previews (id, target, bookmark, undo_bookmark, reason, operator, epoch, state, preview_request_id, undo_of) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', input.id, input.target, input.bookmark, input.undoBookmark, input.reason, input.operator, current, 'preparing', input.requestId, input.undoOf ?? null);
     });
     await this.retryRestorePreview({ id: input.id });
   }
@@ -75,12 +85,12 @@ export class OperationsState extends DurableObject<Env> {
   async retryRestorePreview(input: { id: string; operator?: string; requestId?: string }): Promise<void> {
     if ((input.operator === undefined) !== (input.requestId === undefined) ||
         (input.operator !== undefined && (!input.operator || input.operator.length > 512 || !input.requestId || input.requestId.length > 256))) throw new Error('invalid restore actor');
-    const row = this.ctx.storage.sql.exec<{ id: string; target: string; bookmark: string; undo_bookmark: string; reason: string; operator: string; preview_request_id: string | null; epoch: number; state: string }>(
-      'SELECT id, target, bookmark, undo_bookmark, reason, operator, preview_request_id, epoch, state FROM restore_previews WHERE id = ?', input.id,
+    const row = this.ctx.storage.sql.exec<{ id: string; target: string; bookmark: string; undo_bookmark: string; reason: string; operator: string; preview_request_id: string | null; undo_of: string | null; epoch: number; state: string }>(
+      'SELECT id, target, bookmark, undo_bookmark, reason, operator, preview_request_id, undo_of, epoch, state FROM restore_previews WHERE id = ?', input.id,
     ).toArray()[0];
     if (!row || !['preparing', 'preview'].includes(row.state) || row.epoch !== this.restoreReady()) throw new Error('conflict: restore preview unavailable');
     const record = { id: row.id, target: row.target, bookmark: row.bookmark, undoBookmark: row.undo_bookmark, reason: row.reason,
-      operator: row.operator, ...(row.preview_request_id ? { requestId: row.preview_request_id } : {}), epoch: row.epoch };
+      operator: row.operator, ...(row.preview_request_id ? { requestId: row.preview_request_id } : {}), ...(row.undo_of ? { undoOf: row.undo_of } : {}), epoch: row.epoch };
     await this.archiveRestore(input.id, 'preview', record);
     this.ctx.storage.transactionSync(() => {
       if (this.restoreReady() !== row.epoch) throw new Error('conflict: maintenance epoch changed');
@@ -161,15 +171,66 @@ export class OperationsState extends DurableObject<Env> {
     });
   }
 
+  authorizeRestoreVerification(input: { id: string; target: 'vault' | 'scheduler' }): void {
+    const row = this.ctx.storage.sql.exec<{ target: string; epoch: number; state: string }>(
+      'SELECT target, epoch, state FROM restore_previews WHERE id = ?', input.id).toArray()[0];
+    if (!row || row.target !== input.target || !['undo_recorded', 'verifying', 'verified'].includes(row.state) || row.epoch !== this.restoreReady()) {
+      throw new Error('conflict: restore scheduling is not confirmed');
+    }
+  }
+
+  async verifiedRestoreEvidence(input: { id: string; target: 'vault' | 'scheduler' }): Promise<void> {
+    const row = this.ctx.storage.sql.exec<{ target: string; epoch: number; state: string; verify_operator: string | null; verify_request_id: string | null }>(
+      'SELECT target, epoch, state, verify_operator, verify_request_id FROM restore_previews WHERE id = ?', input.id).toArray()[0];
+    if (!row || row.target !== input.target || row.state !== 'verified' || row.epoch !== this.restoreReady() || !row.verify_operator || !row.verify_request_id) {
+      throw new Error('conflict: verified restore evidence unavailable');
+    }
+    const archived = await this.env.OPERATIONS_ARCHIVE.get(`restores/${encodeURIComponent(input.id)}/verified.json`);
+    const expected = JSON.stringify({ id: input.id, target: row.target, epoch: row.epoch,
+      operator: row.verify_operator, requestId: row.verify_request_id, marker: 'absent' });
+    if (!archived || await archived.text() !== expected || row.epoch !== this.restoreReady()) throw new Error('conflict: verified restore evidence unavailable');
+  }
+
+  async recordRestoreVerified(input: { id: string; target: 'vault' | 'scheduler'; operator: string; requestId: string }): Promise<void> {
+    if (!input.operator || input.operator.length > 512 || !input.requestId || input.requestId.length > 256) throw new Error('invalid restore actor');
+    const row = this.ctx.storage.transactionSync(() => {
+      this.authorizeRestoreVerification(input);
+      const found = this.ctx.storage.sql.exec<{ target: string; epoch: number; state: string; verify_operator: string | null; verify_request_id: string | null }>(
+        'SELECT target, epoch, state, verify_operator, verify_request_id FROM restore_previews WHERE id = ?', input.id).one();
+      if (found.state === 'undo_recorded') {
+        this.ctx.storage.sql.exec("UPDATE restore_previews SET state = 'verifying', verify_operator = ?, verify_request_id = ? WHERE id = ?", input.operator, input.requestId, input.id);
+        return { ...found, state: 'verifying', verify_operator: input.operator, verify_request_id: input.requestId };
+      }
+      return found;
+    });
+    if (!row.verify_operator || !row.verify_request_id) throw new Error('conflict: restore verification attribution missing');
+    await this.archiveRestore(input.id, 'verified', { id: input.id, target: row.target, epoch: row.epoch,
+      operator: row.verify_operator, requestId: row.verify_request_id, marker: 'absent' });
+    this.ctx.storage.transactionSync(() => {
+      if (this.restoreReady() !== row.epoch) throw new Error('conflict: maintenance epoch changed');
+      const updated = this.ctx.storage.sql.exec("UPDATE restore_previews SET state = 'verified' WHERE id = ? AND state IN ('verifying', 'verified') RETURNING id", input.id).toArray();
+      if (!updated.length) throw new Error('conflict: restore verification changed');
+    });
+    await this.archiveRestore(input.id, `verify-attempt-${encodeURIComponent(input.requestId)}`,
+      { id: input.id, target: row.target, epoch: row.epoch, operator: input.operator, requestId: input.requestId });
+  }
+
   async recordRestoreBaseline(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string }): Promise<void> {
     if (!input.bookmark || input.bookmark.length > 512 || /\s/.test(input.bookmark)) throw new Error('invalid undo bookmark');
-    const row = this.ctx.storage.sql.exec<{ target: string; epoch: number; state: string }>('SELECT target, epoch, state FROM restore_previews WHERE id = ?', input.id).toArray()[0];
-    if (!row || row.target !== input.target || row.state !== 'consumed' || row.epoch !== this.restoreReady()) throw new Error('conflict: restore permit unavailable');
+    const row = this.ctx.storage.sql.exec<{ target: string; bookmark: string; epoch: number; state: string }>('SELECT target, bookmark, epoch, state FROM restore_previews WHERE id = ?', input.id).toArray()[0];
+    if (!row || row.target !== input.target || row.state !== 'consumed' || row.epoch !== this.restoreReady() || row.bookmark >= input.bookmark) throw new Error('conflict: restore permit unavailable');
     await this.archiveRestore(input.id, 'baseline', input);
     this.ctx.storage.transactionSync(() => {
       if (row.epoch !== this.restoreReady()) throw new Error('conflict: maintenance epoch changed');
       this.ctx.storage.sql.exec("UPDATE restore_previews SET undo_bookmark = ?, state = 'baseline_recorded' WHERE id = ? AND state = 'consumed'", input.bookmark, input.id);
     });
+  }
+
+  isLatestVerifiedRestore(input: { id: string }): boolean {
+    const row = this.ctx.storage.sql.exec<{ target: string; state: string }>('SELECT target, state FROM restore_previews WHERE id = ?', input.id).toArray()[0];
+    if (!row || row.state !== 'verified') return false;
+    const latest = this.ctx.storage.sql.exec<{ id: string }>("SELECT id FROM restore_previews WHERE target = ? AND state = 'verified' ORDER BY rowid DESC LIMIT 1", row.target).toArray()[0];
+    return latest?.id === input.id;
   }
 
   restoreStatus(input: { id?: string }): { id: string; target: string; bookmark: string; undo_bookmark: string; actual_undo_bookmark: string | null; epoch: number; state: string } | null {
@@ -196,6 +257,115 @@ export class OperationsState extends DurableObject<Env> {
       const existing = await this.env.OPERATIONS_ARCHIVE.get(key);
       if (!existing || await existing.text() !== content) throw new Error('conflict: publication archive differs');
     }
+  }
+
+  private async archiveDeletion(input: Deletion, phase: 'prepared' | 'completed'): Promise<void> {
+    const key = `deletions/${encodeURIComponent(input.operationId)}/${phase}.json`;
+    const content = JSON.stringify({ operationId: input.operationId, path: input.path, version: input.version, deletedAt: input.deletedAt, phase });
+    let written: R2Object | null = null;
+    try {
+      written = await this.env.OPERATIONS_ARCHIVE.put(key, content, {
+        onlyIf: new Headers({ 'If-None-Match': '*' }), httpMetadata: { contentType: 'application/json' },
+      });
+    } catch (error) {
+      if (!await this.env.OPERATIONS_ARCHIVE.head(key)) throw error;
+    }
+    if (!written) {
+      const existing = await this.env.OPERATIONS_ARCHIVE.get(key);
+      if (!existing || await existing.text() !== content) throw new Error('conflict: deletion archive differs');
+    }
+  }
+
+  deletionStatus(input: { path: string; version: number }): (Deletion & { completed: boolean }) | null {
+    if (!input.path || !Number.isSafeInteger(input.version) || input.version < 1) throw new Error('invalid deletion lookup');
+    const row = this.ctx.storage.sql.exec<{ operation_id: string; path: string; version: number; deleted_at: string; completed: number }>(
+      'SELECT operation_id, path, version, deleted_at, completed FROM vault_deletions WHERE path = ? AND version = ?', input.path, input.version,
+    ).toArray()[0];
+    return row ? { operationId: row.operation_id, path: row.path, version: row.version, deletedAt: row.deleted_at, completed: !!row.completed } : null;
+  }
+
+  deletionStatuses(input: { path: string; versions: number[] }): Array<Deletion & { completed: boolean }> {
+    if (!input.path || !Array.isArray(input.versions) || input.versions.length > 100 ||
+        input.versions.some(version => !Number.isSafeInteger(version) || version < 1)) throw new Error('invalid deletion lookup');
+    if (!input.versions.length) return [];
+    const placeholders = input.versions.map(() => '?').join(',');
+    const rows = this.ctx.storage.sql.exec<{ operation_id: string; path: string; version: number; deleted_at: string; completed: number }>(
+      `SELECT operation_id, path, version, deleted_at, completed FROM vault_deletions WHERE path = ? AND version IN (${placeholders})`, input.path, ...input.versions,
+    ).toArray();
+    return rows.map(row => ({ operationId: row.operation_id, path: row.path, version: row.version, deletedAt: row.deleted_at, completed: !!row.completed }));
+  }
+
+  async prepareDeletion(input: Deletion): Promise<void> {
+    if (!input.operationId || !input.path || !Number.isSafeInteger(input.version) || input.version < 1 || !Number.isFinite(Date.parse(input.deletedAt))) throw new Error('invalid deletion');
+    const id = crypto.randomUUID();
+    this.begin({ id, kind: 'deletion-prepare' });
+    let archiveStarted = false;
+    try {
+      this.ctx.storage.transactionSync(() => {
+        const existing = this.deletionStatus(input);
+        if (existing) {
+          if (existing.operationId !== input.operationId || existing.deletedAt !== input.deletedAt) throw new Error('conflict: deletion differs');
+          return;
+        }
+        this.ctx.storage.sql.exec('INSERT INTO vault_deletions (operation_id, path, version, deleted_at) VALUES (?, ?, ?, ?)',
+          input.operationId, input.path, input.version, input.deletedAt);
+      });
+      archiveStarted = true;
+      await this.archiveDeletion(input, 'prepared');
+      this.finish({ id });
+    } catch (error) {
+      if (!archiveStarted) this.finish({ id });
+      throw error;
+    }
+  }
+
+  async completeDeletion(input: Deletion): Promise<void> {
+    const id = crypto.randomUUID();
+    this.begin({ id, kind: 'deletion-complete' });
+    let archiveStarted = false;
+    try {
+      const existing = this.deletionStatus(input);
+      if (!existing || existing.operationId !== input.operationId || existing.deletedAt !== input.deletedAt) throw new Error('conflict: deletion differs');
+      archiveStarted = true;
+      await this.archiveDeletion(input, 'completed');
+      this.ctx.storage.sql.exec('UPDATE vault_deletions SET completed = 1 WHERE operation_id = ?', input.operationId);
+      this.finish({ id });
+    } catch (error) {
+      if (!archiveStarted) this.finish({ id });
+      throw error;
+    }
+  }
+
+  async recordSchedulerHistory(input: { revision: number; snapshot: string }): Promise<void> {
+    if (!Number.isSafeInteger(input.revision) || input.revision < 1 || typeof input.snapshot !== 'string' || !input.snapshot) throw new Error('invalid scheduler history');
+    const id = crypto.randomUUID();
+    this.begin({ id, kind: 'scheduler-history-archive' });
+    const key = `scheduler-history/${input.revision}.json`;
+    const content = JSON.stringify(input);
+    let written: R2Object | null = null;
+    try {
+      written = await this.env.OPERATIONS_ARCHIVE.put(key, content, { onlyIf: new Headers({ 'If-None-Match': '*' }), httpMetadata: { contentType: 'application/json' } });
+    } catch (error) {
+      if (!await this.env.OPERATIONS_ARCHIVE.head(key)) throw error;
+    }
+    if (!written) {
+      const existing = await this.env.OPERATIONS_ARCHIVE.get(key);
+      if (!existing || await existing.text() !== content) throw new Error('conflict: scheduler history differs');
+    }
+    this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const old = sql.exec<{ snapshot: string }>('SELECT snapshot FROM scheduler_history WHERE revision = ?', input.revision).toArray()[0];
+      if (old && old.snapshot !== input.snapshot) throw new Error('conflict: scheduler history differs');
+      if (!old) sql.exec('INSERT INTO scheduler_history VALUES (?, ?)', input.revision, input.snapshot);
+    });
+    this.finish({ id });
+  }
+
+  schedulerHistoryStatus(): { revision: number; snapshot: string | null; complete: boolean } {
+    const sql = this.ctx.storage.sql;
+    const latest = sql.exec<{ revision: number; snapshot: string }>('SELECT revision, snapshot FROM scheduler_history ORDER BY revision DESC LIMIT 1').toArray()[0];
+    const count = sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM scheduler_history').toArray()[0].count;
+    return { revision: latest?.revision ?? 0, snapshot: latest?.snapshot ?? null, complete: !!latest && count === latest.revision };
   }
 
   async preparePublication(input: Publication): Promise<void> {
@@ -404,7 +574,12 @@ export class OperationsState extends DurableObject<Env> {
       const content = JSON.stringify({ path: input.path, accountId, serviceTokenId, jobId: input.jobId });
       const key = `quarantines/${encodeURIComponent(input.jobId)}.json`;
       archived = true;
-      const written = await this.env.OPERATIONS_ARCHIVE.put(key, content, { onlyIf: new Headers({ 'If-None-Match': '*' }), httpMetadata: { contentType: 'application/json' } });
+      let written: R2Object | null = null;
+      try {
+        written = await this.env.OPERATIONS_ARCHIVE.put(key, content, { onlyIf: new Headers({ 'If-None-Match': '*' }), httpMetadata: { contentType: 'application/json' } });
+      } catch (error) {
+        if (!await this.env.OPERATIONS_ARCHIVE.head(key)) throw error;
+      }
       if (!written) {
         const existing = await this.env.OPERATIONS_ARCHIVE.get(key);
         if (!existing || await existing.text() !== content) throw new Error('conflict: quarantine archive differs');
@@ -426,7 +601,12 @@ export class OperationsState extends DurableObject<Env> {
     this.begin({ id, kind: 'target-retirement-readiness-archive' });
     const content = JSON.stringify({ path: input.path, accountId: input.accountId.toLowerCase(), serviceTokenId: input.serviceTokenId.toLowerCase(), jobId: input.jobId, replacementJobId: input.replacementJobId, requestId: input.requestId, checkedAt: input.checkedAt, version: input.version, acknowledged: input.acknowledged });
     const key = `retirement-readiness/${encodeURIComponent(input.jobId)}/${encodeURIComponent(input.requestId)}.json`;
-    const written = await this.env.OPERATIONS_ARCHIVE.put(key, content, { onlyIf: new Headers({ 'If-None-Match': '*' }), httpMetadata: { contentType: 'application/json' } });
+    let written: R2Object | null = null;
+    try {
+      written = await this.env.OPERATIONS_ARCHIVE.put(key, content, { onlyIf: new Headers({ 'If-None-Match': '*' }), httpMetadata: { contentType: 'application/json' } });
+    } catch (error) {
+      if (!await this.env.OPERATIONS_ARCHIVE.head(key)) throw error;
+    }
     if (!written) {
       const existing = await this.env.OPERATIONS_ARCHIVE.get(key);
       if (!existing || await existing.text() !== content) throw new Error('conflict: retirement readiness archive differs');
@@ -465,7 +645,14 @@ export default class Operations extends WorkerEntrypoint<Env> {
   consumeRestore(input: { id: string; target: 'vault' | 'scheduler' }) { return this.state().consumeRestore(input); }
   recordRestoreBaseline(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string }) { return this.state().recordRestoreBaseline(input); }
   recordRestoreUndo(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string }) { return this.state().recordRestoreUndo(input); }
+  authorizeRestoreVerification(input: { id: string; target: 'vault' | 'scheduler' }) { return this.state().authorizeRestoreVerification(input); }
+  recordRestoreVerified(input: { id: string; target: 'vault' | 'scheduler'; operator: string; requestId: string }) { return this.state().recordRestoreVerified(input); }
   preparePublication(input: Publication) { return this.state().preparePublication(input); }
+  prepareDeletion(input: Deletion) { return this.state().prepareDeletion(input); }
+  completeDeletion(input: Deletion) { return this.state().completeDeletion(input); }
+  deletionStatus(input: { path: string; version: number }) { return this.state().deletionStatus(input); }
+  deletionStatuses(input: { path: string; versions: number[] }) { return this.state().deletionStatuses(input); }
+  recordSchedulerHistory(input: { revision: number; snapshot: string }) { return this.state().recordSchedulerHistory(input); }
   completePublication(input: Publication) { return this.state().completePublication(input); }
   publicationHighWater(input: { path: string }) { return this.state().publicationHighWater(input); }
   publicationRecord(input: { operationId: string }) { return this.state().publicationRecord(input); }
@@ -489,6 +676,7 @@ export default class Operations extends WorkerEntrypoint<Env> {
 export class OperationsAdmin extends WorkerEntrypoint<Env> {
   private state() { return this.env.OPERATIONS.getByName('control'); }
   status() { return this.state().status(); }
+  schedulerHistoryStatus() { return this.state().schedulerHistoryStatus(); }
   outstandingAdmissions(input: { after?: string; limit: number }) { return this.state().outstandingAdmissions(input); }
   pause() { return this.state().pause(); }
   createRestorePreview(input: RestorePreview) { return this.state().createRestorePreview(input); }
@@ -496,5 +684,7 @@ export class OperationsAdmin extends WorkerEntrypoint<Env> {
   claimRestore(input: RestoreActor) { return this.state().claimRestore(input); }
   cancelRestorePreview(input: RestoreActor) { return this.state().cancelRestorePreview(input); }
   restoreStatus(input: { id?: string }) { return this.state().restoreStatus(input); }
+  verifiedRestoreEvidence(input: { id: string; target: 'vault' | 'scheduler' }) { return this.state().verifiedRestoreEvidence(input); }
+  isLatestVerifiedRestore(input: { id: string }) { return this.state().isLatestVerifiedRestore(input); }
   publicationPath(input: { path: string }) { return this.state().publicationPath(input); }
 }

@@ -66,7 +66,7 @@ function makeKv() {
     async readVersion({itemId}) { if (!items.has(itemId)) throw new Error('not found'); return {data:structuredClone(items.get(itemId))}; },
   };
   const INTEGRITY_KEY = Buffer.alloc(32, 7).toString('base64');
-  const OPERATIONS = {begin: async ({id}) => ({id,epoch:1}), finish: async () => {}, preparePublication: async () => {}, completePublication: async () => {}, publicationRecord: async () => ({}), publicationHighWater: async () => 0};
+  const OPERATIONS = {begin: async ({id}) => ({id,epoch:1}), finish: async () => {}, preparePublication: async () => {}, completePublication: async () => {}, publicationRecord: async () => ({}), publicationHighWater: async () => 0, deletionStatus: async () => null, prepareDeletion: async () => {}, completeDeletion: async () => {}};
   const vault = new Vault(context, {ADAPTER:adapter, INTEGRITY_KEY, OPERATIONS});
   return new KV({}, {VAULT:{getByName:()=>vault},ADAPTER:adapter, INTEGRITY_KEY, OPERATIONS});
 }

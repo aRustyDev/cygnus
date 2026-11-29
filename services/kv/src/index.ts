@@ -4,6 +4,7 @@ import { signSecret, verifySecret } from '../../shared/integrity';
 type SecretData = Record<string, unknown>;
 type VersionRow = { path: string; version: number; item_id: string; digest: string; created_at: string; deleted_at: string | null };
 type PendingRow = { path: string; version: number; operation_id: string; digest: string | null; kind: string; created_at: string };
+type Deletion = { operationId: string; path: string; version: number; deletedAt: string };
 type VaultEnv = { INTEGRITY_KEY: string; VAULT: DurableObjectNamespace<Vault>; ADAPTER: Fetcher & {
   stageVersion(input: { operationId: string; path: string; version: number; data: SecretData }): Promise<{ itemId: string }>;
   findStagedVersion(input: { operationId: string }): Promise<{ itemId: string } | null>;
@@ -15,9 +16,15 @@ type VaultEnv = { INTEGRITY_KEY: string; VAULT: DurableObjectNamespace<Vault>; A
   completePublication(input: { operationId: string; path: string; version: number; itemId: string; digest: string }): Promise<void>;
   publicationRecord(input: { operationId: string }): Promise<{ path: string; version: number } | null>;
   publicationHighWater(input: { path: string }): Promise<number>;
+  prepareDeletion(input: Deletion): Promise<void>;
+  completeDeletion(input: Deletion): Promise<void>;
+  deletionStatus(input: { path: string; version: number }): Promise<Deletion | null>;
+  deletionStatuses(input: { path: string; versions: number[] }): Promise<Array<Deletion & { completed: boolean }>>;
   consumeRestore(input: { id: string; target: 'vault' | 'scheduler' }): Promise<{ bookmark: string }>;
   recordRestoreBaseline(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string }): Promise<void>;
   recordRestoreUndo(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string }): Promise<void>;
+  authorizeRestoreVerification(input: { id: string; target: 'vault' | 'scheduler' }): Promise<void>;
+  recordRestoreVerified(input: { id: string; target: 'vault' | 'scheduler'; operator: string; requestId: string }): Promise<void>;
 } };
 
 function fail(message: string): never { throw new Error(message); }
@@ -35,6 +42,7 @@ export class Vault extends DurableObject<VaultEnv> {
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS stage_attempts (operation_id TEXT PRIMARY KEY)`);
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS rotation_receipts (operation_id TEXT PRIMARY KEY, path TEXT NOT NULL, version INTEGER NOT NULL, digest TEXT NOT NULL)`);
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS publication_outbox (operation_id TEXT PRIMARY KEY, path TEXT NOT NULL, version INTEGER NOT NULL, item_id TEXT NOT NULL, digest TEXT NOT NULL)`);
+      ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS deletion_outbox (operation_id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, version INTEGER NOT NULL, deleted_at TEXT NOT NULL, committed INTEGER NOT NULL DEFAULT 0)`);
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS quarantined_paths (path TEXT PRIMARY KEY, job_id TEXT NOT NULL)`);
 
     });
@@ -53,6 +61,7 @@ export class Vault extends DurableObject<VaultEnv> {
           const row = sql.exec<VersionRow>('SELECT * FROM versions WHERE path = ? AND version = ?', finished.path, finished.version).toArray()[0];
           return { path: row.path, version: row.version, operation_id: input.operationId, digest: input.digest, kind: input.kind, created_at: row.created_at };
         }
+        if (sql.exec('SELECT path FROM deletion_outbox WHERE path = ?', input.path).toArray().length) fail('conflict: deletion is pending');
         const current = sql.exec<{ current_version: number; managed: number }>('SELECT current_version, managed FROM paths WHERE path = ?', input.path).toArray()[0];
         const existing = sql.exec<PendingRow>('SELECT * FROM pending WHERE path = ?', input.path).toArray()[0];
         if (existing) {
@@ -105,6 +114,13 @@ export class Vault extends DurableObject<VaultEnv> {
           // Keep the outbox entry until the independent archive confirms it.
         }
       }
+      const deletions = this.ctx.storage.sql.exec<{ operation_id: string; path: string; version: number; deleted_at: string }>(
+        'SELECT operation_id, path, version, deleted_at FROM deletion_outbox ORDER BY operation_id LIMIT 100',
+      ).toArray();
+      for (const row of deletions) {
+        try { await this.processDeletion({ operationId: row.operation_id, path: row.path, version: row.version, deletedAt: row.deleted_at }); }
+        catch { /* Retain the deletion until its tombstone and pointer state are reconciled. */ }
+      }
       const rows = this.ctx.storage.sql.exec<PendingRow>("SELECT * FROM pending WHERE kind = 'write'").toArray();
       for (const row of rows) {
         try {
@@ -120,7 +136,8 @@ export class Vault extends DurableObject<VaultEnv> {
         }
       }
       if (this.ctx.storage.sql.exec("SELECT path FROM pending WHERE kind = 'write' LIMIT 1").toArray().length ||
-          this.ctx.storage.sql.exec('SELECT operation_id FROM publication_outbox LIMIT 1').toArray().length) {
+          this.ctx.storage.sql.exec('SELECT operation_id FROM publication_outbox LIMIT 1').toArray().length ||
+          this.ctx.storage.sql.exec('SELECT operation_id FROM deletion_outbox LIMIT 1').toArray().length) {
         await this.ctx.storage.setAlarm(Date.now() + 300_000);
       }
     } finally {
@@ -134,11 +151,27 @@ export class Vault extends DurableObject<VaultEnv> {
 
   async applyRestore(input: { id: string }): Promise<void> {
     const permit = await this.env.OPERATIONS.consumeRestore({ id: input.id, target: 'vault' });
+    // Persist a unique marker after the selected bookmark. Its absence after
+    // restart proves the SQLite state crossed this point in the restore.
+    this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS cygnus_restore_markers (id TEXT PRIMARY KEY)');
+    this.ctx.storage.sql.exec('INSERT INTO cygnus_restore_markers (id) VALUES (?)', input.id);
+    await this.ctx.storage.sync();
     const baseline = await this.ctx.storage.getCurrentBookmark();
+    if (permit.bookmark >= baseline) throw new Error('conflict: restore bookmark does not precede marker');
+    if (!this.ctx.storage.sql.exec('SELECT id FROM cygnus_restore_markers WHERE id = ?', input.id).toArray().length) throw new Error('conflict: restore marker missing');
     await this.env.OPERATIONS.recordRestoreBaseline({ id: input.id, target: 'vault', bookmark: baseline });
     const undo = await this.ctx.storage.onNextSessionRestoreBookmark(permit.bookmark);
     try { await this.env.OPERATIONS.recordRestoreUndo({ id: input.id, target: 'vault', bookmark: undo }); }
     finally { this.ctx.abort('Restore scheduled; maintenance remains active'); }
+  }
+
+  async verifyRestore(input: { id: string; operator: string; requestId: string }): Promise<void> {
+    await this.env.OPERATIONS.authorizeRestoreVerification({ id: input.id, target: 'vault' });
+    const table = this.ctx.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'cygnus_restore_markers'").toArray();
+    if (table.length && this.ctx.storage.sql.exec('SELECT id FROM cygnus_restore_markers WHERE id = ?', input.id).toArray().length) {
+      throw new Error('conflict: target has not crossed the restore marker');
+    }
+    await this.env.OPERATIONS.recordRestoreVerified({ ...input, target: 'vault' });
   }
 
   async bookmarkForTime(input: { timestamp: number }): Promise<string> {
@@ -254,16 +287,47 @@ export class Vault extends DurableObject<VaultEnv> {
 
   async delete(input: { path: string; requestId: string }): Promise<void> {
     return this.guardMutation('delete', async () => {
+      const sql = this.ctx.storage.sql;
+      const current = sql.exec<{ current_version: number; managed: number }>('SELECT current_version, managed FROM paths WHERE path = ?', input.path).toArray()[0];
+      if (!current?.current_version) return;
+      if (current.managed) fail('forbidden: managed credential');
+      if (sql.exec('SELECT path FROM pending WHERE path = ?', input.path).toArray().length) fail('conflict: a write is pending');
+      const version = sql.exec<VersionRow>('SELECT * FROM versions WHERE path = ? AND version = ?', input.path, current.current_version).toArray()[0];
+      if (!version) fail('integrity: current version missing');
+      const existing = await this.env.OPERATIONS.deletionStatus({ path: input.path, version: current.current_version });
+      const proposed: Deletion = existing ?? { operationId: input.requestId, path: input.path, version: current.current_version, deletedAt: version.deleted_at ?? new Date().toISOString() };
+      const alarm = await this.ctx.storage.getAlarm();
+      if (alarm === null || alarm > Date.now() + 1000) await this.ctx.storage.setAlarm(Date.now() + 1000);
+      const row = this.ctx.storage.transactionSync(() => {
+        const sql = this.ctx.storage.sql;
+        const latest = sql.exec<{ current_version: number; managed: number }>('SELECT current_version, managed FROM paths WHERE path = ?', input.path).toArray()[0];
+        if (!latest || latest.current_version !== current.current_version || latest.managed) fail('conflict: current version changed');
+        if (sql.exec('SELECT path FROM pending WHERE path = ?', input.path).toArray().length) fail('conflict: a write is pending');
+        const pending = sql.exec<{ operation_id: string; path: string; version: number; deleted_at: string }>('SELECT operation_id, path, version, deleted_at FROM deletion_outbox WHERE path = ?', input.path).toArray()[0];
+        if (pending) return { operationId: pending.operation_id, path: pending.path, version: pending.version, deletedAt: pending.deleted_at };
+        sql.exec('INSERT INTO deletion_outbox (operation_id, path, version, deleted_at) VALUES (?, ?, ?, ?)', proposed.operationId, proposed.path, proposed.version, proposed.deletedAt);
+        return proposed;
+      });
+      await this.processDeletion(row);
+    });
+  }
+
+  async processDeletion(input: Deletion): Promise<void> {
+    return this.guardMutation('processDeletion', async () => {
+      await this.env.OPERATIONS.prepareDeletion(input);
       this.ctx.storage.transactionSync(() => {
         const sql = this.ctx.storage.sql;
-        const current = sql.exec<{ current_version: number; managed: number }>('SELECT current_version, managed FROM paths WHERE path = ?', input.path).toArray()[0];
-        if (!current?.current_version) return;
-        if (current.managed) fail('forbidden: managed credential');
-        if (sql.exec('SELECT path FROM pending WHERE path = ?', input.path).toArray().length) fail('conflict: a write is pending');
-        const now = new Date().toISOString();
-        sql.exec('UPDATE versions SET deleted_at = ? WHERE path = ? AND version = ? AND deleted_at IS NULL', now, input.path, current.current_version);
-        sql.exec('INSERT OR IGNORE INTO audit_outbox VALUES (?, ?, ?, ?, ?)', input.requestId, 'delete', input.path, current.current_version, now);
+        const outbox = sql.exec<{ path: string; version: number; deleted_at: string }>('SELECT path, version, deleted_at FROM deletion_outbox WHERE operation_id = ?', input.operationId).toArray()[0];
+        const row = sql.exec<{ deleted_at: string | null }>('SELECT deleted_at FROM versions WHERE path = ? AND version = ?', input.path, input.version).toArray()[0];
+        if (!outbox && row?.deleted_at === input.deletedAt) return;
+        if (!outbox || outbox.path !== input.path || outbox.version !== input.version || outbox.deleted_at !== input.deletedAt) fail('conflict: deletion changed');
+        if (!row || (row.deleted_at && row.deleted_at !== input.deletedAt)) fail('conflict: deleted version changed');
+        sql.exec('UPDATE versions SET deleted_at = ? WHERE path = ? AND version = ?', input.deletedAt, input.path, input.version);
+        sql.exec('UPDATE deletion_outbox SET committed = 1 WHERE operation_id = ?', input.operationId);
+        sql.exec('INSERT OR IGNORE INTO audit_outbox VALUES (?, ?, ?, ?, ?)', input.operationId, 'delete', input.path, input.version, input.deletedAt);
       });
+      await this.env.OPERATIONS.completeDeletion(input);
+      this.ctx.storage.sql.exec('DELETE FROM deletion_outbox WHERE operation_id = ? AND committed = 1', input.operationId);
     });
   }
 
@@ -379,6 +443,7 @@ export default class KvWorker extends WorkerEntrypoint<VaultEnv> {
     if (completed) {
       if (completed.path !== input.path) fail('conflict: operation ID reused');
       const row = await this.vault().get({ path: input.path, version: completed.version });
+      if (await this.env.OPERATIONS.deletionStatus({ path: row.path, version: row.version })) fail('not_found: secret version');
       if (!await verifySecret(this.env.INTEGRITY_KEY, row.path, input.data, row.digest, row.version, row.item_id)) fail('conflict: operation ID reused');
       await this.vault().commit({ path: input.path, operationId, itemId: row.item_id, digest: row.digest });
       return { created_time: row.created_at, deletion_time: row.deleted_at ?? '', destroyed: false, version: row.version };
@@ -424,6 +489,7 @@ export default class KvWorker extends WorkerEntrypoint<VaultEnv> {
 
   async read(input: { path: string; version?: number }) {
     const row = await this.vault().get(input);
+    if (await this.env.OPERATIONS.deletionStatus({ path: row.path, version: row.version })) fail('not_found: secret version');
     const result = await this.env.ADAPTER.readVersion({ itemId: row.item_id });
     if (!await verifySecret(this.env.INTEGRITY_KEY, row.path, result.data, row.digest, row.version, row.item_id)) fail('integrity: secret content differs or requires trusted re-import');
     return { data: result.data, metadata: { created_time: row.created_at, deletion_time: row.deleted_at ?? '', destroyed: false, version: row.version } };
@@ -482,12 +548,24 @@ export class VaultRecovery extends WorkerEntrypoint<VaultEnv> {
   private vault() { return this.env.VAULT.getByName('default'); }
   currentBookmark() { return this.vault().currentBookmark(); }
   applyRestore(input: { id: string }) { return this.vault().applyRestore(input); }
+  verifyRestore(input: { id: string; operator: string; requestId: string }) { return this.vault().verifyRestore(input); }
   bookmarkForTime(input: { timestamp: number }) { return this.vault().bookmarkForTime(input); }
   paths(input: { after?: string; limit: number }) { return this.vault().recoveryPaths(input); }
-  inspect(input: { path: string }) { return this.vault().recoveryPath(input); }
-  versions(input: { path: string; afterVersion?: number; limit: number }) { return this.vault().recoveryVersions(input); }
+  async inspect(input: { path: string }) {
+    const row = await this.vault().recoveryPath(input);
+    if (!row) return null;
+    const deletion = row.currentVersion ? await this.env.OPERATIONS.deletionStatus({ path: input.path, version: row.currentVersion }) : null;
+    return { ...row, tombstone: deletion };
+  }
+  async versions(input: { path: string; afterVersion?: number; limit: number }) {
+    const rows = await this.vault().recoveryVersions(input);
+    const tombstones = await this.env.OPERATIONS.deletionStatuses({ path: input.path, versions: rows.map(row => row.version) });
+    const byVersion = new Map(tombstones.map(row => [row.version, row]));
+    return rows.map(row => ({ ...row, tombstone: byVersion.get(row.version) ?? null }));
+  }
   async verifyActive(input: { path: string }): Promise<{ version: number; itemId: string }> {
     const row = await this.vault().get(input);
+    if (await this.env.OPERATIONS.deletionStatus({ path: row.path, version: row.version })) fail('not_found: secret version');
     const { data } = await this.env.ADAPTER.readVersion({ itemId: row.item_id });
     if (!await verifySecret(this.env.INTEGRITY_KEY, row.path, data, row.digest, row.version, row.item_id)) fail('integrity: recovery item mismatch');
     const current = await this.vault().get(input);

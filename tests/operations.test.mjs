@@ -62,15 +62,15 @@ test('restore preview and one-time apply require drained maintenance and archive
   assert.throws(() => state.consumeRestore({ id: input.id, target: 'scheduler' }), /permit/);
   assert.equal(state.consumeRestore({ id: input.id, target: 'vault' }).bookmark, 'target');
   assert.throws(() => state.consumeRestore({ id: input.id, target: 'vault' }), /permit/);
-  await state.recordRestoreBaseline({ id: input.id, target: 'vault', bookmark: 'baseline-undo' });
+  await state.recordRestoreBaseline({ id: input.id, target: 'vault', bookmark: 'zzz-baseline-undo' });
   await state.recordRestoreUndo({ id: input.id, target: 'vault', bookmark: 'exact-undo' });
   const status = state.restoreStatus({ id: input.id });
-  assert.equal(status.undo_bookmark, 'baseline-undo');
+  assert.equal(status.undo_bookmark, 'zzz-baseline-undo');
   assert.equal(status.actual_undo_bookmark, 'exact-undo');
   assert.equal(status.state, 'undo_recorded');
   assert.equal(state.status().maintenance, true);
   const archived = await state.env.OPERATIONS_ARCHIVE.get(`restores/${input.id}/baseline.json`);
-  assert.equal(JSON.parse(await archived.text()).bookmark, 'baseline-undo');
+  assert.equal(JSON.parse(await archived.text()).bookmark, 'zzz-baseline-undo');
 });
 
 test('restore preview may be cancelled before claim but cannot be cancelled after apply starts', async () => {
@@ -270,6 +270,32 @@ test('quarantine permanently blocks the old token and path while leaving other t
   await assert.rejects(state.recordRetirementReadiness({ ...target, replacementJobId: 'different', requestId: 'r', checkedAt: '2026-01-01T00:00:00Z', version: 1, acknowledged: [{ role: 'reader', subject: 'workload' }] }), /archive differs/);
 });
 
+test('quarantine and readiness archives recover lost acknowledgements with locked objects', async () => {
+  const state = fixture();
+  const archive = state.env.OPERATIONS_ARCHIVE;
+  const originalPut = archive.put;
+  const attempted = new Set();
+  const visible = new Set();
+  archive.head = async key => visible.has(key) ? archive.get(key) : null;
+  archive.put = async (key, value, options) => {
+    if (!attempted.has(key)) {
+      attempted.add(key);
+      await originalPut(key, value, options);
+      throw Error('lost acknowledgement');
+    }
+    throw Error('ObjectLockedByBucketPolicy');
+  };
+  const target = { path: 'old/path', accountId: 'a'.repeat(32), serviceTokenId: 'b'.repeat(36), jobId: 'old-job' };
+  await assert.rejects(state.quarantineTarget(target), /lost acknowledgement/);
+  visible.add('quarantines/old-job.json');
+  await state.quarantineTarget(target);
+  const readiness = { ...target, replacementJobId: 'new-job', requestId: 'request', checkedAt: '2026-01-01T00:00:00Z', version: 1, acknowledged: [{ role: 'reader', subject: 'workload' }] };
+  await assert.rejects(state.recordRetirementReadiness(readiness), /lost acknowledgement/);
+  visible.add('retirement-readiness/old-job/request.json');
+  await state.recordRetirementReadiness(readiness);
+  await assert.rejects(state.recordRetirementReadiness({ ...readiness, version: 2 }), /archive differs/);
+});
+
 test('publication archive is idempotent and blocks reuse or concurrent unresolved publication', async () => {
   const state = fixture();
   const first = { operationId: 'op-1', path: 'path', version: 4, itemId: 'item-1', digest: 'digest-1' };
@@ -284,6 +310,38 @@ test('publication archive is idempotent and blocks reuse or concurrent unresolve
   assert.equal(state.publicationRecords({ limit: 10 })[0].completed, 1);
   await assert.rejects(state.preparePublication({ ...first, operationId: 'op-2', version: 3 }), /high-water/);
   await state.preparePublication({ ...first, operationId: 'op-2', version: 5 });
+});
+
+test('scheduler history is immutable and reports gaps before reconciliation', async () => {
+  const state = fixture();
+  await state.recordSchedulerHistory({ revision: 2, snapshot: '{"jobs":[]}' });
+  assert.equal(state.schedulerHistoryStatus().complete, false);
+  await state.recordSchedulerHistory({ revision: 1, snapshot: '{}' });
+  await state.recordSchedulerHistory({ revision: 2, snapshot: '{"jobs":[]}' });
+  assert.deepEqual(state.schedulerHistoryStatus(), { revision: 2, snapshot: '{"jobs":[]}', complete: true });
+  await assert.rejects(state.recordSchedulerHistory({ revision: 2, snapshot: '{"jobs":[1]}' }), /history differs/);
+});
+
+test('scheduler history reconciles lost acknowledgements when the archive locks existing objects', async () => {
+  const state = fixture();
+  const archive = state.env.OPERATIONS_ARCHIVE;
+  const originalPut = archive.put;
+  let first = true, visible = false;
+  archive.head = async key => visible ? archive.get(key) : null;
+  archive.put = async (key, value, options) => {
+    if (first) {
+      first = false;
+      await originalPut(key, value, options);
+      throw Error('lost acknowledgement');
+    }
+    throw Error('ObjectLockedByBucketPolicy');
+  };
+  const snapshot = { revision: 1, snapshot: '{"jobs":[]}' };
+  await assert.rejects(state.recordSchedulerHistory(snapshot), /lost acknowledgement/);
+  visible = true;
+  await state.recordSchedulerHistory(snapshot);
+  assert.deepEqual(state.schedulerHistoryStatus(), { revision: 1, snapshot: snapshot.snapshot, complete: true });
+  await assert.rejects(state.recordSchedulerHistory({ ...snapshot, snapshot: '{}' }), /history differs/);
 });
 
 test('reconciliation evidence reports latest publication and unresolved issuance', async () => {
@@ -350,6 +408,50 @@ test('uncertain publication archive keeps an admission outstanding', async () =>
   assert.equal(state.publicationHighWater({ path: 'path' }), 1);
 });
 
+test('independent deletion tombstones are immutable and survive completion retries', async () => {
+  const state = fixture();
+  const deletion = { operationId: 'delete-1', path: 'key', version: 2, deletedAt: '2026-01-01T00:00:00.000Z' };
+  await state.prepareDeletion(deletion);
+  await state.prepareDeletion(deletion);
+  assert.equal(state.deletionStatus({ path: 'key', version: 2 }).completed, false);
+  assert.equal(state.deletionStatus({ path: 'key', version: 1 }), null);
+  await assert.rejects(state.prepareDeletion({ ...deletion, operationId: 'other' }), /differs/);
+  await state.completeDeletion(deletion);
+  await state.completeDeletion(deletion);
+  assert.equal(state.deletionStatus({ path: 'key', version: 2 }).completed, true);
+  assert.deepEqual(state.deletionStatuses({ path: 'key', versions: [1, 2] }).map(item => item.version), [2]);
+  const archive = await state.env.OPERATIONS_ARCHIVE.get('deletions/delete-1/completed.json');
+  assert.equal(JSON.parse(await archive.text()).deletedAt, deletion.deletedAt);
+});
+
+test('a failed deletion archive still records the conservative tombstone and fences maintenance', async () => {
+  const state = fixture();
+  const archive = state.env.OPERATIONS_ARCHIVE;
+  archive.put = async () => { throw Error('outcome unknown'); };
+  const deletion = { operationId: 'delete-1', path: 'key', version: 1, deletedAt: '2026-01-01T00:00:00.000Z' };
+  await assert.rejects(state.prepareDeletion(deletion), /outcome unknown/);
+  assert.equal(state.deletionStatus({ path: 'key', version: 1 }).operationId, 'delete-1');
+  assert.equal(state.status().outstanding, 1);
+  state.pause();
+  assert.throws(() => state.resume(), /not drained/);
+});
+
+test('deletion completion accepts a lost R2 acknowledgement only after content confirmation', async () => {
+  const state = fixture();
+  const deletion = { operationId: 'delete-1', path: 'key', version: 1, deletedAt: '2026-01-01T00:00:00.000Z' };
+  await state.prepareDeletion(deletion);
+  const archive = state.env.OPERATIONS_ARCHIVE;
+  const put = archive.put;
+  archive.put = async (key, value, options) => {
+    const result = await put(key, value, options);
+    if (key.endsWith('/completed.json')) throw Error('acknowledgement lost');
+    return result;
+  };
+  await state.completeDeletion(deletion);
+  assert.equal(state.deletionStatus({ path: 'key', version: 1 }).completed, true);
+  assert.equal(state.status().outstanding, 0);
+});
+
 test('token registry pages without skipping and idle cleanup is fenced by writers and generation', () => {
   const state = fixture();
   const ids = Array.from({ length: 102 }, (_, n) => n.toString(16).padStart(64, '0'));
@@ -395,4 +497,67 @@ test('outstanding admission inspection is bounded, ordered, and excludes finishe
   assert.deepEqual(state.outstandingAdmissions({ limit: 1 }).map(row => row.id), ['operation-a']);
   assert.deepEqual(state.outstandingAdmissions({ after: 'operation-a', limit: 10 }).map(row => row.id), ['operation-c']);
   assert.throws(() => state.outstandingAdmissions({ limit: 101 }), /invalid admissions/);
+});
+
+test('restore verification requires confirmed scheduling, archives attribution, and enables a second preview', async () => {
+  const state = fixture();
+  state.pause();
+  const preview = { id: '11111111-1111-4111-8111-111111111111', target: 'vault', bookmark: 'a-target', undoBookmark: 'z-before', reason: 'drill', operator: 'admin:one', requestId: 'preview' };
+  const verify = { id: preview.id, target: preview.target, operator: 'admin:two', requestId: 'verify-first' };
+  await state.createRestorePreview(preview);
+  await assert.rejects(state.recordRestoreVerified(verify), /scheduling is not confirmed/);
+  await state.claimRestore({ id: preview.id, operator: 'admin:one', requestId: 'apply' });
+  state.consumeRestore({ id: preview.id, target: 'vault' });
+  await assert.rejects(state.recordRestoreBaseline({ id: preview.id, target: 'vault', bookmark: 'a-target' }), /permit/);
+  await state.recordRestoreBaseline({ id: preview.id, target: 'vault', bookmark: 'z-after-marker' });
+  await assert.rejects(state.recordRestoreVerified(verify), /scheduling is not confirmed/);
+  await state.recordRestoreUndo({ id: preview.id, target: 'vault', bookmark: 'undo' });
+  const put = state.env.OPERATIONS_ARCHIVE.put;
+  state.env.OPERATIONS_ARCHIVE.put = async () => { throw Error('archive offline'); };
+  await assert.rejects(state.recordRestoreVerified(verify), /archive offline/);
+  assert.equal(state.restoreStatus({ id: preview.id }).state, 'verifying');
+  const second = { ...preview, id: '22222222-2222-4222-8222-222222222222', target: 'scheduler' };
+  await assert.rejects(state.createRestorePreview(second), /already pending/);
+  state.env.OPERATIONS_ARCHIVE.put = put;
+  await state.recordRestoreVerified({ ...verify, operator: 'admin:three', requestId: 'verify-retry' });
+  assert.equal(state.restoreStatus({ id: preview.id }).state, 'verified');
+  const evidence = JSON.parse(await (await state.env.OPERATIONS_ARCHIVE.get(`restores/${preview.id}/verified.json`)).text());
+  assert.equal(evidence.operator, 'admin:two');
+  assert.equal(evidence.requestId, 'verify-first');
+  assert.equal(evidence.marker, 'absent');
+  await state.verifiedRestoreEvidence({ id: preview.id, target: 'vault' });
+  const get = state.env.OPERATIONS_ARCHIVE.get;
+  state.env.OPERATIONS_ARCHIVE.get = async () => null;
+  await assert.rejects(state.verifiedRestoreEvidence({ id: preview.id, target: 'vault' }), /evidence unavailable/);
+  state.env.OPERATIONS_ARCHIVE.get = async () => ({ text: async () => '{"marker":"forged"}' });
+  await assert.rejects(state.verifiedRestoreEvidence({ id: preview.id, target: 'vault' }), /evidence unavailable/);
+  state.env.OPERATIONS_ARCHIVE.get = get;
+  await state.createRestorePreview(second);
+  assert.equal(state.restoreStatus({ id: second.id }).state, 'preview');
+  assert.equal(state.status().maintenance, true);
+});
+
+test('undo preview is atomically restricted to the latest verified restore and its exact undo bookmark', async () => {
+  const state = fixture();
+  state.pause();
+  const make = async (id, undo) => {
+    await state.createRestorePreview({ id, target: 'vault', bookmark: 'a-target', undoBookmark: 'z-preview', reason: 'drill', operator: 'admin:one', requestId: `preview-${id}` });
+    await state.claimRestore({ id, operator: 'admin:one', requestId: `claim-${id}` });
+    state.consumeRestore({ id, target: 'vault' });
+    await state.recordRestoreBaseline({ id, target: 'vault', bookmark: 'z-baseline' });
+    await state.recordRestoreUndo({ id, target: 'vault', bookmark: undo });
+    await state.recordRestoreVerified({ id, target: 'vault', operator: 'admin:one', requestId: `verify-${id}` });
+  };
+  const first = '11111111-1111-4111-8111-111111111111';
+  const second = '22222222-2222-4222-8222-222222222222';
+  const undoId = '33333333-3333-4333-8333-333333333333';
+  await make(first, 'm-undo-first');
+  await make(second, 'm-undo-second');
+  const candidate = { id: undoId, target: 'vault', bookmark: 'm-undo-first', undoBookmark: 'z-current', reason: 'undo', operator: 'admin:one', requestId: 'undo', undoOf: first };
+  await assert.rejects(state.createRestorePreview(candidate), /no longer the latest/);
+  await assert.rejects(state.createRestorePreview({ ...candidate, undoOf: second }), /no longer the latest/);
+  await state.createRestorePreview({ ...candidate, undoOf: second, bookmark: 'm-undo-second' });
+  const archived = JSON.parse(await (await state.env.OPERATIONS_ARCHIVE.get(`restores/${undoId}/preview.json`)).text());
+  assert.equal(archived.undoOf, second);
+  assert.equal(archived.bookmark, 'm-undo-second');
 });

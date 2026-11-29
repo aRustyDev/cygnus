@@ -36,7 +36,7 @@ function fixture() {
   let failVerify = false;
   const auditEvents = new Map();
   const env = {
-    OPERATIONS: { async begin({ id }) { return { id, epoch: 1 }; }, async finish() {} },
+    OPERATIONS: { async begin({ id }) { return { id, epoch: 1 }; }, async finish() {}, async recordSchedulerHistory() {} },
     ALLOWED_PROBE_HOSTS: 'probe.example.com',
     SCHEDULER: { getByName: () => sched },
     ROTATION_WORKFLOW: {
@@ -73,18 +73,20 @@ function fixture() {
 test('scheduler restore archives baseline before scheduling and aborts on undo archival failure', async () => {
   const f = fixture();
   const events = [];
-  f.env.OPERATIONS.consumeRestore = async () => { events.push('consume'); return { bookmark: 'target' }; };
+  f.env.OPERATIONS.consumeRestore = async () => { events.push('consume'); return { bookmark: 'aaa-target' }; };
   f.env.OPERATIONS.recordRestoreBaseline = async ({ bookmark }) => { events.push(`baseline:${bookmark}`); };
   f.env.OPERATIONS.recordRestoreUndo = async () => { events.push('undo'); throw Error('archive unavailable'); };
   f.sched.ctx.storage.getCurrentBookmark = async () => 'baseline';
   f.sched.ctx.storage.onNextSessionRestoreBookmark = async bookmark => { events.push(`schedule:${bookmark}`); return 'exact-undo'; };
   f.sched.ctx.abort = () => { events.push('abort'); };
+  f.sched.ctx.storage.sync = async () => { events.push('sync'); };
   await assert.rejects(f.sched.applyRestore({ id: 'preview' }), /archive unavailable/);
-  assert.deepEqual(events, ['consume', 'baseline:baseline', 'schedule:target', 'undo', 'abort']);
+  assert.deepEqual(events, ['consume', 'sync', 'baseline:baseline', 'schedule:aaa-target', 'undo', 'abort']);
   events.length = 0;
+  f.sched.ctx.storage.sql.exec('DELETE FROM cygnus_restore_markers');
   f.env.OPERATIONS.recordRestoreBaseline = async () => { events.push('baseline-failed'); throw Error('baseline unavailable'); };
   await assert.rejects(f.sched.applyRestore({ id: 'preview' }), /baseline unavailable/);
-  assert.deepEqual(events, ['consume', 'baseline-failed']);
+  assert.deepEqual(events, ['consume', 'sync', 'baseline-failed']);
 });
 
 test('verification retry reconciles the staged item without issuing twice', async () => {
@@ -367,6 +369,27 @@ test('scheduler alarm leaves storage unchanged during maintenance and cron drain
   assert.ok(f.auditEvents.has('maintenance-test:rotation-configured'));
 });
 
+test('scheduler history captures post-transaction state and retries failed archive', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config);
+  const job = await f.worker.start({ path: f.config.path });
+  await f.workflow.run({ payload: { jobId: job.jobId } }, f.step);
+  const before = f.sched.historyState();
+  assert.ok(before.pending > 0);
+  const snapshot = JSON.parse(before.snapshot);
+  assert.equal(snapshot.adoption[0].job_id, job.jobId);
+  assert.equal(snapshot.schedules[0].path, f.config.path);
+  f.env.OPERATIONS.recordSchedulerHistory = async () => { throw Error('archive down'); };
+  await assert.rejects(f.sched.drainHistory(), /archive down/);
+  assert.equal(f.sched.historyState().pending, before.pending);
+  const stored = [];
+  f.env.OPERATIONS.recordSchedulerHistory = async row => stored.push(row);
+  await f.sched.drainHistory();
+  assert.equal(f.sched.historyState().pending, 0);
+  assert.equal(stored.at(-1).revision, before.revision);
+  assert.equal(stored.at(-1).snapshot, before.snapshot);
+});
+
 test('scheduler mutations have independent admissions and retain uncertain failures', async () => {
   const f = fixture();
   const open = new Set();
@@ -458,4 +481,26 @@ test('legacy recovery enrollment permits replay of an already-promoted reservati
   await f.worker.enrollLegacy({ jobId: job.jobId, consumers: f.config.consumers, requestId: 'enroll' });
   assert.equal((await f.worker.recover({ jobId: job.jobId })).state, 'complete');
   assert.equal(f.issueCount, 0);
+});
+
+test('scheduler restore verification requires a scheduled marker to disappear', async () => {
+  const f = fixture();
+  let scheduled = false;
+  let verified = 0;
+  f.env.OPERATIONS.consumeRestore = async () => ({ bookmark: 'a-target' });
+  f.env.OPERATIONS.recordRestoreBaseline = async () => {};
+  f.env.OPERATIONS.recordRestoreUndo = async () => { scheduled = true; };
+  f.env.OPERATIONS.authorizeRestoreVerification = async () => { if (!scheduled) throw Error('scheduling not confirmed'); };
+  f.env.OPERATIONS.recordRestoreVerified = async () => { verified++; };
+  f.sched.ctx.storage.sync = async () => {};
+  f.sched.ctx.storage.getCurrentBookmark = async () => 'z-baseline';
+  f.sched.ctx.storage.onNextSessionRestoreBookmark = async () => 'undo';
+  f.sched.ctx.abort = () => {};
+  const input = { id: 'marker', operator: 'admin:operator', requestId: 'verify' };
+  await assert.rejects(f.sched.verifyRestore(input), /scheduling not confirmed/);
+  await f.sched.applyRestore({ id: input.id });
+  await assert.rejects(f.sched.verifyRestore(input), /has not crossed/);
+  f.db.exec('DELETE FROM cygnus_restore_markers');
+  await f.sched.verifyRestore(input);
+  assert.equal(verified, 1);
 });

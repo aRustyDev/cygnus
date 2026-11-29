@@ -220,7 +220,8 @@ test('operator reconciliation is read-only, audited, and requires stable drained
       latest: { operation_id: 'job', version: 2, item_id: 'item', completed: 1 }, unresolvedIssuance: 0,
     }) },
     VAULT_RECOVERY: { inspect: async () => { inspectionCalls++; return { currentVersion: 2, managed: true, pending: null }; },
-      verifyActive: async () => ({ version: 2, itemId: 'item' }) },
+      verifyActive: async () => ({ version: 2, itemId: 'item' }),
+      versions: async () => [{ version: 1, tombstone: { operationId: 'delete-1', completed: true } }] },
     AUDIT_OPERATOR: { record: async event => events.push(event) },
   };
   const request = jwt => req('operations/reconcile?path=app', { headers: { authorization: `Bearer ${jwt}`, 'x-cygnus-operator-role': 'admin' } });
@@ -236,13 +237,40 @@ test('operator reconciliation is read-only, audited, and requires stable drained
   assert.equal(report.integrity, 'verified');
   assert.equal(report.restoreAuthorized, false);
   assert.ok(report.limitations.includes('issuer_generation_unverified'));
+  const versionsResponse = await gateway.fetch(req('operations/reconcile-versions?path=app&afterVersion=0&limit=1', { headers: { authorization: 'Bearer valid-jwt', 'x-cygnus-operator-role': 'admin' } }), tested);
+  assert.equal(versionsResponse.status, 200);
+  const versions = (await versionsResponse.json()).data;
+  assert.equal(versions.versions[0].tombstone.operationId, 'delete-1');
+  assert.equal(versions.restoreAuthorized, false);
   assert.doesNotMatch(JSON.stringify(events), /valid-jwt/);
   tested.VAULT_RECOVERY.verifyActive = async () => { throw Error('integrity or provider unavailable'); };
   const unavailable = (await (await gateway.fetch(request('valid-jwt'), tested)).json()).data;
   assert.equal(unavailable.integrity, 'unavailable');
   assert.equal(unavailable.matchesLedger, false);
+  tested.VAULT_RECOVERY.inspect = async () => ({ currentVersion: 2, managed: false, pending: null, tombstone: { operationId: 'delete', version: 2, deletedAt: '2026-01-01T00:00:00.000Z', completed: true } });
+  tested.VAULT_RECOVERY.verifyActive = async () => { throw Error('must not probe a tombstoned version'); };
+  const deleted = (await (await gateway.fetch(request('valid-jwt'), tested)).json()).data;
+  assert.equal(deleted.integrity, 'deleted');
+  assert.equal(deleted.vault.tombstone.completed, true);
+  assert.equal(deleted.matchesLedger, false);
   tested.VAULT_RECOVERY.inspect = async () => { status.epoch++; return { currentVersion: 2, managed: true, pending: null }; };
   assert.equal((await gateway.fetch(request('valid-jwt'), tested)).status, 409);
+});
+
+test('scheduler reconciliation rejects archive gaps, pending history and rolled back state', async () => {
+  let pending = 0, revision = 2, snapshot = 'current';
+  const tested = { ...env, IDENTITY: { ...env.IDENTITY, verifyOperator: async () => ({ role: 'admin', subject: 'operator' }) },
+    OPERATIONS_ADMIN: { status: async () => ({ maintenance: true, outstanding: 0, epoch: 1 }),
+      schedulerHistoryStatus: async () => ({ revision: 2, snapshot: 'current', complete: true }) },
+    SCHEDULER_RECOVERY: { historyState: async () => ({ revision, snapshot, pending }) }, AUDIT_OPERATOR: { record: async () => {} } };
+  const request = () => req('operations/reconcile-scheduler', { headers: { authorization: 'Bearer jwt', 'x-cygnus-operator-role': 'admin' } });
+  const report = async () => (await (await gateway.fetch(request(), tested)).json()).data;
+  assert.equal((await report()).matches, true);
+  pending = 1; assert.equal((await report()).matches, false);
+  pending = 0; revision = 1; assert.equal((await report()).matches, false);
+  revision = 2; snapshot = 'different'; assert.equal((await report()).matches, false);
+  snapshot = 'current'; tested.OPERATIONS_ADMIN.schedulerHistoryStatus = async () => ({ revision: 2, snapshot: 'current', complete: false });
+  assert.equal((await report()).matches, false);
 });
 
 test('restore preview and apply require operator authentication and remain in maintenance', async () => {
@@ -310,4 +338,88 @@ test('operator authentication failures log fixed fields without credentials or r
     ]);
     assert.doesNotMatch(lines.join('\n'), /secret-token-value|secret-role-value|secret-query-value|provider-outage/);
   } finally { console.error = original; }
+});
+
+test('authenticated restore verification reports marker crossing but keeps maintenance active', async () => {
+  let state = 'claimed';
+  const id = '11111111-1111-4111-8111-111111111111';
+  let actor;
+  let evidenceAvailable = true;
+  let sourceCalls = 0;
+  const events = [];
+  const tested = { ...env,
+    IDENTITY: { ...env.IDENTITY, verifyOperator: async (_role, jwt) => {
+      if (jwt !== 'valid') throw Error('invalid credentials');
+      return { role: 'admin', subject: 'operator' };
+    } },
+    OPERATIONS_ADMIN: { restoreStatus: async () => ({ id, state, target: 'vault' }), verifiedRestoreEvidence: async input => {
+      assert.equal(input.id, id); if (!evidenceAvailable) throw Error('archive unavailable');
+    } },
+    VAULT_RECOVERY: { verifyRestore: async input => { sourceCalls++; actor = input; state = 'verified'; } },
+    AUDIT_OPERATOR: { record: async event => events.push(event) },
+  };
+  const request = token => req('operations/restore-verify', { method: 'POST', headers: {
+    authorization: `Bearer ${token}`, 'x-cygnus-operator-role': 'admin',
+  }, body: JSON.stringify({ id }) });
+  assert.equal((await gateway.fetch(request('invalid'), tested)).status, 403);
+  assert.equal((await gateway.fetch(request('valid'), tested)).status, 409);
+  state = 'undo_recorded';
+  const response = await gateway.fetch(request('valid'), tested);
+  assert.equal(response.status, 200);
+  const result = (await response.json()).data;
+  assert.equal(result.outcome, 'rollback_verified');
+  assert.equal(result.maintenanceRequired, true);
+  assert.equal(result.evidenceScope, 'historical');
+  assert.equal(result.currentStateVerified, false);
+  assert.equal(sourceCalls, 1);
+  // A later undo may bring the old marker back; the prior evidence remains historical.
+  tested.VAULT_RECOVERY.verifyRestore = async () => { throw Error('old marker is present again'); };
+  assert.equal((await gateway.fetch(request('valid'), tested)).status, 200);
+  evidenceAvailable = false;
+  assert.equal((await gateway.fetch(request('valid'), tested)).status, 503);
+  evidenceAvailable = true;
+  assert.equal(actor.operator, 'admin:operator');
+  assert.equal(actor.id, id);
+  assert.ok(actor.requestId);
+  const status = await gateway.fetch(req(`operations/restore-status?id=${id}`, { headers: {
+    authorization: 'Bearer valid', 'x-cygnus-operator-role': 'admin',
+  } }), tested);
+  assert.equal((await status.json()).data.outcome, 'rollback_verified');
+  assert.doesNotMatch(JSON.stringify(events), /Bearer valid/);
+});
+
+test('undo preview uses the exact bookmark of the latest verified restore', async () => {
+  const originalId = '11111111-1111-4111-8111-111111111111';
+  let state = 'undo_recorded';
+  let latest = false;
+  let preview;
+  const tested = { ...env,
+    IDENTITY: { ...env.IDENTITY, verifyOperator: async (_role, jwt) => {
+      if (jwt !== 'valid') throw Error('invalid credentials');
+      return { role: 'admin', subject: 'operator' };
+    } },
+    OPERATIONS_ADMIN: {
+      restoreStatus: async () => ({ state, target: 'vault', actual_undo_bookmark: 'exact-undo' }),
+      isLatestVerifiedRestore: async () => latest,
+      verifiedRestoreEvidence: async () => {},
+      status: async () => ({ maintenance: true, outstanding: 0, epoch: 7 }),
+      createRestorePreview: async input => { preview = input; },
+    },
+    VAULT_RECOVERY: { currentBookmark: async () => 'current' },
+    AUDIT_OPERATOR: { record: async () => {} },
+  };
+  const request = jwt => req('operations/restore-undo-preview', { method: 'POST', headers: {
+    authorization: `Bearer ${jwt}`, 'x-cygnus-operator-role': 'admin',
+  }, body: JSON.stringify({ id: originalId, reason: 'undo drill' }) });
+  assert.equal((await gateway.fetch(request('bad'), tested)).status, 403);
+  assert.equal((await gateway.fetch(request('valid'), tested)).status, 409);
+  state = 'verified';
+  assert.equal((await gateway.fetch(request('valid'), tested)).status, 409);
+  latest = true;
+  const response = await gateway.fetch(request('valid'), tested);
+  assert.equal(response.status, 200);
+  assert.equal(preview.bookmark, 'exact-undo');
+  assert.equal(preview.undoOf, originalId);
+  assert.equal(preview.operator, 'admin:operator');
+  assert.equal((await response.json()).data.maintenanceRequired, true);
 });

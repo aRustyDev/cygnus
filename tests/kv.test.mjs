@@ -51,12 +51,16 @@ function fixture() {
     async readVersion({ itemId }) { return { data: structuredClone(items.get(itemId)) }; },
   };
   const INTEGRITY_KEY = Buffer.alloc(32, 7).toString('base64');
-  const operations = { begin: async ({ id }) => ({ id, epoch: 1 }), finish: async () => {}, preparePublication: async () => {}, completePublication: async () => {}, publicationRecord: async () => ({}), publicationHighWater: async () => 0 };
+  const tombstones = new Map();
+  const operations = { begin: async ({ id }) => ({ id, epoch: 1 }), finish: async () => {}, preparePublication: async () => {}, completePublication: async () => {}, publicationRecord: async () => ({}), publicationHighWater: async () => 0,
+    deletionStatus: async ({ path, version }) => tombstones.get(`${path}:${version}`) ?? null,
+    deletionStatuses: async ({ path, versions }) => versions.map(version => tombstones.get(`${path}:${version}`)).filter(Boolean),
+    prepareDeletion: async input => { tombstones.set(`${input.path}:${input.version}`, input); }, completeDeletion: async () => {} };
   const vault = new Vault(context, { ADAPTER: adapter, INTEGRITY_KEY, OPERATIONS: operations });
   const worker = new KV({}, { VAULT: { getByName: () => vault }, ADAPTER: adapter, INTEGRITY_KEY, OPERATIONS: operations });
   const rotation = new RotationKV({}, { VAULT: { getByName: () => vault }, ADAPTER: adapter, INTEGRITY_KEY });
   const receipts = new IssuerKV({}, { VAULT: { getByName: () => vault }, ADAPTER: adapter, INTEGRITY_KEY });
-  return { worker, vault, rotation, receipts, adapter, items, db, operations, INTEGRITY_KEY, get alarmAt() { return alarmAt; }, get attempts() { return attempts; } };
+  return { worker, vault, rotation, receipts, adapter, items, db, operations, tombstones, INTEGRITY_KEY, get alarmAt() { return alarmAt; }, get attempts() { return attempts; } };
 }
 
 test('vault reconciliation alarm stays fenced for its complete lifetime and retries during maintenance', async () => {
@@ -198,23 +202,25 @@ test('recovery entrypoint exposes read-only bookmarks and validates time', async
 test('vault restore records a baseline before scheduling and aborts even if exact undo archival fails', async () => {
   const f = fixture();
   const events = [];
-  f.operations.consumeRestore = async () => { events.push('consume'); return { bookmark: 'target' }; };
+  f.operations.consumeRestore = async () => { events.push('consume'); return { bookmark: 'aaa-target' }; };
   f.operations.recordRestoreBaseline = async ({ bookmark }) => { events.push(`baseline:${bookmark}`); };
   f.operations.recordRestoreUndo = async () => { events.push('undo'); throw Error('archive unavailable'); };
   f.vault.ctx.storage.onNextSessionRestoreBookmark = async bookmark => { events.push(`schedule:${bookmark}`); return 'exact-undo'; };
   f.vault.ctx.abort = () => { events.push('abort'); };
+  f.vault.ctx.storage.sync = async () => { events.push('sync'); };
   await assert.rejects(f.vault.applyRestore({ id: 'preview' }), /archive unavailable/);
-  assert.deepEqual(events, ['consume', 'baseline:current-bookmark', 'schedule:target', 'undo', 'abort']);
+  assert.deepEqual(events, ['consume', 'sync', 'baseline:current-bookmark', 'schedule:aaa-target', 'undo', 'abort']);
 
   events.length = 0;
+  f.vault.ctx.storage.sql.exec('DELETE FROM cygnus_restore_markers');
   f.operations.recordRestoreBaseline = async () => { events.push('baseline-failed'); throw Error('baseline unavailable'); };
   await assert.rejects(f.vault.applyRestore({ id: 'preview' }), /baseline unavailable/);
-  assert.deepEqual(events, ['consume', 'baseline-failed']);
+  assert.deepEqual(events, ['consume', 'sync', 'baseline-failed']);
 });
 
 test('recovery inventory pages metadata and detects altered active item contents', async () => {
   const f = fixture();
-  const recovery = new VaultRecovery({}, { VAULT: { getByName: () => f.vault }, ADAPTER: f.adapter, INTEGRITY_KEY: f.INTEGRITY_KEY });
+  const recovery = new VaultRecovery({}, { VAULT: { getByName: () => f.vault }, ADAPTER: f.adapter, INTEGRITY_KEY: f.INTEGRITY_KEY, OPERATIONS: f.operations });
   await f.worker.write({ path: 'alpha', data: { secret: 'first' }, requestId: 'request-1' });
   await f.worker.write({ path: 'alpha', data: { secret: 'second' }, requestId: 'request-2' });
   await f.worker.write({ path: 'beta', data: { secret: 'third' }, requestId: 'request-3' });
@@ -299,6 +305,66 @@ test('CAS, version reads and deletion preserve metadata and reject conflicts', a
   assert.deepEqual((await worker.read({ path: 'app/key', version: 1 })).data, { key: 'one' });
 });
 
+test('independent tombstone prevents a restored deleted version from becoming readable', async () => {
+  const f = fixture();
+  await f.worker.write({ path: 'key', data: { secret: 'old' }, requestId: 'write-1' });
+  await f.worker.write({ path: 'key', data: { secret: 'latest' }, requestId: 'write-2' });
+  await f.worker.delete({ path: 'key', requestId: 'delete' });
+  f.db.prepare('UPDATE versions SET deleted_at = NULL WHERE path = ? AND version = ?').run('key', 2);
+  assert.equal((await f.worker.read({ path: 'key', version: 1 })).data.secret, 'old');
+  await assert.rejects(f.worker.read({ path: 'key' }), /not_found/);
+  await assert.rejects(f.worker.read({ path: 'key', version: 2 }), /not_found/);
+  const recovery = new VaultRecovery({}, { VAULT: { getByName: () => f.vault }, ADAPTER: f.adapter, INTEGRITY_KEY: f.INTEGRITY_KEY, OPERATIONS: f.operations });
+  const report = await recovery.inspect({ path: 'key' });
+  assert.equal(report.tombstone.operationId, 'delete');
+  const versions = await recovery.versions({ path: 'key', limit: 10 });
+  assert.equal(versions[0].tombstone, null);
+  assert.equal(versions[1].tombstone.operationId, 'delete');
+  await assert.rejects(recovery.verifyActive({ path: 'key' }), /not_found/);
+});
+
+test('a lost deletion acknowledgement leaves a durable outbox that retries without the original caller', async () => {
+  const f = fixture();
+  await f.worker.write({ path: 'key', data: { secret: 'value' }, requestId: 'write' });
+  let failed = false;
+  f.operations.prepareDeletion = async input => {
+    f.tombstones.set(`${input.path}:${input.version}`, input);
+    if (!failed) { failed = true; throw Error('archive acknowledgement lost'); }
+  };
+  await assert.rejects(f.worker.delete({ path: 'key', requestId: 'delete' }), /acknowledgement lost/);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM deletion_outbox').get().count, 1);
+  await assert.rejects(f.worker.read({ path: 'key' }), /not_found/);
+  await assert.rejects(f.worker.write({ path: 'key', data: { secret: 'next' }, requestId: 'next' }), /deletion is pending/);
+  await f.vault.alarm();
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM deletion_outbox').get().count, 0);
+  await assert.rejects(f.worker.read({ path: 'key' }), /not_found/);
+  assert.equal((await f.worker.write({ path: 'key', data: { secret: 'next' }, requestId: 'next' })).version, 2);
+});
+
+test('concurrent delete retries converge on one durable tombstone', async () => {
+  const f = fixture();
+  await f.worker.write({ path: 'key', data: { secret: 'value' }, requestId: 'write' });
+  let release;
+  let started;
+  let calls = 0;
+  const gate = new Promise(resolve => { release = resolve; });
+  const bothStarted = new Promise(resolve => { started = resolve; });
+  f.operations.prepareDeletion = async input => {
+    calls++;
+    if (calls === 2) started();
+    await gate;
+    f.tombstones.set(`${input.path}:${input.version}`, input);
+  };
+  const first = f.worker.delete({ path: 'key', requestId: 'delete-1' });
+  const second = f.worker.delete({ path: 'key', requestId: 'delete-2' });
+  await bothStarted;
+  release();
+  await Promise.all([first, second]);
+  assert.equal(f.tombstones.size, 1);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM deletion_outbox').get().count, 0);
+  await assert.rejects(f.worker.read({ path: 'key' }), /not_found/);
+});
+
 test('uncertain stage is not retried and confirmed staged content can be recovered', async () => {
   const f = fixture();
   f.adapter.stageVersion = async () => { throw new Error('unknown outcome'); };
@@ -375,4 +441,37 @@ test('failed lookup before stage releases reservation, while ambiguous staging r
   const data = {a:3};
   await f.vault.reserve({path:'abandoned', operationId:'abandoned-op', digest:'pending', kind:'write'});
   assert.equal((await f.worker.write({path:'abandoned', data, requestId:'replacement'})).version, 1);
+});
+
+test('vault restore verification requires a durable scheduled marker to disappear', async () => {
+  const f = fixture();
+  let scheduled = false;
+  let verified = 0;
+  f.operations.consumeRestore = async () => ({ bookmark: 'a-target' });
+  f.operations.recordRestoreBaseline = async () => {};
+  f.operations.recordRestoreUndo = async () => { scheduled = true; };
+  f.operations.authorizeRestoreVerification = async () => { if (!scheduled) throw Error('scheduling not confirmed'); };
+  f.operations.recordRestoreVerified = async () => { verified++; };
+  f.vault.ctx.storage.sync = async () => {};
+  f.vault.ctx.storage.onNextSessionRestoreBookmark = async () => 'undo';
+  f.vault.ctx.abort = () => {};
+  const input = { id: 'marker', operator: 'admin:operator', requestId: 'verify' };
+  await assert.rejects(f.vault.verifyRestore(input), /scheduling not confirmed/);
+  await f.vault.applyRestore({ id: input.id });
+  await assert.rejects(f.vault.verifyRestore(input), /has not crossed/);
+  assert.equal(verified, 0);
+  // Simulate the post-restart SQLite state after PITR crossed the marker.
+  f.db.exec('DELETE FROM cygnus_restore_markers');
+  await f.vault.verifyRestore(input);
+  assert.equal(verified, 1);
+});
+
+test('vault refuses a target bookmark at or after the persisted marker', async () => {
+  const f = fixture();
+  let scheduled = false;
+  f.operations.consumeRestore = async () => ({ bookmark: 'zzz-target' });
+  f.vault.ctx.storage.sync = async () => {};
+  f.vault.ctx.storage.onNextSessionRestoreBookmark = async () => { scheduled = true; return 'undo'; };
+  await assert.rejects(f.vault.applyRestore({ id: 'marker' }), /does not precede marker/);
+  assert.equal(scheduled, false);
 });

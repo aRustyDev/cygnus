@@ -31,26 +31,33 @@ interface Operations {
 }
 interface OperationsAdmin {
   status(): Promise<{ epoch: number; maintenance: boolean; outstanding: number }>;
+  schedulerHistoryStatus(): Promise<{ revision: number; snapshot: string | null; complete: boolean }>;
   pause(): Promise<unknown>;
   outstandingAdmissions(input: { after?: string; limit: number }): Promise<unknown>;
-  createRestorePreview(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string; undoBookmark: string; reason: string; operator: string; requestId: string }): Promise<void>;
+  createRestorePreview(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string; undoBookmark: string; reason: string; operator: string; requestId: string; undoOf?: string }): Promise<void>;
   retryRestorePreview(input: { id: string; operator: string; requestId: string }): Promise<void>;
   claimRestore(input: { id: string; operator: string; requestId: string }): Promise<{ target: 'vault' | 'scheduler' }>;
   cancelRestorePreview(input: { id: string; operator: string; requestId: string }): Promise<void>;
-  restoreStatus(input: { id?: string }): Promise<{ state: string } | null>;
+  restoreStatus(input: { id?: string }): Promise<{ id: string; state: string; target: 'vault' | 'scheduler'; actual_undo_bookmark?: string | null } | null>;
+  isLatestVerifiedRestore(input: { id: string }): Promise<boolean>;
+  verifiedRestoreEvidence(input: { id: string; target: 'vault' | 'scheduler' }): Promise<void>;
   publicationPath(input: { path: string }): Promise<{ latest: { operation_id: string; version: number; item_id: string; completed: number } | null; unresolvedIssuance: number }>;
 }
 interface VaultRecovery {
-  inspect(input: { path: string }): Promise<{ currentVersion: number; managed: boolean; pending: unknown | null } | null>;
+  inspect(input: { path: string }): Promise<{ currentVersion: number; managed: boolean; pending: unknown | null; tombstone: { operationId: string; version: number; deletedAt: string; completed?: boolean } | null } | null>;
+  versions(input: { path: string; afterVersion?: number; limit: number }): Promise<unknown[]>;
   verifyActive(input: { path: string }): Promise<{ version: number; itemId: string }>;
   currentBookmark(): Promise<string>;
   bookmarkForTime(input: { timestamp: number }): Promise<string>;
   applyRestore(input: { id: string }): Promise<void>;
+  verifyRestore(input: { id: string; operator: string; requestId: string }): Promise<void>;
 }
 interface SchedulerRecovery {
+  historyState(): Promise<{ revision: number; snapshot: string; pending: number }>;
   currentBookmark(): Promise<string>;
   bookmarkForTime(input: { timestamp: number }): Promise<string>;
   applyRestore(input: { id: string }): Promise<void>;
+  verifyRestore(input: { id: string; operator: string; requestId: string }): Promise<void>;
 }
 interface Env { IDENTITY: Identity; POLICY: Policy; KV: KV; ROTATION: Rotation; AUDIT: Audit; AUDIT_OPERATOR: Audit; OPERATIONS: Operations; OPERATIONS_ADMIN: OperationsAdmin; VAULT_RECOVERY: VaultRecovery; SCHEDULER_RECOVERY: SchedulerRecovery; KV_MOUNT?: string }
 
@@ -243,7 +250,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
 async function operatorRequest(request: Request, env: Env): Promise<Response> {
   const path = new URL(request.url).pathname;
   const operation = path.slice('/v1/operations/'.length);
-  if (!((['status', 'reconcile', 'admissions', 'restore-status'].includes(operation) && request.method === 'GET') || (['pause', 'restore-preview', 'restore-retry', 'restore-apply', 'restore-cancel'].includes(operation) && request.method === 'POST'))) return error(404, 'unsupported path');
+  if (!((['status', 'reconcile', 'reconcile-versions', 'reconcile-scheduler', 'admissions', 'restore-status'].includes(operation) && request.method === 'GET') || (['pause', 'restore-preview', 'restore-retry', 'restore-apply', 'restore-cancel', 'restore-verify', 'restore-undo-preview'].includes(operation) && request.method === 'POST'))) return error(404, 'unsupported path');
   const role = request.headers.get('x-cygnus-operator-role');
   const auth = request.headers.get('authorization');
   if (!role || !auth?.startsWith('Bearer ')) {
@@ -259,6 +266,46 @@ async function operatorRequest(request: Request, env: Env): Promise<Response> {
     let result: unknown;
     if (operation === 'status') result = await env.OPERATIONS_ADMIN.status();
     else if (operation === 'pause') result = await env.OPERATIONS_ADMIN.pause();
+    else if (operation === 'reconcile-versions') {
+      const params = new URL(request.url).searchParams;
+      const key = params.get('path');
+      const limit = params.has('limit') ? Number(params.get('limit')) : 100;
+      const afterVersion = params.has('afterVersion') ? Number(params.get('afterVersion')) : 0;
+      let valid = false;
+      try { valid = Boolean(key && !key.includes('%') && canonicalPath(key) === key); } catch { /* Invalid path. */ }
+      if (!key || !valid || !Number.isSafeInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger(afterVersion) || afterVersion < 0) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 400 });
+        return error(400, 'invalid recovery page');
+      }
+      const before = await env.OPERATIONS_ADMIN.status();
+      if (!before.maintenance || before.outstanding !== 0) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 409 });
+        return error(409, 'maintenance must be active and admissions drained');
+      }
+      const versions = await env.VAULT_RECOVERY.versions({ path: key, afterVersion, limit });
+      const after = await env.OPERATIONS_ADMIN.status();
+      if (!after.maintenance || after.outstanding !== 0 || after.epoch !== before.epoch) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 409 });
+        return error(409, 'maintenance state changed');
+      }
+      result = { path: key, epoch: before.epoch, versions, restoreAuthorized: false };
+    }
+    else if (operation === 'reconcile-scheduler') {
+      const before = await env.OPERATIONS_ADMIN.status();
+      if (!before.maintenance || before.outstanding !== 0) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 409 });
+        return error(409, 'maintenance must be active and admissions drained');
+      }
+      const [current, ledger] = await Promise.all([env.SCHEDULER_RECOVERY.historyState(), env.OPERATIONS_ADMIN.schedulerHistoryStatus()]);
+      const after = await env.OPERATIONS_ADMIN.status();
+      if (!after.maintenance || after.outstanding !== 0 || after.epoch !== before.epoch) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 409 });
+        return error(409, 'maintenance state changed');
+      }
+      const matches = ledger.complete && current.pending === 0 && current.revision === ledger.revision && current.snapshot === ledger.snapshot;
+      result = { epoch: before.epoch, currentRevision: current.revision, archivedRevision: ledger.revision, pending: current.pending,
+        complete: ledger.complete, matches, restoreAuthorized: false };
+    }
     else if (operation === 'restore-status') {
       const id = new URL(request.url).searchParams.get('id');
       if (id !== null && !/^[0-9a-f-]{36}$/i.test(id)) {
@@ -266,9 +313,11 @@ async function operatorRequest(request: Request, env: Env): Promise<Response> {
         return error(400, 'invalid restore id');
       }
       const record = await env.OPERATIONS_ADMIN.restoreStatus({ id: id ?? undefined });
-      const started = record && ['claiming', 'claimed', 'consumed', 'baseline_recorded', 'undo_recorded'].includes(record.state);
+      if (record?.state === 'verified') await env.OPERATIONS_ADMIN.verifiedRestoreEvidence({ id: record.id, target: record.target });
+      const started = record && ['claiming', 'claimed', 'consumed', 'baseline_recorded', 'undo_recorded', 'verifying', 'verified'].includes(record.state);
       result = record ? { ...record, phase: record.state === 'undo_recorded' ? 'scheduled' : record.state,
-        outcome: started ? 'unknown' : 'not_applied', maintenanceRequired: true } : null;
+        outcome: record.state === 'verified' ? 'rollback_verified' : started ? 'unknown' : 'not_applied',
+        ...(record.state === 'verified' ? { evidenceScope: 'historical', currentStateVerified: false } : {}), maintenanceRequired: true } : null;
     }
     else if (operation === 'restore-preview') {
       const body = await json(request);
@@ -291,14 +340,56 @@ async function operatorRequest(request: Request, env: Env): Promise<Response> {
       await env.OPERATIONS_ADMIN.createRestorePreview({ id, target, bookmark, undoBookmark, reason, operator: `${identity.role}:${identity.subject}`, requestId });
       result = { id, target, timestamp, bookmark, undoBookmark, coordinated: false, maintenanceRequired: true };
     }
-    else if (operation === 'restore-apply' || operation === 'restore-cancel' || operation === 'restore-retry') {
+    else if (operation === 'restore-undo-preview') {
+      const body = await json(request);
+      if (typeof body.id !== 'string' || !/^[0-9a-f-]{36}$/i.test(body.id) ||
+          typeof body.reason !== 'string' || !body.reason.trim() || body.reason.length > 512) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 400 });
+        return error(400, 'invalid undo preview');
+      }
+      const previous = await env.OPERATIONS_ADMIN.restoreStatus({ id: body.id });
+      if (!previous || previous.state !== 'verified' || !previous.actual_undo_bookmark || !['vault', 'scheduler'].includes(previous.target) ||
+          !await env.OPERATIONS_ADMIN.isLatestVerifiedRestore({ id: body.id })) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 409 });
+        return error(409, 'verified restore and exact undo bookmark required');
+      }
+      await env.OPERATIONS_ADMIN.verifiedRestoreEvidence({ id: body.id, target: previous.target });
+      const before = await env.OPERATIONS_ADMIN.status();
+      if (!before.maintenance || before.outstanding !== 0) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 409 });
+        return error(409, 'maintenance must be active and admissions drained');
+      }
+      const source = previous.target === 'vault' ? env.VAULT_RECOVERY : env.SCHEDULER_RECOVERY;
+      const current = await source.currentBookmark();
+      const id = crypto.randomUUID();
+      await env.OPERATIONS_ADMIN.createRestorePreview({ id, target: previous.target, bookmark: previous.actual_undo_bookmark,
+        undoBookmark: current, reason: body.reason, operator: `${identity.role}:${identity.subject}`, requestId, undoOf: body.id });
+      result = { id, target: previous.target, undoOf: body.id, bookmark: previous.actual_undo_bookmark,
+        undoBookmark: current, coordinated: false, maintenanceRequired: true };
+    }
+    else if (operation === 'restore-apply' || operation === 'restore-cancel' || operation === 'restore-retry' || operation === 'restore-verify') {
       const body = await json(request);
       if (typeof body.id !== 'string' || !/^[0-9a-f-]{36}$/i.test(body.id)) {
         await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 400 });
         return error(400, 'invalid restore id');
       }
       const actor = { id: body.id, operator: `${identity.role}:${identity.subject}`, requestId };
-      if (operation === 'restore-cancel') {
+      if (operation === 'restore-verify') {
+        const record = await env.OPERATIONS_ADMIN.restoreStatus({ id: body.id });
+        if (!record || !['undo_recorded', 'verifying', 'verified'].includes(record.state) || !['vault', 'scheduler'].includes(record.target)) {
+          await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 409 });
+          return error(409, 'restore scheduling is not confirmed');
+        }
+        if (record.state === 'verified') {
+          await env.OPERATIONS_ADMIN.verifiedRestoreEvidence({ id: body.id, target: record.target });
+        } else {
+          const source = record.target === 'vault' ? env.VAULT_RECOVERY : env.SCHEDULER_RECOVERY;
+          await source.verifyRestore(actor);
+          await env.OPERATIONS_ADMIN.verifiedRestoreEvidence({ id: body.id, target: record.target });
+        }
+        result = { id: body.id, target: record.target, phase: 'verified', outcome: 'rollback_verified',
+          evidenceScope: 'historical', currentStateVerified: false, maintenanceRequired: true };
+      } else if (operation === 'restore-cancel') {
         await env.OPERATIONS_ADMIN.cancelRestorePreview(actor);
         result = { id: body.id, state: 'cancelled', maintenanceRequired: true };
       } else if (operation === 'restore-retry') {
@@ -344,8 +435,8 @@ async function operatorRequest(request: Request, env: Env): Promise<Response> {
       }
       const [vault, ledger] = await Promise.all([env.VAULT_RECOVERY.inspect({ path: key }), env.OPERATIONS_ADMIN.publicationPath({ path: key })]);
       let active: { version: number; itemId: string } | null = null;
-      let integrity: 'verified' | 'unavailable' | 'not_present' = 'not_present';
-      if (vault?.currentVersion) {
+      let integrity: 'verified' | 'unavailable' | 'not_present' | 'deleted' = vault?.tombstone ? 'deleted' : 'not_present';
+      if (vault?.currentVersion && !vault.tombstone) {
         try { active = await env.VAULT_RECOVERY.verifyActive({ path: key }); integrity = 'verified'; }
         catch { integrity = 'unavailable'; }
       }
