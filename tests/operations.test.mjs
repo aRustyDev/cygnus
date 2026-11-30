@@ -894,7 +894,9 @@ test('scheduler history is immutable and reports gaps before reconciliation', as
 
 test('scheduler archive inspection verifies one exact revision and fails closed on missing or changing data', async () => {
   const state = fixture();
+  assert.equal(state.schedulerHistoryHighWater(), 0);
   await state.recordSchedulerHistory({ revision: 1, snapshot: '{"jobs":[]}' });
+  assert.equal(state.schedulerHistoryHighWater(), 1);
   assert.deepEqual(await state.inspectSchedulerHistoryArchive({ revision: 1 }), { revision: 1, match: true });
   assert.deepEqual(await state.inspectSchedulerHistoryArchive({ revision: 2 }), { revision: 2, match: false });
   await assert.rejects(state.inspectSchedulerHistoryArchive({ revision: 0 }), /invalid/);
@@ -909,6 +911,19 @@ test('scheduler archive inspection verifies one exact revision and fails closed 
     return object;
   };
   assert.equal((await state.inspectSchedulerHistoryArchive({ revision: 1 })).match, false);
+});
+
+test('scheduler high-water preserves a missing middle revision for inventory', async () => {
+  const state = fixture();
+  await state.recordSchedulerHistory({ revision: 1, snapshot: '{}' });
+  await state.recordSchedulerHistory({ revision: 2, snapshot: '{}' });
+  await state.recordSchedulerHistory({ revision: 3, snapshot: '{}' });
+  state.ctx.storage.sql.exec('DELETE FROM scheduler_history WHERE revision = 2');
+  assert.equal(state.schedulerHistoryHighWater(), 3);
+  assert.equal((await state.inspectSchedulerHistoryArchive({ revision: 1 })).match, true);
+  assert.equal((await state.inspectSchedulerHistoryArchive({ revision: 2 })).match, false);
+  assert.equal((await state.inspectSchedulerHistoryArchive({ revision: 3 })).match, true);
+  assert.equal(state.schedulerHistoryStatus().complete, false);
 });
 
 test('scheduler history reconciles lost acknowledgements when the archive locks existing objects', async () => {

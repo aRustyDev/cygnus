@@ -517,6 +517,37 @@ test('scheduler archive inspection is authenticated, bounded and fails when main
   change = true; assert.equal((await request('?revision=1')).status, 409);
 });
 
+test('scheduler archive inventory pages pin the maintenance state and stop at mismatches', async () => {
+  let maintenance = true, bookmark = 'bookmark-one', epoch = 3, end = 5, mismatch = 0, calls = [];
+  const tested = { ...env, IDENTITY: { ...env.IDENTITY, verifyOperator: async () => ({ role: 'admin', subject: 'operator' }) },
+    OPERATIONS_ADMIN: { status: async () => ({ maintenance, outstanding: 0, epoch }), currentBookmark: async () => bookmark,
+      schedulerHistoryHighWater: async () => end,
+      inspectSchedulerHistoryArchive: async ({ revision }) => { calls.push(revision); return { revision, match: revision !== mismatch }; } },
+    AUDIT_OPERATOR: { record: async () => {} } };
+  const headers = { authorization: 'Bearer jwt', 'x-cygnus-operator-role': 'admin' };
+  const request = query => gateway.fetch(req(`operations/inventory-scheduler-archives${query}`, { headers }), tested);
+  assert.equal((await gateway.fetch(req('operations/inventory-scheduler-archives'), tested)).status, 403);
+  for (const query of ['?limit=0', '?limit=11', '?after=1', '?after=0&end=5', '?after=-1', '?after=9007199254740992']) assert.equal((await request(query)).status, 400);
+  maintenance = false; assert.equal((await request('')).status, 409); maintenance = true;
+  const first = (await (await request('?limit=2')).json()).data;
+  assert.deepEqual(first, { after: 0, checkedThrough: 2, end: 5, firstMismatch: null, nextAfter: 2, epoch: 3, operationsBookmark: 'bookmark-one', coverage: 'page_only', restoreAuthorized: false });
+  assert.deepEqual(calls, [1, 2]);
+  const next = '?after=2&limit=2&end=5&epoch=3&bookmark=bookmark-one';
+  mismatch = 4; const bad = (await (await request(next)).json()).data;
+  assert.equal(bad.checkedThrough, 3); assert.equal(bad.firstMismatch, 4); assert.equal(bad.nextAfter, null);
+  mismatch = 0; bookmark = 'changed'; assert.equal((await request(next)).status, 409);
+  bookmark = 'bookmark-one'; epoch = 4; assert.equal((await request(next)).status, 409);
+  epoch = 3; end = 6; assert.equal((await request(next)).status, 409);
+  end = 5; const second = (await (await request(next)).json()).data;
+  assert.equal(second.checkedThrough, 4); assert.equal(second.nextAfter, 4);
+  const last = (await (await request('?after=4&end=5&epoch=3&bookmark=bookmark-one')).json()).data;
+  assert.equal(last.checkedThrough, 5); assert.equal(last.nextAfter, null); assert.equal(last.restoreAuthorized, false);
+  end = 0; const empty = (await (await request('')).json()).data;
+  assert.equal(empty.checkedThrough, 0); assert.equal(empty.end, 0); assert.equal(empty.coverage, 'page_only');
+  end = 5; tested.OPERATIONS_ADMIN.inspectSchedulerHistoryArchive = async ({ revision }) => { bookmark = 'changed'; return { revision, match: true }; };
+  assert.equal((await request('?limit=1')).status, 409);
+});
+
 test('quarantine inventory and reapplication require authenticated operator access', async () => {
   let applied = 0;
   const jobId = 'a'.repeat(36);

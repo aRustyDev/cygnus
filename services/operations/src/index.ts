@@ -681,6 +681,11 @@ export class OperationsState extends DurableObject<Env> {
     return { revision: latest?.revision ?? 0, snapshot: latest?.snapshot ?? null, complete: !!latest && count === latest.revision };
   }
 
+  // Avoid loading the latest full snapshot solely to bound an archive inventory.
+  schedulerHistoryHighWater(): number {
+    return this.ctx.storage.sql.exec<{ revision: number }>('SELECT revision FROM scheduler_history ORDER BY revision DESC LIMIT 1').toArray()[0]?.revision ?? 0;
+  }
+
   // Observes one retained revision; this is not a completeness or restore proof.
   async inspectSchedulerHistoryArchive(input: { revision: number }): Promise<{ revision: number; match: boolean }> {
     if (!Number.isSafeInteger(input.revision) || input.revision < 1) throw new Error('invalid scheduler history revision');
@@ -1414,6 +1419,7 @@ export class OperationsAdmin extends WorkerEntrypoint<Env> {
   cancelBootstrap(input: { id: string }) { return this.state().cancelBootstrap(input); }
   quarantinePage(input: { after?: string; limit: number }) { return this.state().quarantinePage(input); }
   schedulerHistoryStatus() { return this.state().schedulerHistoryStatus(); }
+  schedulerHistoryHighWater() { return this.state().schedulerHistoryHighWater(); }
   inspectSchedulerHistoryArchive(input: { revision: number }) { return this.state().inspectSchedulerHistoryArchive(input); }
   outstandingAdmissions(input: { after?: string; limit: number }) { return this.state().outstandingAdmissions(input); }
   pause() { return this.state().pause(); }
