@@ -968,6 +968,14 @@ export class OperationsState extends DurableObject<Env> {
     this.ctx.storage.sql.exec('DELETE FROM token_writers WHERE token_id = ? AND admission_id = ?', input.id, input.admissionId);
   }
 
+  // An unknown bearer must not instantiate a TokenRecord Durable Object.
+  // The registry is written before a token becomes usable and removed only
+  // after its outbox and active-token state have drained.
+  hasRegisteredToken(input: { id: string }): boolean {
+    if (!input || typeof input.id !== 'string' || !/^[0-9a-f]{64}$/.test(input.id)) throw new Error('invalid token object id');
+    return this.ctx.storage.sql.exec('SELECT id FROM token_registry WHERE id = ? LIMIT 1', input.id).toArray().length === 1;
+  }
+
   removeTokenIfIdle(input: { id: string; generation: number }): boolean {
     return this.ctx.storage.transactionSync(() => {
       const result = this.ctx.storage.sql.exec('DELETE FROM token_registry WHERE id = ? AND generation = ? AND NOT EXISTS (SELECT 1 FROM token_writers WHERE token_id = ?) RETURNING id', input.id, input.generation, input.id).toArray();
@@ -1307,6 +1315,7 @@ export default class Operations extends WorkerEntrypoint<Env> {
   verifyRetirementPublication(input: Publication) { return this.state().verifyRetirementPublication(input); }
   publicationRecords(input: { after?: string; limit: number }) { return this.state().publicationRecords(input); }
   registerToken(input: { id: string; admissionId: string }) { return this.state().registerToken(input); }
+  hasRegisteredToken(input: { id: string }) { return this.state().hasRegisteredToken(input); }
   endTokenWrite(input: { id: string; admissionId: string }) { return this.state().endTokenWrite(input); }
   removeTokenIfIdle(input: { id: string; generation: number }) { return this.state().removeTokenIfIdle(input); }
   nextTokenBatch() { return this.state().nextTokenBatch(); }

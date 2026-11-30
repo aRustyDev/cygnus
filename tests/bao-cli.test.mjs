@@ -36,16 +36,17 @@ const {default: Policy} = await loadWorker('../services/policy/src/index.ts', so
 function makeIdentity() {
   const role = {issuer:'https://issuer.example',audience:'cygnus',jwksUri:'https://issuer.example/keys',boundClaims:{team:'ops'},ttlSeconds:300};
   const records = new Map();
-  const TOKENS = {getByName(name) {
+  const registered = new Set();
+  const TOKENS = {idFromName: name => ({name,toString:()=>name}),get(id){return this.getByName(id.name);},getByName(name) {
     if (!records.has(name)) {
       const db = new DatabaseSync(':memory:');
       const sql = {exec(query,...params) {const stmt=db.prepare(query); if(stmt.columns().length) return {toArray:()=>stmt.all(...params)}; stmt.run(...params); return {toArray:()=>[]};}};
       const storage = {sql, async setAlarm() {}, transactionSync(callback) { db.exec('BEGIN'); try { const result = callback(); db.exec('COMMIT'); return result; } catch(error) { db.exec('ROLLBACK'); throw error; } }};
-      records.set(name,new TokenRecord({storage,id:{toString:()=>name}},{ OPERATIONS: { registerToken: async () => {}, endTokenWrite: async () => {}, begin: async ({id}) => ({id,epoch:1}), finish: async () => {} } }));
+      records.set(name,new TokenRecord({storage,id:{toString:()=>name}},{ OPERATIONS: { registerToken: async ({id}) => {registered.add(id);}, endTokenWrite: async () => {}, begin: async ({id}) => ({id,epoch:1}), finish: async () => {} } }));
     }
     return records.get(name);
   }};
-  return {role,worker:new Identity({}, {TOKENS,OPERATIONS: { status: async () => ({ epoch: 1 }) },JWT_ROLES:JSON.stringify({test:role})})};
+  return {role,worker:new Identity({}, {TOKENS,OPERATIONS: { status: async () => ({ epoch: 1 }), hasRegisteredToken: async ({id}) => registered.has(id) },JWT_ROLES:JSON.stringify({test:role})})};
 }
 
 

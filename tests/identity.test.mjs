@@ -38,7 +38,8 @@ test('bridge cutover detects each registered token outbox', async () => {
 
 test('JWT claims, expiry and token revocation control access', async () => {
   let epoch = 1;
-  const OPERATIONS = { status: async () => ({ epoch }), begin: async () => {}, finish: async () => {}, registerToken: async () => {}, endTokenWrite: async () => {}, removeTokenIfIdle: async () => true };
+  const registered = new Set();
+  const OPERATIONS = { status: async () => ({ epoch }), begin: async () => {}, finish: async () => {}, registerToken: async ({id}) => { registered.add(id); }, hasRegisteredToken: async ({id}) => registered.has(id), endTokenWrite: async () => {}, removeTokenIfIdle: async () => true };
   const records = new Map();
   const events = new Map();
   let failAfterRecord = false;
@@ -48,7 +49,7 @@ test('JWT claims, expiry and token revocation control access', async () => {
     events.set(key, event);
     if (failAfterRecord) { failAfterRecord = false; throw Error('ack lost'); }
   } };
-  const namespace = { getByName(name) {
+  const namespace = { idFromName: name => ({ toString: () => name, name }), get(id) { return this.getByName(id.name); }, getByName(name) {
     if (!records.has(name)) {
       const db = new DatabaseSync(':memory:');
       const storage = { transactionSync(fn) { db.exec('BEGIN'); try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; } }, async setAlarm(value) { this.alarmTime = value; }, sql: { exec(sql, ...args) {
@@ -101,6 +102,31 @@ test('JWT claims, expiry and token revocation control access', async () => {
   const expired = await new jose.SignJWT({ team: 'ops' }).setProtectedHeader({ alg: 'ES256', kid: 'test-key' })
     .setIssuer(role.issuer).setAudience(role.audience).setSubject('workload').setExpirationTime('1s ago').sign(privateKey);
   await assert.rejects(identity.login('ops', expired), /invalid credentials/);
+});
+
+test('unknown bearer lookups and revocations do not instantiate token objects', async () => {
+  let instantiated = 0;
+  let unavailable = false;
+  const TOKENS = {
+    idFromName: name => ({ toString: () => name }),
+    get: () => { instantiated++; throw Error('unexpected token object'); },
+  };
+  const OPERATIONS = { hasRegisteredToken: async () => { if (unavailable) throw Error('registry unavailable'); return false; } };
+  const identity = new Identity({}, { TOKENS, OPERATIONS });
+  for (let i = 0; i < 50; i++) {
+    const token = `hvs.${i.toString(16).padStart(64, '0')}`;
+    assert.equal(await identity.lookup(token), null);
+    assert.equal(await identity.revoke(token), false);
+  }
+  assert.equal(instantiated, 0);
+  unavailable = true;
+  await assert.rejects(identity.lookup(`hvs.${'a'.repeat(64)}`), /registry unavailable/);
+  await assert.rejects(identity.revoke(`hvs.${'a'.repeat(64)}`), /registry unavailable/);
+  assert.equal(instantiated, 0);
+  const oldOperations = new Identity({}, { TOKENS, OPERATIONS: {} });
+  await assert.rejects(oldOperations.lookup(`hvs.${'b'.repeat(64)}`), /hasRegisteredToken/);
+  await assert.rejects(oldOperations.revoke(`hvs.${'b'.repeat(64)}`), /hasRegisteredToken/);
+  assert.equal(instantiated, 0, 'an older Operations version must fail closed');
 });
 
 test('policy denies unmatched capabilities and traversal paths', async () => {
@@ -235,6 +261,7 @@ test('delayed token index writes prevent cleanup while a token mutation is in fl
   const write = record.issue({ role: 'ops', subject: 'worker', expiresAt: Date.now() + 60000, epoch: 1 }, 'delayed');
   await registerReady;
   const generation = control.nextTokenBatch()[0].generation;
+  assert.equal(control.hasRegisteredToken({ id: objectId }), true, 'registration is visible before local issue completes');
   await record.rearmOutbox(generation);
   assert.equal(control.nextTokenBatch().length, 1, 'registered writer prevents removal before outbox commit');
   releaseRegister();
@@ -247,6 +274,7 @@ test('delayed token index writes prevent cleanup while a token mutation is in fl
   storage.db.exec('DELETE FROM token');
   await record.rearmOutbox(generation);
   assert.equal(control.nextTokenBatch().length, 0);
+  assert.equal(control.hasRegisteredToken({ id: objectId }), false, 'only drained, inactive token is removed');
 });
 
 test('identity alarm finishes local admission on audit timeout while the fenced journal remains outstanding', async () => {

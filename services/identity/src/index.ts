@@ -19,7 +19,7 @@ export interface Identity {
 interface Env {
   JWT_ROLES: string;
   OPERATOR_ROLES: string;
-  OPERATIONS: { status(): Promise<{ epoch: number; maintenance: boolean }>; begin(input: { id: string; kind: string }): Promise<unknown>; finish(input: { id: string }): Promise<void>; registerToken(input: { id: string; admissionId: string }): Promise<void>; endTokenWrite(input: { id: string; admissionId: string }): Promise<void>; removeTokenIfIdle(input: { id: string; generation: number }): Promise<boolean>; nextTokenBatch(): Promise<Array<{ id: string; generation: number }>> };
+  OPERATIONS: { status(): Promise<{ epoch: number; maintenance: boolean }>; begin(input: { id: string; kind: string }): Promise<unknown>; finish(input: { id: string }): Promise<void>; registerToken(input: { id: string; admissionId: string }): Promise<void>; hasRegisteredToken(input: { id: string }): Promise<boolean>; endTokenWrite(input: { id: string; admissionId: string }): Promise<void>; removeTokenIfIdle(input: { id: string; generation: number }): Promise<boolean>; nextTokenBatch(): Promise<Array<{ id: string; generation: number }>> };
   TOKENS: DurableObjectNamespace<TokenRecord>;
   AUDIT: { record(input: Record<string, unknown>): Promise<void> };
 }
@@ -216,13 +216,19 @@ export default class IdentityWorker extends WorkerEntrypoint<Env> {
 
   async lookup(token: string): Promise<Identity | null> {
     if (!/^hvs\.[0-9a-f]{64}$/.test(token)) return null;
-    const identity = await this.env.TOKENS.getByName(await digest(token)).lookup();
+    const id = this.env.TOKENS.idFromName(await digest(token));
+    // The registry is established before issue commits. Avoid constructing a
+    // persistent TokenRecord for every arbitrary, unauthenticated token.
+    if (await this.env.OPERATIONS.hasRegisteredToken({ id: id.toString() }) !== true) return null;
+    const identity = await this.env.TOKENS.get(id).lookup();
     if (!identity || identity.epoch !== (await this.env.OPERATIONS.status()).epoch) return null;
     return identity;
   }
 
   async revoke(token: string, requestId = crypto.randomUUID()): Promise<boolean> {
     if (!/^hvs\.[0-9a-f]{64}$/.test(token)) return false;
-    return this.env.TOKENS.getByName(await digest(token)).revoke(requestId);
+    const id = this.env.TOKENS.idFromName(await digest(token));
+    if (await this.env.OPERATIONS.hasRegisteredToken({ id: id.toString() }) !== true) return false;
+    return this.env.TOKENS.get(id).revoke(requestId);
   }
 }
