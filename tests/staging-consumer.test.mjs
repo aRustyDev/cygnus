@@ -7,7 +7,7 @@ import config from '../services/staging-consumer/cloudflare.config.ts';
 async function fixture(options = {}) {
   const keys = await generateKeyPair('ES256', { extractable: true });
   const jwk = await exportJWK(keys.publicKey);
-  const calls = [], probes = [];
+  const calls = [], probes = []; let ackAttempts = 0;
   const env = {
     JWT_ISSUER: 'https://consumer.example', JWT_AUDIENCE: 'bao', JWT_SUBJECT: 'consumer', JWT_ROLE: 'consumer-role',
     JWT_KEY_ID: 'consumer-key', JWT_PRIVATE_KEY: await exportPKCS8(keys.privateKey), PUBLIC_JWK: JSON.stringify(jwk),
@@ -27,8 +27,15 @@ async function fixture(options = {}) {
         return Response.json({ data: { data: { client_id: 'test-id', client_secret: 'test-secret' },
           metadata: { version: options.invalidVersion ? 0 : 3 } } });
       }
-      if (path.endsWith('/rotation/ack')) { calls.at(-1).body = await request.json(); return Response.json({ data: { acknowledged: true, version: options.badAck ? 2 : 3 } }); }
-      if (path.endsWith('/auth/token/revoke-self')) return new Response(null, { status: 204 });
+      if (path.endsWith('/rotation/ack')) {
+        calls.at(-1).body = await request.json(); ackAttempts++;
+        if (options.staleAck || (options.failFirstAck && ackAttempts === 1)) return new Response(null, { status: options.staleAck ? 409 : 503 });
+        return Response.json({ data: { acknowledged: true, version: options.badAck ? 2 : 3 } });
+      }
+      if (path.endsWith('/auth/token/revoke-self')) {
+        if (options.revokeFailure === 'throw') throw new Error('test-secret must not be logged');
+        return new Response(null, { status: options.revokeFailure === 'status' ? 503 : 204 });
+      }
       throw new Error('unexpected route');
     } },
   };
@@ -72,6 +79,38 @@ test('consumer does not report success if acknowledgement returned another versi
   const f = await fixture({ badAck: true });
   await assert.rejects(consume(f.env, f.probe));
   assert.equal(f.calls.at(-1).path, '/v1/auth/token/revoke-self');
+});
+
+test('an unsuccessful acknowledgement is retried on the next refresh after using the credential again', async () => {
+  const f = await fixture({ failFirstAck: true });
+  await assert.rejects(consume(f.env, f.probe));
+  f.probes.length = 0;
+  assert.equal(await consume(f.env, f.probe), 3);
+  const attempts = f.calls.filter(c => c.path.endsWith('/rotation/ack'));
+  assert.equal(attempts.length, 2);
+  assert.deepEqual(attempts.map(c => c.body), [{path:'staging/access',version:3}, {path:'staging/access',version:3}]);
+  assert.equal(f.probes.length, 3);
+  assert.equal(f.calls.filter(c => c.path.endsWith('/auth/token/revoke-self')).length, 2);
+});
+
+test('stale acknowledgement conflicts do not report success', async () => {
+  const f = await fixture({ staleAck: true });
+  await assert.rejects(consume(f.env, f.probe));
+  assert.equal(f.calls.filter(c => c.path.endsWith('/rotation/ack')).length, 1);
+  assert.equal(f.calls.at(-1).path, '/v1/auth/token/revoke-self');
+});
+
+test('revocation failures are logged without secrets and do not hide refresh outcomes', async t => {
+  const errors = [];
+  t.mock.method(console, 'error', message => errors.push(message));
+  for (const revokeFailure of ['status', 'throw']) {
+    const success = await fixture({ revokeFailure });
+    assert.equal(await consume(success.env, success.probe), 3);
+    const failure = await fixture({ revokeFailure, staleAck: true });
+    await assert.rejects(consume(failure.env, failure.probe), /gateway request failed/);
+  }
+  assert.equal(errors.length, 4);
+  assert.ok(errors.every(message => message === '{"event":"consumer_revoke_failed"}'));
 });
 
 test('public endpoint reveals only public key and exposes no execution endpoint', async () => {

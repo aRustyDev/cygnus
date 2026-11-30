@@ -105,8 +105,14 @@ export async function consume(env: Env, probeFetch: typeof fetch = fetch): Promi
     if (result.acknowledged !== true || result.version !== version) throw new Error('acknowledgement not confirmed');
     return Number(version);
   } finally {
-    try { const response = await request(env, 'auth/token/revoke-self', { method: 'POST', headers: { 'x-vault-token': token } }); await response.body?.cancel(); }
-    catch { /* Short-lived token expires even if revocation is unavailable. */ }
+    try {
+      const response = await request(env, 'auth/token/revoke-self', { method: 'POST', headers: { 'x-vault-token': token } });
+      await response.body?.cancel();
+      if (!response.ok) console.error(JSON.stringify({ event: 'consumer_revoke_failed' }));
+    } catch {
+      // Do not obscure the refresh outcome; the short-lived token will expire.
+      console.error(JSON.stringify({ event: 'consumer_revoke_failed' }));
+    }
   }
 }
 
