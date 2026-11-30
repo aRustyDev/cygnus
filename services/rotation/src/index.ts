@@ -19,6 +19,7 @@ interface Job extends Configuration {
   createdAt: number;
   previousExpiresAt: number;
 }
+type SchedulerCapacity = { jobsLowerBound: number; scanCapped: boolean; estimatedSnapshotBytes: number; maxJobs: number; maxSnapshotBytes: number };
 type StartBlocked = 'configuration_pending' | 'target_changed' | 'schedule_missing' | 'schedule_not_due' | 'legacy_enrollment' |
   'waiting_for_adoption' | 'duplicate_target' | 'target_busy' | 'history_capacity' | 'history_config_invalid';
 type StartResult = { job: Job } | { blocked: StartBlocked };
@@ -244,6 +245,30 @@ export class RotationScheduler extends DurableObject<Env> {
     }
     if (!Number.isSafeInteger(size)) throw new Error('conflict: invalid scheduler history size');
     return size;
+  }
+
+  // This read-only estimate scans at most 100001 rows per table and returns no
+  // identities or payloads. A capped scan is an unknown total, never a healthy
+  // measurement. It measures the current snapshot, not total archive storage.
+  historyCapacity(): SchedulerCapacity {
+    const maxJobs = schedulerHistoryJobLimit(this.env.SCHEDULER_HISTORY_MAX_JOBS);
+    const maxSnapshotBytes = schedulerHistoryByteLimit(this.env.SCHEDULER_HISTORY_MAX_BYTES);
+    const queries = [
+      'SELECT COUNT(*) AS count, COALESCE(SUM(LENGTH(CAST(id AS BLOB)) + LENGTH(CAST(path AS BLOB)) + LENGTH(CAST(state AS BLOB)) + LENGTH(CAST(job AS BLOB))), 0) AS bytes FROM (SELECT id, path, state, job FROM jobs LIMIT 100001)',
+      'SELECT COUNT(*) AS count, COALESCE(SUM(LENGTH(CAST(path AS BLOB)) + LENGTH(CAST(config AS BLOB))), 0) AS bytes FROM (SELECT path, config FROM schedules LIMIT 100001)',
+      'SELECT COUNT(*) AS count, COALESCE(SUM(LENGTH(CAST(path AS BLOB)) + LENGTH(CAST(config AS BLOB))), 0) AS bytes FROM (SELECT path, config FROM pending_schedules LIMIT 100001)',
+      'SELECT COUNT(*) AS count, COALESCE(SUM(LENGTH(CAST(path AS BLOB)) + LENGTH(CAST(job_id AS BLOB)) + LENGTH(CAST(consumers AS BLOB)) + LENGTH(CAST(acknowledgements AS BLOB))), 0) AS bytes FROM (SELECT path, job_id, consumers, acknowledgements FROM adoption LIMIT 100001)',
+    ];
+    let size = 256, jobs = 0, capped = false;
+    for (const [index, query] of queries.entries()) {
+      const row = this.ctx.storage.sql.exec<{ count: number; bytes: number }>(query).toArray()[0];
+      if (!row || !Number.isSafeInteger(row.count) || row.count < 0 || row.count > 100001 || !Number.isSafeInteger(row.bytes) || row.bytes < 0) throw new Error('invalid scheduler capacity');
+      if (index === 0) jobs = row.count;
+      capped ||= row.count === 100001;
+      size += 6 * row.bytes + 256 * row.count;
+    }
+    if (!Number.isSafeInteger(size)) throw new Error('invalid scheduler capacity');
+    return { jobsLowerBound: jobs, scanCapped: capped, estimatedSnapshotBytes: size, maxJobs, maxSnapshotBytes };
   }
 
   historyState(): { revision: number; snapshot: string; pending: number; rebased: boolean } {
@@ -661,6 +686,11 @@ export class RotationScheduler extends DurableObject<Env> {
       this.audit(requestId, job.path, `rotation-${state}`, jobId);
     });
   }
+}
+
+// Bind only to the trusted monitor; this entrypoint is not public HTTP.
+export class SchedulerMetrics extends WorkerEntrypoint<Env> {
+  async historyCapacity(): Promise<SchedulerCapacity> { return scheduler(this.env).historyCapacity(); }
 }
 
 export class SchedulerRecovery extends WorkerEntrypoint<Env> {

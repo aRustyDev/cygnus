@@ -19,7 +19,7 @@ export interface Identity {
 interface Env {
   JWT_ROLES: string;
   OPERATOR_ROLES: string;
-  OPERATIONS: { status(): Promise<{ epoch: number; maintenance: boolean }>; begin(input: { id: string; kind: string }): Promise<unknown>; finish(input: { id: string }): Promise<void>; registerToken(input: { id: string; admissionId: string }): Promise<void>; hasRegisteredToken(input: { id: string }): Promise<boolean>; endTokenWrite(input: { id: string; admissionId: string }): Promise<void>; removeTokenIfIdle(input: { id: string; generation: number }): Promise<boolean>; nextTokenBatch(): Promise<Array<{ id: string; generation: number }>> };
+  OPERATIONS: { status(): Promise<{ epoch: number; maintenance: boolean }>; begin(input: { id: string; kind: string }): Promise<unknown>; finish(input: { id: string }): Promise<void>; registerToken(input: { id: string; admissionId: string }): Promise<void>; registerExistingToken(input: { id: string; admissionId: string }): Promise<boolean>; hasRegisteredToken(input: { id: string }): Promise<boolean>; endTokenWrite(input: { id: string; admissionId: string }): Promise<void>; removeTokenIfIdle(input: { id: string; generation: number }): Promise<boolean>; nextTokenBatch(): Promise<Array<{ id: string; generation: number }>> };
   TOKENS: DurableObjectNamespace<TokenRecord>;
   AUDIT: { record(input: Record<string, unknown>): Promise<void> };
 }
@@ -57,13 +57,37 @@ async function digest(token: string): Promise<string> {
 export class TokenRecord extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS token (
-      id INTEGER PRIMARY KEY CHECK (id = 1), role TEXT NOT NULL,
-      subject TEXT NOT NULL, expires_at INTEGER NOT NULL
-    )`);
+    // A delayed lookup for an object whose storage was reclaimed must remain
+    // read-only. Upgrade existing records, but initialize new ones only after
+    // an issue has acquired the independent writer fence.
+    if (this.hasSchema()) this.ensureSchema();
+  }
+
+  private hasSchema(): boolean {
+    const tables = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('token', 'audit_outbox')").toArray();
+    const tokenExists = tables.some(table => table.name === 'token');
+    const outboxExists = tables.some(table => table.name === 'audit_outbox');
+    if (tokenExists !== outboxExists) {
+      throw new Error('token storage is inconsistent');
+    }
+    return tokenExists;
+  }
+
+  private ensureSchema(): void {
+    if (!this.hasSchema()) {
+      // An empty token table alone is not evidence that no audit event was
+      // lost. Create both tables atomically and reject all partial schemas.
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.sql.exec(`CREATE TABLE token (
+          id INTEGER PRIMARY KEY CHECK (id = 1), role TEXT NOT NULL,
+          subject TEXT NOT NULL, expires_at INTEGER NOT NULL, epoch INTEGER NOT NULL DEFAULT 1
+        )`);
+        this.ctx.storage.sql.exec('CREATE TABLE audit_outbox (id TEXT PRIMARY KEY, event TEXT NOT NULL)');
+      });
+      return;
+    }
     const columns = this.ctx.storage.sql.exec<{ name: string }>('PRAGMA table_info(token)').toArray();
     if (!columns.some(column => column.name === 'epoch')) this.ctx.storage.sql.exec('ALTER TABLE token ADD COLUMN epoch INTEGER NOT NULL DEFAULT 1');
-    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS audit_outbox (id TEXT PRIMARY KEY, event TEXT NOT NULL)`);
   }
 
   async issue(identity: Identity, requestId: string): Promise<void> {
@@ -71,6 +95,7 @@ export class TokenRecord extends DurableObject<Env> {
     await this.env.OPERATIONS.begin({ id, kind: 'identity-issue' });
     try {
       await this.env.OPERATIONS.registerToken({ id: this.ctx.id.toString(), admissionId: id });
+      this.ensureSchema();
       // The independent index is committed before the local outbox.
       // Schedule first so a crash after the transaction cannot strand the outbox.
       await this.ctx.storage.setAlarm(Date.now() + 1000);
@@ -93,6 +118,7 @@ export class TokenRecord extends DurableObject<Env> {
     // Throw so the platform retries the alarm.
     await this.env.OPERATIONS.begin({ id, kind: 'identity-alarm' });
     try {
+      if (!this.hasSchema()) return;
       const events = this.ctx.storage.sql.exec<{ id: string; event: string }>('SELECT id, event FROM audit_outbox ORDER BY rowid').toArray();
       for (const event of events) {
         try {
@@ -113,6 +139,10 @@ export class TokenRecord extends DurableObject<Env> {
     const id = crypto.randomUUID();
     await this.env.OPERATIONS.begin({ id, kind: 'identity-rearm' });
     try {
+      if (!this.hasSchema()) {
+        await this.env.OPERATIONS.removeTokenIfIdle({ id: this.ctx.id.toString(), generation });
+        return;
+      }
       const pending = this.ctx.storage.sql.exec('SELECT id FROM audit_outbox LIMIT 1').toArray().length;
       if (pending && await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(Date.now() + 1000);
       // Clear expired identity payloads only after the local audit outbox has
@@ -132,13 +162,14 @@ export class TokenRecord extends DurableObject<Env> {
   }
 
   async lookup(): Promise<Identity | null> {
+    if (!this.hasSchema()) return null;
     const row = this.ctx.storage.sql.exec<{ role: string; subject: string; expires_at: number; epoch: number }>(
       'SELECT role, subject, expires_at, epoch FROM token WHERE id = 1 AND expires_at > ?', Date.now()).toArray()[0];
     return row ? { role: row.role, subject: row.subject, expiresAt: row.expires_at, epoch: row.epoch } : null;
   }
 
   async bridgeCutoverState(): Promise<{ bookmark: string; pending: number }> {
-    const pending = this.ctx.storage.sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM audit_outbox').toArray()[0].count;
+    const pending = this.hasSchema() ? this.ctx.storage.sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM audit_outbox').toArray()[0].count : 0;
     return { pending, bookmark: await this.ctx.storage.getCurrentBookmark() };
   }
 
@@ -146,7 +177,7 @@ export class TokenRecord extends DurableObject<Env> {
     const id = crypto.randomUUID();
     await this.env.OPERATIONS.begin({ id, kind: 'identity-revoke' });
     try {
-      await this.env.OPERATIONS.registerToken({ id: this.ctx.id.toString(), admissionId: id });
+      if (!await this.env.OPERATIONS.registerExistingToken({ id: this.ctx.id.toString(), admissionId: id }) || !this.hasSchema()) return false;
       await this.ctx.storage.setAlarm(Date.now() + 1000);
       return this.ctx.storage.transactionSync(() => {
         const row = this.ctx.storage.sql.exec<{ role: string; subject: string }>(

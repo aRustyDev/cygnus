@@ -31,6 +31,7 @@ test('bridge cutover detects each registered token outbox', async () => {
   const worker = new Identity({}, {TOKENS:{idFromString:id=>id,get:()=>record}});
   const tokens=[{id:'token',generation:1}];
   assert.deepEqual(await worker.bridgeCutoverState(tokens),[{...tokens[0],pending:0,bookmark:'token-bookmark'}]);
+  db.exec('CREATE TABLE token (id INTEGER PRIMARY KEY, role TEXT NOT NULL, subject TEXT NOT NULL, expires_at INTEGER NOT NULL, epoch INTEGER NOT NULL); CREATE TABLE audit_outbox (id TEXT PRIMARY KEY, event TEXT NOT NULL)');
   db.prepare('INSERT INTO audit_outbox VALUES (?, ?)').run('event','{}');
   assert.equal((await worker.bridgeCutoverState(tokens))[0].pending,1);
   await assert.rejects(worker.bridgeCutoverState(Array(9).fill(tokens[0])),/invalid token inventory/);
@@ -39,7 +40,7 @@ test('bridge cutover detects each registered token outbox', async () => {
 test('JWT claims, expiry and token revocation control access', async () => {
   let epoch = 1;
   const registered = new Set();
-  const OPERATIONS = { status: async () => ({ epoch }), begin: async () => {}, finish: async () => {}, registerToken: async ({id}) => { registered.add(id); }, hasRegisteredToken: async ({id}) => registered.has(id), endTokenWrite: async () => {}, removeTokenIfIdle: async () => true };
+  const OPERATIONS = { status: async () => ({ epoch }), begin: async () => {}, finish: async () => {}, registerToken: async ({id}) => { registered.add(id); }, registerExistingToken: async ({id}) => registered.has(id), hasRegisteredToken: async ({id}) => registered.has(id), endTokenWrite: async () => {}, removeTokenIfIdle: async () => true };
   const records = new Map();
   const events = new Map();
   let failAfterRecord = false;
@@ -129,6 +130,71 @@ test('unknown bearer lookups and revocations do not instantiate token objects', 
   assert.equal(instantiated, 0, 'an older Operations version must fail closed');
 });
 
+test('late reads and rejected revocations leave an empty token object empty', async () => {
+  const db = new DatabaseSync(':memory:');
+  let alarms = 0;
+  const storage = { async setAlarm() { alarms++; }, sql: { exec(query, ...args) {
+    const stmt = db.prepare(query);
+    const rows = stmt.columns().length ? stmt.all(...args) : (stmt.run(...args), []);
+    return { toArray: () => rows };
+  } } };
+  const operations = { begin: async () => {}, finish: async () => {}, registerExistingToken: async () => false, endTokenWrite: async () => {} };
+  for (let i = 0; i < 2; i++) {
+    const record = new TokenRecord({ storage, id: { toString: () => 'a'.repeat(64) } }, { OPERATIONS: operations });
+    assert.equal(await record.lookup(), null);
+    assert.equal(await record.revoke('late'), false);
+    assert.equal(await record.alarm(), undefined);
+  }
+  assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all(), []);
+  assert.equal(alarms, 0);
+  db.exec('CREATE TABLE audit_outbox (id TEXT PRIMARY KEY, event TEXT NOT NULL)');
+  assert.throws(() => new TokenRecord({ storage }, {}), /inconsistent/);
+  db.exec('DROP TABLE audit_outbox; CREATE TABLE token (id INTEGER PRIMARY KEY, role TEXT, subject TEXT, expires_at INTEGER)');
+  assert.throws(() => new TokenRecord({ storage }, {}), /inconsistent/, 'an empty token-only database may have lost audit history');
+  db.prepare('INSERT INTO token VALUES (1, ?, ?, ?)').run('role', 'subject', Date.now() + 60000);
+  assert.throws(() => new TokenRecord({ storage }, {}), /inconsistent/, 'a populated token without its outbox must fail closed');
+});
+
+test('existing legacy token schema is migrated when the record is reopened', async () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec('CREATE TABLE token (id INTEGER PRIMARY KEY, role TEXT NOT NULL, subject TEXT NOT NULL, expires_at INTEGER NOT NULL)');
+  db.exec('CREATE TABLE audit_outbox (id TEXT PRIMARY KEY, event TEXT NOT NULL)');
+  db.prepare('INSERT INTO token VALUES (1, ?, ?, ?)').run('role', 'subject', Date.now() + 60000);
+  const storage = { sql: { exec(query, ...args) {
+    const stmt = db.prepare(query);
+    const rows = stmt.columns().length ? stmt.all(...args) : (stmt.run(...args), []);
+    return { toArray: () => rows };
+  } } };
+  const record = new TokenRecord({ storage }, {});
+  assert.equal((await record.lookup()).epoch, 1);
+  assert.equal(db.prepare("SELECT count(*) AS count FROM sqlite_schema WHERE name = 'audit_outbox'").get().count, 1);
+});
+
+test('an interrupted new schema creation rolls back both tables', async () => {
+  const db = new DatabaseSync(':memory:');
+  let fail = true;
+  const storage = {
+    transactionSync(fn) { db.exec('BEGIN'); try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; } },
+    async setAlarm() {},
+    sql: { exec(query, ...args) {
+      if (fail && query.startsWith('CREATE TABLE audit_outbox')) throw Error('injected schema interruption');
+      const stmt = db.prepare(query);
+      const rows = stmt.columns().length ? stmt.all(...args) : (stmt.run(...args), []);
+      return { toArray: () => rows };
+    } },
+  };
+  const operations = { begin: async () => {}, finish: async () => {}, registerToken: async () => {}, endTokenWrite: async () => {} };
+  const ctx = { storage, id: { toString: () => 'a'.repeat(64) } };
+  const record = new TokenRecord(ctx, { OPERATIONS: operations });
+  const identity = { role: 'role', subject: 'subject', expiresAt: Date.now() + 60000 };
+  await assert.rejects(record.issue(identity, 'first'), /schema interruption/);
+  assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all(), []);
+  fail = false;
+  const restarted = new TokenRecord(ctx, { OPERATIONS: operations });
+  await restarted.issue(identity, 'second');
+  assert.equal((await restarted.lookup()).subject, 'subject');
+});
+
 test('policy denies unmatched capabilities and traversal paths', async () => {
   const policy = new Policy({}, { POLICIES: JSON.stringify({ ops: [{ path: 'secret/data/team/*', capabilities: ['read'] }] }) });
   assert.equal(await policy.authorize('ops', 'secret/data/team/key', 'read'), true);
@@ -157,6 +223,7 @@ test('token issue, revoke, and alarms do not mutate when maintenance refuses adm
     async begin({ id }) { if (paused) throw Error('maintenance'); admissions.add(id); },
     async finish({ id }) { admissions.delete(id); },
     async registerToken() {},
+    async registerExistingToken() { return true; },
     async endTokenWrite() {},
   };
   const storage = {
@@ -306,6 +373,7 @@ test('expired payload cleanup can safely retry after an uncertain registry remov
       transactionSync(fn) { db.exec('BEGIN'); try { const value = fn(); db.exec('COMMIT'); return value; } catch (error) { db.exec('ROLLBACK'); throw error; } },
       sql: { exec(query, ...params) { const stmt = db.prepare(query); const rows = stmt.columns().length ? stmt.all(...params) : (stmt.run(...params), []); return { toArray: () => rows }; } },
     };
+    db.exec('CREATE TABLE token (id INTEGER PRIMARY KEY, role TEXT NOT NULL, subject TEXT NOT NULL, expires_at INTEGER NOT NULL, epoch INTEGER NOT NULL); CREATE TABLE audit_outbox (id TEXT PRIMARY KEY, event TEXT NOT NULL)');
     const record = new TokenRecord({ storage, id: { toString: () => 'a'.repeat(64) } }, { OPERATIONS });
     db.prepare('INSERT INTO token (id, role, subject, expires_at, epoch) VALUES (1, ?, ?, ?, 1)').run('ops', 'expired-workload', 0);
     await assert.rejects(record.rearmOutbox(1), /registry unavailable/);

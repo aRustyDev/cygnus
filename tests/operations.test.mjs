@@ -1053,10 +1053,15 @@ test('token registry pages without skipping and idle cleanup is fenced by writer
   assert.equal(state.removeTokenIfIdle({ id: ids[0], generation: 1 }), false);
   state.endTokenWrite({ id: ids[0], admissionId: writer.id });
   const newer = state.begin({ id: 'new-writer', kind: 'identity-revoke' });
-  state.registerToken({ id: ids[0], admissionId: newer.id });
+  assert.equal(state.registerExistingToken({ id: ids[0], admissionId: newer.id }), true);
+  assert.equal(state.removeTokenIfIdle({ id: ids[0], generation: 103 }), false, 'a registered revoke keeps the object indexed');
   state.endTokenWrite({ id: ids[0], admissionId: newer.id });
   assert.equal(state.removeTokenIfIdle({ id: ids[0], generation: 1 }), false);
   assert.equal(state.removeTokenIfIdle({ id: ids[0], generation: 103 }), true);
+  const lateRevoke = state.begin({ id: 'late-revoke', kind: 'identity-revoke' });
+  assert.equal(state.registerExistingToken({ id: ids[0], admissionId: lateRevoke.id }), false);
+  assert.equal(state.hasRegisteredToken({ id: ids[0] }), false, 'a stale revoke cannot resurrect a pruned registry entry');
+  state.finish({ id: lateRevoke.id });
   const replacement = state.begin({ id: 'replacement-writer', kind: 'identity-issue' });
   state.registerToken({ id: ids[0], admissionId: replacement.id });
   state.endTokenWrite({ id: ids[0], admissionId: replacement.id });

@@ -11,7 +11,7 @@ const js = ts.transpileModule(source.replace(
   "import { DurableObject, WorkerEntrypoint, WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';",
   'const DurableObject = globalThis.RotationBase, WorkerEntrypoint = globalThis.RotationBase, WorkflowEntrypoint = globalThis.RotationBase;',
 ), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-const { RotationScheduler, RotationWorkflow, SchedulerRecovery, RecoveryTarget, default: Rotation } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+const { RotationScheduler, RotationWorkflow, SchedulerMetrics, SchedulerRecovery, RecoveryTarget, default: Rotation } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 globalThis.OperationsIntegrationBase = class { constructor(ctx, env) { this.ctx = ctx; this.env = env; } };
 const opsSource = (await readFile(new URL('../services/operations/src/index.ts', import.meta.url), 'utf8')).replace(
   "import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.OperationsIntegrationBase, WorkerEntrypoint = globalThis.OperationsIntegrationBase;',
@@ -103,6 +103,35 @@ test('scheduler cutover inspection includes undrained audit records', () => {
   assert.equal(f.sched.bridgeCutoverState().auditPending, 0);
   f.db.prepare('INSERT INTO audit_outbox(id, event) VALUES (?, ?)').run('event','{}');
   assert.equal(f.sched.bridgeCutoverState().auditPending, 1);
+});
+
+test('private scheduler capacity metrics measure history without exposing or changing state', async () => {
+  const f = fixture();
+  f.env.SCHEDULER_HISTORY_MAX_JOBS = '10';
+  await f.worker.configure(f.config);
+  const before = f.sched.historyState();
+  const metrics = await new SchedulerMetrics({}, f.env).historyCapacity();
+  assert.equal(metrics.jobsLowerBound, 0);
+  assert.equal(metrics.scanCapped, false);
+  assert.equal(metrics.maxJobs, 10);
+  assert.ok(metrics.estimatedSnapshotBytes >= 256);
+  assert.equal(JSON.stringify(metrics).includes(f.config.path), false);
+  assert.deepEqual(f.sched.historyState(), before);
+  f.env.SCHEDULER_HISTORY_MAX_BYTES = 'broken';
+  await assert.rejects(new SchedulerMetrics({}, f.env).historyCapacity(), /invalid scheduler history byte limit/);
+  assert.deepEqual(f.sched.historyState(), before);
+});
+
+test('scheduler capacity scan reports a capped lower bound on large history', async () => {
+  const f = fixture();
+  f.db.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 100002)
+    INSERT INTO jobs(id,path,state,job) SELECT printf('job-%d',i), 'path', 'complete', '{}' FROM n`);
+  const metrics = await new SchedulerMetrics({}, f.env).historyCapacity();
+  assert.equal(metrics.jobsLowerBound, 100001);
+  assert.equal(metrics.scanCapped, true);
+  assert.ok(metrics.estimatedSnapshotBytes > metrics.maxSnapshotBytes);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM jobs').get().n, 100002);
+  f.db.close();
 });
 
 test('scheduler history job cap blocks new issuer jobs without blocking active completion or deleting history', async () => {

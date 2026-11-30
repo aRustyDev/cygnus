@@ -33,20 +33,27 @@ const {TokenRecord, default: Identity} = await loadWorker('../services/identity/
   .replace("import { createRemoteJWKSet, jwtVerify } from 'jose';", 'const { createRemoteJWKSet, jwtVerify } = globalThis.identityJose;'));
 const {default: Policy} = await loadWorker('../services/policy/src/index.ts', source => source
   .replace("import { WorkerEntrypoint } from 'cloudflare:workers';", 'const WorkerEntrypoint = globalThis.TestWorkerEntrypoint;'));
+const {OperationsState} = await loadWorker('../services/operations/src/index.ts', source => source
+  .replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.TestDurableObject, WorkerEntrypoint = globalThis.TestWorkerEntrypoint;'));
 function makeIdentity() {
   const role = {issuer:'https://issuer.example',audience:'cygnus',jwksUri:'https://issuer.example/keys',boundClaims:{team:'ops'},ttlSeconds:300};
   const records = new Map();
-  const registered = new Set();
+  const controlDb = new DatabaseSync(':memory:');
+  const controlStorage = {
+    transactionSync(callback) { controlDb.exec('BEGIN'); try { const result = callback(); controlDb.exec('COMMIT'); return result; } catch(error) { controlDb.exec('ROLLBACK'); throw error; } },
+    sql: {exec(query,...params) { const stmt=controlDb.prepare(query); const rows=stmt.columns().length ? stmt.all(...params) : (stmt.run(...params), []); return {toArray:()=>rows,one:()=>{assert.equal(rows.length,1);return rows[0];}}; }},
+  };
+  const operations = new OperationsState({storage:controlStorage,blockConcurrencyWhile:callback=>callback()}, {});
   const TOKENS = {idFromName: name => ({name,toString:()=>name}),get(id){return this.getByName(id.name);},getByName(name) {
     if (!records.has(name)) {
       const db = new DatabaseSync(':memory:');
       const sql = {exec(query,...params) {const stmt=db.prepare(query); if(stmt.columns().length) return {toArray:()=>stmt.all(...params)}; stmt.run(...params); return {toArray:()=>[]};}};
       const storage = {sql, async setAlarm() {}, transactionSync(callback) { db.exec('BEGIN'); try { const result = callback(); db.exec('COMMIT'); return result; } catch(error) { db.exec('ROLLBACK'); throw error; } }};
-      records.set(name,new TokenRecord({storage,id:{toString:()=>name}},{ OPERATIONS: { registerToken: async ({id}) => {registered.add(id);}, endTokenWrite: async () => {}, begin: async ({id}) => ({id,epoch:1}), finish: async () => {} } }));
+      records.set(name,new TokenRecord({storage,id:{toString:()=>name}},{ OPERATIONS: operations }));
     }
     return records.get(name);
   }};
-  return {role,worker:new Identity({}, {TOKENS,OPERATIONS: { status: async () => ({ epoch: 1 }), hasRegisteredToken: async ({id}) => registered.has(id) },JWT_ROLES:JSON.stringify({test:role})})};
+  return {role,operations,controlDb,worker:new Identity({}, {TOKENS,OPERATIONS: operations,JWT_ROLES:JSON.stringify({test:role})})};
 }
 
 
@@ -112,6 +119,9 @@ test('upstream Bao CLI operates against gateway, identity, policy, and KV Durabl
 
   const login=JSON.parse(await bao('write','-format=json','auth/jwt/login','role=test',`jwt=${jwt}`));
   assert.match(login.auth.client_token, /^hvs\./);
+  assert.equal(identity.controlDb.prepare('SELECT COUNT(*) AS n FROM token_registry').get().n,1);
+  assert.equal(identity.controlDb.prepare('SELECT COUNT(*) AS n FROM token_writers').get().n,0);
+  assert.equal(identity.operations.status().outstanding,0);
   cliEnv.BAO_TOKEN=login.auth.client_token;
   cliEnv.VAULT_TOKEN=login.auth.client_token;
   const first=JSON.parse(await bao('kv','put','-format=json','-mount=secret','app','value=one'));
@@ -130,5 +140,7 @@ test('upstream Bao CLI operates against gateway, identity, policy, and KV Durabl
   const lookup=JSON.parse(await bao('token','lookup','-format=json'));
   assert.deepEqual(lookup.data.policies,['test']);
   await bao('token','revoke','-self');
+  assert.equal(identity.controlDb.prepare('SELECT COUNT(*) AS n FROM token_writers').get().n,0);
+  assert.equal(identity.operations.status().outstanding,0);
   await assert.rejects(bao('kv','get','-mount=secret','app'));
 });

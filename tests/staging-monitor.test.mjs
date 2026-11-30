@@ -20,15 +20,65 @@ function fixture() {
   const ops = { registryCountLowerBound: 1, registryCountCapped: false, tokenWritersLowerBound: 0, tokenWritersCapped: false,
     admissionsCountLowerBound: 1, admissionsCountCapped: false, admissionsOutstandingLowerBound: 0, admissionsOutstandingCapped: false, databaseBytes: 4096 };
   const audit = { eventCountLowerBound: 1, eventCountCapped: false, pendingCountLowerBound: 0, pendingCountCapped: false, oldestPendingAt: null, databaseBytes: 4096 };
+  const scheduler = { jobsLowerBound: 1, scanCapped: false, estimatedSnapshotBytes: 2048, maxJobs: 100, maxSnapshotBytes: 10000 };
   const env = { EXPECTED_RELEASE_ID: 'release-1', EXPECTED_SECRET_PATH: 'staging/credential',
     HEARTBEAT_MAX_AGE_SECONDS: '60', BOOTSTRAP_GRACE_SECONDS: '120', ACCESS_TOKEN_EXPIRES_AT: '2030-01-01T00:00:00Z', ACCESS_TOKEN_WARN_SECONDS: '86400',
     REGISTRY_WARN_COUNT: '100', OPERATIONS_WARN_BYTES: '500000', AUDIT_WARN_BYTES: '500000', AUDIT_PENDING_WARN_SECONDS: '600',
     UNSETTLED_WARN_SECONDS: '900', UNSETTLED_MAX_GAP_SECONDS: '600',
-    OPERATIONS_METRICS: { async retentionMetrics() { return ops; } }, AUDIT_METRICS: { async retentionMetrics() { return audit; } } };
+    OPERATIONS_METRICS: { async retentionMetrics() { return ops; } }, AUDIT_METRICS: { async retentionMetrics() { return audit; } },
+    SCHEDULER_METRICS: { async historyCapacity() { return scheduler; } } };
   const watchdog = new Watchdog(ctx, env);
   env.WATCHDOG = { getByName(name) { assert.equal(name, 'staging-consumer'); return watchdog; } };
-  return { db, env, ops, audit, watchdog };
+  return { db, env, ops, audit, scheduler, watchdog };
 }
+
+test('scheduler capacity warnings are bounded, independent, redacted and throttled', async () => {
+  const f = fixture(), errors = [], logs = [], originalNow = Date.now, originalError = console.error, originalLog = console.log;
+  let now = 1_000_000; Date.now = () => now;
+  console.error = value => errors.push(JSON.parse(value)); console.log = value => logs.push(JSON.parse(value));
+  try {
+    f.scheduler.jobsLowerBound = 80; f.scheduler.estimatedSnapshotBytes = 256 + 256 * 80;
+    f.scheduler.unexpected = 'sensitive-data';
+    await check(f.env);
+    await check(f.env);
+    assert.equal(errors.filter(e => e.event === 'staging_scheduler_capacity_threshold').length, 1);
+    assert.equal(JSON.stringify(logs).includes('sensitive-data'), false);
+    now += 3600000;
+    await check(f.env);
+    assert.equal(errors.filter(e => e.event === 'staging_scheduler_capacity_threshold').length, 2);
+    f.scheduler.jobsLowerBound = 1; f.scheduler.scanCapped = true;
+    await check(f.env);
+    assert.equal(errors.filter(e => e.event === 'staging_scheduler_capacity_threshold').length, 2);
+    f.env.SCHEDULER_METRICS.historyCapacity = async () => { throw Error('sensitive-error'); };
+    await check(f.env);
+    await check(f.env);
+    assert.equal(errors.filter(e => e.event === 'staging_scheduler_capacity_check_failed').length, 1);
+    assert.equal(JSON.stringify(errors).includes('sensitive-error'), false);
+    assert.ok(logs.some(e => e.event === 'staging_monitor_heartbeat'));
+    f.env.SCHEDULER_METRICS.historyCapacity = async () => ({ ...f.scheduler, jobsLowerBound: 100001, scanCapped: false });
+    now += 3600000;
+    await check(f.env);
+    assert.equal(errors.filter(e => e.event === 'staging_scheduler_capacity_check_failed').length, 2);
+    f.scheduler.jobsLowerBound = 0; f.scheduler.scanCapped = false; f.scheduler.estimatedSnapshotBytes = 2048;
+    f.env.SCHEDULER_METRICS.historyCapacity = async () => f.scheduler;
+    await check(f.env);
+    f.scheduler.estimatedSnapshotBytes = 8000;
+    await check(f.env);
+    assert.equal(errors.filter(e => e.event === 'staging_scheduler_capacity_threshold').length, 3);
+  } finally { Date.now = originalNow; console.error = originalError; console.log = originalLog; f.db.close(); }
+});
+
+test('impossible scheduler byte estimates fail closed and preserve other checks', async () => {
+  const f = fixture(), errors = [], logs = [], originalError = console.error, originalLog = console.log;
+  console.error = value => errors.push(JSON.parse(value)); console.log = value => logs.push(JSON.parse(value));
+  try {
+    f.scheduler.jobsLowerBound = 1; f.scheduler.estimatedSnapshotBytes = 0;
+    await check(f.env);
+    assert.ok(errors.some(e => e.event === 'staging_scheduler_capacity_check_failed'));
+    assert.ok(logs.some(e => e.event === 'staging_monitor_heartbeat'));
+    assert.equal(logs.some(e => e.event === 'staging_scheduler_capacity_metrics'), false);
+  } finally { console.error = originalError; console.log = originalLog; f.db.close(); }
+});
 
 test('watchdog detects missing and stale adoption independently for each release and path', async () => {
   const f = fixture(), originalNow = Date.now;

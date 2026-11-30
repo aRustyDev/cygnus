@@ -963,16 +963,28 @@ export class OperationsState extends DurableObject<Env> {
   }
 
   registerToken(input: { id: string; admissionId: string }): void {
+    this.registerTokenWriter(input, false);
+  }
+
+  // A delayed revoke must not recreate an index entry after its token was
+  // pruned. Check existence and register the writer in one transaction.
+  registerExistingToken(input: { id: string; admissionId: string }): boolean {
+    return this.registerTokenWriter(input, true);
+  }
+
+  private registerTokenWriter(input: { id: string; admissionId: string }, requireExisting: boolean): boolean {
     if (!/^[0-9a-f]{64}$/.test(input.id) || !input.admissionId) throw new Error('invalid token object id or admission');
-    this.ctx.storage.transactionSync(() => {
+    return this.ctx.storage.transactionSync(() => {
       const admission = this.ctx.storage.sql.exec<{ completed: number }>('SELECT completed FROM admissions WHERE id = ?', input.admissionId).toArray()[0];
       if (!admission || admission.completed) throw new Error('conflict: token writer admission not active');
       const existing = this.ctx.storage.sql.exec('SELECT token_id FROM token_writers WHERE token_id = ? AND admission_id = ?', input.id, input.admissionId).toArray();
-      if (existing.length) return;
+      if (existing.length) return true;
+      if (requireExisting && !this.ctx.storage.sql.exec('SELECT id FROM token_registry WHERE id = ?', input.id).toArray().length) return false;
       const generation = this.ctx.storage.sql.exec<{ next_generation: number }>('UPDATE token_replay SET next_generation = next_generation + 1 WHERE id = 1 RETURNING next_generation').one().next_generation;
       this.ctx.storage.sql.exec(`INSERT INTO token_registry (id, generation) VALUES (?, ?)
         ON CONFLICT(id) DO UPDATE SET generation = excluded.generation`, input.id, generation);
       this.ctx.storage.sql.exec('INSERT INTO token_writers (token_id, admission_id) VALUES (?, ?)', input.id, input.admissionId);
+      return true;
     });
   }
 
@@ -1327,6 +1339,7 @@ export default class Operations extends WorkerEntrypoint<Env> {
   verifyRetirementPublication(input: Publication) { return this.state().verifyRetirementPublication(input); }
   publicationRecords(input: { after?: string; limit: number }) { return this.state().publicationRecords(input); }
   registerToken(input: { id: string; admissionId: string }) { return this.state().registerToken(input); }
+  registerExistingToken(input: { id: string; admissionId: string }) { return this.state().registerExistingToken(input); }
   hasRegisteredToken(input: { id: string }) { return this.state().hasRegisteredToken(input); }
   endTokenWrite(input: { id: string; admissionId: string }) { return this.state().endTokenWrite(input); }
   removeTokenIfIdle(input: { id: string; generation: number }) { return this.state().removeTokenIfIdle(input); }
