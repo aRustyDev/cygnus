@@ -1,7 +1,7 @@
 import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
 
 type OperationsMetrics = { registryCountLowerBound: number; registryCountCapped: boolean; tokenWritersLowerBound: number; tokenWritersCapped: boolean; admissionsCountLowerBound: number; admissionsCountCapped: boolean; admissionsOutstandingLowerBound: number; admissionsOutstandingCapped: boolean; databaseBytes: number };
-type AuditMetrics = { eventCountLowerBound: number; eventCountCapped: boolean; pendingCountLowerBound: number; pendingCountCapped: boolean; oldestPendingAt: string | null; databaseBytes: number };
+type AuditMetrics = { eventCountLowerBound: number; eventCountCapped: boolean; compactedCountLowerBound?: number; compactedCountCapped?: boolean; pendingCountLowerBound: number; pendingCountCapped: boolean; oldestPendingAt: string | null; oldestExportedAt?: string | null; databaseBytes: number };
 type SchedulerCapacity = { jobsLowerBound: number; scanCapped: boolean; estimatedSnapshotBytes: number; maxJobs: number; maxSnapshotBytes: number };
 interface Env {
   WATCHDOG: DurableObjectNamespace<Watchdog>;
@@ -13,7 +13,7 @@ interface Env {
   ACCESS_TOKEN_EXPIRES_AT: string; ACCESS_TOKEN_WARN_SECONDS: string;
   REGISTRY_WARN_COUNT: string; OPERATIONS_WARN_BYTES: string;
   UNSETTLED_WARN_SECONDS: string; UNSETTLED_MAX_GAP_SECONDS: string;
-  AUDIT_WARN_BYTES: string; AUDIT_PENDING_WARN_SECONDS: string;
+  AUDIT_WARN_BYTES: string; AUDIT_PENDING_WARN_SECONDS: string; AUDIT_COMPACTION_WARN_SECONDS?: string;
 }
 
 type Heartbeat = { releaseId: string; path: string; version: number };
@@ -129,7 +129,10 @@ export async function check(env: Env, now = Date.now()): Promise<void> {
     const m = await env.OPERATIONS_METRICS.retentionMetrics();
     if (!m || !validCount(m.registryCountLowerBound, m.registryCountCapped) || !validCount(m.tokenWritersLowerBound, m.tokenWritersCapped) ||
         !validCount(m.admissionsCountLowerBound, m.admissionsCountCapped) || !validCount(m.admissionsOutstandingLowerBound, m.admissionsOutstandingCapped) || !validBytes(m.databaseBytes)) throw new Error('invalid operations metrics');
-    console.log(JSON.stringify({ event: 'staging_operations_retention_metrics', ...m }));
+    console.log(JSON.stringify({ event: 'staging_operations_retention_metrics', registryCountLowerBound: m.registryCountLowerBound,
+      registryCountCapped: m.registryCountCapped, tokenWritersLowerBound: m.tokenWritersLowerBound, tokenWritersCapped: m.tokenWritersCapped,
+      admissionsCountLowerBound: m.admissionsCountLowerBound, admissionsCountCapped: m.admissionsCountCapped,
+      admissionsOutstandingLowerBound: m.admissionsOutstandingLowerBound, admissionsOutstandingCapped: m.admissionsOutstandingCapped, databaseBytes: m.databaseBytes }));
     // Completed admission history is expected to exceed the count cap. Track its
     // database bytes instead of permanently alerting on normal count saturation.
     if (m.registryCountLowerBound >= countLimit(env.REGISTRY_WARN_COUNT) || m.databaseBytes >= limit(env.OPERATIONS_WARN_BYTES)) log('staging_operations_retention_threshold');
@@ -143,10 +146,31 @@ export async function check(env: Env, now = Date.now()): Promise<void> {
     if (!m || !validCount(m.eventCountLowerBound, m.eventCountCapped) || !validCount(m.pendingCountLowerBound, m.pendingCountCapped) ||
         !validBytes(m.databaseBytes) || (m.pendingCountLowerBound === 0) !== (m.oldestPendingAt === null) ||
         (m.oldestPendingAt !== null && typeof m.oldestPendingAt !== 'string')) throw new Error('invalid audit metrics');
-    console.log(JSON.stringify({ event: 'staging_audit_retention_metrics', ...m }));
     const oldest = m.oldestPendingAt === null ? null : Date.parse(m.oldestPendingAt);
     if (oldest !== null && !Number.isFinite(oldest)) throw new Error('invalid pending timestamp');
+    if ((m.compactedCountLowerBound !== undefined || m.compactedCountCapped !== undefined) && !validCount(m.compactedCountLowerBound, m.compactedCountCapped)) throw new Error('invalid compacted count');
+    const validExported = m.oldestExportedAt === null || (typeof m.oldestExportedAt === 'string' && Number.isFinite(Date.parse(m.oldestExportedAt)));
+    console.log(JSON.stringify({ event: 'staging_audit_retention_metrics', eventCountLowerBound: m.eventCountLowerBound,
+      eventCountCapped: m.eventCountCapped, pendingCountLowerBound: m.pendingCountLowerBound, pendingCountCapped: m.pendingCountCapped,
+      compactedCountLowerBound: m.compactedCountLowerBound, compactedCountCapped: m.compactedCountCapped,
+      oldestPendingAt: oldest === null ? null : new Date(oldest).toISOString(),
+      oldestExportedAt: validExported ? (m.oldestExportedAt === null ? null : new Date(Date.parse(m.oldestExportedAt as string)).toISOString()) : undefined, databaseBytes: m.databaseBytes }));
     if (m.databaseBytes >= limit(env.AUDIT_WARN_BYTES) || (oldest !== null && now - oldest >= seconds(env.AUDIT_PENDING_WARN_SECONDS) * 1000)) log('staging_audit_retention_threshold');
+    if (env.AUDIT_COMPACTION_WARN_SECONDS !== undefined) {
+      try {
+        const threshold = seconds(env.AUDIT_COMPACTION_WARN_SECONDS) * 1000;
+        if (!validExported) throw new Error('invalid oldest exported timestamp');
+        // A non-capped pending count is exact. A larger lower bound on all
+        // events proves at least one exported row even if the total is capped.
+        const hasExported = !m.pendingCountCapped && m.eventCountLowerBound > m.pendingCountLowerBound;
+        const hasNoExported = !m.eventCountCapped && m.eventCountLowerBound === m.pendingCountLowerBound;
+        if (m.pendingCountLowerBound > m.eventCountLowerBound || (hasExported && m.oldestExportedAt === null) ||
+            (hasNoExported && m.oldestExportedAt !== null)) throw new Error('inconsistent oldest exported timestamp');
+        const exported = m.oldestExportedAt === null ? null : Date.parse(m.oldestExportedAt as string);
+        if (exported !== null && (!Number.isFinite(exported) || exported > now)) throw new Error('invalid oldest exported timestamp');
+        if (exported !== null && now - exported >= threshold) log('staging_audit_compaction_backlog');
+      } catch { log('staging_audit_compaction_check_failed'); }
+    }
   } catch { log('staging_audit_retention_check_failed'); }
   try {
     const m = await env.SCHEDULER_METRICS.historyCapacity();

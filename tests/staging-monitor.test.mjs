@@ -144,6 +144,66 @@ test('checks token expiry, bounded retention metrics and heartbeat independently
   } finally { console.error = originalError; console.log = originalLog; f.db.close(); }
 });
 
+test('audit compaction backlog monitoring is opt-in, bounded and does not log extra metric fields', async () => {
+  const f = fixture(), errors = [], logs = [];
+  const originalError = console.error, originalLog = console.log;
+  console.error = value => errors.push(JSON.parse(value)); console.log = value => logs.push(JSON.parse(value));
+  const now = Date.parse('2029-12-31T12:00:00Z');
+  try {
+    f.audit.oldestExportedAt = new Date(now - 601_000).toISOString();
+    f.audit.compactedCountLowerBound = 4; f.audit.compactedCountCapped = false;
+    f.audit.unexpected = 'private-audit-value'; f.ops.unexpected = 'private-operations-value';
+    await check(f.env, now);
+    assert.equal(errors.some(e => e.event === 'staging_audit_compaction_backlog'), false);
+    assert.equal(JSON.stringify(logs).includes('private-audit-value'), false);
+    assert.equal(JSON.stringify(logs).includes('private-operations-value'), false);
+    assert.ok(logs.some(e => e.event === 'staging_audit_retention_metrics' && e.compactedCountLowerBound === 4 && e.oldestExportedAt === f.audit.oldestExportedAt));
+    f.env.AUDIT_COMPACTION_WARN_SECONDS = '600';
+    await check(f.env, now);
+    assert.ok(errors.some(e => e.event === 'staging_audit_compaction_backlog'));
+    errors.length = 0; f.audit.oldestExportedAt = new Date(now - 599_000).toISOString();
+    await check(f.env, now);
+    assert.equal(errors.some(e => e.event === 'staging_audit_compaction_backlog'), false);
+    f.audit.eventCountLowerBound = 0; f.audit.oldestExportedAt = null; await check(f.env, now);
+    assert.equal(errors.some(e => e.event === 'staging_audit_compaction_check_failed'), false);
+    f.audit.oldestExportedAt = undefined; await check(f.env, now);
+    assert.ok(errors.some(e => e.event === 'staging_audit_compaction_check_failed'));
+    errors.length = 0; f.audit.eventCountLowerBound = 1; f.audit.oldestExportedAt = new Date(now + 1).toISOString(); await check(f.env, now);
+    assert.ok(errors.some(e => e.event === 'staging_audit_compaction_check_failed'));
+    errors.length = 0; f.audit.eventCountLowerBound = 0; f.audit.oldestExportedAt = null; f.env.AUDIT_COMPACTION_WARN_SECONDS = 'invalid'; await check(f.env, now);
+    assert.ok(errors.some(e => e.event === 'staging_audit_compaction_check_failed'));
+    assert.ok(logs.some(e => e.event === 'staging_monitor_heartbeat'));
+  } finally { console.error = originalError; console.log = originalLog; f.db.close(); }
+});
+
+test('audit compaction checks count consistency and isolates malformed exported timestamps', async () => {
+  const f = fixture(), errors = [], originalError = console.error, originalLog = console.log;
+  console.error = value => errors.push(JSON.parse(value)); console.log = () => {};
+  const now = Date.parse('2029-12-31T12:00:00Z');
+  f.env.AUDIT_COMPACTION_WARN_SECONDS = '600';
+  try {
+    f.audit.eventCountLowerBound = 5; f.audit.pendingCountLowerBound = 1;
+    f.audit.oldestPendingAt = new Date(now - 601_000).toISOString(); f.audit.oldestExportedAt = null;
+    await check(f.env, now);
+    assert.ok(errors.some(e => e.event === 'staging_audit_compaction_check_failed'));
+    assert.ok(errors.some(e => e.event === 'staging_audit_retention_threshold'));
+    errors.length = 0; f.audit.eventCountLowerBound = 1001; f.audit.eventCountCapped = true;
+    await check(f.env, now);
+    assert.ok(errors.some(e => e.event === 'staging_audit_compaction_check_failed'));
+    errors.length = 0; f.audit.pendingCountLowerBound = 1001; f.audit.pendingCountCapped = true;
+    await check(f.env, now);
+    assert.equal(errors.some(e => e.event === 'staging_audit_compaction_check_failed'), false);
+    errors.length = 0; f.audit.eventCountLowerBound = 1; f.audit.eventCountCapped = false;
+    f.audit.pendingCountLowerBound = 1; f.audit.pendingCountCapped = false;
+    f.audit.oldestExportedAt = new Date(now - 601_000).toISOString(); await check(f.env, now);
+    assert.ok(errors.some(e => e.event === 'staging_audit_compaction_check_failed'));
+    errors.length = 0; f.audit.oldestExportedAt = 'not-a-timestamp'; await check(f.env, now);
+    assert.ok(errors.some(e => e.event === 'staging_audit_compaction_check_failed'));
+    assert.ok(errors.some(e => e.event === 'staging_audit_retention_threshold'));
+    assert.equal(errors.some(e => e.event === 'staging_audit_retention_check_failed'), false);
+  } finally { console.error = originalError; console.log = originalLog; f.db.close(); }
+});
+
 test('malformed metrics fail closed and ordinary capped history does not cause a permanent count alarm', async () => {
   const f = fixture(), errors = [], originalError = console.error, originalLog = console.log;
   console.error = value => errors.push(JSON.parse(value)); console.log = () => {};
