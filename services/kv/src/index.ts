@@ -215,6 +215,15 @@ export class Vault extends DurableObject<VaultEnv> {
     return this.ctx.storage.sql.exec<{ job_id: string }>('SELECT job_id FROM quarantined_paths WHERE path = ?', input.path).toArray()[0]?.job_id ?? null;
   }
 
+  retirementTargetClear(input: { path: string }): boolean {
+    if (!input || typeof input.path !== 'string' || !input.path) fail('invalid recovery path');
+    const sql = this.ctx.storage.sql;
+    for (const table of ['pending', 'publication_outbox', 'deletion_outbox', 'quarantined_paths']) {
+      if (sql.exec(`SELECT path FROM ${table} WHERE path = ? LIMIT 1`, input.path).toArray().length) return false;
+    }
+    return true;
+  }
+
   recoveryPath(input: { path: string }): { currentVersion: number; managed: boolean; pending: PendingRow | null } | null {
     if (typeof input.path !== 'string' || !input.path) fail('invalid recovery path');
     const sql = this.ctx.storage.sql;
@@ -633,6 +642,7 @@ export class AuditKV extends WorkerEntrypoint<VaultEnv> {
 export class VaultRecovery extends WorkerEntrypoint<VaultEnv> {
   private vault() { return this.env.VAULT.getByName('default'); }
   currentBookmark() { return this.vault().currentBookmark(); }
+  retirementTargetClear(input: { path: string }) { return this.vault().retirementTargetClear(input); }
   async captureBridgeCutover(input: { id: string }): Promise<BootstrapSnapshot[]> {
     await this.env.RECOVERY_OPERATIONS.authorizeBridgeCutover(input);
     const snapshot = await this.vault().bridgeCutoverSnapshot();
@@ -680,13 +690,13 @@ export class VaultRecovery extends WorkerEntrypoint<VaultEnv> {
     if (JSON.stringify(after) !== JSON.stringify(snapshot)) fail('conflict: bootstrap snapshot changed');
     return snapshot;
   }
-  async verifyActive(input: { path: string }): Promise<{ version: number; itemId: string }> {
+  async verifyActive(input: { path: string }): Promise<{ version: number; itemId: string; digest: string }> {
     const row = await this.vault().get(input);
     if (await this.env.OPERATIONS.deletionStatus({ path: row.path, version: row.version })) fail('not_found: secret version');
     const { data } = await this.env.ADAPTER.readVersion({ itemId: row.item_id });
     if (!await verifySecret(this.env.INTEGRITY_KEY, row.path, data, row.digest, row.version, row.item_id)) fail('integrity: recovery item mismatch');
     const current = await this.vault().get(input);
     if (current.version !== row.version || current.item_id !== row.item_id || current.digest !== row.digest) fail('conflict: recovery pointer changed during verification');
-    return { version: row.version, itemId: row.item_id };
+    return { version: row.version, itemId: row.item_id, digest: row.digest };
   }
 }

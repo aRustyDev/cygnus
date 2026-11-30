@@ -85,7 +85,7 @@ function fixture() {
       auditEvents.set(key, event);
     } },
   };
-  env.OPERATIONS.beginWorkflowLaunch = async ({ id, jobId }) => env.OPERATIONS.begin({ id, kind: `rotation-workflow-launch:${jobId}` });
+  env.OPERATIONS.tryBeginWorkflowLaunch = async ({ id, jobId }) => ({ status: 'admitted', admission: await env.OPERATIONS.begin({ id, kind: `rotation-workflow-launch:${jobId}` }) });
   env.RECOVERY_OPERATIONS = env.OPERATIONS;
   const config = { path: 'access/test', accountId: 'a'.repeat(32), serviceTokenId: 'b'.repeat(36),
     probeUrl: 'https://probe.example.com/check', intervalSeconds: 8000, graceSeconds: 4000, refreshSeconds: 600,
@@ -438,8 +438,8 @@ test('a known existing Workflow converges without a second create', async () => 
 test('an older Operations binding fails closed before Workflow creation', async () => {
   const f = fixture();
   await f.worker.configure(f.config);
-  delete f.env.OPERATIONS.beginWorkflowLaunch;
-  await assert.rejects(f.worker.start({ path: f.config.path }), /beginWorkflowLaunch/);
+  delete f.env.OPERATIONS.tryBeginWorkflowLaunch;
+  await assert.rejects(f.worker.start({ path: f.config.path }), /tryBeginWorkflowLaunch/);
   assert.equal(f.jobs.size, 0);
 });
 
@@ -447,7 +447,7 @@ test('pause before Workflow create releases only the unused launch admission', a
   const f = fixture(), operations = integrationOperations();
   f.env.OPERATIONS = {
     async begin(input) { return operations.state.begin(input); },
-    async beginWorkflowLaunch(input) { return operations.state.beginWorkflowLaunch(input); },
+    async tryBeginWorkflowLaunch(input) { return operations.state.tryBeginWorkflowLaunch(input); },
     async assertEpoch(input) { return operations.state.assertEpoch(input); },
     async finish(input) { return operations.state.finish(input); },
     async recordSchedulerHistory() {},
@@ -466,7 +466,7 @@ test('uncertain Workflow create fences retries for that job without retrying cre
   const f = fixture(), operations = integrationOperations();
   f.env.OPERATIONS = {
     async begin(input) { return operations.state.begin(input); },
-    async beginWorkflowLaunch(input) { return operations.state.beginWorkflowLaunch(input); },
+    async tryBeginWorkflowLaunch(input) { return operations.state.tryBeginWorkflowLaunch(input); },
     async assertEpoch(input) { return operations.state.assertEpoch(input); },
     async finish(input) { return operations.state.finish(input); },
     async recordSchedulerHistory() {},
@@ -488,7 +488,7 @@ test('an unconfirmed lookup followed by duplicate create retains the launch fenc
   const f = fixture(), operations = integrationOperations();
   f.env.OPERATIONS = {
     async begin(input) { return operations.state.begin(input); },
-    async beginWorkflowLaunch(input) { return operations.state.beginWorkflowLaunch(input); },
+    async tryBeginWorkflowLaunch(input) { return operations.state.tryBeginWorkflowLaunch(input); },
     async assertEpoch(input) { return operations.state.assertEpoch(input); },
     async finish(input) { return operations.state.finish(input); },
     async recordSchedulerHistory() {},
@@ -509,7 +509,7 @@ test('pause while Workflow create is in flight retains the launch admission unti
   const f = fixture(), operations = integrationOperations();
   f.env.OPERATIONS = {
     async begin(input) { return operations.state.begin(input); },
-    async beginWorkflowLaunch(input) { return operations.state.beginWorkflowLaunch(input); },
+    async tryBeginWorkflowLaunch(input) { return operations.state.tryBeginWorkflowLaunch(input); },
     async assertEpoch(input) { return operations.state.assertEpoch(input); },
     async finish(input) { return operations.state.finish(input); },
     async recordSchedulerHistory() {},
@@ -532,7 +532,7 @@ test('an uncertain scheduled Workflow restart does not issue a second mutation',
   const f = fixture(), operations = integrationOperations();
   f.env.OPERATIONS = {
     async begin(input) { return operations.state.begin(input); },
-    async beginWorkflowLaunch(input) { return operations.state.beginWorkflowLaunch(input); },
+    async tryBeginWorkflowLaunch(input) { return operations.state.tryBeginWorkflowLaunch(input); },
     async assertEpoch(input) { return operations.state.assertEpoch(input); },
     async finish(input) { return operations.state.finish(input); },
     async recordSchedulerHistory() {},
@@ -549,7 +549,7 @@ test('an uncertain scheduled Workflow restart does not issue a second mutation',
   assert.equal(creates, 0);
   const admissions = operations.state.outstandingAdmissions({ limit: 100 });
   assert.ok(admissions.some(row => row.kind === `rotation-workflow-launch:${job.jobId}`));
-  await assert.rejects(f.worker.scheduled(), /outcome uncertain/);
+  await f.worker.scheduled();
   assert.equal(restarts, 1);
   assert.equal(creates, 0);
 });
@@ -589,6 +589,52 @@ test('cron retains its admission when workflow creation has an uncertain outcome
   assert.equal(calls, 1);
   assert.equal([...active.values()].filter(kind => kind === 'rotation-cron').length, 1);
   assert.equal([...active.values()].filter(kind => kind.startsWith('rotation-workflow-launch:')).length, 1);
+});
+
+test('overlapping cron launches release only the known-busy cron admission', async () => {
+  const f = fixture(), operations = integrationOperations();
+  f.env.OPERATIONS = {
+    async begin(input) { return operations.state.begin(input); },
+    async tryBeginWorkflowLaunch(input) { return operations.state.tryBeginWorkflowLaunch(input); },
+    async assertEpoch(input) { return operations.state.assertEpoch(input); },
+    async finish(input) { return operations.state.finish(input); },
+    async recordSchedulerHistory() {},
+  };
+  await f.worker.configure(f.config);
+  f.db.prepare('UPDATE schedules SET next_due = 0 WHERE path = ?').run(f.config.path);
+  let started, release, creates = 0;
+  const startedPromise = new Promise(resolve => { started = resolve; });
+  const blocked = new Promise(resolve => { release = resolve; });
+  f.env.ROTATION_WORKFLOW.create = async ({ id }) => { creates++; started(); await blocked; f.jobs.set(id, 'running'); };
+  const first = f.worker.scheduled();
+  await startedPromise;
+  await f.worker.scheduled();
+  const held = operations.state.outstandingAdmissions({ limit: 100 });
+  assert.equal(held.filter(row => row.kind === 'rotation-cron').length, 1);
+  assert.equal(held.filter(row => row.kind.startsWith('rotation-workflow-launch:')).length, 1);
+  assert.equal(creates, 1);
+  release();
+  await first;
+  assert.equal(operations.state.outstandingAdmissions({ limit: 100 }).length, 0);
+  assert.equal(creates, 1);
+});
+
+test('a lost launch-acquisition reply retains the cron and launch admissions', async () => {
+  const f = fixture(), operations = integrationOperations();
+  f.env.OPERATIONS = {
+    async begin(input) { return operations.state.begin(input); },
+    async tryBeginWorkflowLaunch(input) { operations.state.tryBeginWorkflowLaunch(input); throw Error('reply lost'); },
+    async assertEpoch(input) { return operations.state.assertEpoch(input); },
+    async finish(input) { return operations.state.finish(input); },
+    async recordSchedulerHistory() {},
+  };
+  await f.worker.configure(f.config);
+  f.db.prepare('UPDATE schedules SET next_due = 0 WHERE path = ?').run(f.config.path);
+  await assert.rejects(f.worker.scheduled(), /outcome uncertain/);
+  const held = operations.state.outstandingAdmissions({ limit: 100 });
+  assert.equal(held.filter(row => row.kind === 'rotation-cron').length, 1);
+  assert.equal(held.filter(row => row.kind.startsWith('rotation-workflow-launch:')).length, 1);
+  assert.equal(f.jobs.size, 0);
 });
 
 test('cron treats a schedule disabled after due discovery as a known no-op', async () => {
@@ -739,6 +785,9 @@ test('quarantine converges through retries and fences stale scheduler completion
 
 test('retirement readiness requires the replacement credential to be adopted by old consumers', async () => {
   const f = fixture();
+  const digest = `hmac-sha256:v2:${'a'.repeat(64)}`;
+  f.env.VAULT_RECOVERY = { async currentBookmark() { return 'vault'; }, async verifyActive() { return { version: 1, itemId: 'item', digest }; }, async retirementTargetClear() { return true; } };
+  f.env.ISSUER.inspectToken = async () => ({ createdAt: '2026-01-01T00:00:00Z', expiresAt: null });
   await f.worker.configure(f.config);
   const old = await f.worker.start({ path: f.config.path });
   f.env.OPERATIONS.quarantineTarget = async () => {};
@@ -747,6 +796,11 @@ test('retirement readiness requires the replacement credential to be adopted by 
   const config = { ...f.config, path: 'access/replacement', serviceTokenId: 'c'.repeat(36) };
   await f.worker.configure(config);
   const replacement = await f.worker.start({ path: config.path });
+  f.env.OPERATIONS.publicationRecord = async () => ({ operation_id: replacement.jobId, path: config.path, version: 1, item_id: 'item', digest, completed: 1 });
+  f.env.OPERATIONS.publicationHighWater = async () => 1;
+  f.env.OPERATIONS.deletionStatus = async () => null;
+  f.env.OPERATIONS.retirementTargetClear = async () => true;
+  f.env.OPERATIONS.verifyRetirementPublication = async () => true;
   let archived = 0;
   f.env.OPERATIONS.recordRetirementReadiness = async input => { assert.equal(input.replacementJobId, replacement.jobId); archived++; };
   await assert.rejects(f.worker.retirementReadiness({ jobId: old.jobId, replacementJobId: replacement.jobId, requestId: 'retire' }), /replacement must be/);
@@ -757,8 +811,70 @@ test('retirement readiness requires the replacement credential to be adopted by 
   f.db.prepare('UPDATE jobs SET job = ? WHERE id = ?').run(JSON.stringify(modified), old.jobId);
   await assert.rejects(f.worker.retirementReadiness({ jobId: old.jobId, replacementJobId: replacement.jobId, requestId: 'retire' }), /adoption is incomplete/);
   f.db.prepare('UPDATE jobs SET job = ? WHERE id = ?').run(JSON.stringify({ ...old, state: 'superseded' }), old.jobId);
+  const savedSchedule = f.db.prepare('SELECT config, next_due FROM schedules WHERE path = ?').get(config.path);
+  f.db.prepare('DELETE FROM schedules WHERE path = ?').run(config.path);
+  await assert.rejects(f.worker.retirementReadiness({ jobId: old.jobId, replacementJobId: replacement.jobId, requestId: 'retire' }), /schedule differs or is disabled/);
+  f.db.prepare('INSERT INTO schedules(path, config, next_due) VALUES (?, ?, ?)').run(config.path, JSON.stringify({ ...config, serviceTokenId: 'd'.repeat(36) }), savedSchedule.next_due);
+  await assert.rejects(f.worker.retirementReadiness({ jobId: old.jobId, replacementJobId: replacement.jobId, requestId: 'retire' }), /schedule differs or is disabled/);
+  f.db.prepare('UPDATE schedules SET config = ? WHERE path = ?').run(savedSchedule.config, config.path);
+  f.db.prepare('INSERT INTO pending_schedules(path, config) VALUES (?, ?)').run(config.path, savedSchedule.config);
+  await assert.rejects(f.worker.retirementReadiness({ jobId: old.jobId, replacementJobId: replacement.jobId, requestId: 'retire' }), /configuration is pending/);
+  f.db.prepare('DELETE FROM pending_schedules WHERE path = ?').run(config.path);
+  const inFlight = { ...replacement, jobId: crypto.randomUUID(), state: 'issuing' };
+  f.db.prepare('INSERT INTO jobs(id, path, state, job) VALUES (?, ?, ?, ?)').run(inFlight.jobId, inFlight.path, inFlight.state, JSON.stringify(inFlight));
+  await assert.rejects(f.worker.retirementReadiness({ jobId: old.jobId, replacementJobId: replacement.jobId, requestId: 'retire' }), /rotation is in progress/);
+  f.db.prepare('DELETE FROM jobs WHERE id = ?').run(inFlight.jobId);
+  f.db.prepare('UPDATE history_revision SET rebased = 1').run();
+  await assert.rejects(f.worker.retirementReadiness({ jobId: old.jobId, replacementJobId: replacement.jobId, requestId: 'retire' }), /history requires reconciliation/);
+  f.db.prepare('UPDATE history_revision SET rebased = 0').run();
+  f.env.VAULT_RECOVERY.verifyActive = async () => { throw Error('not_found: secret'); };
+  await assert.rejects(f.worker.retirementReadiness({ jobId: old.jobId, replacementJobId: replacement.jobId, requestId: 'retire' }), /not_found/);
+  f.env.VAULT_RECOVERY.verifyActive = async () => ({ version: 2, itemId: 'item' });
+  await assert.rejects(f.worker.retirementReadiness({ jobId: old.jobId, replacementJobId: replacement.jobId, requestId: 'retire' }), /not the active credential/);
+  f.env.VAULT_RECOVERY.verifyActive = async () => ({ version: 1, itemId: 'item', digest });
+  f.env.ISSUER.inspectToken = async () => { throw Error('provider token disabled'); };
+  await assert.rejects(f.worker.retirementReadiness({ jobId: old.jobId, replacementJobId: replacement.jobId, requestId: 'retire' }), /provider token disabled/);
+  // The token outlives one consumer refresh, but not the next rotation and grace.
+  f.env.ISSUER.inspectToken = async () => ({ createdAt: '2026-01-01T00:00:00Z', expiresAt: new Date(Date.now() + (config.refreshSeconds + 300) * 1000).toISOString() });
+  await assert.rejects(f.worker.retirementReadiness({ jobId: old.jobId, replacementJobId: replacement.jobId, requestId: 'retire' }), /expires before next rotation/);
+  f.env.ISSUER.inspectToken = async () => ({ createdAt: '2026-01-01T00:00:00Z', expiresAt: null });
+  f.env.OPERATIONS.publicationHighWater = async () => 2;
+  await assert.rejects(f.worker.retirementReadiness({ jobId: old.jobId, replacementJobId: replacement.jobId, requestId: 'retire' }), /readiness state changed/);
+  f.env.OPERATIONS.publicationHighWater = async () => 1;
+  f.env.OPERATIONS.deletionStatus = async () => ({ completed: false });
+  await assert.rejects(f.worker.retirementReadiness({ jobId: old.jobId, replacementJobId: replacement.jobId, requestId: 'retire' }), /readiness state changed/);
+  f.env.OPERATIONS.deletionStatus = async () => null;
+  f.env.OPERATIONS.publicationRecord = async () => ({ operation_id: replacement.jobId, path: config.path, version: 1, item_id: 'item', digest: `hmac-sha256:v2:${'b'.repeat(64)}`, completed: 1 });
+  await assert.rejects(f.worker.retirementReadiness({ jobId: old.jobId, replacementJobId: replacement.jobId, requestId: 'retire' }), /readiness state changed/);
+  f.env.OPERATIONS.publicationRecord = async () => ({ operation_id: replacement.jobId, path: config.path, version: 1, item_id: 'item', digest, completed: 1 });
+  f.env.OPERATIONS.retirementTargetClear = async () => false;
+  await assert.rejects(f.worker.retirementReadiness({ jobId: old.jobId, replacementJobId: replacement.jobId, requestId: 'retire' }), /readiness state changed/);
+  f.env.OPERATIONS.retirementTargetClear = async () => true;
+  f.env.VAULT_RECOVERY.retirementTargetClear = async () => false;
+  await assert.rejects(f.worker.retirementReadiness({ jobId: old.jobId, replacementJobId: replacement.jobId, requestId: 'retire' }), /readiness state changed/);
+  f.env.VAULT_RECOVERY.retirementTargetClear = async () => true;
+  f.env.OPERATIONS.verifyRetirementPublication = async () => false;
+  await assert.rejects(f.worker.retirementReadiness({ jobId: old.jobId, replacementJobId: replacement.jobId, requestId: 'retire' }), /readiness state changed/);
+  f.env.OPERATIONS.verifyRetirementPublication = async () => true;
+  f.setFailVerify(true);
+  await assert.rejects(f.worker.retirementReadiness({ jobId: old.jobId, replacementJobId: replacement.jobId, requestId: 'retire' }), /probe unavailable/);
+  f.setFailVerify(false);
+  f.env.ISSUER.verify = async () => {
+    f.db.prepare('UPDATE history_revision SET revision = revision + 1').run();
+    return { digest: 'digest' };
+  };
+  await assert.rejects(f.worker.retirementReadiness({ jobId: old.jobId, replacementJobId: replacement.jobId, requestId: 'retire' }), /readiness state changed/);
+  f.env.ISSUER.verify = async () => ({ digest: 'digest' });
+  let bookmark = 'vault';
+  f.env.VAULT_RECOVERY.currentBookmark = async () => bookmark;
+  f.env.OPERATIONS.recordRetirementReadiness = async () => { bookmark = 'vault-changed'; };
+  await assert.rejects(f.worker.retirementReadiness({ jobId: old.jobId, replacementJobId: replacement.jobId, requestId: 'retire' }), /readiness state changed/);
+  bookmark = 'vault';
+  f.env.OPERATIONS.recordRetirementReadiness = async input => { assert.equal(input.replacementJobId, replacement.jobId); archived++; };
   const readiness = await f.worker.retirementReadiness({ jobId: old.jobId, replacementJobId: replacement.jobId, requestId: 'retire' });
   assert.equal(readiness.providerRevocationRequired, true);
+  assert.equal(readiness.revocationAuthorized, false);
+  assert.equal(readiness.currentStateVerified, false);
   assert.equal(archived, 1);
 });
 

@@ -120,6 +120,25 @@ test('bridge cutover verifies each original item through its bound adapter', asy
   await assert.rejects(recovery.captureBridgeCutover({id:'cutover'}), /integrity/);
 });
 
+test('retirement readiness observes local pending work and quarantine on the target path', () => {
+  const f = fixture();
+  const recovery = new VaultRecovery({}, { VAULT: { getByName: () => f.vault } });
+  assert.equal(recovery.retirementTargetClear({ path: 'target' }), true);
+  const rows = [
+    ['pending', "INSERT INTO pending VALUES ('target',1,'op',NULL,'rotation','now')"],
+    ['publication_outbox', "INSERT INTO publication_outbox VALUES ('op','target',1,'item','digest')"],
+    ['deletion_outbox', "INSERT INTO deletion_outbox(operation_id,path,version,deleted_at) VALUES ('op','target',1,'now')"],
+    ['quarantined_paths', "INSERT INTO quarantined_paths VALUES ('target','job')"],
+  ];
+  for (const [table, statement] of rows) {
+    f.db.exec(statement);
+    assert.equal(recovery.retirementTargetClear({ path: 'target' }), false, table);
+    assert.equal(recovery.retirementTargetClear({ path: 'different' }), true, table);
+    f.db.exec(`DELETE FROM ${table}`);
+  }
+  assert.throws(() => recovery.retirementTargetClear({ path: '' }), /invalid recovery path/);
+});
+
 test('a delayed Durable Object mutation cannot commit after maintenance starts', async () => {
   const f = fixture();
   await f.vault.reserve({ path: 'key', operationId: 'pending', digest: 'pending', kind: 'write' });
@@ -277,6 +296,7 @@ test('recovery inventory pages metadata and detects altered active item contents
   assert.equal((await recovery.versions({ path: 'alpha', afterVersion: 1, limit: 1 }))[0].version, 2);
   const active = await recovery.verifyActive({ path: 'alpha' });
   assert.equal(active.version, 2);
+  assert.match(active.digest, /^hmac-sha256:v2:[0-9a-f]{64}$/);
   f.items.set(active.itemId, { secret: 'modified' });
   await assert.rejects(recovery.verifyActive({ path: 'alpha' }), /integrity/);
   assert.throws(() => recovery.paths({ limit: 101 }), /invalid recovery page/);

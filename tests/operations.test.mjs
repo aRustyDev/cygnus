@@ -64,6 +64,27 @@ test('operations metrics entrypoint exposes only the aggregate snapshot', async 
   assert.equal(metrics.pause, undefined);
 });
 
+test('retirement target observation fails closed for independent pending or quarantined work', () => {
+  const target = { path: 'replacement', accountId: 'a'.repeat(32), serviceTokenId: 'b'.repeat(36) };
+  const cases = [
+    ["INSERT INTO issuer_attempts (job_id,path,account_id,token_id,admission_id,created_at,settled) VALUES ('issue','another',?,?,'a','2026-01-01',0)", target.accountId, target.serviceTokenId],
+    ["INSERT INTO quarantined_targets (path,account_id,token_id,job_id) VALUES ('another',?,?,'job')", target.accountId, target.serviceTokenId],
+    ["INSERT INTO vault_publications (operation_id,path,version,item_id,digest,completed) VALUES ('p',?,1,'i','d',0)", target.path],
+    ["INSERT INTO vault_deletions (operation_id,path,version,deleted_at,completed) VALUES ('d',?,1,'2026-01-01',0)", target.path],
+    ["INSERT INTO bootstrap_sessions (id,path,evidence,reason,operator,request_id,epoch,state) VALUES ('b',?,'e','r','o','q',1,'preparing')", target.path],
+  ];
+  for (const [query, ...values] of cases) {
+    const state = fixture();
+    assert.equal(state.retirementTargetClear(target), true);
+    state.ctx.storage.sql.exec(query, ...values);
+    assert.equal(state.retirementTargetClear(target), false);
+  }
+  const state = fixture();
+  state.pause();
+  assert.equal(state.retirementTargetClear(target), false);
+  assert.throws(() => state.retirementTargetClear({ ...target, accountId: 'invalid' }), /invalid/);
+});
+
 test('maintenance blocks new admissions and cannot resume while admitted work remains', () => {
   const state = fixture();
   assert.throws(() => state.begin({ id: 'forged', kind: 'scheduler-history-recovery' }), /reserved/);
@@ -264,6 +285,22 @@ test('an unresolved Workflow launch exclusively fences further launches for that
   state.finish(independent);
   state.finish(retry);
   assert.throws(() => state.begin({ id: 'bad-launch', kind: 'rotation-workflow-launch:not-a-uuid' }), /invalid/);
+});
+
+test('typed launch acquisition reports busy without mutating and interoperates with legacy launches', () => {
+  const state = fixture();
+  const job = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const first = state.beginWorkflowLaunch({ id: 'legacy', jobId: job });
+  assert.deepEqual(state.tryBeginWorkflowLaunch({ id: 'new', jobId: job.toUpperCase() }), { status: 'busy' });
+  assert.deepEqual(state.outstandingAdmissions({ limit: 100 }).map(row => row.id), ['legacy']);
+  state.finish(first);
+  const next = state.tryBeginWorkflowLaunch({ id: 'new', jobId: job });
+  assert.equal(next.status, 'admitted');
+  assert.equal(next.admission.id, 'new');
+  assert.throws(() => state.beginWorkflowLaunch({ id: 'legacy-2', jobId: job }), /unresolved/);
+  state.finish(next.admission);
+  state.pause();
+  assert.throws(() => state.tryBeginWorkflowLaunch({ id: 'paused', jobId: job }), /maintenance/);
 });
 
 test('launch acquisition fails closed if a deferred Operations object lacks the new RPC', () => {
@@ -822,6 +859,27 @@ test('publication archive is idempotent and blocks reuse or concurrent unresolve
   assert.equal(state.publicationRecords({ limit: 10 })[0].completed, 1);
   await assert.rejects(state.preparePublication({ ...first, operationId: 'op-2', version: 3 }), /high-water/);
   await state.preparePublication({ ...first, operationId: 'op-2', version: 5 });
+});
+
+test('retirement publication verification checks both immutable archives and exact active record', async () => {
+  const state = fixture();
+  const p = { operationId: 'job', path: 'replacement', version: 1, itemId: 'item', digest: 'digest' };
+  await state.preparePublication(p);
+  assert.equal(await state.verifyRetirementPublication(p), false);
+  await state.completePublication(p);
+  assert.equal(await state.verifyRetirementPublication(p), true);
+  assert.equal(await state.verifyRetirementPublication({ ...p, digest: 'other' }), false);
+  const get = state.env.OPERATIONS_ARCHIVE.get;
+  state.env.OPERATIONS_ARCHIVE.get = async key => key.endsWith('/completed.json') ? null : get(key);
+  assert.equal(await state.verifyRetirementPublication(p), false);
+  state.env.OPERATIONS_ARCHIVE.get = async key => key.endsWith('/completed.json') ? { text: async () => '{}' } : get(key);
+  assert.equal(await state.verifyRetirementPublication(p), false);
+  state.env.OPERATIONS_ARCHIVE.get = async key => {
+    const item = await get(key);
+    if (key.endsWith('/completed.json')) state.ctx.storage.sql.exec('UPDATE vault_publications SET completed = 0 WHERE operation_id = ?', p.operationId);
+    return item;
+  };
+  assert.equal(await state.verifyRetirementPublication(p), false);
 });
 
 test('scheduler history is immutable and reports gaps before reconciliation', async () => {

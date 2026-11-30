@@ -44,8 +44,14 @@ interface Env {
   OPERATIONS: {
     begin(input: { id: string; kind: string }): Promise<{ id: string; epoch: number }>;
     beginWorkflowLaunch(input: { id: string; jobId: string }): Promise<{ id: string; epoch: number }>;
+    tryBeginWorkflowLaunch(input: { id: string; jobId: string }): Promise<{ status: 'busy' } | { status: 'admitted'; admission: { id: string; epoch: number } }>;
     assertEpoch(input: { id: string; epoch: number }): Promise<void>;
     finish(input: { id: string }): Promise<void>;
+    publicationHighWater(input: { path: string }): Promise<number>;
+    publicationRecord(input: { operationId: string }): Promise<{ operation_id: string; path: string; version: number; item_id: string; digest: string; completed: number } | null>;
+    deletionStatus(input: { path: string; version: number }): Promise<unknown | null>;
+    retirementTargetClear(input: { path: string; accountId: string; serviceTokenId: string }): Promise<boolean>;
+    verifyRetirementPublication(input: { operationId: string; path: string; version: number; itemId: string; digest: string }): Promise<boolean>;
     quarantineTarget(input: { path: string; jobId: string; accountId: string; serviceTokenId: string }): Promise<void>;
     recordSchedulerHistory(input: { revision: number; snapshot: string }): Promise<void>;
     recordRetirementReadiness(input: { path: string; jobId: string; accountId: string; serviceTokenId: string; replacementJobId: string; requestId: string; checkedAt: string; version: number; acknowledged: Consumer[] }): Promise<void>;
@@ -70,7 +76,7 @@ interface Env {
   ISSUER: Issuer;
   SOURCE_MANIFEST: { recoveryManifest(input: { id: string }): Promise<SourceManifest> };
   EVIDENCE_OPERATIONS: { recordReplacementEvidence(input: { id: string; epoch: number; evidence: { manifestId: string; replacementJobId: string; version: number; sourceEpoch: number; schedulerBookmark: string; schedulerRevision: number; vaultBookmark: string; checkedAt: string; acknowledged: Consumer[] } }): Promise<void> };
-  VAULT_RECOVERY: { currentBookmark(): Promise<string>; verifyActive(input: { path: string }): Promise<{ version: number; itemId: string }> };
+  VAULT_RECOVERY: { currentBookmark(): Promise<string>; verifyActive(input: { path: string }): Promise<{ version: number; itemId: string; digest: string }>; retirementTargetClear(input: { path: string }): Promise<boolean> };
   AUDIT: { record(input: Record<string, unknown>): Promise<void> };
   ALLOWED_PROBE_HOSTS: string;
 }
@@ -819,15 +825,19 @@ export default class RotationWorker extends WorkerEntrypoint<Env> {
     return job;
   }
 
-  private async launch(job: Job): Promise<void> {
-    if (job.state === 'reserved') await this.ensureWorkflow(job, false);
+  private async launch(job: Job, skipBusy = false): Promise<void> {
+    if (job.state === 'reserved' && !await this.ensureWorkflow(job, false) && !skipBusy) throw new Error('conflict: workflow launch outcome is unresolved');
   }
 
-  private async ensureWorkflow(job: Job, restartErrored: boolean): Promise<void> {
+  private async ensureWorkflow(job: Job, restartErrored: boolean): Promise<boolean> {
     const id = crypto.randomUUID();
-    // This explicit RPC is absent in older Operations deployments, so a
-    // mixed-version rollout fails closed rather than skipping per-job fencing.
-    const admission = await this.env.OPERATIONS.beginWorkflowLaunch({ id, jobId: job.jobId });
+    // An acknowledged busy result is a known no-op. A rejected RPC may have
+    // committed its admission, so it must propagate as an uncertain outcome.
+    // Older Operations versions lack this RPC and therefore fail closed.
+    const result = await this.env.OPERATIONS.tryBeginWorkflowLaunch({ id, jobId: job.jobId });
+    if (result?.status === 'busy') return false;
+    if (result?.status !== 'admitted' || result.admission?.id !== id || !Number.isSafeInteger(result.admission.epoch)) throw new Error('invalid workflow launch admission');
+    const admission = result.admission;
     let mutationStarted = false;
     try {
       // A successful lookup converges on an existing Workflow without another
@@ -844,6 +854,7 @@ export default class RotationWorker extends WorkerEntrypoint<Env> {
         else await this.env.ROTATION_WORKFLOW.create({ id: job.jobId, params: { jobId: job.jobId } });
       }
       await this.env.OPERATIONS.finish({ id });
+      return true;
     } catch (error) {
       // Once create/restart has been dispatched, a failed reply cannot prove
       // the remote side stopped. Its admission remains until reconciliation.
@@ -891,7 +902,10 @@ export default class RotationWorker extends WorkerEntrypoint<Env> {
     return scheduler(this.env).quarantine(job.jobId, input.requestId);
   }
 
-  async retirementReadiness(input: { jobId: string; replacementJobId: string; requestId: string }): Promise<{ checkedAt: string; providerRevocationRequired: true }> {
+  async retirementReadiness(input: { jobId: string; replacementJobId: string; requestId: string }): Promise<{ checkedAt: string; providerRevocationRequired: true; revocationAuthorized: false; currentStateVerified: false }> {
+    const initialHistory = await scheduler(this.env).historyState();
+    if (initialHistory.rebased) throw new Error('conflict: scheduler history requires reconciliation');
+    const vaultBookmark = await this.env.VAULT_RECOVERY.currentBookmark();
     const old = await scheduler(this.env).get(input.jobId);
     const replacement = await scheduler(this.env).get(input.replacementJobId);
     if (!old || old.state !== 'superseded' || !replacement || replacement.state !== 'complete' ||
@@ -900,14 +914,72 @@ export default class RotationWorker extends WorkerEntrypoint<Env> {
       throw new Error('conflict: replacement must be a completed rotation for the same application and a different target');
     }
     const adoption = await scheduler(this.env).adoption(replacement.path);
-    if (!adoption || adoption.jobId !== replacement.jobId || !validConsumers(old.consumers) ||
-        !adoption.consumers.length || adoption.acknowledgements.length !== adoption.consumers.length ||
+    if (!adoption || adoption.jobId !== replacement.jobId || !validConsumers(old.consumers) || !validConsumers(adoption.consumers) ||
+        !validConsumers(adoption.acknowledgements) || adoption.acknowledgements.length !== adoption.consumers.length ||
+        adoption.acknowledgements.some(ack => !adoption.consumers.some(consumer => consumer.role === ack.role && consumer.subject === ack.subject)) ||
         old.consumers.some(oldConsumer => !adoption.acknowledgements.some(ack => ack.role === oldConsumer.role && ack.subject === oldConsumer.subject))) {
       throw new Error('conflict: replacement consumer adoption is incomplete');
     }
+    const schedule = await scheduler(this.env).getSchedule(replacement.path);
+    const consumerKey = (consumer: Consumer) => JSON.stringify([consumer.role, consumer.subject]);
+    const enrolled = new Set(adoption.consumers.map(consumerKey));
+    if (!schedule || !validConfig(schedule.config, this.env.ALLOWED_PROBE_HOSTS) || schedule.config.path !== replacement.path ||
+        !sameTarget(schedule.config, replacement) || schedule.config.probeUrl !== replacement.probeUrl ||
+        schedule.config.consumers.length !== enrolled.size || schedule.config.consumers.some(consumer => !enrolled.has(consumerKey(consumer))) ||
+        !Number.isSafeInteger(schedule.nextDue) || schedule.nextDue < 0) {
+      throw new Error('conflict: replacement schedule differs or is disabled');
+    }
+    // A reserved or issuing job can change the provider while the published
+    // pointer remains stable. Do not report readiness during that window.
+    const snapshot = JSON.parse(initialHistory.snapshot) as { pendingSchedules?: Array<{ path: string; config: string }>; jobs?: Array<{ id: string; path: string; state: string; job: string }> };
+    if (!Array.isArray(snapshot.pendingSchedules) || !Array.isArray(snapshot.jobs)) throw new Error('conflict: invalid scheduler history');
+    for (const pending of snapshot.pendingSchedules) {
+      const config = JSON.parse(pending.config) as Configuration;
+      if (!config || typeof pending.path !== 'string' || config.path !== pending.path || typeof config.accountId !== 'string' || typeof config.serviceTokenId !== 'string' ||
+          pending.path === replacement.path || sameTarget(config, replacement)) throw new Error('conflict: replacement configuration is pending');
+    }
+    for (const row of snapshot.jobs) {
+      const job = JSON.parse(row.job) as Job;
+      if (!job || typeof row.id !== 'string' || job.jobId !== row.id || typeof row.path !== 'string' || job.path !== row.path || job.state !== row.state ||
+          !['reserved', 'issuing', 'needs_recovery', 'recovering', 'quarantining', 'complete', 'superseded'].includes(row.state) ||
+          typeof job.accountId !== 'string' || typeof job.serviceTokenId !== 'string' ||
+          (!['complete', 'superseded'].includes(row.state) && (row.path === replacement.path || sameTarget(job, replacement)))) {
+        throw new Error('conflict: replacement rotation is in progress');
+      }
+    }
+    // Adoption is historical: confirm the current published item is intact,
+    // still usable at the intended application, and backed by a live token.
+    const provider = await this.env.ISSUER.inspectToken(replacement);
+    const expires = provider.expiresAt === null ? Infinity : Date.parse(provider.expiresAt);
+    const requiredLifetime = Math.max(Date.now(), schedule.nextDue) + schedule.config.graceSeconds * 1000;
+    if (!Number.isSafeInteger(requiredLifetime) || (provider.expiresAt !== null && !Number.isFinite(expires)) || expires <= requiredLifetime) {
+      throw new Error('conflict: replacement token expires before next rotation and grace period');
+    }
+    const active = await this.env.VAULT_RECOVERY.verifyActive({ path: replacement.path });
+    if (active.version !== adoption.version) throw new Error('conflict: replacement is not the active credential');
+    await this.env.ISSUER.verify({ ...replacement, version: active.version }, active.itemId);
+    const assertUnchanged = async () => {
+      const [history, bookmark, publication, highWater, deletion, targetClear, vaultClear, archived] = await Promise.all([
+        scheduler(this.env).historyState(), this.env.VAULT_RECOVERY.currentBookmark(),
+        this.env.OPERATIONS.publicationRecord({ operationId: replacement.jobId }),
+        this.env.OPERATIONS.publicationHighWater({ path: replacement.path }),
+        this.env.OPERATIONS.deletionStatus({ path: replacement.path, version: active.version }),
+        this.env.OPERATIONS.retirementTargetClear(replacement),
+        this.env.VAULT_RECOVERY.retirementTargetClear({ path: replacement.path }),
+        this.env.OPERATIONS.verifyRetirementPublication({ operationId: replacement.jobId, path: replacement.path, version: active.version, itemId: active.itemId, digest: active.digest }),
+      ]);
+      if (history.rebased || history.revision !== initialHistory.revision || history.snapshot !== initialHistory.snapshot || bookmark !== vaultBookmark ||
+          !publication || publication.operation_id !== replacement.jobId || publication.path !== replacement.path || publication.version !== active.version ||
+          publication.item_id !== active.itemId || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(active.digest) || publication.digest !== active.digest || publication.completed !== 1 ||
+          highWater !== active.version || deletion !== null || targetClear !== true || vaultClear !== true || archived !== true) {
+        throw new Error('conflict: retirement readiness state changed');
+      }
+    };
+    await assertUnchanged();
     const checkedAt = new Date().toISOString();
     await this.env.OPERATIONS.recordRetirementReadiness({ path: old.path, jobId: old.jobId, accountId: old.accountId, serviceTokenId: old.serviceTokenId, replacementJobId: replacement.jobId, requestId: input.requestId, checkedAt, version: adoption.version, acknowledged: adoption.acknowledgements });
-    return { checkedAt, providerRevocationRequired: true };
+    await assertUnchanged();
+    return { checkedAt, providerRevocationRequired: true, revocationAuthorized: false, currentStateVerified: false };
   }
 
   async scheduled(): Promise<void> {
@@ -925,7 +997,7 @@ export default class RotationWorker extends WorkerEntrypoint<Env> {
         // The scheduler returns known pre-issuance conflicts as typed outcomes.
         // RPC and Workflow failures remain uncertain and retain the admission.
         const result = await scheduler(this.env).startDue(path);
-        if ('job' in result) await this.launch(result.job);
+        if ('job' in result) await this.launch(result.job, true);
         else if (result.blocked !== 'waiting_for_adoption' && result.blocked !== 'schedule_missing' && result.blocked !== 'schedule_not_due') {
           console.error(JSON.stringify({ event: 'rotation_schedule_failed', path, reason: result.blocked }));
         }

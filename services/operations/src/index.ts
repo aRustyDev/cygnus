@@ -851,6 +851,24 @@ export class OperationsState extends DurableObject<Env> {
     ).toArray()[0] ?? null;
   }
 
+  // Compare the independent immutable journal and SQLite record to the exact
+  // active item; this is an observation and does not fence future changes.
+  async verifyRetirementPublication(input: Publication): Promise<boolean> {
+    if (!input || typeof input.operationId !== 'string' || !input.operationId || typeof input.path !== 'string' || !input.path ||
+        !Number.isSafeInteger(input.version) || input.version < 1 || typeof input.itemId !== 'string' || !input.itemId || typeof input.digest !== 'string' || !input.digest) throw new Error('invalid vault publication');
+    const matches = () => {
+      const row = this.publicationRecord({ operationId: input.operationId });
+      return !!row && row.completed === 1 && row.path === input.path && row.version === input.version && row.item_id === input.itemId && row.digest === input.digest && this.publicationHighWater({ path: input.path }) === input.version;
+    };
+    if (!matches()) return false;
+    const value = { operationId: input.operationId, path: input.path, version: input.version, itemId: input.itemId, digest: input.digest };
+    for (const phase of ['prepared', 'completed'] as const) {
+      const item = await this.env.OPERATIONS_ARCHIVE.get(`publications/${encodeURIComponent(input.operationId)}/${phase}.json`);
+      if (!item || await item.text() !== JSON.stringify({ ...value, phase })) return false;
+    }
+    return matches();
+  }
+
   publicationRecords(input: { after?: string; limit: number }): Array<{ operation_id: string; path: string; version: number; item_id: string; digest: string; completed: number }> {
     if (!Number.isInteger(input.limit) || input.limit < 1 || input.limit > 100 || (input.after !== undefined && typeof input.after !== 'string')) throw new Error('invalid publication page');
     return this.ctx.storage.sql.exec<{ operation_id: string; path: string; version: number; item_id: string; digest: string; completed: number }>(
@@ -916,6 +934,20 @@ export class OperationsState extends DurableObject<Env> {
     ).toArray()[0] ?? null;
     const unresolvedIssuance = sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM issuer_attempts WHERE path = ? AND settled = 0', input.path).one().count;
     return { latest, unresolvedIssuance };
+  }
+
+  // Narrow read-only observation for retirement readiness. It does not fence
+  // later work, and cannot prove that an external provider call has stopped.
+  retirementTargetClear(input: { path: string; accountId: string; serviceTokenId: string }): boolean {
+    if (!input || typeof input.path !== 'string' || !input.path || !/^[0-9a-f]{32}$/i.test(input.accountId) || !/^[0-9a-f-]{36}$/i.test(input.serviceTokenId)) throw new Error('invalid retirement target');
+    this.assertNotRetired();
+    if (this.status().maintenance) return false;
+    const sql = this.ctx.storage.sql, account = input.accountId.toLowerCase(), token = input.serviceTokenId.toLowerCase();
+    return !sql.exec('SELECT job_id FROM issuer_attempts WHERE settled = 0 AND (path = ? OR (account_id = ? AND token_id = ?)) LIMIT 1', input.path, account, token).toArray().length &&
+      !sql.exec('SELECT path FROM quarantined_targets WHERE path = ? OR (account_id = ? AND token_id = ?) LIMIT 1', input.path, account, token).toArray().length &&
+      !sql.exec('SELECT operation_id FROM vault_publications WHERE path = ? AND completed = 0 LIMIT 1', input.path).toArray().length &&
+      !sql.exec('SELECT operation_id FROM vault_deletions WHERE path = ? AND completed = 0 LIMIT 1', input.path).toArray().length &&
+      !sql.exec("SELECT id FROM bootstrap_sessions WHERE path = ? AND state NOT IN ('committed', 'cancelled') LIMIT 1", input.path).toArray().length;
   }
 
   registerToken(input: { id: string; admissionId: string }): void {
@@ -1060,6 +1092,22 @@ export class OperationsState extends DurableObject<Env> {
   beginWorkflowLaunch(input: { id: string; jobId: string }): Admission {
     if (!input || typeof input.jobId !== 'string' || !/^[0-9a-f-]{36}$/i.test(input.jobId)) throw new Error('invalid workflow launch admission');
     return this.begin({ id: input.id, kind: `rotation-workflow-launch:${input.jobId}` });
+  }
+
+  // Only a returned busy result proves this invocation did not acquire an
+  // admission. RPC failures remain ambiguous to the caller.
+  tryBeginWorkflowLaunch(input: { id: string; jobId: string }): { status: 'busy' } | { status: 'admitted'; admission: Admission } {
+    if (!input || typeof input.id !== 'string' || !input.id || typeof input.jobId !== 'string' || !/^[0-9a-f-]{36}$/i.test(input.jobId)) throw new Error('invalid workflow launch admission');
+    const kind = `rotation-workflow-launch:${input.jobId.toLowerCase()}`;
+    return this.ctx.storage.transactionSync(() => {
+      this.assertNotRetired();
+      const state = this.status();
+      if (state.maintenance) throw new Error('maintenance: service unavailable');
+      if (this.ctx.storage.sql.exec('SELECT id FROM admissions WHERE id = ?', input.id).toArray().length) throw new Error('conflict: admission ID already used');
+      if (this.ctx.storage.sql.exec('SELECT id FROM admissions WHERE kind = ? AND completed = 0', kind).toArray().length) return { status: 'busy' as const };
+      this.ctx.storage.sql.exec('INSERT INTO admissions (id, epoch, kind) VALUES (?, ?, ?)', input.id, state.epoch, kind);
+      return { status: 'admitted' as const, admission: { id: input.id, epoch: state.epoch, kind } };
+    });
   }
 
   assertEpoch(input: { id: string; epoch: number }): void {
@@ -1254,7 +1302,9 @@ export default class Operations extends WorkerEntrypoint<Env> {
   recordSchedulerHistory(input: { revision: number; snapshot: string }) { return this.state().recordSchedulerHistory(input); }
   completePublication(input: Publication) { return this.state().completePublication(input); }
   publicationHighWater(input: { path: string }) { return this.state().publicationHighWater(input); }
+  retirementTargetClear(input: { path: string; accountId: string; serviceTokenId: string }) { return this.state().retirementTargetClear(input); }
   publicationRecord(input: { operationId: string }) { return this.state().publicationRecord(input); }
+  verifyRetirementPublication(input: Publication) { return this.state().verifyRetirementPublication(input); }
   publicationRecords(input: { after?: string; limit: number }) { return this.state().publicationRecords(input); }
   registerToken(input: { id: string; admissionId: string }) { return this.state().registerToken(input); }
   endTokenWrite(input: { id: string; admissionId: string }) { return this.state().endTokenWrite(input); }
@@ -1262,6 +1312,7 @@ export default class Operations extends WorkerEntrypoint<Env> {
   nextTokenBatch() { return this.state().nextTokenBatch(); }
   begin(input: { id: string; kind: string }) { return this.state().begin(input); }
   beginWorkflowLaunch(input: { id: string; jobId: string }) { return this.state().beginWorkflowLaunch(input); }
+  tryBeginWorkflowLaunch(input: { id: string; jobId: string }) { return this.state().tryBeginWorkflowLaunch(input); }
   assertEpoch(input: { id: string; epoch: number }) { return this.state().assertEpoch(input); }
   finish(input: { id: string }) { return this.state().finish(input); }
   claimIssue(input: Issue) { return this.state().claimIssue(input); }
