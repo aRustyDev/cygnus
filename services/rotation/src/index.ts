@@ -20,7 +20,7 @@ interface Job extends Configuration {
   previousExpiresAt: number;
 }
 type StartBlocked = 'configuration_pending' | 'target_changed' | 'schedule_missing' | 'schedule_not_due' | 'legacy_enrollment' |
-  'waiting_for_adoption' | 'duplicate_target' | 'target_busy';
+  'waiting_for_adoption' | 'duplicate_target' | 'target_busy' | 'history_capacity' | 'history_config_invalid';
 type StartResult = { job: Job } | { blocked: StartBlocked };
 interface KV {
   markManaged(input: { path: string; requestId?: string }): Promise<void>;
@@ -79,6 +79,26 @@ interface Env {
   VAULT_RECOVERY: { currentBookmark(): Promise<string>; verifyActive(input: { path: string }): Promise<{ version: number; itemId: string; digest: string }>; retirementTargetClear(input: { path: string }): Promise<boolean> };
   AUDIT: { record(input: Record<string, unknown>): Promise<void> };
   ALLOWED_PROBE_HOSTS: string;
+  SCHEDULER_HISTORY_MAX_JOBS?: string;
+  SCHEDULER_HISTORY_MAX_BYTES?: string;
+}
+
+// This limits new rotations, not the size of existing snapshots or archives.
+// In-flight work and recovery remain available after the limit is reached.
+function schedulerHistoryJobLimit(value: string | undefined): number {
+  if (value === undefined) return 10_000;
+  if (!/^[1-9][0-9]{0,5}$/.test(value)) throw new Error('conflict: invalid scheduler history job limit');
+  const limit = Number(value);
+  if (limit > 100_000) throw new Error('conflict: invalid scheduler history job limit');
+  return limit;
+}
+
+function schedulerHistoryByteLimit(value: string | undefined): number {
+  if (value === undefined) return 2 * 1024 * 1024;
+  if (!/^[1-9][0-9]{0,7}$/.test(value)) throw new Error('conflict: invalid scheduler history byte limit');
+  const limit = Number(value);
+  if (limit < 1024 || limit > 16 * 1024 * 1024) throw new Error('conflict: invalid scheduler history byte limit');
+  return limit;
 }
 
 function validConsumers(consumers: Consumer[]): boolean {
@@ -187,9 +207,10 @@ export class RotationScheduler extends DurableObject<Env> {
     }
   }
 
-  private audit(requestId: string, path: string, phase: string, jobId?: string): void {
+  private audit(requestId: string, path: string, phase: string, jobId?: string, historyChanged = true): void {
     const event = { requestId, path, phase, ...(jobId ? { jobId } : {}) };
     this.ctx.storage.sql.exec('INSERT OR IGNORE INTO audit_outbox(id, event) VALUES(?, ?)', `${requestId}:${phase}`, JSON.stringify(event));
+    if (!historyChanged) return;
     const sql = this.ctx.storage.sql;
     const revision = sql.exec<{ revision: number }>('UPDATE history_revision SET revision = revision + 1 WHERE id = 1 RETURNING revision').toArray()[0].revision;
     sql.exec('INSERT INTO history_outbox VALUES (?, ?)', revision, this.snapshot());
@@ -201,6 +222,28 @@ export class RotationScheduler extends DurableObject<Env> {
       pendingSchedules: sql.exec('SELECT path, config FROM pending_schedules ORDER BY path').toArray(),
       jobs: sql.exec('SELECT id, path, state, job FROM jobs ORDER BY id').toArray(),
       adoption: sql.exec('SELECT path, version, job_id, deadline, consumers, acknowledgements FROM adoption ORDER BY path').toArray() });
+  }
+
+  // SQLite aggregates avoid materializing the entire snapshot merely to
+  // enforce admission limits. Six bytes per input byte conservatively covers
+  // JSON escaping; row overhead also covers property names and numbers.
+  // This is an estimate of the present snapshot, not an archive-size bound.
+  private historySizeEstimate(): number {
+    const sql = this.ctx.storage.sql;
+    const queries = [
+      'SELECT COUNT(*) AS count, COALESCE(SUM(LENGTH(CAST(id AS BLOB)) + LENGTH(CAST(path AS BLOB)) + LENGTH(CAST(state AS BLOB)) + LENGTH(CAST(job AS BLOB))), 0) AS bytes FROM jobs',
+      'SELECT COUNT(*) AS count, COALESCE(SUM(LENGTH(CAST(path AS BLOB)) + LENGTH(CAST(config AS BLOB))), 0) AS bytes FROM schedules',
+      'SELECT COUNT(*) AS count, COALESCE(SUM(LENGTH(CAST(path AS BLOB)) + LENGTH(CAST(config AS BLOB))), 0) AS bytes FROM pending_schedules',
+      'SELECT COUNT(*) AS count, COALESCE(SUM(LENGTH(CAST(path AS BLOB)) + LENGTH(CAST(job_id AS BLOB)) + LENGTH(CAST(consumers AS BLOB)) + LENGTH(CAST(acknowledgements AS BLOB))), 0) AS bytes FROM adoption',
+    ];
+    let size = 256;
+    for (const query of queries) {
+      const row = sql.exec<{ count: number; bytes: number }>(query).toArray()[0];
+      if (!row || !Number.isSafeInteger(row.count) || !Number.isSafeInteger(row.bytes) || row.count < 0 || row.bytes < 0) throw new Error('conflict: invalid scheduler history size');
+      size += 6 * row.bytes + 256 * row.count;
+    }
+    if (!Number.isSafeInteger(size)) throw new Error('conflict: invalid scheduler history size');
+    return size;
   }
 
   historyState(): { revision: number; snapshot: string; pending: number; rebased: boolean } {
@@ -444,7 +487,9 @@ export class RotationScheduler extends DurableObject<Env> {
     if (existing) {
       const job = JSON.parse(existing.job) as Job;
       if (expected && !sameTarget(job, expected)) return blocked('target_changed', 'conflict: rotation target changed');
-      this.audit(requestId, path, 'rotation-started', job.jobId);
+      // Rediscovery is an auditable request but does not change the logical
+      // scheduler state, so it must not produce another full history copy.
+      this.audit(requestId, path, 'rotation-started', job.jobId, false);
       return { job };
     }
     const row = this.ctx.storage.sql.exec<{ config: string }>('SELECT config FROM schedules WHERE path = ?', path).toArray()[0];
@@ -466,9 +511,37 @@ export class RotationScheduler extends DurableObject<Env> {
       const active = JSON.parse(job) as Job;
       return active.accountId.toLowerCase() === config.accountId.toLowerCase() && active.serviceTokenId.toLowerCase() === config.serviceTokenId.toLowerCase();
     })) return blocked('target_busy', 'conflict: service token has an active rotation');
+    // Check atomically before reserving an issuer job. Never reject an
+    // already-reserved job: it may need to finish an external side effect.
+    let limit: number;
+    let bytes: number;
+    try {
+      limit = schedulerHistoryJobLimit(this.env.SCHEDULER_HISTORY_MAX_JOBS);
+      bytes = schedulerHistoryByteLimit(this.env.SCHEDULER_HISTORY_MAX_BYTES);
+    } catch {
+      // A malformed local setting is a known pre-issuance no-op. Returning it
+      // explicitly prevents Cron from mistaking it for a lost RPC reply.
+      return blocked('history_config_invalid', 'conflict: invalid scheduler history limits');
+    }
+    const count = this.ctx.storage.sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM (SELECT 1 FROM jobs LIMIT ?)', limit).toArray()[0].count;
     const createdAt = Date.now();
     const job: Job = { ...config, jobId: crypto.randomUUID(), state: 'reserved', createdAt,
       previousExpiresAt: 0 };
+    const encoder = new TextEncoder();
+    // Reserve room for the job, its possible adoption roster/acks, and the
+    // eventual completion of already-active jobs. This deliberately
+    // overestimates ordinary JSON escaping; recovery is never truncated.
+    const futureAdoption = (candidate: Job) => 6 * (
+      encoder.encode(JSON.stringify(candidate.consumers ?? [])).byteLength * 2 +
+      encoder.encode(candidate.path).byteLength + encoder.encode(candidate.jobId).byteLength
+    ) + 1024;
+    const newJobBytes = 6 * encoder.encode(JSON.stringify(job)).byteLength + 6 * encoder.encode(job.path).byteLength + 1024;
+    const estimated = this.historySizeEstimate() + newJobBytes + futureAdoption(job) +
+      otherJobs.reduce((sum, row) => sum + futureAdoption(JSON.parse(row.job) as Job), 0);
+    if (count >= limit || !Number.isSafeInteger(estimated) || estimated >= bytes) return blocked('history_capacity', 'conflict: scheduler retained history capacity reached');
+    if (count + 1 >= Math.ceil(limit * 0.8) || estimated >= Math.floor(bytes * 0.8)) {
+      console.warn(JSON.stringify({ event: 'rotation_scheduler_history_capacity_warning', path }));
+    }
     this.ctx.storage.sql.exec('INSERT INTO jobs(id, path, state, job) VALUES(?, ?, ?, ?)', job.jobId, path, job.state, JSON.stringify(job));
     this.audit(requestId, path, 'rotation-started', job.jobId);
     return { job };
@@ -998,7 +1071,11 @@ export default class RotationWorker extends WorkerEntrypoint<Env> {
         // RPC and Workflow failures remain uncertain and retain the admission.
         const result = await scheduler(this.env).startDue(path);
         if ('job' in result) await this.launch(result.job, true);
-        else if (result.blocked !== 'waiting_for_adoption' && result.blocked !== 'schedule_missing' && result.blocked !== 'schedule_not_due') {
+        else if (result.blocked === 'history_capacity') {
+          console.error(JSON.stringify({ event: 'rotation_scheduler_history_capacity', path }));
+        } else if (result.blocked === 'history_config_invalid') {
+          console.error(JSON.stringify({ event: 'rotation_scheduler_history_config_invalid', path }));
+        } else if (result.blocked !== 'waiting_for_adoption' && result.blocked !== 'schedule_missing' && result.blocked !== 'schedule_not_due') {
           console.error(JSON.stringify({ event: 'rotation_schedule_failed', path, reason: result.blocked }));
         }
       }

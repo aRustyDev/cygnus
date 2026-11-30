@@ -105,6 +105,88 @@ test('scheduler cutover inspection includes undrained audit records', () => {
   assert.equal(f.sched.bridgeCutoverState().auditPending, 1);
 });
 
+test('scheduler history job cap blocks new issuer jobs without blocking active completion or deleting history', async () => {
+  const f = fixture();
+  f.env.SCHEDULER_HISTORY_MAX_JOBS = '1';
+  await f.worker.configure(f.config);
+  const warnings = [];
+  const previousWarn = console.warn;
+  let job;
+  console.warn = (...args) => { warnings.push(args.join(' ')); };
+  try { job = await f.sched.start(f.config.path, undefined, 'first'); } finally { console.warn = previousWarn; }
+  assert.ok(warnings.some(value => JSON.parse(value).event === 'rotation_scheduler_history_capacity_warning'));
+  // A lower byte budget must also leave in-flight work recoverable.
+  f.env.SCHEDULER_HISTORY_MAX_BYTES = '1024';
+  const history = f.sched.historyState();
+  const same = await f.sched.start(f.config.path, undefined, 'rediscovered');
+  assert.equal(same.jobId, job.jobId);
+  assert.equal(f.sched.historyState().revision, history.revision, 'rediscovery has no logical history change');
+  assert.ok((await f.sched.auditEvents()).some(row => JSON.parse(row.event).requestId === 'rediscovered'));
+  assert.equal((await f.sched.claimIssuer(job.jobId)).state, 'issuing');
+  await f.sched.setState(job.jobId, 'complete', 'completed', 1);
+  await f.sched.acknowledge({ path: f.config.path, version: 1, role: 'reader', subject: 'workload', requestId: 'ack' });
+  const before = f.sched.historyState();
+  await assert.rejects(f.sched.start(f.config.path, undefined, 'blocked'), /scheduler retained history capacity reached/);
+  assert.deepEqual(f.sched.historyState(), before, 'capacity check does not mutate history');
+  assert.equal((await f.sched.get(job.jobId)).state, 'complete');
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM jobs').get().n, 1);
+  assert.equal(f.issueCount, 0);
+});
+
+test('scheduler history byte estimate blocks a new job before dispatch and reports scheduled capacity', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config);
+  f.env.SCHEDULER_HISTORY_MAX_BYTES = '1024';
+  f.db.prepare('UPDATE schedules SET next_due = 0 WHERE path = ?').run(f.config.path);
+  const before = f.sched.historyState();
+  const messages = [];
+  const previous = console.error;
+  console.error = (...args) => { messages.push(args.join(' ')); };
+  try { await f.worker.scheduled(); } finally { console.error = previous; }
+  assert.ok(messages.some(value => JSON.parse(value).event === 'rotation_scheduler_history_capacity'));
+  const after = f.sched.historyState();
+  assert.equal(after.revision, before.revision);
+  assert.equal(after.snapshot, before.snapshot, 'capacity refusal does not alter logical scheduler state');
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM jobs').get().n, 0);
+  assert.equal(f.jobs.size, 0);
+  assert.equal(f.issueCount, 0);
+});
+
+test('invalid scheduler history limits fail closed before a new job is reserved', async () => {
+  for (const [key, value] of [['SCHEDULER_HISTORY_MAX_JOBS', '0'], ['SCHEDULER_HISTORY_MAX_BYTES', 'NaN'], ['SCHEDULER_HISTORY_MAX_BYTES', '999999999']]) {
+    const f = fixture();
+    await f.worker.configure(f.config);
+    f.env[key] = value;
+    await assert.rejects(f.sched.start(f.config.path), /invalid scheduler history/);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM jobs').get().n, 0);
+    assert.equal(f.issueCount, 0);
+  }
+});
+
+test('invalid scheduler history limits do not strand cron admissions across retries', async () => {
+  for (const [key, value] of [['SCHEDULER_HISTORY_MAX_JOBS', '0'], ['SCHEDULER_HISTORY_MAX_BYTES', 'NaN']]) {
+    const f = fixture(), operations = integrationOperations();
+    f.env.OPERATIONS = {
+      async begin(input) { return operations.state.begin(input); },
+      async finish(input) { return operations.state.finish(input); },
+      async recordSchedulerHistory() {},
+    };
+    await f.worker.configure(f.config);
+    f.env[key] = value;
+    f.db.prepare('UPDATE schedules SET next_due = 0 WHERE path = ?').run(f.config.path);
+    const messages = [], original = console.error;
+    console.error = (...args) => { messages.push(args.join(' ')); };
+    try {
+      await f.worker.scheduled();
+      await f.worker.scheduled();
+    } finally { console.error = original; }
+    assert.equal(messages.filter(value => JSON.parse(value).event === 'rotation_scheduler_history_config_invalid').length, 2);
+    assert.equal(operations.state.outstandingAdmissions({ limit: 100 }).length, 0);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM jobs').get().n, 0);
+    assert.equal(f.issueCount, 0);
+  }
+});
+
 test('Workflow retries read-only bridge readiness before claiming issuer', async () => {
   const f = fixture();
   await f.worker.configure(f.config);
