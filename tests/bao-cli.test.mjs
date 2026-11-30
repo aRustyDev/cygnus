@@ -41,11 +41,11 @@ function makeIdentity() {
       const db = new DatabaseSync(':memory:');
       const sql = {exec(query,...params) {const stmt=db.prepare(query); if(stmt.columns().length) return {toArray:()=>stmt.all(...params)}; stmt.run(...params); return {toArray:()=>[]};}};
       const storage = {sql, async setAlarm() {}, transactionSync(callback) { db.exec('BEGIN'); try { const result = callback(); db.exec('COMMIT'); return result; } catch(error) { db.exec('ROLLBACK'); throw error; } }};
-      records.set(name,new TokenRecord({storage},{}));
+      records.set(name,new TokenRecord({storage,id:{toString:()=>name}},{ OPERATIONS: { registerToken: async () => {}, endTokenWrite: async () => {}, begin: async ({id}) => ({id,epoch:1}), finish: async () => {} } }));
     }
     return records.get(name);
   }};
-  return {role,worker:new Identity({}, {TOKENS,JWT_ROLES:JSON.stringify({test:role})})};
+  return {role,worker:new Identity({}, {TOKENS,OPERATIONS: { status: async () => ({ epoch: 1 }) },JWT_ROLES:JSON.stringify({test:role})})};
 }
 
 
@@ -66,8 +66,9 @@ function makeKv() {
     async readVersion({itemId}) { if (!items.has(itemId)) throw new Error('not found'); return {data:structuredClone(items.get(itemId))}; },
   };
   const INTEGRITY_KEY = Buffer.alloc(32, 7).toString('base64');
-  const vault = new Vault(context, {ADAPTER:adapter, INTEGRITY_KEY});
-  return new KV({}, {VAULT:{getByName:()=>vault},ADAPTER:adapter, INTEGRITY_KEY});
+  const OPERATIONS = {begin: async ({id}) => ({id,epoch:1}), finish: async () => {}, preparePublication: async () => {}, completePublication: async () => {}, publicationRecord: async () => ({}), publicationHighWater: async () => 0, deletionStatus: async () => null, prepareDeletion: async () => {}, completeDeletion: async () => {}};
+  const vault = new Vault(context, {ADAPTER:adapter, INTEGRITY_KEY, OPERATIONS});
+  return new KV({}, {VAULT:{getByName:()=>vault},ADAPTER:adapter, INTEGRITY_KEY, OPERATIONS});
 }
 
 const executable = process.env.BAO_CLI;
@@ -86,6 +87,7 @@ test('upstream Bao CLI operates against gateway, identity, policy, and KV Durabl
   const env = {
     IDENTITY: identity.worker,
     POLICY: policy,
+    OPERATIONS: { begin: async ({id}) => ({id,epoch:1}), assertEpoch: async () => {}, finish: async () => {} },
     AUDIT: { async record() {} },
     KV: kv,
   };

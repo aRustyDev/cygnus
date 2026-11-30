@@ -13,10 +13,13 @@ export interface Identity {
   role: string;
   subject: string;
   expiresAt: number;
+  epoch?: number;
 }
 
 interface Env {
   JWT_ROLES: string;
+  OPERATOR_ROLES: string;
+  OPERATIONS: { status(): Promise<{ epoch: number; maintenance: boolean }>; begin(input: { id: string; kind: string }): Promise<unknown>; finish(input: { id: string }): Promise<void>; registerToken(input: { id: string; admissionId: string }): Promise<void>; endTokenWrite(input: { id: string; admissionId: string }): Promise<void>; removeTokenIfIdle(input: { id: string; generation: number }): Promise<boolean>; nextTokenBatch(): Promise<Array<{ id: string; generation: number }>> };
   TOKENS: DurableObjectNamespace<TokenRecord>;
   AUDIT: { record(input: Record<string, unknown>): Promise<void> };
 }
@@ -58,57 +61,105 @@ export class TokenRecord extends DurableObject<Env> {
       id INTEGER PRIMARY KEY CHECK (id = 1), role TEXT NOT NULL,
       subject TEXT NOT NULL, expires_at INTEGER NOT NULL
     )`);
+    const columns = this.ctx.storage.sql.exec<{ name: string }>('PRAGMA table_info(token)').toArray();
+    if (!columns.some(column => column.name === 'epoch')) this.ctx.storage.sql.exec('ALTER TABLE token ADD COLUMN epoch INTEGER NOT NULL DEFAULT 1');
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS audit_outbox (id TEXT PRIMARY KEY, event TEXT NOT NULL)`);
   }
 
   async issue(identity: Identity, requestId: string): Promise<void> {
-    // Schedule first so a crash after the transaction cannot strand the outbox.
-    await this.ctx.storage.setAlarm(Date.now() + 1000);
-    this.ctx.storage.transactionSync(() => {
-      this.ctx.storage.sql.exec('INSERT INTO token (id, role, subject, expires_at) VALUES (1, ?, ?, ?)',
-        identity.role, identity.subject, identity.expiresAt);
-      this.ctx.storage.sql.exec('INSERT INTO audit_outbox VALUES (?, ?)', requestId + ':issue', JSON.stringify({
-        requestId, role: identity.role, subject: identity.subject, path: 'auth/jwt/login', phase: 'token-issued',
-      }));
-    });
-  }
-
-  async alarm(): Promise<void> {
-    const events = this.ctx.storage.sql.exec<{ id: string; event: string }>('SELECT id, event FROM audit_outbox ORDER BY rowid').toArray();
-    for (const event of events) {
-      try {
-        await this.env.AUDIT.record(JSON.parse(event.event) as Record<string, unknown>);
-        this.ctx.storage.sql.exec('DELETE FROM audit_outbox WHERE id = ?', event.id);
-      } catch {
-        await this.ctx.storage.setAlarm(Date.now() + 60_000);
-        return;
-      }
+    const id = crypto.randomUUID();
+    await this.env.OPERATIONS.begin({ id, kind: 'identity-issue' });
+    try {
+      await this.env.OPERATIONS.registerToken({ id: this.ctx.id.toString(), admissionId: id });
+      // The independent index is committed before the local outbox.
+      // Schedule first so a crash after the transaction cannot strand the outbox.
+      await this.ctx.storage.setAlarm(Date.now() + 1000);
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.sql.exec('INSERT INTO token (id, role, subject, expires_at, epoch) VALUES (1, ?, ?, ?, ?)',
+          identity.role, identity.subject, identity.expiresAt, identity.epoch ?? 1);
+        this.ctx.storage.sql.exec('INSERT INTO audit_outbox VALUES (?, ?)', requestId + ':issue', JSON.stringify({
+          requestId, role: identity.role, subject: identity.subject, path: 'auth/jwt/login', phase: 'token-issued',
+        }));
+      });
+    } finally {
+      await this.env.OPERATIONS.endTokenWrite({ id: this.ctx.id.toString(), admissionId: id });
+      await this.env.OPERATIONS.finish({ id });
     }
   }
 
+  async alarm(): Promise<void> {
+    const id = crypto.randomUUID();
+    // Leave storage untouched when maintenance rejects this invocation.
+    // Throw so the platform retries the alarm.
+    await this.env.OPERATIONS.begin({ id, kind: 'identity-alarm' });
+    try {
+      const events = this.ctx.storage.sql.exec<{ id: string; event: string }>('SELECT id, event FROM audit_outbox ORDER BY rowid').toArray();
+      for (const event of events) {
+        try {
+          await this.env.AUDIT.record(JSON.parse(event.event) as Record<string, unknown>);
+          this.ctx.storage.sql.exec('DELETE FROM audit_outbox WHERE id = ?', event.id);
+        } catch {
+          // AuditJournal protects its own mutation with a separate admission.
+          await this.ctx.storage.setAlarm(Date.now() + 60_000);
+          return;
+        }
+      }
+    } finally {
+      await this.env.OPERATIONS.finish({ id });
+    }
+  }
+
+  async rearmOutbox(generation: number): Promise<void> {
+    const id = crypto.randomUUID();
+    await this.env.OPERATIONS.begin({ id, kind: 'identity-rearm' });
+    try {
+      const pending = this.ctx.storage.sql.exec('SELECT id FROM audit_outbox LIMIT 1').toArray().length;
+      if (pending && await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(Date.now() + 1000);
+      const active = this.ctx.storage.sql.exec('SELECT id FROM token WHERE expires_at > ? LIMIT 1', Date.now()).toArray().length;
+      if (!pending && !active) await this.env.OPERATIONS.removeTokenIfIdle({ id: this.ctx.id.toString(), generation });
+    } finally { await this.env.OPERATIONS.finish({ id }); }
+  }
+
   async lookup(): Promise<Identity | null> {
-    const row = this.ctx.storage.sql.exec<{ role: string; subject: string; expires_at: number }>(
-      'SELECT role, subject, expires_at FROM token WHERE id = 1 AND expires_at > ?', Date.now()).toArray()[0];
-    return row ? { role: row.role, subject: row.subject, expiresAt: row.expires_at } : null;
+    const row = this.ctx.storage.sql.exec<{ role: string; subject: string; expires_at: number; epoch: number }>(
+      'SELECT role, subject, expires_at, epoch FROM token WHERE id = 1 AND expires_at > ?', Date.now()).toArray()[0];
+    return row ? { role: row.role, subject: row.subject, expiresAt: row.expires_at, epoch: row.epoch } : null;
+  }
+
+  async bridgeCutoverState(): Promise<{ bookmark: string; pending: number }> {
+    const pending = this.ctx.storage.sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM audit_outbox').toArray()[0].count;
+    return { pending, bookmark: await this.ctx.storage.getCurrentBookmark() };
   }
 
   async revoke(requestId: string): Promise<boolean> {
-    await this.ctx.storage.setAlarm(Date.now() + 1000);
-    return this.ctx.storage.transactionSync(() => {
-      const row = this.ctx.storage.sql.exec<{ role: string; subject: string }>(
-        'DELETE FROM token WHERE id = 1 AND expires_at > ? RETURNING role, subject', Date.now()).toArray()[0];
-      if (!row) return false;
-      this.ctx.storage.sql.exec('INSERT INTO audit_outbox VALUES (?, ?)', requestId + ':revoke', JSON.stringify({
-        requestId, role: row.role, subject: row.subject, path: 'auth/token/revoke-self', phase: 'token-revoked',
-      }));
-      return true;
-    });
+    const id = crypto.randomUUID();
+    await this.env.OPERATIONS.begin({ id, kind: 'identity-revoke' });
+    try {
+      await this.env.OPERATIONS.registerToken({ id: this.ctx.id.toString(), admissionId: id });
+      await this.ctx.storage.setAlarm(Date.now() + 1000);
+      return this.ctx.storage.transactionSync(() => {
+        const row = this.ctx.storage.sql.exec<{ role: string; subject: string }>(
+          'DELETE FROM token WHERE id = 1 AND expires_at > ? RETURNING role, subject', Date.now()).toArray()[0];
+        if (!row) return false;
+        this.ctx.storage.sql.exec('INSERT INTO audit_outbox VALUES (?, ?)', requestId + ':revoke', JSON.stringify({
+          requestId, role: row.role, subject: row.subject, path: 'auth/token/revoke-self', phase: 'token-revoked',
+        }));
+        return true;
+      });
+    } finally {
+      await this.env.OPERATIONS.endTokenWrite({ id: this.ctx.id.toString(), admissionId: id });
+      await this.env.OPERATIONS.finish({ id });
+    }
   }
 }
 
 export default class IdentityWorker extends WorkerEntrypoint<Env> {
-  async login(roleName: string, jwt: string, requestId = crypto.randomUUID()) {
-    const role = getRole(this.env.JWT_ROLES, roleName);
+  async bridgeCutoverState(tokens: Array<{ id: string; generation: number }>): Promise<Array<{ id: string; generation: number; pending: number; bookmark: string }>> {
+    if (!Array.isArray(tokens) || tokens.length > 8 || tokens.some(token => typeof token.id !== 'string' || !Number.isSafeInteger(token.generation))) throw new Error('invalid token inventory');
+    return Promise.all(tokens.map(async token => ({ ...token, ...await this.env.TOKENS.get(this.env.TOKENS.idFromString(token.id)).bridgeCutoverState() })));
+  }
+  private async verifyWorkload(config: string, roleName: string, jwt: string) {
+    const role = getRole(config, roleName);
     if (!role || typeof jwt !== 'string' || jwt.length > 16384) throw new Error('invalid credentials');
     let payload: Awaited<ReturnType<typeof jwtVerify>>['payload'];
     try {
@@ -132,20 +183,42 @@ export default class IdentityWorker extends WorkerEntrypoint<Env> {
     }
     if (typeof payload.sub !== 'string' || !payload.sub || typeof payload.exp !== 'number' ||
         !matchesClaims(payload, role.boundClaims)) throw new Error('invalid credentials');
+    return { role, payload: payload as typeof payload & { sub: string; exp: number } };
+  }
+
+  async verifyOperator(roleName: string, jwt: string): Promise<{ role: string; subject: string }> {
+    const { payload } = await this.verifyWorkload(this.env.OPERATOR_ROLES, roleName, jwt);
+    return { role: roleName, subject: payload.sub as string };
+  }
+
+  async login(roleName: string, jwt: string, requestId = crypto.randomUUID()) {
+    const { role, payload } = await this.verifyWorkload(this.env.JWT_ROLES, roleName, jwt);
     const ttl = Math.min(role.ttlSeconds, Math.floor(payload.exp - Date.now() / 1000));
     if (ttl <= 0) throw new Error('invalid credentials');
     const subject = payload.sub;
     const bytes = crypto.getRandomValues(new Uint8Array(32));
     const token = `hvs.${Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')}`;
-    const identity = { role: roleName, subject, expiresAt: Date.now() + ttl * 1000 };
+    const identity = { role: roleName, subject, expiresAt: Date.now() + ttl * 1000, epoch: (await this.env.OPERATIONS.status()).epoch };
     await this.env.TOKENS.getByName(await digest(token)).issue(identity, requestId);
     return { client_token: token, lease_duration: ttl, renewable: false, policies: [roleName],
       metadata: { role: roleName, subject } };
   }
 
+  async scheduled(): Promise<void> {
+    // Keep the replay cursor stable while maintenance forbids rearming.
+    if ((await this.env.OPERATIONS.status()).maintenance) return;
+    const ids = await this.env.OPERATIONS.nextTokenBatch();
+    for (const { id, generation } of ids) {
+      try { await this.env.TOKENS.get(this.env.TOKENS.idFromString(id)).rearmOutbox(generation); }
+      catch { console.error(JSON.stringify({ event: 'identity_outbox_rearm_failed', objectId: id })); }
+    }
+  }
+
   async lookup(token: string): Promise<Identity | null> {
     if (!/^hvs\.[0-9a-f]{64}$/.test(token)) return null;
-    return this.env.TOKENS.getByName(await digest(token)).lookup();
+    const identity = await this.env.TOKENS.getByName(await digest(token)).lookup();
+    if (!identity || identity.epoch !== (await this.env.OPERATIONS.status()).epoch) return null;
+    return identity;
   }
 
   async revoke(token: string, requestId = crypto.randomUUID()): Promise<boolean> {

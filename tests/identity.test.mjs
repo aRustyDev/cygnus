@@ -21,7 +21,24 @@ const { TokenRecord, default: Identity } = await load('../services/identity/src/
 const { default: Policy } = await load('../services/policy/src/index.ts', (source) => source
   .replace("import { WorkerEntrypoint } from 'cloudflare:workers';", 'const WorkerEntrypoint = globalThis.IdentityBase;'));
 
+test('bridge cutover detects each registered token outbox', async () => {
+  const db = new DatabaseSync(':memory:');
+  const storage = { async getCurrentBookmark(){return 'token-bookmark';}, sql:{exec(query,...args){
+    const stmt=db.prepare(query); if(stmt.columns().length) return {toArray:()=>stmt.all(...args)};
+    stmt.run(...args); return {toArray:()=>[]};
+  }}};
+  const record = new TokenRecord({storage}, {});
+  const worker = new Identity({}, {TOKENS:{idFromString:id=>id,get:()=>record}});
+  const tokens=[{id:'token',generation:1}];
+  assert.deepEqual(await worker.bridgeCutoverState(tokens),[{...tokens[0],pending:0,bookmark:'token-bookmark'}]);
+  db.prepare('INSERT INTO audit_outbox VALUES (?, ?)').run('event','{}');
+  assert.equal((await worker.bridgeCutoverState(tokens))[0].pending,1);
+  await assert.rejects(worker.bridgeCutoverState(Array(9).fill(tokens[0])),/invalid token inventory/);
+});
+
 test('JWT claims, expiry and token revocation control access', async () => {
+  let epoch = 1;
+  const OPERATIONS = { status: async () => ({ epoch }), begin: async () => {}, finish: async () => {}, registerToken: async () => {}, endTokenWrite: async () => {}, removeTokenIfIdle: async () => true };
   const records = new Map();
   const events = new Map();
   let failAfterRecord = false;
@@ -40,16 +57,16 @@ test('JWT claims, expiry and token revocation control access', async () => {
         stmt.run(...args);
         return { toArray: () => [] };
       } } };
-      records.set(name, new TokenRecord({ storage }, { AUDIT: audit }));
+      records.set(name, new TokenRecord({ storage, id: { toString: () => name } }, { AUDIT: audit, OPERATIONS }));
     }
     return records.get(name);
   } };
   const role = { issuer: 'https://issuer.example', audience: 'cygnus', jwksUri: 'https://issuer.example/keys', boundClaims: { team: 'ops' }, ttlSeconds: 300 };
-  const identity = new Identity({}, { TOKENS: namespace, JWT_ROLES: JSON.stringify({ ops: role }) });
+  const identity = new Identity({}, { TOKENS: namespace, OPERATIONS, JWT_ROLES: JSON.stringify({ ops: role }), OPERATOR_ROLES: JSON.stringify({ admin: role }) });
   const makeJwt = (team) => new jose.SignJWT({ team }).setProtectedHeader({ alg: 'ES256', kid: 'test-key' })
     .setIssuer(role.issuer).setAudience(role.audience).setSubject('workload').setExpirationTime('5m').sign(privateKey);
   await assert.rejects(identity.login('ops', await makeJwt('other')), /invalid credentials/);
-  const unavailable = new Identity({}, { TOKENS: {getByName: () => ({issue: async () => { throw Error('token storage unavailable'); }})}, JWT_ROLES: JSON.stringify({ ops: role }) });
+  const unavailable = new Identity({}, { OPERATIONS, TOKENS: {getByName: () => ({issue: async () => { throw Error('token storage unavailable'); }})}, JWT_ROLES: JSON.stringify({ ops: role }) });
   await assert.rejects(unavailable.login('ops', await makeJwt('ops')), /token storage unavailable/);
   const validJwt = await makeJwt('ops');
   const localJwks = globalThis.identityJose.createRemoteJWKSet;
@@ -61,11 +78,16 @@ test('JWT claims, expiry and token revocation control access', async () => {
       const { default: UnavailableIdentity } = await load('../services/identity/src/index.ts', (source) => source
         .replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.IdentityBase, WorkerEntrypoint = globalThis.IdentityBase;')
         .replace("import { createRemoteJWKSet, jwtVerify } from 'jose';", 'const { createRemoteJWKSet, jwtVerify } = globalThis.identityJose;') + `\n// ${failure.constructor.name}`);
-      await assert.rejects(new UnavailableIdentity({}, { TOKENS: namespace, JWT_ROLES: JSON.stringify({ ops: role }) }).login('ops', validJwt), /identity provider unavailable/);
+      await assert.rejects(new UnavailableIdentity({}, { TOKENS: namespace, OPERATIONS, JWT_ROLES: JSON.stringify({ ops: role }) }).login('ops', validJwt), /identity provider unavailable/);
     }
   } finally { globalThis.identityJose.createRemoteJWKSet = localJwks; }
   const login = await identity.login('ops', validJwt);
   assert.equal((await identity.lookup(login.client_token)).subject, 'workload');
+  assert.deepEqual(await identity.verifyOperator('admin', validJwt), { role: 'admin', subject: 'workload' });
+  await assert.rejects(identity.verifyOperator('ops', validJwt), /invalid credentials/);
+  epoch = 2;
+  assert.equal(await identity.lookup(login.client_token), null);
+  epoch = 1;
   assert.equal(await identity.revoke(login.client_token), true);
   assert.equal(await identity.lookup(login.client_token), null);
   const record = [...records.values()][0];
@@ -98,4 +120,218 @@ test('mount discovery permits only mounts granted to a role', async () => {
   assert.equal(await policy.authorizeMount('ops', 'other'), true);
   assert.equal(await policy.authorizeMount('ops', 'unknown'), false);
   assert.equal(await policy.authorizeMount('missing', 'secret'), false);
+});
+
+test('token issue, revoke, and alarms do not mutate when maintenance refuses admission', async () => {
+  const db = new DatabaseSync(':memory:');
+  let paused = false;
+  let alarmChanges = 0;
+  const admissions = new Set();
+  const OPERATIONS = {
+    async begin({ id }) { if (paused) throw Error('maintenance'); admissions.add(id); },
+    async finish({ id }) { admissions.delete(id); },
+    async registerToken() {},
+    async endTokenWrite() {},
+  };
+  const storage = {
+    async setAlarm() { alarmChanges++; },
+    transactionSync(fn) { db.exec('BEGIN'); try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; } },
+    sql: { exec(query, ...params) { const statement = db.prepare(query); const rows = statement.columns().length ? statement.all(...params) : (statement.run(...params), []); return { toArray: () => rows }; } },
+  };
+  const record = new TokenRecord({ storage, id: { toString: () => 'a'.repeat(64) } }, { OPERATIONS, AUDIT: { record: async () => {} } });
+  const identity = { role: 'ops', subject: 'workload', expiresAt: Date.now() + 60000, epoch: 1 };
+  paused = true;
+  await assert.rejects(record.issue(identity, 'request-1'), /maintenance/);
+  assert.equal(await record.lookup(), null);
+  assert.equal(alarmChanges, 0);
+  paused = false;
+  await record.issue(identity, 'request-1');
+  assert.equal(admissions.size, 0);
+  const alarmsBeforePause = alarmChanges;
+  paused = true;
+  await assert.rejects(record.revoke('request-2'), /maintenance/);
+  await assert.rejects(record.alarm(), /maintenance/);
+  assert.equal(alarmChanges, alarmsBeforePause);
+  assert.equal((await record.lookup()).subject, 'workload');
+  paused = false;
+  assert.equal(await record.revoke('request-2'), true);
+  assert.equal(admissions.size, 0);
+});
+
+test('token outbox is indexed before mutation and can be rearmed after alarm exhaustion', async () => {
+  const db = new DatabaseSync(':memory:');
+  let indexAvailable = false;
+  let alarm = null;
+  let paused = false;
+  let removed = 0;
+  const OPERATIONS = {
+    begin: async () => { if (paused) throw Error('maintenance'); },
+    finish: async () => {},
+    registerToken: async () => { if (!indexAvailable) throw Error('index unavailable'); },
+    endTokenWrite: async () => {}, removeTokenIfIdle: async () => { removed++; return true; },
+  };
+  const storage = {
+    getAlarm: async () => alarm,
+    setAlarm: async value => { alarm = value; },
+    transactionSync(fn) { db.exec('BEGIN'); try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; } },
+    sql: { exec(query, ...params) { const statement = db.prepare(query); const rows = statement.columns().length ? statement.all(...params) : (statement.run(...params), []); return { toArray: () => rows }; } },
+  };
+  const record = new TokenRecord({ storage, id: { toString: () => 'a'.repeat(64) } }, { OPERATIONS, AUDIT: { record: async () => {} } });
+  const identity = { role: 'ops', subject: 'workload', expiresAt: Date.now() + 60000, epoch: 1 };
+  await assert.rejects(record.issue(identity, 'index-test'), /index unavailable/);
+  assert.equal(await record.lookup(), null);
+  assert.equal(alarm, null);
+  indexAvailable = true;
+  await record.issue(identity, 'index-test');
+  alarm = null;
+  paused = true;
+  await assert.rejects(record.rearmOutbox(1), /maintenance/);
+  assert.equal(alarm, null);
+  paused = false;
+  await record.rearmOutbox(1);
+  assert.ok(alarm > Date.now());
+  assert.equal(removed, 0);
+  db.exec('DELETE FROM audit_outbox');
+  await record.rearmOutbox(1);
+  assert.equal(removed, 0);
+  db.exec('UPDATE token SET expires_at = 0');
+  await record.rearmOutbox(1);
+  assert.equal(removed, 1);
+});
+
+test('delayed token index writes prevent cleanup while a token mutation is in flight', async () => {
+  globalThis.IndexOperationsBase = class { constructor(ctx, env) { this.ctx = ctx; this.env = env; } };
+  const { OperationsState } = await load('../services/operations/src/index.ts', source => source.replace(
+    "import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';",
+    'const DurableObject = globalThis.IndexOperationsBase, WorkerEntrypoint = globalThis.IndexOperationsBase;',
+  ));
+  function sqliteStorage() {
+    const db = new DatabaseSync(':memory:');
+    let alarm = null;
+    return {
+      db,
+      async getAlarm() { return alarm; },
+      async setAlarm(value) { alarm = value; },
+      transactionSync(fn) { db.exec('BEGIN'); try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; } },
+      sql: { exec(query, ...params) { const stmt = db.prepare(query); const rows = stmt.columns().length ? stmt.all(...params) : (stmt.run(...params), []); return { toArray: () => rows, one: () => { assert.equal(rows.length, 1); return rows[0]; } }; } },
+    };
+  }
+  const control = new OperationsState({ storage: sqliteStorage(), blockConcurrencyWhile: fn => fn() }, {});
+  let releaseRegister, releaseEnd, registerEntered, endEntered;
+  const registerReady = new Promise(resolve => { registerEntered = resolve; });
+  const registerReleased = new Promise(resolve => { releaseRegister = resolve; });
+  const endReady = new Promise(resolve => { endEntered = resolve; });
+  const endReleased = new Promise(resolve => { releaseEnd = resolve; });
+  const operations = {
+    begin: async value => control.begin(value),
+    finish: async value => control.finish(value),
+    registerToken: async value => { control.registerToken(value); registerEntered(); await registerReleased; },
+    endTokenWrite: async value => { endEntered(); await endReleased; control.endTokenWrite(value); },
+    removeTokenIfIdle: async value => control.removeTokenIfIdle(value),
+  };
+  const storage = sqliteStorage();
+  const objectId = 'a'.repeat(64);
+  const record = new TokenRecord({ storage, id: { toString: () => objectId } }, { OPERATIONS: operations });
+  const write = record.issue({ role: 'ops', subject: 'worker', expiresAt: Date.now() + 60000, epoch: 1 }, 'delayed');
+  await registerReady;
+  const generation = control.nextTokenBatch()[0].generation;
+  await record.rearmOutbox(generation);
+  assert.equal(control.nextTokenBatch().length, 1, 'registered writer prevents removal before outbox commit');
+  releaseRegister();
+  await endReady;
+  await record.rearmOutbox(generation);
+  assert.equal(control.nextTokenBatch().length, 1, 'index persists while writer acknowledgement is delayed');
+  releaseEnd();
+  await write;
+  storage.db.exec('DELETE FROM audit_outbox');
+  storage.db.exec('DELETE FROM token');
+  await record.rearmOutbox(generation);
+  assert.equal(control.nextTokenBatch().length, 0);
+});
+
+test('identity alarm finishes local admission on audit timeout while the fenced journal remains outstanding', async () => {
+  const db = new DatabaseSync(':memory:');
+  const active = new Set();
+  let alarm = null;
+  const OPERATIONS = {
+    begin: async ({ id }) => { active.add(id); }, finish: async ({ id }) => { active.delete(id); },
+    registerToken: async () => {}, endTokenWrite: async () => {},
+  };
+  const storage = {
+    setAlarm: async value => { alarm = value; },
+    transactionSync(fn) { db.exec('BEGIN'); try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; } },
+    sql: { exec(query, ...params) { const statement = db.prepare(query); const rows = statement.columns().length ? statement.all(...params) : (statement.run(...params), []); return { toArray: () => rows }; } },
+  };
+  const AUDIT = { async record() { await OPERATIONS.begin({ id: 'journal-append' }); throw Error('RPC timeout'); } };
+  const record = new TokenRecord({ storage, id: { toString: () => 'a'.repeat(64) } }, { OPERATIONS, AUDIT });
+  await record.issue({ role: 'ops', subject: 'worker', expiresAt: Date.now() + 60000, epoch: 1 }, 'audit-test');
+  await record.alarm();
+  assert.deepEqual([...active], ['journal-append']);
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM audit_outbox').get().count, 1);
+  assert.ok(alarm > Date.now());
+  await OPERATIONS.finish({ id: 'journal-append' });
+});
+
+test('identity replay preserves its cursor during maintenance and rearms registered objects afterward', async () => {
+  let maintenance = true;
+  let pages = 0;
+  const rearmed = [];
+  const identity = new Identity({}, {
+    OPERATIONS: {
+      async status() { return { epoch: 1, maintenance }; },
+      async nextTokenBatch() { pages++; return [{ id: 'a'.repeat(64), generation: 7 }, { id: 'b'.repeat(64), generation: 8 }]; },
+    },
+    TOKENS: {
+      idFromString: id => id,
+      get: id => ({ rearmOutbox: async generation => { rearmed.push({ id, generation }); } }),
+    },
+  });
+  await identity.scheduled();
+  assert.equal(pages, 0);
+  assert.deepEqual(rearmed, []);
+  maintenance = false;
+  await identity.scheduled();
+  assert.equal(pages, 1);
+  assert.deepEqual(rearmed, [{ id: 'a'.repeat(64), generation: 7 }, { id: 'b'.repeat(64), generation: 8 }]);
+});
+
+test('pause after identity status prevents cursor advancement and rearming', async () => {
+  globalThis.IndexOperationsBase = class { constructor(ctx, env) { this.ctx = ctx; this.env = env; } };
+  const { OperationsState } = await load('../services/operations/src/index.ts', source => source.replace(
+    "import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';",
+    'const DurableObject = globalThis.IndexOperationsBase, WorkerEntrypoint = globalThis.IndexOperationsBase;',
+  ));
+  const db = new DatabaseSync(':memory:');
+  const storage = {
+    transactionSync(fn) { db.exec('BEGIN'); try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; } },
+    sql: { exec(query, ...params) { const statement = db.prepare(query); const rows = statement.columns().length ? statement.all(...params) : (statement.run(...params), []); return { toArray: () => rows, one: () => { assert.equal(rows.length, 1); return rows[0]; } }; } },
+  };
+  const control = new OperationsState({ storage, blockConcurrencyWhile: fn => fn() }, {});
+  const ids = Array.from({ length: 101 }, (_, n) => n.toString(16).padStart(64, '0'));
+  control.begin({ id: 'registry-writer', kind: 'identity-issue' });
+  for (const id of ids) {
+    control.registerToken({ id, admissionId: 'registry-writer' });
+    control.endTokenWrite({ id, admissionId: 'registry-writer' });
+  }
+  control.finish({ id: 'registry-writer' });
+  let releaseStatus, statusRead;
+  const statusBlocked = new Promise(resolve => { releaseStatus = resolve; });
+  const statusCaptured = new Promise(resolve => { statusRead = resolve; });
+  const rearmed = [];
+  const identity = new Identity({}, {
+    OPERATIONS: {
+      async status() { const snapshot = control.status(); statusRead(); await statusBlocked; return snapshot; },
+      async nextTokenBatch() { return control.nextTokenBatch(); },
+    },
+    TOKENS: { idFromString: id => id, get: id => ({ rearmOutbox: async () => { rearmed.push(id); } }) },
+  });
+  const replay = identity.scheduled();
+  await statusCaptured;
+  control.pause();
+  releaseStatus();
+  await replay;
+  assert.deepEqual(rearmed, []);
+  assert.equal(db.prepare('SELECT cursor FROM token_replay WHERE id = 1').get().cursor, '');
+  control.resume();
+  assert.deepEqual(control.nextTokenBatch().map(row => row.id), ids.slice(0, 100));
 });

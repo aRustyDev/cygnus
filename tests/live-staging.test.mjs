@@ -97,6 +97,11 @@ test('live staging validates 1Password-backed KV and optionally Access rotation'
     return response.json();
   };
   const adapter = {
+    async ensureReady() {
+      const response = await fetch(`${base}/health`, { signal: AbortSignal.timeout(1000) });
+      if (!response.ok) fail('1Password bridge readiness failed');
+      await response.body?.cancel();
+    },
     stageVersion: input => request('stage', input),
     findStagedVersion: input => request('find', input),
     readVersion: input => request('read', input),
@@ -119,7 +124,9 @@ test('live staging validates 1Password-backed KV and optionally Access rotation'
     .replace("import { DurableObject, WorkerEntrypoint, WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';",
       'const DurableObject = globalThis.LiveTestEntrypoint, WorkerEntrypoint = globalThis.LiveTestEntrypoint, WorkflowEntrypoint = globalThis.LiveTestEntrypoint;'));
   const integrityKey = randomBytes(32).toString('base64');
-  const vaultEnv = { ADAPTER: adapter, INTEGRITY_KEY: integrityKey };
+  const operations = { async begin({ id }) { return { id, epoch: 1 }; }, async finish() {},
+    async claimIssue() { return true; }, async assertEpoch() {}, async recordReceipt() {}, async completeIssue() {}, async preparePublication() {}, async completePublication() {}, async publicationRecord() { return {}; }, async publicationHighWater() { return 0; }, async deletionStatus() { return null; }, async prepareDeletion() {}, async completeDeletion() {}, async recordSchedulerHistory() {} };
+  const vaultEnv = { ADAPTER: adapter, INTEGRITY_KEY: integrityKey, OPERATIONS: operations, RECOVERY_OPERATIONS: operations };
   const vault = new Vault(sqliteContext(), vaultEnv);
   const kvEnv = { ...vaultEnv, VAULT: { getByName: () => vault } };
   const kv = new KV({}, kvEnv);
@@ -143,20 +150,22 @@ test('live staging validates 1Password-backed KV and optionally Access rotation'
   requireValue(!unauthenticated.ok, 'Staging probe accepted an unauthenticated request');
   await unauthenticated.body?.cancel();
   const issuer = new Issuer({}, { ADAPTER: adapter, RECEIPTS: receipts, INTEGRITY_KEY: integrityKey,
-    CLOUDFLARE_API_TOKEN: process.env.CLOUDFLARE_API_TOKEN, ALLOWED_PROBE_HOSTS: probe.hostname });
+    CLOUDFLARE_API_TOKEN: process.env.CLOUDFLARE_API_TOKEN, ALLOWED_PROBE_HOSTS: probe.hostname, OPERATIONS: operations });
   const scheduler = new RotationScheduler(sqliteContext(), {});
   const state = new Map();
-  const workflowEnv = { SCHEDULER: { getByName: () => scheduler }, KV: rotationKV, ADAPTER: adapter,
+  const workflowEnv = { SCHEDULER: { getByName: () => scheduler }, KV: rotationKV, ADAPTER: adapter, OPERATIONS: operations, RECOVERY_OPERATIONS: operations,
     ISSUER: issuer, ALLOWED_PROBE_HOSTS: probe.hostname,
     ROTATION_WORKFLOW: {
       async create({ id }) { state.set(id, 'running'); },
       async get(id) { return { async status() { return { status: state.get(id) }; } }; },
     } };
+  scheduler.env = workflowEnv;
   const rotation = new Rotation({}, workflowEnv);
   const rotationPath = `staging/rotation/${randomUUID()}`;
   await rotation.configure({ path: rotationPath, accountId: process.env.CYGNUS_ACCESS_ACCOUNT_ID,
     serviceTokenId: process.env.CYGNUS_ACCESS_SERVICE_TOKEN_ID, probeUrl: probe.href,
-    intervalSeconds: 7200, graceSeconds: 3600, refreshSeconds: 300 });
+    intervalSeconds: 7200, graceSeconds: 3600, refreshSeconds: 300,
+    consumers: [{ role: 'staging-consumer', subject: 'staging-consumer' }] });
   const job = await rotation.start({ path: rotationPath });
   const workflow = new RotationWorkflow({}, workflowEnv);
   const steps = { async do(name, options, callback) {

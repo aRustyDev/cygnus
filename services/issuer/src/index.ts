@@ -2,10 +2,20 @@ import { WorkerEntrypoint } from 'cloudflare:workers';
 import { signSecret, verifySecret } from '../../shared/integrity';
 
 interface Adapter {
+  ensureReady(): Promise<void>;
   stageVersion(input: { operationId: string; path: string; version: number; data: Record<string, string> }): Promise<{ itemId: string }>;
   readVersion(input: { itemId: string }): Promise<{ data: Record<string, unknown> }>;
 }
 interface Env {
+  OPERATIONS: {
+    begin(input: { id: string; kind: string }): Promise<{ id: string; epoch: number }>;
+    finish(input: { id: string }): Promise<void>;
+    assertEpoch(input: { id: string; epoch: number }): Promise<void>;
+    claimIssue(input: { jobId: string; path: string; version: number; accountId: string; serviceTokenId: string; epoch: number; admissionId: string }): Promise<boolean>;
+    recordReceipt(input: { jobId: string; digest: string }): Promise<void>;
+    completeIssue(input: { jobId: string; admissionId: string }): Promise<void>;
+    publicationHighWater(input: { path: string }): Promise<number>;
+  };
   ADAPTER: Adapter;
   RECEIPTS: {
     recordReceipt(input: { path: string; jobId: string; version: number; digest: string }): Promise<void>;
@@ -39,6 +49,24 @@ function probeAllowed(url: string, allowedHosts: string): boolean {
 export default class IssuerWorker extends WorkerEntrypoint<Env> {
   fetch(): Response { return new Response(null, { status: 404 }); }
 
+  // Read only provider metadata; never return the management credential or secret.
+  async inspectToken(input: { accountId: string; serviceTokenId: string }): Promise<{ createdAt: string; expiresAt: string | null }> {
+    if (!/^[0-9a-f]{32}$/i.test(input.accountId) || !/^[0-9a-f-]{36}$/i.test(input.serviceTokenId)) throw new Error('invalid issuer target');
+    const response = await fetch(`https://api.cloudflare.com/client/v4/accounts/${input.accountId}/access/service_tokens/${input.serviceTokenId}`, {
+      method: 'GET', headers: { Authorization: `Bearer ${this.env.CLOUDFLARE_API_TOKEN}` }, redirect: 'manual', signal: AbortSignal.timeout(15000),
+    });
+    if (!response.ok) throw new Error('issuer call failed: cannot inspect service token');
+    const body = await response.json() as { success?: boolean; result?: { id?: string; created_at?: string; enabled?: boolean; expires_at?: string; duration?: string; leak_reported_at?: string } };
+    const token = body.result;
+    const created = Date.parse(token?.created_at ?? '');
+    const expires = Date.parse(token?.expires_at ?? '');
+    if (!body.success || !token || token.id?.toLowerCase() !== input.serviceTokenId.toLowerCase() || token.enabled !== true || token.leak_reported_at ||
+        !Number.isFinite(created) || created > Date.now() || (!Number.isFinite(expires) && token.duration !== 'forever') || (Number.isFinite(expires) && expires <= Date.now())) {
+      throw new Error('issuer call failed: invalid service token metadata');
+    }
+    return { createdAt: token.created_at!, expiresAt: Number.isFinite(expires) ? token.expires_at! : null };
+  }
+
   async issue(input: Issuance): Promise<{ itemId: string; digest: string }> {
     if (!/^[0-9a-f]{32}$/i.test(input.accountId) || !/^[0-9a-f-]{36}$/i.test(input.serviceTokenId) ||
         !probeAllowed(input.probeUrl, this.env.ALLOWED_PROBE_HOSTS) || input.previousExpiresAt <= Date.now()) {
@@ -51,6 +79,49 @@ export default class IssuerWorker extends WorkerEntrypoint<Env> {
         input.previousExpiresAt <= Date.now() + (input.refreshSeconds + 30) * 1000) {
       throw new Error('issuer grace period does not cover consumer refresh interval');
     }
+    // Start the private bridge before contacting the provider. This is a
+    // point-in-time readiness observation, not a guarantee that staging will
+    // succeed or a reason to repeat an issuance after an uncertain result.
+    try { await this.env.ADAPTER.ensureReady(); }
+    catch { throw new Error('issuer bridge unavailable before rotation'); }
+    if (input.previousExpiresAt <= Date.now() + (input.refreshSeconds + 30) * 1000) {
+      throw new Error('issuer grace period does not cover consumer refresh interval');
+    }
+    const tokenResponse = await fetch(endpoint.slice(0, -'/rotate'.length), {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${this.env.CLOUDFLARE_API_TOKEN}` },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!tokenResponse.ok) throw new Error('issuer call failed: cannot inspect service token');
+    const token = await tokenResponse.json() as { success?: boolean; result?: { id?: string; enabled?: boolean; expires_at?: string; duration?: string; leak_reported_at?: string } };
+    const details = token.result;
+    const expiresAt = details?.expires_at ? Date.parse(details.expires_at) : NaN;
+    if (!token.success || !details || (details.id && details.id.toLowerCase() !== input.serviceTokenId.toLowerCase()) ||
+        details.enabled === false || details.leak_reported_at ||
+        (!Number.isFinite(expiresAt) && details.duration !== 'forever') ||
+        (Number.isFinite(expiresAt) && expiresAt <= input.previousExpiresAt)) {
+      throw new Error('issuer call failed: service token unavailable or expires before the grace period');
+    }
+    if (input.previousExpiresAt <= Date.now() + (input.refreshSeconds + 30) * 1000) {
+      throw new Error('issuer grace period does not cover consumer refresh interval');
+    }
+    // A Workflow can replay an old reservation after a storage rollback.
+    if (input.version <= await this.env.OPERATIONS.publicationHighWater({ path: input.path })) {
+      throw new Error('conflict: issuer version is at or below the independent publication high-water mark');
+    }
+    const admissionId = `issuer:${input.jobId}`;
+    const admission = await this.env.OPERATIONS.begin({ id: admissionId, kind: 'issuer' });
+    const claimed = await this.env.OPERATIONS.claimIssue({ jobId: input.jobId, path: input.path, version: input.version, accountId: input.accountId,
+      serviceTokenId: input.serviceTokenId, epoch: admission.epoch, admissionId });
+    if (!claimed) {
+      await this.env.OPERATIONS.finish({ id: admissionId });
+      throw new Error('conflict: issuer operation already claimed');
+    }
+    // A pause may have happened while the independent attempt was archived.
+    // Keep the claim if this check fails: the archived attempt needs explicit
+    // reconciliation, and a timeout cannot prove any provider request stopped.
+    await this.env.OPERATIONS.assertEpoch(admission);
     const response = await fetch(endpoint, {
       method: 'POST',
       headers: { Authorization: `Bearer ${this.env.CLOUDFLARE_API_TOKEN}`, 'Content-Type': 'application/json' },
@@ -68,7 +139,9 @@ export default class IssuerWorker extends WorkerEntrypoint<Env> {
     // the provider response to this exact reservation even if the RPC reply is lost.
     const digest = await signSecret(this.env.INTEGRITY_KEY, input.path, data, input.version, `rotation-receipt:${input.jobId}`);
     await this.env.RECEIPTS.recordReceipt({ path: input.path, jobId: input.jobId, version: input.version, digest });
+    await this.env.OPERATIONS.recordReceipt({ jobId: input.jobId, digest });
     const staged = await this.env.ADAPTER.stageVersion({ operationId: input.jobId, path: input.path, version: input.version, data });
+    await this.env.OPERATIONS.completeIssue({ jobId: input.jobId, admissionId });
     return { itemId: staged.itemId, digest: await signSecret(this.env.INTEGRITY_KEY, input.path, data, input.version, staged.itemId) };
   }
 
