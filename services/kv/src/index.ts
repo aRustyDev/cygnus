@@ -519,12 +519,12 @@ export class Vault extends DurableObject<VaultEnv> {
 }
 
 export default class KvWorker extends WorkerEntrypoint<VaultEnv> {
-  private vault() { return this.env.VAULT.getByName('default'); }
+  #vault() { return this.env.VAULT.getByName('default'); }
 
   async scheduled(): Promise<void> {
     try {
       if ((await this.env.OPERATIONS.status()).maintenance) return;
-      await this.vault().ensureRecoveryAlarm();
+      await this.#vault().ensureRecoveryAlarm();
     } catch (error) {
       console.error(JSON.stringify({ event: 'vault_rearm_failed' }));
       throw error;
@@ -534,27 +534,27 @@ export default class KvWorker extends WorkerEntrypoint<VaultEnv> {
   async write(input: { path: string; data: SecretData; cas?: number; requestId?: string }) {
     const operationId = input.requestId ?? crypto.randomUUID();
     const contentDigest = await signSecret(this.env.INTEGRITY_KEY, input.path, input.data, 0, operationId);
-    const completed = await this.vault().completed({ operationId });
+    const completed = await this.#vault().completed({ operationId });
     if (completed) {
       if (completed.path !== input.path) fail('conflict: operation ID reused');
-      const row = await this.vault().get({ path: input.path, version: completed.version });
+      const row = await this.#vault().get({ path: input.path, version: completed.version });
       if (await this.env.OPERATIONS.deletionStatus({ path: row.path, version: row.version })) fail('not_found: secret version');
       if (!await verifySecret(this.env.INTEGRITY_KEY, row.path, input.data, row.digest, row.version, row.item_id)) fail('conflict: operation ID reused');
-      await this.vault().commit({ path: input.path, operationId, itemId: row.item_id, digest: row.digest });
+      await this.#vault().commit({ path: input.path, operationId, itemId: row.item_id, digest: row.digest });
       return { created_time: row.created_at, deletion_time: row.deleted_at ?? '', destroyed: false, version: row.version };
     }
-    const previous = await this.vault().pending({ path: input.path });
+    const previous = await this.#vault().pending({ path: input.path });
     if (previous?.kind === 'write' && previous.operation_id !== operationId) {
-      if (!await this.vault().cancelUnstarted({ path: input.path, operationId: previous.operation_id })) {
+      if (!await this.#vault().cancelUnstarted({ path: input.path, operationId: previous.operation_id })) {
         const staged = await this.env.ADAPTER.findStagedVersion({ operationId: previous.operation_id });
         if (staged) await this.recover({ path: input.path });
       }
     }
-    const reservation = await this.vault().reserve({ path: input.path, cas: input.cas, operationId, digest: contentDigest, kind: 'write' });
+    const reservation = await this.#vault().reserve({ path: input.path, cas: input.cas, operationId, digest: contentDigest, kind: 'write' });
     let found: { itemId: string } | null;
     try { found = await this.env.ADAPTER.findStagedVersion({ operationId }); }
     catch (error) {
-      await this.vault().cancelUnstarted({ path: input.path, operationId });
+      await this.#vault().cancelUnstarted({ path: input.path, operationId });
       throw error;
     }
     let staged = found;
@@ -563,7 +563,7 @@ export default class KvWorker extends WorkerEntrypoint<VaultEnv> {
       await this.env.OPERATIONS.begin({ id: admissionId, kind: '1password-stage' });
       let stageStarted = false;
       try {
-        const firstAttempt = await this.vault().beginStage({ path: input.path, operationId });
+        const firstAttempt = await this.#vault().beginStage({ path: input.path, operationId });
         if (!firstAttempt) fail('needs_recovery: staged item not yet confirmed');
         stageStarted = true;
         staged = await this.env.ADAPTER.stageVersion({ operationId, path: input.path, version: reservation.version, data: input.data });
@@ -578,124 +578,124 @@ export default class KvWorker extends WorkerEntrypoint<VaultEnv> {
     const actual = await this.env.ADAPTER.readVersion({ itemId: staged.itemId });
     if (!await verifySecret(this.env.INTEGRITY_KEY, input.path, actual.data, contentDigest, 0, operationId)) fail('integrity: staged content differs');
     const digest = await signSecret(this.env.INTEGRITY_KEY, input.path, actual.data, reservation.version, staged.itemId);
-    const row = await this.vault().commit({ path: input.path, operationId, itemId: staged.itemId, digest, pendingDigest: contentDigest });
+    const row = await this.#vault().commit({ path: input.path, operationId, itemId: staged.itemId, digest, pendingDigest: contentDigest });
     return { created_time: row.created_at, deletion_time: row.deleted_at ?? '', destroyed: false, version: row.version };
   }
 
   async read(input: { path: string; version?: number }) {
-    const row = await this.vault().get(input);
+    const row = await this.#vault().get(input);
     if (await this.env.OPERATIONS.deletionStatus({ path: row.path, version: row.version })) fail('not_found: secret version');
     const result = await this.env.ADAPTER.readVersion({ itemId: row.item_id });
     if (!await verifySecret(this.env.INTEGRITY_KEY, row.path, result.data, row.digest, row.version, row.item_id)) fail('integrity: secret content differs or requires trusted re-import');
     return { data: result.data, metadata: { created_time: row.created_at, deletion_time: row.deleted_at ?? '', destroyed: false, version: row.version } };
   }
 
-  async list(input: { path: string }) { return { keys: await this.vault().list(input) }; }
-  async delete(input: { path: string; requestId?: string }) { return this.vault().delete({ path: input.path, requestId: input.requestId ?? crypto.randomUUID() }); }
+  async list(input: { path: string }) { return { keys: await this.#vault().list(input) }; }
+  async delete(input: { path: string; requestId?: string }) { return this.#vault().delete({ path: input.path, requestId: input.requestId ?? crypto.randomUUID() }); }
   async recover(input: { path: string }) {
-    const pending = await this.vault().pending(input);
+    const pending = await this.#vault().pending(input);
     if (!pending || pending.kind !== 'write' || !pending.digest) fail('not_found: pending write');
     const staged = await this.env.ADAPTER.findStagedVersion({ operationId: pending.operation_id });
     if (!staged) fail('needs_recovery: staged item not yet confirmed');
     const actual = await this.env.ADAPTER.readVersion({ itemId: staged.itemId });
     if (!await verifySecret(this.env.INTEGRITY_KEY, input.path, actual.data, pending.digest, 0, pending.operation_id)) fail('integrity: pending content differs');
     const digest = await signSecret(this.env.INTEGRITY_KEY, input.path, actual.data, pending.version, staged.itemId);
-    return this.vault().commit({ path: input.path, operationId: pending.operation_id, itemId: staged.itemId, digest, pendingDigest: pending.digest });
+    return this.#vault().commit({ path: input.path, operationId: pending.operation_id, itemId: staged.itemId, digest, pendingDigest: pending.digest });
   }
 }
 
 export class RotationKV extends WorkerEntrypoint<VaultEnv> {
-  private vault() { return this.env.VAULT.getByName('default'); }
-  async markManaged(input: { path: string; requestId?: string }) { return this.vault().markManaged({ path: input.path, requestId: input.requestId ?? crypto.randomUUID() }); }
-  async quarantineRotation(input: { path: string; jobId: string; requestId: string }) { return this.vault().quarantineRotation(input); }
-  async reserveRotation(input: { path: string; jobId: string }) { return this.vault().reserve({ path: input.path, operationId: input.jobId, digest: null, kind: 'rotation' }); }
-  async getReceipt(input: { path: string; jobId: string; version: number }) { return this.vault().rotationReceipt(input); }
+  #vault() { return this.env.VAULT.getByName('default'); }
+  async markManaged(input: { path: string; requestId?: string }) { return this.#vault().markManaged({ path: input.path, requestId: input.requestId ?? crypto.randomUUID() }); }
+  async quarantineRotation(input: { path: string; jobId: string; requestId: string }) { return this.#vault().quarantineRotation(input); }
+  async reserveRotation(input: { path: string; jobId: string }) { return this.#vault().reserve({ path: input.path, operationId: input.jobId, digest: null, kind: 'rotation' }); }
+  async getReceipt(input: { path: string; jobId: string; version: number }) { return this.#vault().rotationReceipt(input); }
   async promoteRotation(input: { path: string; jobId: string; itemId: string; digest: string }) {
     const actual = await this.env.ADAPTER.readVersion({ itemId: input.itemId });
-    const pending = await this.vault().pending({ path: input.path });
-    const completed = await this.vault().completed({ operationId: input.jobId });
+    const pending = await this.#vault().pending({ path: input.path });
+    const completed = await this.#vault().completed({ operationId: input.jobId });
     const version = pending?.operation_id === input.jobId ? pending.version : completed?.path === input.path ? completed.version : undefined;
     if (!version || !await verifySecret(this.env.INTEGRITY_KEY, input.path, actual.data, input.digest, version, input.itemId)) fail('integrity: staged rotation content differs');
-    const receipt = await this.vault().rotationReceipt({ path: input.path, jobId: input.jobId, version });
+    const receipt = await this.#vault().rotationReceipt({ path: input.path, jobId: input.jobId, version });
     if (!receipt || !await verifySecret(this.env.INTEGRITY_KEY, input.path, actual.data, receipt, version, `rotation-receipt:${input.jobId}`)) fail('integrity: rotation receipt missing or content differs');
-    return this.vault().commit({ path: input.path, operationId: input.jobId, itemId: input.itemId, digest: input.digest, rotationReceipt: receipt });
+    return this.#vault().commit({ path: input.path, operationId: input.jobId, itemId: input.itemId, digest: input.digest, rotationReceipt: receipt });
   }
-  async pending(input: { path: string }) { return this.vault().pending(input); }
-  async cancelRotation(input: { path: string; jobId: string }) { return this.vault().cancelRotation(input); }
+  async pending(input: { path: string }) { return this.#vault().pending(input); }
+  async cancelRotation(input: { path: string; jobId: string }) { return this.#vault().cancelRotation(input); }
 }
 
 // Exposes only receipt registration and lookup to the issuer, never KV promotion.
 export class IssuerKV extends WorkerEntrypoint<VaultEnv> {
-  private vault() { return this.env.VAULT.getByName('default'); }
-  async recordReceipt(input: { path: string; jobId: string; version: number; digest: string }) { return this.vault().recordRotationReceipt(input); }
-  async getReceipt(input: { path: string; jobId: string; version: number }) { return this.vault().rotationReceipt(input); }
+  #vault() { return this.env.VAULT.getByName('default'); }
+  async recordReceipt(input: { path: string; jobId: string; version: number; digest: string }) { return this.#vault().recordRotationReceipt(input); }
+  async getReceipt(input: { path: string; jobId: string; version: number }) { return this.#vault().rotationReceipt(input); }
 }
 
 export class AuditKV extends WorkerEntrypoint<VaultEnv> {
-  private vault() { return this.env.VAULT.getByName('default'); }
-  async auditEvents() { return this.vault().auditEvents(); }
-  async ackAudit(input: { ids: string[] }) { return this.vault().ackAudit(input); }
+  #vault() { return this.env.VAULT.getByName('default'); }
+  async auditEvents() { return this.#vault().auditEvents(); }
+  async ackAudit(input: { ids: string[] }) { return this.#vault().ackAudit(input); }
 }
 
 // Read-only recovery entrypoint. Restoration remains unavailable until all
 // requests and background operations participate in the maintenance fence.
 export class VaultRecovery extends WorkerEntrypoint<VaultEnv> {
-  private vault() { return this.env.VAULT.getByName('default'); }
-  currentBookmark() { return this.vault().currentBookmark(); }
-  retirementTargetClear(input: { path: string }) { return this.vault().retirementTargetClear(input); }
+  #vault() { return this.env.VAULT.getByName('default'); }
+  currentBookmark() { return this.#vault().currentBookmark(); }
+  retirementTargetClear(input: { path: string }) { return this.#vault().retirementTargetClear(input); }
   async captureBridgeCutover(input: { id: string }): Promise<BootstrapSnapshot[]> {
     await this.env.RECOVERY_OPERATIONS.authorizeBridgeCutover(input);
-    const snapshot = await this.vault().bridgeCutoverSnapshot();
+    const snapshot = await this.#vault().bridgeCutoverSnapshot();
     for (const path of snapshot) for (const row of path.versions) {
       const { data } = await this.env.ADAPTER.readVersion({ itemId: row.itemId });
       if (!await verifySecret(this.env.INTEGRITY_KEY, path.path, data, row.digest, row.version, row.itemId)) fail('integrity: cutover item mismatch');
     }
     await this.env.RECOVERY_OPERATIONS.authorizeBridgeCutover(input);
-    const after = await this.vault().bridgeCutoverSnapshot();
+    const after = await this.#vault().bridgeCutoverSnapshot();
     if (JSON.stringify(after) !== JSON.stringify(snapshot)) fail('conflict: cutover inventory changed');
     return snapshot;
   }
   async reapplyQuarantine(input: { path: string; jobId: string; requestId: string }): Promise<void> {
     const id = crypto.randomUUID();
     const admission = await this.env.RECOVERY_OPERATIONS.beginQuarantineReapply({ id, target: 'vault', path: input.path, jobId: input.jobId });
-    await this.vault().reapplyQuarantine({ ...input, admissionId: id, epoch: admission.epoch });
+    await this.#vault().reapplyQuarantine({ ...input, admissionId: id, epoch: admission.epoch });
     await this.env.RECOVERY_OPERATIONS.finish({ id });
   }
-  applyRestore(input: { id: string }) { return this.vault().applyRestore(input); }
-  verifyRestore(input: { id: string; operator: string; requestId: string }) { return this.vault().verifyRestore(input); }
-  bookmarkForTime(input: { timestamp: number }) { return this.vault().bookmarkForTime(input); }
-  paths(input: { after?: string; limit: number }) { return this.vault().recoveryPaths(input); }
-  quarantineStatus(input: { path: string }) { return this.vault().recoveryQuarantine(input); }
+  applyRestore(input: { id: string }) { return this.#vault().applyRestore(input); }
+  verifyRestore(input: { id: string; operator: string; requestId: string }) { return this.#vault().verifyRestore(input); }
+  bookmarkForTime(input: { timestamp: number }) { return this.#vault().bookmarkForTime(input); }
+  paths(input: { after?: string; limit: number }) { return this.#vault().recoveryPaths(input); }
+  quarantineStatus(input: { path: string }) { return this.#vault().recoveryQuarantine(input); }
   async inspect(input: { path: string }) {
-    const row = await this.vault().recoveryPath(input);
+    const row = await this.#vault().recoveryPath(input);
     if (!row) return null;
     const deletion = row.currentVersion ? await this.env.OPERATIONS.deletionStatus({ path: input.path, version: row.currentVersion }) : null;
     return { ...row, tombstone: deletion };
   }
   async versions(input: { path: string; afterVersion?: number; limit: number }) {
-    const rows = await this.vault().recoveryVersions(input);
+    const rows = await this.#vault().recoveryVersions(input);
     const tombstones = await this.env.OPERATIONS.deletionStatuses({ path: input.path, versions: rows.map(row => row.version) });
     const byVersion = new Map(tombstones.map(row => [row.version, row]));
     return rows.map(row => ({ ...row, tombstone: byVersion.get(row.version) ?? null }));
   }
   async captureBootstrap(input: { id: string; path: string }): Promise<BootstrapSnapshot> {
     await this.env.RECOVERY_OPERATIONS.authorizeBootstrap(input);
-    const snapshot = await this.vault().bootstrapSnapshot({ path: input.path });
+    const snapshot = await this.#vault().bootstrapSnapshot({ path: input.path });
     for (const row of snapshot.versions) {
       const { data } = await this.env.ADAPTER.readVersion({ itemId: row.itemId });
       if (!await verifySecret(this.env.INTEGRITY_KEY, snapshot.path, data, row.digest, row.version, row.itemId)) fail('integrity: bootstrap item mismatch');
     }
     await this.env.RECOVERY_OPERATIONS.authorizeBootstrap(input);
-    const after = await this.vault().bootstrapSnapshot({ path: input.path });
+    const after = await this.#vault().bootstrapSnapshot({ path: input.path });
     if (JSON.stringify(after) !== JSON.stringify(snapshot)) fail('conflict: bootstrap snapshot changed');
     return snapshot;
   }
   async verifyActive(input: { path: string }): Promise<{ version: number; itemId: string; digest: string }> {
-    const row = await this.vault().get(input);
+    const row = await this.#vault().get(input);
     if (await this.env.OPERATIONS.deletionStatus({ path: row.path, version: row.version })) fail('not_found: secret version');
     const { data } = await this.env.ADAPTER.readVersion({ itemId: row.item_id });
     if (!await verifySecret(this.env.INTEGRITY_KEY, row.path, data, row.digest, row.version, row.item_id)) fail('integrity: recovery item mismatch');
-    const current = await this.vault().get(input);
+    const current = await this.#vault().get(input);
     if (current.version !== row.version || current.item_id !== row.item_id || current.digest !== row.digest) fail('conflict: recovery pointer changed during verification');
     return { version: row.version, itemId: row.item_id, digest: row.digest };
   }

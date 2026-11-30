@@ -35,6 +35,14 @@ function fixture(db = new DatabaseSync(':memory:')) {
   return new OperationsState({ storage, blockConcurrencyWhile: (fn) => fn() }, { OPERATIONS_ARCHIVE });
 }
 
+test('Operations entrypoints do not expose their underlying control capability', () => {
+  for (const Entrypoint of [Operations, OperationsRecovery, OperationsAdmin]) {
+    const worker = new Entrypoint({}, { OPERATIONS: { getByName: () => ({}) } });
+    assert.equal(worker.state, undefined);
+    assert.equal(Object.getOwnPropertyDescriptor(Entrypoint.prototype, 'state'), undefined);
+  }
+});
+
 test('retention metrics bound observations and do not remove token or admission history', () => {
   const state = fixture(), sql = state.ctx.storage.sql;
   assert.deepEqual(state.retentionMetrics(), { registryCountLowerBound: 0, registryCountCapped: false,

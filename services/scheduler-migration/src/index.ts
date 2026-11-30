@@ -93,12 +93,21 @@ export class MigrationState extends DurableObject<Env> {
 // Only this named entrypoint is exposed, over an explicitly configured private
 // service binding. It cannot initiate source admissions, activate or restore.
 export class MigrationAdmin extends WorkerEntrypoint<Env> {
-  private state() { return this.env.MIGRATION.getByName('migration'); }
-  begin() { return this.state().begin(); }
-  copyNext() { return this.state().copyNext(); }
-  verifyNext() { return this.state().verifyNext(); }
-  reverifyBegin() { return this.state().reverifyBegin(); }
-  status() { return this.state().status(); }
+  #state() { return this.env.MIGRATION.getByName('migration'); }
+  begin() { return this.#state().begin(); }
+  copyNext() { return this.#state().copyNext(); }
+  verifyNext() { return this.#state().verifyNext(); }
+  reverifyBegin() { return this.#state().reverifyBegin(); }
+  status() { return this.#state().status(); }
+}
+
+/** Read-only source evidence, bound only to the private migration witness. */
+export class MigrationSourceEvidence extends WorkerEntrypoint<Env> {
+  async observe() { return new SourceObserver(this.env, await topology(this.env)).observe(); }
+  historyPage(input: { id: string; epoch: number; after: number; limit: number; bookmark: string; end: number }) {
+    if (!input || input.id !== this.env.SOURCE_ADMISSION_ID || input.epoch !== epoch(this.env)) throw new Error('migration source admission differs');
+    return this.env.SOURCE_OPERATIONS.historyPage(input);
+  }
 }
 
 export default { fetch(): Response { return new Response('Not Found', { status: 404 }); } };

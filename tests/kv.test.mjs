@@ -16,11 +16,19 @@ const integrityJs = ts.transpileModule(integritySource, { compilerOptions: { mod
 const integrityUrl = `data:text/javascript;base64,${Buffer.from(integrityJs).toString('base64')}`;
 const source = (await readFile(new URL('../services/kv/src/index.ts', import.meta.url), 'utf8')).replace("'../../shared/integrity'", JSON.stringify(integrityUrl));
 const js = ts.transpileModule(source.replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.TestDurableObject; const WorkerEntrypoint = globalThis.TestWorkerEntrypoint;'), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-const { Vault, default: KV, RotationKV, IssuerKV, VaultRecovery } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+const { Vault, default: KV, RotationKV, IssuerKV, AuditKV, VaultRecovery } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 const issuerSource = (await readFile(new URL('../services/issuer/src/index.ts', import.meta.url), 'utf8')).replace("'../../shared/integrity'", JSON.stringify(integrityUrl));
 const issuerJs = ts.transpileModule(issuerSource.replace("import { WorkerEntrypoint } from 'cloudflare:workers';", 'const WorkerEntrypoint = globalThis.TestWorkerEntrypoint;'), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
 const { default: Issuer } = await import(`data:text/javascript;base64,${Buffer.from(issuerJs).toString('base64')}`);
 const { signSecret } = await import(integrityUrl);
+
+test('KV entrypoints do not expose their underlying vault capability', () => {
+  for (const Entrypoint of [KV, RotationKV, IssuerKV, AuditKV, VaultRecovery]) {
+    const worker = new Entrypoint({}, { VAULT: { getByName: () => ({}) } });
+    assert.equal(worker.vault, undefined);
+    assert.equal(Object.getOwnPropertyDescriptor(Entrypoint.prototype, 'vault'), undefined);
+  }
+});
 
 function fixture() {
   const db = new DatabaseSync(':memory:');

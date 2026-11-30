@@ -1388,55 +1388,55 @@ export class OperationsState extends DurableObject<Env> {
 
 export default class Operations extends WorkerEntrypoint<Env> {
   fetch(): Response { return new Response(null, { status: 404 }); }
-  private state() { return this.env.OPERATIONS.getByName('control'); }
-  status() { return this.state().status(); }
-  preparePublication(input: Publication) { return this.state().preparePublication(input); }
-  prepareDeletion(input: Deletion) { return this.state().prepareDeletion(input); }
-  completeDeletion(input: Deletion) { return this.state().completeDeletion(input); }
-  deletionStatus(input: { path: string; version: number }) { return this.state().deletionStatus(input); }
-  deletionStatuses(input: { path: string; versions: number[] }) { return this.state().deletionStatuses(input); }
-  recordSchedulerHistory(input: { revision: number; snapshot: string }) { return this.state().recordSchedulerHistory(input); }
-  completePublication(input: Publication) { return this.state().completePublication(input); }
-  publicationHighWater(input: { path: string }) { return this.state().publicationHighWater(input); }
-  retirementTargetClear(input: { path: string; accountId: string; serviceTokenId: string }) { return this.state().retirementTargetClear(input); }
-  publicationRecord(input: { operationId: string }) { return this.state().publicationRecord(input); }
-  verifyRetirementPublication(input: Publication) { return this.state().verifyRetirementPublication(input); }
-  publicationRecords(input: { after?: string; limit: number }) { return this.state().publicationRecords(input); }
-  registerToken(input: { id: string; admissionId: string }) { return this.state().registerToken(input); }
-  registerExistingToken(input: { id: string; admissionId: string }) { return this.state().registerExistingToken(input); }
-  hasRegisteredToken(input: { id: string }) { return this.state().hasRegisteredToken(input); }
-  endTokenWrite(input: { id: string; admissionId: string }) { return this.state().endTokenWrite(input); }
-  removeTokenIfIdle(input: { id: string; generation: number }) { return this.state().removeTokenIfIdle(input); }
-  nextTokenBatch() { return this.state().nextTokenBatch(); }
-  begin(input: { id: string; kind: string }) { return this.state().begin(input); }
-  beginWorkflowLaunch(input: { id: string; jobId: string }) { return this.state().beginWorkflowLaunch(input); }
-  tryBeginWorkflowLaunch(input: { id: string; jobId: string }) { return this.state().tryBeginWorkflowLaunch(input); }
-  assertEpoch(input: { id: string; epoch: number }) { return this.state().assertEpoch(input); }
-  finish(input: { id: string }) { return this.state().finish(input); }
-  claimIssue(input: Issue) { return this.state().claimIssue(input); }
-  quarantineTarget(input: { path: string; accountId: string; serviceTokenId: string; jobId: string }) { return this.state().quarantineTarget(input); }
-  isQuarantined(input: { path: string; accountId: string; serviceTokenId: string; jobId: string }) { return this.state().isQuarantined(input); }
-  recordRetirementReadiness(input: { path: string; accountId: string; serviceTokenId: string; jobId: string; replacementJobId: string; requestId: string; checkedAt: string; version: number; acknowledged: Array<{ role: string; subject: string }> }) { return this.state().recordRetirementReadiness(input); }
-  completeIssue(input: { jobId: string; admissionId: string }) { return this.state().completeIssue(input); }
-  recordReceipt(input: { jobId: string; digest: string }) { return this.state().recordReceipt(input); }
+  #state() { return this.env.OPERATIONS.getByName('control'); }
+  status() { return this.#state().status(); }
+  preparePublication(input: Publication) { return this.#state().preparePublication(input); }
+  prepareDeletion(input: Deletion) { return this.#state().prepareDeletion(input); }
+  completeDeletion(input: Deletion) { return this.#state().completeDeletion(input); }
+  deletionStatus(input: { path: string; version: number }) { return this.#state().deletionStatus(input); }
+  deletionStatuses(input: { path: string; versions: number[] }) { return this.#state().deletionStatuses(input); }
+  recordSchedulerHistory(input: { revision: number; snapshot: string }) { return this.#state().recordSchedulerHistory(input); }
+  completePublication(input: Publication) { return this.#state().completePublication(input); }
+  publicationHighWater(input: { path: string }) { return this.#state().publicationHighWater(input); }
+  retirementTargetClear(input: { path: string; accountId: string; serviceTokenId: string }) { return this.#state().retirementTargetClear(input); }
+  publicationRecord(input: { operationId: string }) { return this.#state().publicationRecord(input); }
+  verifyRetirementPublication(input: Publication) { return this.#state().verifyRetirementPublication(input); }
+  publicationRecords(input: { after?: string; limit: number }) { return this.#state().publicationRecords(input); }
+  registerToken(input: { id: string; admissionId: string }) { return this.#state().registerToken(input); }
+  registerExistingToken(input: { id: string; admissionId: string }) { return this.#state().registerExistingToken(input); }
+  hasRegisteredToken(input: { id: string }) { return this.#state().hasRegisteredToken(input); }
+  endTokenWrite(input: { id: string; admissionId: string }) { return this.#state().endTokenWrite(input); }
+  removeTokenIfIdle(input: { id: string; generation: number }) { return this.#state().removeTokenIfIdle(input); }
+  nextTokenBatch() { return this.#state().nextTokenBatch(); }
+  begin(input: { id: string; kind: string }) { return this.#state().begin(input); }
+  beginWorkflowLaunch(input: { id: string; jobId: string }) { return this.#state().beginWorkflowLaunch(input); }
+  tryBeginWorkflowLaunch(input: { id: string; jobId: string }) { return this.#state().tryBeginWorkflowLaunch(input); }
+  assertEpoch(input: { id: string; epoch: number }) { return this.#state().assertEpoch(input); }
+  finish(input: { id: string }) { return this.#state().finish(input); }
+  claimIssue(input: Issue) { return this.#state().claimIssue(input); }
+  quarantineTarget(input: { path: string; accountId: string; serviceTokenId: string; jobId: string }) { return this.#state().quarantineTarget(input); }
+  isQuarantined(input: { path: string; accountId: string; serviceTokenId: string; jobId: string }) { return this.#state().isQuarantined(input); }
+  recordRetirementReadiness(input: { path: string; accountId: string; serviceTokenId: string; jobId: string; replacementJobId: string; requestId: string; checkedAt: string; version: number; acknowledged: Array<{ role: string; subject: string }> }) { return this.#state().recordRetirementReadiness(input); }
+  completeIssue(input: { jobId: string; admissionId: string }) { return this.#state().completeIssue(input); }
+  recordReceipt(input: { jobId: string; digest: string }) { return this.#state().recordReceipt(input); }
 }
 
 /** Maintenance capabilities are bound only to private Vault and Scheduler recovery services. */
 export class OperationsRecovery extends WorkerEntrypoint<Env> {
-  private state() { return this.env.OPERATIONS.getByName('control'); }
-  authorizeBridgeCutover(input: { id: string }) { return this.state().authorizeBridgeCutover(input); }
-  authorizeBootstrap(input: { id: string; path: string }) { return this.state().authorizeBootstrap(input); }
-  consumeRestore(input: { id: string; target: 'vault' | 'scheduler' }) { return this.state().consumeRestore(input); }
-  recordRestoreBaseline(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string }) { return this.state().recordRestoreBaseline(input); }
-  recordRestoreUndo(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string }) { return this.state().recordRestoreUndo(input); }
-  authorizeRestoreVerification(input: { id: string; target: 'vault' | 'scheduler' }) { return this.state().authorizeRestoreVerification(input); }
-  recordRestoreVerified(input: { id: string; target: 'vault' | 'scheduler'; operator: string; requestId: string }) { return this.state().recordRestoreVerified(input); }
-  beginQuarantineReapply(input: { id: string; target: 'vault' | 'scheduler'; path: string; jobId: string }) { return this.state().beginQuarantineReapply(input); }
-  authorizeQuarantineReapply(input: { id: string; target: 'vault' | 'scheduler'; path: string; jobId: string; epoch: number }) { return this.state().authorizeQuarantineReapply(input); }
-  beginSchedulerHistoryRecovery(input: { id: string }) { return this.state().beginSchedulerHistoryRecovery(input); }
-  recordSchedulerHistoryRecovery(input: { id: string; epoch: number; revision: number; snapshot: string }) { return this.state().recordSchedulerHistoryRecovery(input); }
-  verifySchedulerRebase(input: { id: string; epoch: number; baseRevision: number; snapshot: string }) { return this.state().verifySchedulerRebase(input); }
-  finish(input: { id: string }) { return this.state().finishRecovery(input); }
+  #state() { return this.env.OPERATIONS.getByName('control'); }
+  authorizeBridgeCutover(input: { id: string }) { return this.#state().authorizeBridgeCutover(input); }
+  authorizeBootstrap(input: { id: string; path: string }) { return this.#state().authorizeBootstrap(input); }
+  consumeRestore(input: { id: string; target: 'vault' | 'scheduler' }) { return this.#state().consumeRestore(input); }
+  recordRestoreBaseline(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string }) { return this.#state().recordRestoreBaseline(input); }
+  recordRestoreUndo(input: { id: string; target: 'vault' | 'scheduler'; bookmark: string }) { return this.#state().recordRestoreUndo(input); }
+  authorizeRestoreVerification(input: { id: string; target: 'vault' | 'scheduler' }) { return this.#state().authorizeRestoreVerification(input); }
+  recordRestoreVerified(input: { id: string; target: 'vault' | 'scheduler'; operator: string; requestId: string }) { return this.#state().recordRestoreVerified(input); }
+  beginQuarantineReapply(input: { id: string; target: 'vault' | 'scheduler'; path: string; jobId: string }) { return this.#state().beginQuarantineReapply(input); }
+  authorizeQuarantineReapply(input: { id: string; target: 'vault' | 'scheduler'; path: string; jobId: string; epoch: number }) { return this.#state().authorizeQuarantineReapply(input); }
+  beginSchedulerHistoryRecovery(input: { id: string }) { return this.#state().beginSchedulerHistoryRecovery(input); }
+  recordSchedulerHistoryRecovery(input: { id: string; epoch: number; revision: number; snapshot: string }) { return this.#state().recordSchedulerHistoryRecovery(input); }
+  verifySchedulerRebase(input: { id: string; epoch: number; baseRevision: number; snapshot: string }) { return this.#state().verifySchedulerRebase(input); }
+  finish(input: { id: string }) { return this.#state().finishRecovery(input); }
 }
 
 /** Read-only binding for a separately deployed replacement namespace. */
@@ -1462,41 +1462,41 @@ export class OperationsMigration extends WorkerEntrypoint<Env> {
 
 /** Only an authenticated administrative entrypoint should be bound to this service. */
 export class OperationsAdmin extends WorkerEntrypoint<Env> {
-  private state() { return this.env.OPERATIONS.getByName('control'); }
-  bridgeCutoverTokens(input: { id: string }) { return this.state().bridgeCutoverTokens(input); }
-  bridgeCutoverStatus(input: { id: string }) { return this.state().bridgeCutoverStatus(input); }
-  beginBridgeCutover(input: { id: string; operator: string; requestId: string; evidence: string; attested: boolean; registryComplete: boolean; noOutOfBandRestore: boolean }) { return this.state().beginBridgeCutover(input); }
-  prepareBridgeCutover(input: { id: string; proof: string; operator: string }) { return this.state().prepareBridgeCutover(input); }
-  commitBridgeCutover(input: { id: string; proof: string; operator: string; requestId: string; attested: boolean; registryComplete: boolean; noOutOfBandRestore: boolean }) { return this.state().commitBridgeCutover(input); }
-  cancelBridgeCutover(input: { id: string }) { return this.state().cancelBridgeCutover(input); }
-  status() { return this.state().status(); }
-  retirementStatus() { return this.state().retirementStatus(); }
-  retire(input: { id: string; expectedAdmissionIds: string[]; reason: string; operator: string; requestId: string; confirm: boolean }) { return this.state().retire(input); }
-  currentBookmark() { return this.state().currentBookmark(); }
-  beginRecoveryManifest(input: { id: string; path: string; evidence: string; operator: string; requestId: string; attested: boolean }) { return this.state().beginRecoveryManifest(input); }
-  completeRecoveryManifest(input: { id: string; scheduler: { revision: number; snapshot: string; pending: number; rebased: boolean }; bookmark: string }) { return this.state().completeRecoveryManifest(input); }
-  recoveryManifestStatus(input: { id?: string }) { return this.state().recoveryManifestStatus(input); }
-  cancelRecoveryManifest(input: { id: string }) { return this.state().cancelRecoveryManifest(input); }
-  beginBootstrap(input: BootstrapActor & { path: string; evidence: string; reason: string }) { return this.state().beginBootstrap(input); }
-  bootstrapStatus(input: { id?: string }) { return this.state().bootstrapStatus(input); }
-  saveBootstrapPreview(input: { id: string; snapshot: BootstrapSnapshot }) { return this.state().saveBootstrapPreview(input); }
-  commitBootstrap(input: BootstrapActor & { snapshot: BootstrapSnapshot; attested: boolean }) { return this.state().commitBootstrap(input); }
-  cancelBootstrap(input: { id: string }) { return this.state().cancelBootstrap(input); }
-  quarantinePage(input: { after?: string; limit: number }) { return this.state().quarantinePage(input); }
-  schedulerHistoryStatus() { return this.state().schedulerHistoryStatus(); }
-  schedulerHistoryHighWater() { return this.state().schedulerHistoryHighWater(); }
-  inspectSchedulerHistoryArchive(input: { revision: number }) { return this.state().inspectSchedulerHistoryArchive(input); }
-  outstandingAdmissions(input: { after?: string; limit: number }) { return this.state().outstandingAdmissions(input); }
-  pause() { return this.state().pause(); }
-  createRestorePreview(input: RestorePreview) { return this.state().createRestorePreview(input); }
-  retryRestorePreview(input: { id: string; operator?: string; requestId?: string }) { return this.state().retryRestorePreview(input); }
-  claimRestore(input: RestoreActor) { return this.state().claimRestore(input); }
-  cancelRestorePreview(input: RestoreActor) { return this.state().cancelRestorePreview(input); }
-  restoreStatus(input: { id?: string }) { return this.state().restoreStatus(input); }
-  verifiedRestoreEvidence(input: { id: string; target: 'vault' | 'scheduler' }) { return this.state().verifiedRestoreEvidence(input); }
-  isLatestVerifiedRestore(input: { id: string }) { return this.state().isLatestVerifiedRestore(input); }
-  recoveryPaths(input: { after?: string; limit: number }) { return this.state().recoveryPaths(input); }
-  recoveryPathState(input: { path: string }) { return this.state().recoveryPathState(input); }
-  recoveryVersions(input: { path: string; afterVersion?: number; limit: number }) { return this.state().recoveryVersions(input); }
-  publicationPath(input: { path: string }) { return this.state().publicationPath(input); }
+  #state() { return this.env.OPERATIONS.getByName('control'); }
+  bridgeCutoverTokens(input: { id: string }) { return this.#state().bridgeCutoverTokens(input); }
+  bridgeCutoverStatus(input: { id: string }) { return this.#state().bridgeCutoverStatus(input); }
+  beginBridgeCutover(input: { id: string; operator: string; requestId: string; evidence: string; attested: boolean; registryComplete: boolean; noOutOfBandRestore: boolean }) { return this.#state().beginBridgeCutover(input); }
+  prepareBridgeCutover(input: { id: string; proof: string; operator: string }) { return this.#state().prepareBridgeCutover(input); }
+  commitBridgeCutover(input: { id: string; proof: string; operator: string; requestId: string; attested: boolean; registryComplete: boolean; noOutOfBandRestore: boolean }) { return this.#state().commitBridgeCutover(input); }
+  cancelBridgeCutover(input: { id: string }) { return this.#state().cancelBridgeCutover(input); }
+  status() { return this.#state().status(); }
+  retirementStatus() { return this.#state().retirementStatus(); }
+  retire(input: { id: string; expectedAdmissionIds: string[]; reason: string; operator: string; requestId: string; confirm: boolean }) { return this.#state().retire(input); }
+  currentBookmark() { return this.#state().currentBookmark(); }
+  beginRecoveryManifest(input: { id: string; path: string; evidence: string; operator: string; requestId: string; attested: boolean }) { return this.#state().beginRecoveryManifest(input); }
+  completeRecoveryManifest(input: { id: string; scheduler: { revision: number; snapshot: string; pending: number; rebased: boolean }; bookmark: string }) { return this.#state().completeRecoveryManifest(input); }
+  recoveryManifestStatus(input: { id?: string }) { return this.#state().recoveryManifestStatus(input); }
+  cancelRecoveryManifest(input: { id: string }) { return this.#state().cancelRecoveryManifest(input); }
+  beginBootstrap(input: BootstrapActor & { path: string; evidence: string; reason: string }) { return this.#state().beginBootstrap(input); }
+  bootstrapStatus(input: { id?: string }) { return this.#state().bootstrapStatus(input); }
+  saveBootstrapPreview(input: { id: string; snapshot: BootstrapSnapshot }) { return this.#state().saveBootstrapPreview(input); }
+  commitBootstrap(input: BootstrapActor & { snapshot: BootstrapSnapshot; attested: boolean }) { return this.#state().commitBootstrap(input); }
+  cancelBootstrap(input: { id: string }) { return this.#state().cancelBootstrap(input); }
+  quarantinePage(input: { after?: string; limit: number }) { return this.#state().quarantinePage(input); }
+  schedulerHistoryStatus() { return this.#state().schedulerHistoryStatus(); }
+  schedulerHistoryHighWater() { return this.#state().schedulerHistoryHighWater(); }
+  inspectSchedulerHistoryArchive(input: { revision: number }) { return this.#state().inspectSchedulerHistoryArchive(input); }
+  outstandingAdmissions(input: { after?: string; limit: number }) { return this.#state().outstandingAdmissions(input); }
+  pause() { return this.#state().pause(); }
+  createRestorePreview(input: RestorePreview) { return this.#state().createRestorePreview(input); }
+  retryRestorePreview(input: { id: string; operator?: string; requestId?: string }) { return this.#state().retryRestorePreview(input); }
+  claimRestore(input: RestoreActor) { return this.#state().claimRestore(input); }
+  cancelRestorePreview(input: RestoreActor) { return this.#state().cancelRestorePreview(input); }
+  restoreStatus(input: { id?: string }) { return this.#state().restoreStatus(input); }
+  verifiedRestoreEvidence(input: { id: string; target: 'vault' | 'scheduler' }) { return this.#state().verifiedRestoreEvidence(input); }
+  isLatestVerifiedRestore(input: { id: string }) { return this.#state().isLatestVerifiedRestore(input); }
+  recoveryPaths(input: { after?: string; limit: number }) { return this.#state().recoveryPaths(input); }
+  recoveryPathState(input: { path: string }) { return this.#state().recoveryPathState(input); }
+  recoveryVersions(input: { path: string; afterVersion?: number; limit: number }) { return this.#state().recoveryVersions(input); }
+  publicationPath(input: { path: string }) { return this.#state().publicationPath(input); }
 }

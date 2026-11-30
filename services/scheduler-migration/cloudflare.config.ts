@@ -6,7 +6,7 @@ import { bindings, defineConfig, exports } from 'cf/config';
 export default defineConfig({ worker: {
   name: 'cygnus-scheduler-migration', entrypoint: './src/index.ts', compatibilityDate: '2026-11-30',
   workersDev: false, previewUrls: false, observability: { enabled: true, redactQueryString: true, traces: { enabled: true } },
-  exports: { MigrationState: exports.durableObject({ storage: 'sqlite' }), MigrationAdmin: exports.worker() },
+  exports: { MigrationState: exports.durableObject({ storage: 'sqlite' }), MigrationAdmin: exports.worker(), MigrationSourceEvidence: exports.worker() },
   env: {
     MIGRATION: bindings.durableObject({ worker: 'cygnus-scheduler-migration', exportName: 'MigrationState' }),
     SOURCE_OPERATIONS: bindings.worker({ worker: 'cygnus-migration-source-operations', exportName: 'OperationsMigration' }),

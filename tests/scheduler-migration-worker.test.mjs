@@ -11,7 +11,7 @@ const coordinator = data(ts.transpileModule(await readFile(new URL('../services/
 globalThis.MigrationBase = class { constructor(ctx, env) { this.ctx = ctx; this.env = env; } };
 const source = (await readFile(new URL('../services/scheduler-migration/src/index.ts', import.meta.url), 'utf8')).replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.MigrationBase, WorkerEntrypoint = globalThis.MigrationBase;');
 const js = ts.transpileModule(source, options).outputText.replace("'../../shared/scheduler-history-migration'", `'${coordinator}'`);
-const { MigrationState } = await import(data(js));
+const { MigrationState, MigrationAdmin, MigrationSourceEvidence } = await import(data(js));
 
 function fixture() {
   const db = new DatabaseSync(':memory:');
@@ -46,4 +46,22 @@ test('private migration Worker fails closed on invalid topology and scheduler di
   b.scheduler.snapshot = '{"jobs":["changed"]}'; await assert.rejects(worker.begin(), /ledger differ/);
   b.scheduler.snapshot = '{"jobs":[]}'; b.scheduler.auditPending = 1; await assert.rejects(worker.begin(), /not drained/);
   b.db.close();
+});
+
+test('private migration source evidence binds the configured admission and rechecks the real source observer', async () => {
+  const f = fixture(); const entrypoint = new MigrationSourceEvidence({}, f.env);
+  const observed = await entrypoint.observe();
+  assert.equal(observed.admissionId, 'admission'); assert.equal(observed.epoch, 1); assert.equal(observed.end, 1);
+  const request = { id: 'admission', epoch: 1, after: 0, limit: 1, bookmark: 'ops-one', end: 1 };
+  assert.equal((await entrypoint.historyPage(request)).records[0].revision, 1);
+  assert.throws(() => entrypoint.historyPage({ ...request, id: 'other' }), /admission differs/);
+  assert.throws(() => entrypoint.historyPage({ ...request, epoch: 2 }), /admission differs/);
+  f.scheduler.auditPending = 1; await assert.rejects(entrypoint.observe(), /not drained/);
+  f.db.close();
+});
+
+test('migration admin does not expose its coordinator capability', () => {
+  const worker = new MigrationAdmin({}, { MIGRATION: { getByName: () => ({}) } });
+  assert.equal(worker.state, undefined);
+  assert.equal(Object.getOwnPropertyDescriptor(MigrationAdmin.prototype, 'state'), undefined);
 });
