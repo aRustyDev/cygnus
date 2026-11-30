@@ -1,0 +1,99 @@
+import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
+import { V2OperationsControl, type SchedulerAdmission } from '../../shared/v2-operations-control';
+
+interface Env {
+  CONTROL: DurableObjectNamespace<ControlState>; CONTROL_ARCHIVE: R2Bucket; CONTROL_ID: string; TARGET_NAMESPACE: string; HISTORY_KEY: string; ADMISSION_KEY: string;
+  HISTORY: { current(): Promise<{ revision: number; digest: string; anchorId: string; restoreAuthorized: false }> };
+}
+export class ControlState extends DurableObject<Env> {
+  #control: V2OperationsControl;
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.#control = new V2OperationsControl(ctx.storage, env.CONTROL_ARCHIVE, env.HISTORY,
+      { controlId: env.CONTROL_ID, targetNamespace: env.TARGET_NAMESPACE, historyKey: env.HISTORY_KEY, admissionKey: env.ADMISSION_KEY });
+  }
+  bootstrap() { return this.#control.bootstrap(); }
+  beginScheduler(input: { id: string; kind: string; capability: string }) { return this.#control.beginScheduler(input); }
+  finishScheduler(input: SchedulerAdmission) { return this.#control.finishScheduler(input); }
+  assertScheduler(input: SchedulerAdmission) { return this.#control.assertScheduler(input); }
+  assertHistory(input: SchedulerAdmission) { return this.#control.assertHistory(input); }
+  beginIssuer(input: { id: string; kind: string; capability: string }) { return this.#control.beginIssuer(input); }
+  assertIssuer(input: SchedulerAdmission) { return this.#control.assertIssuer(input); }
+  finishIssuer(input: SchedulerAdmission) { return this.#control.finishIssuer(input); }
+  lookupScheduler(input: {id:string;kind:string;capability:string}) { return this.#control.lookupScheduler(input); }
+  cancelScheduler(input: {id:string;kind:string;capability:string}) { return this.#control.cancelScheduler(input); }
+  lookupIssuer(input: {id:string;kind:string;capability:string}) { return this.#control.lookupIssuer(input); }
+  cancelIssuer(input: {id:string;kind:string;capability:string}) { return this.#control.cancelIssuer(input); }
+  cancelSchedulerUnderRestore(input: {id:string;kind:string;capability:string;restoreId:string;restoreEpoch:number}) { return this.#control.cancelSchedulerUnderRestore(input); }
+  cancelIssuerUnderRestore(input: {id:string;kind:string;capability:string;restoreId:string;restoreEpoch:number}) { return this.#control.cancelIssuerUnderRestore(input); }
+  beginVault(input: { id: string; kind: string; capability: string }) { return this.#control.beginVault(input); }
+  assertVault(input: SchedulerAdmission) { return this.#control.assertVault(input); }
+  finishVault(input: SchedulerAdmission) { return this.#control.finishVault(input); }
+  lookupVault(input: {id:string;kind:string;capability:string}) { return this.#control.lookupVault(input); }
+  cancelVault(input: {id:string;kind:string;capability:string}) { return this.#control.cancelVault(input); }
+  cancelVaultUnderRestore(input: {id:string;kind:string;capability:string;restoreId:string;restoreEpoch:number}) { return this.#control.cancelVaultUnderRestore(input); }
+  reconcileScheduler(input: {id:string;kind:string;capability:string;restoreId?:string;restoreEpoch?:number}) { return this.#control.reconcileScheduler(input); }
+  reconcileIssuer(input: {id:string;kind:string;capability:string;restoreId?:string;restoreEpoch?:number}) { return this.#control.reconcileIssuer(input); }
+  reconcileVault(input: {id:string;kind:string;capability:string;restoreId?:string;restoreEpoch?:number}) { return this.#control.reconcileVault(input); }
+  status() { return this.#control.status(); }
+  pause() { return this.#control.pause(); }
+  acquireRestore(input: { id: string; expectedRevision: number; expectedDigest: string }) { return this.#control.acquireRestore(input); }
+  assertRestore(input: { id: string; epoch: number }) { return this.#control.assertRestore(input); }
+}
+/** Private admission capability; no restore lease access. */
+export class V2SchedulerAdmissions extends WorkerEntrypoint<Env> {
+  #state() { return this.env.CONTROL.getByName('control'); }
+  begin(input: { id: string; kind: string; capability: string }) { return this.#state().beginScheduler(input); }
+  lookup(input: {id:string;kind:string;capability:string}) { return this.#state().lookupScheduler(input); }
+  reconcile(input: {id:string;kind:string;capability:string;restoreId?:string;restoreEpoch?:number}) { return this.#state().reconcileScheduler(input); }
+  cancel(input: {id:string;kind:string;capability:string}) { return this.#state().cancelScheduler(input); }
+  cancelUnderRestore(input: {id:string;kind:string;capability:string;restoreId:string;restoreEpoch:number}) { return this.#state().cancelSchedulerUnderRestore(input); }
+  finish(input: SchedulerAdmission) { return this.#state().finishScheduler(input); }
+  assertEpoch(input: SchedulerAdmission) { return this.#state().assertScheduler(input); }
+}
+/** Only history-drain capabilities can authorize the v2 delta recorder. */
+export class V2SchedulerProof extends WorkerEntrypoint<Env> {
+  assertHistory(input: SchedulerAdmission) { return this.env.CONTROL.getByName('control').assertHistory(input); }
+}
+/** Private issuer-owned admission; globally exclusive with Scheduler operations. */
+export class V2IssuerAdmissions extends WorkerEntrypoint<Env> {
+  #state() { return this.env.CONTROL.getByName('control'); }
+  begin(input: { id: string; kind: string; capability: string }) { return this.#state().beginIssuer(input); }
+  lookup(input: {id:string;kind:string;capability:string}) { return this.#state().lookupIssuer(input); }
+  reconcile(input: {id:string;kind:string;capability:string;restoreId?:string;restoreEpoch?:number}) { return this.#state().reconcileIssuer(input); }
+  cancel(input: {id:string;kind:string;capability:string}) { return this.#state().cancelIssuer(input); }
+  cancelUnderRestore(input: {id:string;kind:string;capability:string;restoreId:string;restoreEpoch:number}) { return this.#state().cancelIssuerUnderRestore(input); }
+  assertEpoch(input: SchedulerAdmission) { return this.#state().assertIssuer(input); }
+  finish(input: SchedulerAdmission) { return this.#state().finishIssuer(input); }
+}
+/** Scheduler receives proof-only access to an issuer admission. */
+export class V2IssuerProof extends WorkerEntrypoint<Env> {
+  assertEpoch(input: SchedulerAdmission) { return this.env.CONTROL.getByName('control').assertIssuer(input); }
+}
+/** Vault mutations own their own globally exclusive Operations admission. */
+export class V2VaultAdmissions extends WorkerEntrypoint<Env> {
+  #state() { return this.env.CONTROL.getByName('control'); }
+  begin(input: { id: string; kind: string; capability: string }) { return this.#state().beginVault(input); }
+  assertEpoch(input: SchedulerAdmission) { return this.#state().assertVault(input); }
+  finish(input: SchedulerAdmission) { return this.#state().finishVault(input); }
+  lookup(input: {id:string;kind:string;capability:string}) { return this.#state().lookupVault(input); }
+  reconcile(input: {id:string;kind:string;capability:string;restoreId?:string;restoreEpoch?:number}) { return this.#state().reconcileVault(input); }
+  cancel(input: {id:string;kind:string;capability:string}) { return this.#state().cancelVault(input); }
+  cancelUnderRestore(input: {id:string;kind:string;capability:string;restoreId:string;restoreEpoch:number}) { return this.#state().cancelVaultUnderRestore(input); }
+}
+/** Vault collaborators can check an admission without authority to finish it. */
+export class V2VaultProof extends WorkerEntrypoint<Env> {
+  assertEpoch(input: SchedulerAdmission) { return this.env.CONTROL.getByName('control').assertVault(input); }
+}
+/** Isolated restore fence; no method can activate or release the lease. */
+export class V2OperationsRestore extends WorkerEntrypoint<Env> {
+  #state() { return this.env.CONTROL.getByName('control'); }
+  status() { return this.#state().status(); }
+  pause() { return this.#state().pause(); }
+  acquireRestore(input: { id: string; expectedRevision: number; expectedDigest: string }) { return this.#state().acquireRestore(input); }
+  assertRestore(input: { id: string; epoch: number }) { return this.#state().assertRestore(input); }
+}
+export class V2OperationsBootstrap extends WorkerEntrypoint<Env> {
+  bootstrap() { return this.env.CONTROL.getByName('control').bootstrap(); }
+}
+export default { fetch(): Response { return new Response('Not Found', { status: 404 }); } };

@@ -1,0 +1,563 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { readFile } from 'node:fs/promises';
+import ts from 'typescript';
+
+const options = { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } };
+const receipt = ts.transpileModule(await readFile(new URL('../services/shared/scheduler-history-receipt.ts', import.meta.url), 'utf8'), options).outputText;
+const receiptUrl = `data:text/javascript;base64,${Buffer.from(receipt).toString('base64')}`;
+const authorityCode = ts.transpileModule(await readFile(new URL('../services/shared/v2-history-authority.ts', import.meta.url), 'utf8'), options).outputText.replace("'./scheduler-history-receipt'", `'${receiptUrl}'`);
+const { V2HistoryAuthority, validateSchedulerDelta } = await import(`data:text/javascript;base64,${Buffer.from(authorityCode).toString('base64')}`);
+const witnessCode = ts.transpileModule(await readFile(new URL('../services/shared/scheduler-highwater-witness.ts', import.meta.url), 'utf8'), options).outputText;
+const { SchedulerHighWaterWitness } = await import(`data:text/javascript;base64,${Buffer.from(witnessCode).toString('base64')}`);
+const codecCode = ts.transpileModule(await readFile(new URL('../services/shared/scheduler-history-v2.ts', import.meta.url), 'utf8'), options).outputText;
+const codecUrl = `data:text/javascript;base64,${Buffer.from(codecCode).toString('base64')}`;
+const { createSchedulerHistorySegment } = await import(codecUrl);
+const signerCode = ts.transpileModule(await readFile(new URL('../services/shared/scheduler-completion-signer.ts', import.meta.url), 'utf8'), options).outputText
+  .replace("'./scheduler-history-receipt'", `'${receiptUrl}'`).replace("'./scheduler-history-v2'", `'${codecUrl}'`);
+const { SchedulerCompletionSigner } = await import(`data:text/javascript;base64,${Buffer.from(signerCode).toString('base64')}`);
+const controlCode = ts.transpileModule(await readFile(new URL('../services/shared/v2-operations-control.ts', import.meta.url), 'utf8'), options).outputText;
+const { V2OperationsControl } = await import(`data:text/javascript;base64,${Buffer.from(controlCode).toString('base64')}`);
+
+const enc = new TextEncoder(), hex = b => Buffer.from(b).toString('hex'), historyKey = Buffer.alloc(32, 11).toString('base64');
+const testAdmission = { id: 'admission', epoch: 4, kind: 'scheduler-v2-history-drain', capability: 'cap:v1:' + 'a'.repeat(64) };
+const base = { sourceNamespace: 'sha256:' + 'a'.repeat(64), targetNamespace: 'sha256:' + 'b'.repeat(64), migrationId: 'migration-one', epoch: 3, keyId: 'history-key', anchorId: 'anchor-one', anchorKeyId: 'anchor-key', receiptKeyId: 'receipt-key', historyKey };
+const delta = revision => JSON.stringify({ format: 'cygnus-scheduler-delta-v2', revision, changes: [{ table: 'schedules', op: 'upsert', key: 'alpha', row: { path: 'alpha', config: '{}', next_due: 100 } }] });
+function fixtureStorage() {
+  const db = new DatabaseSync(':memory:');
+  return { db, sql: { exec(query, ...args) { const statement = db.prepare(query), rows = statement.columns().length ? statement.all(...args) : (statement.run(...args), []); return { toArray: () => rows }; } },
+    transactionSync(fn) { db.exec('BEGIN'); try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; } } };
+}
+function fixtureArchive(initial = []) {
+  const objects = new Map(initial);
+  return { objects, async head(key) { return objects.has(key) ? {} : null; }, async get(key) { const body = objects.get(key); return body === undefined ? null : { size: Buffer.byteLength(body), text: async () => body }; },
+    async put(key, body) { if (objects.has(key)) return null; objects.set(key, body); return {}; },
+    async list({ prefix, limit, cursor }) { const all = [...objects.keys()].filter(k => k.startsWith(prefix)).sort(), offset = cursor ? Number(cursor) : 0, keys = all.slice(offset, offset + limit);
+      return { objects: keys.map(key => ({ key })), truncated: offset + keys.length < all.length, ...(offset + keys.length < all.length ? { cursor: String(offset + keys.length) } : {}) }; } };
+}
+async function signing() {
+  const anchor = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const receipt = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  return { anchor, receipt, anchorPublicKey: Buffer.from(await crypto.subtle.exportKey('spki', anchor.publicKey)).toString('base64'), receiptPublicKey: Buffer.from(await crypto.subtle.exportKey('spki', receipt.publicKey)).toString('base64'),
+    anchorPrivateKey: Buffer.from(await crypto.subtle.exportKey('pkcs8', anchor.privateKey)).toString('base64') };
+}
+async function evidence(end, pair) {
+  const key = await crypto.subtle.importKey('raw', Buffer.from(historyKey, 'base64'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const commitment = 'hmac-sha256:v2:' + hex(await crypto.subtle.sign('HMAC', key, enc.encode(JSON.stringify(['cygnus.scheduler-migration.history-key-commitment.v1', base.sourceNamespace, base.targetNamespace, base.migrationId, base.keyId]))));
+  const anchorFields = ['cygnus.scheduler-migration.high-water-anchor.v1', base.anchorId, base.anchorKeyId, base.sourceNamespace, base.targetNamespace, base.migrationId, base.epoch, base.keyId, commitment, end, 'ops-bookmark', 'scheduler-bookmark', 'migration-admission'];
+  const anchorSig = 'ecdsa-p256-sha256:' + hex(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, pair.anchor.privateKey, enc.encode(JSON.stringify(anchorFields))));
+  const receiptFields = ['cygnus.scheduler-migration.completion-receipt.v1', base.anchorId, base.sourceNamespace, base.targetNamespace, base.migrationId, base.epoch, base.keyId, end, 'hmac-sha256:v2:' + 'c'.repeat(64), anchorSig, base.receiptKeyId];
+  const receiptSig = 'ecdsa-p256-sha256:' + hex(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, pair.receipt.privateKey, enc.encode(JSON.stringify(receiptFields))));
+  return { anchor: JSON.stringify([...anchorFields, anchorSig]), receipt: JSON.stringify([...receiptFields, receiptSig]) };
+}
+async function authorityFixture() {
+  const pair = await signing(), config = { ...base, anchorPublicKey: pair.anchorPublicKey, receiptPublicKey: pair.receiptPublicKey }, proofs = await evidence(12, pair);
+  const storage = fixtureStorage(), archive = fixtureArchive(); let valid = true;
+  const control = { async assertHistory(admission) { if (!valid || JSON.stringify(admission) !== JSON.stringify(testAdmission)) throw new Error('maintenance'); } };
+  return { config, proofs, storage, archive, control, pause() { valid = false; }, instance: new V2HistoryAuthority(storage, archive, config, control) };
+}
+
+test('authority accepts pinned signed bootstrap and records consecutive canonical deltas idempotently', async () => {
+  const f = await authorityFixture(), first = await f.instance.bootstrap(f.proofs);
+  assert.equal(first.revision, 12); assert.equal((await f.instance.current()).restoreAuthorized, false);
+  const input = { revision: 13, delta: delta(13), admission: testAdmission };
+  const result = await f.instance.recordSchedulerDelta(input);
+  assert.equal(result.revision, 13); assert.match(result.digest, /^hmac-sha256:v2:/);
+  assert.deepEqual(await f.instance.recordSchedulerDelta(input), result);
+  await assert.rejects(f.instance.recordSchedulerDelta({ ...input, delta: delta(13).replace('alpha', 'other') }), /divergent replay|invalid delta/);
+  await assert.rejects(f.instance.recordSchedulerDelta({ ...input, revision: 15, delta: delta(15) }), /consecutive/);
+  f.storage.db.close();
+});
+
+test('pending writes reconcile lost acknowledgements and reject divergent retries', async () => {
+  const f = await authorityFixture(); await f.instance.bootstrap(f.proofs);
+  const put = f.archive.put; f.archive.put = async (...args) => { await put(...args); throw new Error('lost response'); };
+  const input = { revision: 13, delta: delta(13), admission: testAdmission };
+  assert.equal((await f.instance.recordSchedulerDelta(input)).revision, 13);
+  f.archive.put = async () => { throw new Error('provider unavailable'); };
+  const next = { ...input, revision: 14, delta: delta(14) };
+  await assert.rejects(f.instance.recordSchedulerDelta(next), /archive write/);
+  await assert.rejects(f.instance.current(), /pending/);
+  await assert.rejects(f.instance.recordSchedulerDelta({ ...next, delta: delta(14).replace('alpha', 'other') }), /invalid delta|pending delta/);
+  f.archive.put = put; assert.equal((await f.instance.recordSchedulerDelta(next)).revision, 14);
+  f.storage.db.close();
+});
+
+test('restored SQL without its next immutable event fails closed', async () => {
+  const f = await authorityFixture(); await f.instance.bootstrap(f.proofs);
+  const old = f.storage.sql.exec('SELECT state FROM v2_history_authority WHERE id=1').toArray()[0].state;
+  await f.instance.recordSchedulerDelta({ revision: 13, delta: delta(13), admission: testAdmission });
+  f.storage.sql.exec('UPDATE v2_history_authority SET state=? WHERE id=1', old);
+  await assert.rejects(f.instance.current(), /rollback/);
+  await assert.rejects(f.instance.recordSchedulerDelta({ revision: 13, delta: delta(13), admission: testAdmission }), /rollback/);
+  f.storage.db.close();
+});
+
+test('source control pause during archive dispatch leaves the operation pending', async () => {
+  const f = await authorityFixture(); await f.instance.bootstrap(f.proofs);
+  const put = f.archive.put; f.archive.put = async (...args) => { const value = await put(...args); f.pause(); return value; };
+  await assert.rejects(f.instance.recordSchedulerDelta({ revision: 13, delta: delta(13), admission: testAdmission }), /maintenance/);
+  await assert.rejects(f.instance.current(), /pending/);
+  f.storage.db.close();
+});
+
+test('delta validator rejects forged schemas, structural bombs and mismatched revisions', () => {
+  validateSchedulerDelta(JSON.stringify({ format: 'cygnus-scheduler-delta-v2', revision: 4, changes: [] }), 4);
+  assert.throws(() => validateSchedulerDelta(delta(4), 5), /invalid/);
+  assert.throws(() => validateSchedulerDelta('{"format":"cygnus-scheduler-delta-v2","revision":4,"changes":[' + '0,'.repeat(1001) + '0]}', 4), /oversized/);
+  assert.throws(() => validateSchedulerDelta(JSON.stringify({ format: 'cygnus-scheduler-delta-v2', revision: 4, changes: [{ table: 'jobs', op: 'delete', key: 'x', row: {} }] }), 4), /invalid/);
+  const actualShapes = { format: 'cygnus-scheduler-delta-v2', revision: 5, changes: [
+    { table: 'schedules', op: 'upsert', key: 'alpha', row: { path: 'alpha', config: '{}', next_due: 123 } },
+    { table: 'pending_schedules', op: 'upsert', key: 'alpha', row: { path: 'alpha', config: '{}' } },
+    { table: 'pending_schedules', op: 'delete', key: 'alpha', row: null },
+    { table: 'jobs', op: 'upsert', key: 'job-one', row: { id: 'job-one', path: 'alpha', state: 'reserved', job: '{}' } },
+    { table: 'adoption', op: 'upsert', key: 'alpha', row: { path: 'alpha', version: 1, job_id: 'job-one', deadline: 456, consumers: '[]', acknowledgements: '[]' } },
+  ] };
+  validateSchedulerDelta(JSON.stringify(actualShapes), 5);
+});
+
+async function witnessFixture(count = 12) {
+  const pair = await signing(), config = { ...base, anchorPublicKey: pair.anchorPublicKey, receiptPublicKey: pair.receiptPublicKey, anchorPrivateKey: pair.anchorPrivateKey };
+  const fence = { sourceNamespace: base.sourceNamespace, targetNamespace: base.targetNamespace, admissionId: 'migration-admission', epoch: base.epoch, operationsBookmark: 'ops-bookmark', schedulerBookmark: 'scheduler-bookmark', end: count, maintenance: true, outstanding: 1, schedulerPending: 0, schedulerAuditPending: 0, schedulerRebased: false, schedulerMatchesLedger: true };
+  const sourceArchive = fixtureArchive(Array.from({ length: count }, (_, i) => { const revision = i + 1; return [`scheduler-history/${revision}.json`, JSON.stringify({ revision, snapshot: JSON.stringify({ n: revision }) })]; }));
+  const source = { async observe() { return { ...fence }; }, async historyPage({ after }) { const revision = after + 1; return { records: [{ revision, snapshot: JSON.stringify({ n: revision }) }], nextAfter: revision < count ? revision : null, end: count, epoch: fence.epoch, bookmark: fence.operationsBookmark }; } };
+  const witnessArchive = fixtureArchive(), storage = fixtureStorage(), instance = new SchedulerHighWaterWitness(storage, source, sourceArchive, witnessArchive, config);
+  return { pair, config, fence, source, sourceArchive, witnessArchive, storage, instance };
+}
+
+test('witness paginates lexicographic 9-to-10 history, verifies all records and signs an anchor', async () => {
+  const f = await witnessFixture(); const list = f.sourceArchive.list;
+  f.sourceArchive.list = args => list({ ...args, limit: 3 });
+  await f.instance.begin(); for (let i = 0; i < 4; i++) await f.instance.scanNext();
+  for (let i = 0; i < 12; i++) await f.instance.verifyNext();
+  const result = await f.instance.issue(), anchor = JSON.parse(result.anchor);
+  assert.equal(result.end, 12); assert.equal(anchor[9], 12); assert.equal(result.restoreAuthorized, false);
+  assert.deepEqual(await f.instance.issue(), result);
+  f.storage.db.close();
+});
+
+test('witness rejects gaps, extra newer history and malformed keys before signing', async () => {
+  for (const alteration of [objects => objects.delete('scheduler-history/5.json'), objects => objects.set('scheduler-history/13.json', '{}'), objects => objects.set('scheduler-history/01.json', '{}')]) {
+    const f = await witnessFixture(); alteration(f.sourceArchive.objects); await f.instance.begin();
+    await assert.rejects(f.instance.scanNext(), /archive/); f.storage.db.close();
+  }
+});
+
+test('witness detects duplicate listing and concurrent scan cursors cannot skip revisions', async () => {
+  const invalid = await witnessFixture(2); invalid.sourceArchive.list = async () => ({ objects: [{ key: 'scheduler-history/1.json' }, { key: 'scheduler-history/1.json' }], truncated: false });
+  await invalid.instance.begin(); await assert.rejects(invalid.instance.scanNext(), /listing differs/); invalid.storage.db.close();
+  const f = await witnessFixture(2); await f.instance.begin();
+  const outcomes = await Promise.allSettled([f.instance.scanNext(), f.instance.scanNext()]);
+  assert.equal(outcomes.filter(result => result.status === 'fulfilled').length, 1);
+  await f.instance.verifyNext(); await f.instance.verifyNext(); assert.equal((await f.instance.issue()).end, 2); f.storage.db.close();
+});
+
+test('witness reconciles exact lost write acknowledgement but never overwrites conflicting anchor', async () => {
+  const f = await witnessFixture(1); await f.instance.begin(); await f.instance.scanNext(); await f.instance.verifyNext();
+  const put = f.witnessArchive.put; f.witnessArchive.put = async (...args) => { await put(...args); throw new Error('lost response'); };
+  assert.equal((await f.instance.issue()).end, 1); f.storage.db.close();
+  const bad = await witnessFixture(1); await bad.instance.begin(); await bad.instance.scanNext(); await bad.instance.verifyNext();
+  bad.witnessArchive.put = async key => { bad.witnessArchive.objects.set(key, '{}'); return null; };
+  await assert.rejects(bad.instance.issue(), /archive unavailable or differs/); bad.storage.db.close();
+});
+
+test('witness fails on source drift, archive tampering and restored pre-issue state', async () => {
+  const f = await witnessFixture(2); await f.instance.begin(); await f.instance.scanNext();
+  f.sourceArchive.objects.set('scheduler-history/1.json', '{}'); await assert.rejects(f.instance.verifyNext(), /archive differs/);
+  f.sourceArchive.objects.set('scheduler-history/1.json', JSON.stringify({ revision: 1, snapshot: '{"n":1}' }));
+  f.fence.schedulerBookmark = 'restored'; await assert.rejects(f.instance.verifyNext(), /source changed/);
+  f.fence.schedulerBookmark = 'scheduler-bookmark'; await f.instance.verifyNext(); await f.instance.verifyNext();
+  const old = f.storage.sql.exec('SELECT state FROM scheduler_highwater_witness WHERE id=1').toArray()[0].state;
+  await f.instance.issue(); f.storage.sql.exec('UPDATE scheduler_highwater_witness SET state=? WHERE id=1', old);
+  await assert.rejects(f.instance.issue(), /immutable anchor already exists/); f.storage.db.close();
+});
+
+async function completionFixture() {
+  const f = await witnessFixture(3); await f.instance.begin(); await f.instance.scanNext();
+  for (let i = 0; i < 3; i++) await f.instance.verifyNext();
+  await f.instance.issue();
+  const destination = fixtureArchive(); let previous = null;
+  for (let revision = 1; revision <= 3; revision++) {
+    const body = await createSchedulerHistorySegment({ sourceNamespace: base.sourceNamespace, targetNamespace: base.targetNamespace, migrationId: base.migrationId,
+      epoch: base.epoch, keyId: base.keyId, firstRevision: revision, previousCommitment: previous }, [{ revision, snapshot: JSON.stringify({ n: revision }) }], historyKey);
+    previous = JSON.parse(body).at(-1); destination.objects.set(`scheduler-history-v2/${base.targetNamespace}/${base.migrationId}/${revision}.json`, body);
+  }
+  const storage = fixtureStorage(), receipts = fixtureArchive();
+  const receiptPrivateKey = Buffer.from(await crypto.subtle.exportKey('pkcs8', f.pair.receipt.privateKey)).toString('base64');
+  const config = { ...base, anchorPublicKey: f.pair.anchorPublicKey, receiptPublicKey: f.pair.receiptPublicKey, receiptPrivateKey };
+  return { ...f, destination, signerStorage: storage, receipts, signer: new SchedulerCompletionSigner(storage, f.source, f.instance, destination, receipts, config), expectedFinal: previous };
+}
+
+test('separate receipt signer verifies full segment chain and emits valid distinct-key receipt', async () => {
+  const f = await completionFixture(); await f.signer.begin();
+  await assert.rejects(f.signer.issue(), /unavailable/);
+  for (let i = 0; i < 3; i++) await f.signer.verifyNext();
+  const put = f.receipts.put; f.receipts.put = async (...args) => { await put(...args); throw new Error('lost acknowledgement'); };
+  const signed = await f.signer.issue();
+  assert.equal(signed.end, 3); assert.equal(signed.finalCommitment, f.expectedFinal); assert.equal(signed.restoreAuthorized, false);
+  assert.deepEqual(await f.signer.issue(), signed);
+  f.storage.db.close(); f.signerStorage.db.close();
+});
+
+test('receipt signer fails closed on missing segments, restored source and restored signer state', async () => {
+  const f = await completionFixture(); await f.signer.begin();
+  const segmentKey = `scheduler-history-v2/${base.targetNamespace}/${base.migrationId}/1.json`, original = f.destination.objects.get(segmentKey);
+  f.destination.objects.delete(segmentKey); await assert.rejects(f.signer.verifyNext(), /segment unavailable/);
+  f.destination.objects.set(segmentKey, original); f.fence.schedulerBookmark = 'restored'; await assert.rejects(f.signer.verifyNext(), /source changed/);
+  f.fence.schedulerBookmark = 'scheduler-bookmark'; for (let i = 0; i < 3; i++) await f.signer.verifyNext();
+  const old = f.signerStorage.sql.exec('SELECT state FROM scheduler_completion_signer WHERE id=1').toArray()[0].state;
+  await f.signer.issue(); f.signerStorage.sql.exec('UPDATE scheduler_completion_signer SET state=? WHERE id=1', old);
+  await assert.rejects(f.signer.issue(), /receipt already exists/);
+  f.storage.db.close(); f.signerStorage.db.close();
+});
+
+function controlFixture() {
+  const storage = fixtureStorage(), archive = fixtureArchive();
+  const current = { revision: 12, digest: 'hmac-sha256:v2:' + 'e'.repeat(64), anchorId: 'anchor-one', restoreAuthorized: false };
+  const history = { async current() { return { ...current }; } };
+  const config = { controlId: 'control-one', targetNamespace: base.targetNamespace, historyKey, admissionKey: Buffer.alloc(32, 12).toString('base64') };
+  return { storage, archive, history, current, config, instance: new V2OperationsControl(storage, archive, history, config) };
+}
+
+async function simulateVerifiedActivation(f) {
+  // Only test scaffolding simulates an eventual separately verified activation.
+  // The production control intentionally has no activation method.
+  const before = JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state);
+  const fields = ['cygnus.v2-operations.control-event.v1', f.config.controlId, f.config.targetNamespace, 1, before.head, 'test-activation', {}, [2, false, 0, 0, null]];
+  const key = await crypto.subtle.importKey('raw', Buffer.from(historyKey, 'base64'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const digest = 'hmac-sha256:v2:' + hex(await crypto.subtle.sign('HMAC', key, enc.encode(JSON.stringify(fields))));
+  const body = JSON.stringify([...fields, digest]);
+  f.archive.objects.set('v2-control/control-one/0000000000000001.json', body);
+  f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1', JSON.stringify({ ...before, seq: 1, epoch: 2, maintenance: false, head: digest, lastBody: body }));
+}
+
+test('v2 control starts paused, binds immutable restore lease and blocks stale history', async () => {
+  const f = controlFixture(); await f.instance.bootstrap();
+  assert.deepEqual(await f.instance.status(), { epoch: 1, maintenance: true, outstanding: 0, restoreLease: null });
+  await assert.rejects(f.instance.beginScheduler({ id: 'scheduler-one', kind: 'scheduler-start', capability: 'cap:v1:' + 'a'.repeat(64) }), /unavailable/);
+  const request = { id: 'restore-one', expectedRevision: 12, expectedDigest: f.current.digest };
+  const lease = await f.instance.acquireRestore(request); assert.equal(lease.epoch, 1);
+  assert.deepEqual(await f.instance.acquireRestore(request), lease);
+  assert.deepEqual(await f.instance.assertRestore({ id: 'restore-one', epoch: 1 }), lease);
+  f.current.revision = 13; await assert.rejects(f.instance.assertRestore({ id: 'restore-one', epoch: 1 }), /history changed/);
+  assert.equal(f.instance.releaseRestore, undefined); f.storage.db.close();
+});
+
+test('v2 control refuses restore until admitted operations drain and fences old epochs', async () => {
+  const f = controlFixture(); await f.instance.bootstrap(); await simulateVerifiedActivation(f);
+  const admission = await f.instance.beginScheduler({ id: 'scheduler-one', kind: 'scheduler-start', capability: 'cap:v1:' + 'a'.repeat(64) });
+  await f.instance.assertScheduler(admission);
+  const paused = await f.instance.pause(); assert.equal(paused.outstanding, 1); assert.equal(paused.epoch, 3);
+  await assert.rejects(f.instance.assertScheduler(admission), /fenced/);
+  await assert.rejects(f.instance.acquireRestore({ id: 'restore-one', expectedRevision: 12, expectedDigest: f.current.digest }), /unavailable/);
+  await f.instance.finishScheduler(admission); assert.equal((await f.instance.status()).outstanding, 0);
+  assert.equal((await f.instance.acquireRestore({ id: 'restore-one', expectedRevision: 12, expectedDigest: f.current.digest })).epoch, 3);
+  f.storage.db.close();
+});
+
+test('lost committed begin acknowledgement can be reconciled after pause without reopening the gate', async () => {
+  for (const [owner,kind] of [['Scheduler','scheduler-start'],['Issuer','issuer-v2-dispatch'],['Vault','vault-v2-mutation']]) {
+    const f=controlFixture(); await f.instance.bootstrap(); await simulateVerifiedActivation(f);
+    const req={id:'one',kind,capability:'cap:v1:'+'a'.repeat(64)};
+    await f.instance['begin'+owner](req); // response lost after commit
+    await f.instance.pause();
+    await assert.rejects(f.instance['begin'+owner]({...req,capability:'cap:v1:'+'b'.repeat(64)}),/unavailable/);
+    await assert.rejects(f.instance['begin'+owner]({...req,id:'new'}),/unavailable/);
+    const recovered=await f.instance['begin'+owner](req); assert.equal(recovered.epoch,2);
+    await assert.rejects(f.instance['assert'+owner](recovered),/fenced/);
+    await assert.rejects(f.instance.acquireRestore({id:'restore-one',expectedRevision:12,expectedDigest:f.current.digest}),/unavailable/);
+    await f.instance['finish'+owner](recovered); await f.instance['finish'+owner](recovered);
+    await assert.rejects(f.instance['begin'+owner](req),/unavailable/);
+    await f.instance.acquireRestore({id:'restore-one',expectedRevision:12,expectedDigest:f.current.digest});
+    f.storage.db.close();
+  }
+});
+
+test('capability lookup recovers original completed epoch without reviving a restored beginning intent', async () => {
+  for (const [owner,kind] of [['Scheduler','scheduler-start'],['Issuer','issuer-v2-dispatch'],['Vault','vault-v2-mutation']]) {
+    const f=controlFixture(); await f.instance.bootstrap(); await simulateVerifiedActivation(f);
+    const req={id:'one',kind,capability:'cap:v1:'+'a'.repeat(64)};
+    assert.deepEqual(await f.instance['lookup'+owner](req),{state:'absent'});
+    const admission=await f.instance['begin'+owner](req);
+    assert.deepEqual(await f.instance['lookup'+owner](req),{state:'active',epoch:2});
+    await f.instance['finish'+owner](admission); await f.instance.pause();
+    assert.deepEqual(await f.instance['lookup'+owner](req),{state:'completed',epoch:2});
+    await assert.rejects(f.instance['lookup'+owner]({...req,capability:'cap:v1:'+'b'.repeat(64)}),/unavailable/);
+    await assert.rejects(f.instance['cancel'+owner](req),/unavailable/);
+    await assert.rejects(f.instance['begin'+owner](req),/unavailable/);
+    f.storage.db.close();
+  }
+});
+
+test('paused cancellation tombstone prevents late begin and reconciles exact lost acknowledgement', async () => {
+  const f=controlFixture(); await f.instance.bootstrap(); await simulateVerifiedActivation(f); await f.instance.pause();
+  const req={id:'one',kind:'scheduler-start',capability:'cap:v1:'+'a'.repeat(64)};
+  const get=f.archive.get; let block=true;
+  f.archive.get=async name => block && name.endsWith('0000000000000003.json') ? null : get(name);
+  await assert.rejects(f.instance.cancelScheduler(req),/journal write unavailable/);
+  await assert.rejects(f.instance.cancelScheduler({...req,capability:'cap:v1:'+'b'.repeat(64)}),/pending control event differs/);
+  await assert.rejects(f.instance.beginScheduler(req),/unavailable/);
+  block=false;
+  assert.deepEqual(await f.instance.cancelScheduler(req),{state:'cancelled',epoch:3});
+  assert.deepEqual(await f.instance.cancelScheduler(req),{state:'cancelled',epoch:3});
+  assert.deepEqual(await f.instance.lookupScheduler(req),{state:'cancelled',epoch:3});
+  await assert.rejects(f.instance.beginScheduler(req),/unavailable/);
+  await assert.rejects(f.instance.cancelScheduler({...req,capability:'cap:v1:'+'b'.repeat(64)}),/unavailable/);
+  assert.equal(JSON.stringify([...f.archive.objects.values()]).includes(req.capability),false);
+  assert.equal((await f.instance.status()).outstanding,0); f.storage.db.close();
+});
+
+test('an in-flight begin cannot be canceled until its durable outcome is resolved', async () => {
+  const f=controlFixture(); await f.instance.bootstrap(); await simulateVerifiedActivation(f);
+  const req={id:'one',kind:'scheduler-start',capability:'cap:v1:'+'a'.repeat(64)};
+  const put=f.archive.put; let unblock, entered; const wait=new Promise(r=>unblock=r), reached=new Promise(r=>entered=r);
+  f.archive.put=async (...args)=>{ if(args[0].endsWith('0000000000000002.json')) {entered(); await wait;} return put(...args); };
+  const begin=f.instance.beginScheduler(req); await reached;
+  await assert.rejects(f.instance.pause(),/pending control event differs/);
+  await assert.rejects(f.instance.cancelScheduler(req),/unavailable/);
+  unblock(); const admission=await begin; await f.instance.pause();
+  await assert.rejects(f.instance.cancelScheduler(req),/unavailable/);
+  assert.deepEqual(await f.instance.lookupScheduler(req),{state:'active',epoch:2});
+  await f.instance.finishScheduler(admission);
+  assert.deepEqual(await f.instance.lookupScheduler(req),{state:'completed',epoch:2}); f.storage.db.close();
+});
+
+test('restore lease permits only exact leased cancellation and survives lost acknowledgement', async () => {
+  for (const [owner,kind] of [['Scheduler','scheduler-start'],['Issuer','issuer-v2-dispatch'],['Vault','vault-v2-mutation']]) {
+    const f=controlFixture(); await f.instance.bootstrap();
+    const lease=await f.instance.acquireRestore({id:'restore-one',expectedRevision:12,expectedDigest:f.current.digest});
+    const req={id:'never-started',kind,capability:'cap:v1:'+'a'.repeat(64),restoreId:lease.id,restoreEpoch:lease.epoch};
+    await assert.rejects(f.instance['cancel'+owner](req),/unavailable/);
+    await assert.rejects(f.instance['cancel'+owner+'UnderRestore']({...req,restoreId:'wrong'}),/unavailable/);
+    await assert.rejects(f.instance['cancel'+owner+'UnderRestore']({...req,restoreEpoch:lease.epoch+1}),/unavailable/);
+    const get=f.archive.get; let block=true;
+    f.archive.get=async name => block && name.endsWith('0000000000000002.json') ? null : get(name);
+    await assert.rejects(f.instance['cancel'+owner+'UnderRestore'](req),/journal write unavailable/);
+    await assert.rejects(f.instance['begin'+owner](req),/unavailable/);
+    await assert.rejects(f.instance['cancel'+owner+'UnderRestore']({...req,capability:'cap:v1:'+'b'.repeat(64)}),/pending control event differs/);
+    block=false;
+    assert.deepEqual(await f.instance['cancel'+owner+'UnderRestore'](req),{state:'cancelled',epoch:lease.epoch});
+    assert.deepEqual(await f.instance['cancel'+owner+'UnderRestore'](req),{state:'cancelled',epoch:lease.epoch});
+    assert.deepEqual(await f.instance['lookup'+owner](req),{state:'cancelled',epoch:lease.epoch});
+    await assert.rejects(f.instance['begin'+owner](req),/unavailable/);
+    assert.deepEqual(await f.instance.assertRestore({id:lease.id,epoch:lease.epoch}),lease);
+    assert.deepEqual((await f.instance.status()).restoreLease,lease);
+    f.storage.db.close();
+  }
+});
+
+test('capability reconciliation completes pending begin, finish and lease cancellation only for exact action', async () => {
+  for (const [owner,kind] of [['Scheduler','scheduler-start'],['Issuer','issuer-v2-dispatch'],['Vault','vault-v2-mutation']]) {
+    const f=controlFixture(); await f.instance.bootstrap(); await simulateVerifiedActivation(f);
+    const req={id:'one',kind,capability:'cap:v1:'+'a'.repeat(64)};
+    const get=f.archive.get; let blocked='0000000000000002.json';
+    f.archive.get=async name => blocked && name.endsWith(blocked) ? null : get(name);
+    await assert.rejects(f.instance['begin'+owner](req),/journal write unavailable/);
+    await assert.rejects(f.instance['lookup'+owner](req),/pending/);
+    await assert.rejects(f.instance['reconcile'+owner]({...req,capability:'cap:v1:'+'b'.repeat(64)}),/pending admission differs/);
+    await assert.rejects(f.instance['reconcile'+owner]({...req,id:'different'}),/pending admission differs/);
+    blocked=''; assert.deepEqual(await f.instance['reconcile'+owner](req),{state:'active',epoch:2});
+    const admission={...req,epoch:2}; blocked='0000000000000003.json';
+    await assert.rejects(f.instance['finish'+owner](admission),/journal write unavailable/);
+    await assert.rejects(f.instance['reconcile'+owner]({...req,capability:'cap:v1:'+'b'.repeat(64)}),/pending admission differs/);
+    blocked=''; assert.deepEqual(await f.instance['reconcile'+owner](req),{state:'completed',epoch:2});
+    assert.deepEqual(await f.instance['reconcile'+owner](req),{state:'completed',epoch:2});
+    await f.instance.pause(); const lease=await f.instance.acquireRestore({id:'restore-one',expectedRevision:12,expectedDigest:f.current.digest});
+    const cancelled={id:'two',kind,capability:'cap:v1:'+'c'.repeat(64),restoreId:lease.id,restoreEpoch:lease.epoch};
+    blocked='0000000000000006.json';
+    await assert.rejects(f.instance['cancel'+owner+'UnderRestore'](cancelled),/journal write unavailable/);
+    await assert.rejects(f.instance['reconcile'+owner]({...cancelled,restoreId:'wrong'}),/reconciliation lease differs/);
+    await assert.rejects(f.instance['reconcile'+owner]({...cancelled,capability:'cap:v1:'+'d'.repeat(64)}),/pending admission differs/);
+    await assert.rejects(f.instance['begin'+owner](cancelled),/unavailable/);
+    blocked=''; assert.deepEqual(await f.instance['reconcile'+owner](cancelled),{state:'cancelled',epoch:lease.epoch});
+    assert.deepEqual(await f.instance.assertRestore({id:lease.id,epoch:lease.epoch}),lease);
+    f.storage.db.close();
+  }
+});
+
+test('reconciliation completes a journal write when the SQL commit is interrupted', async () => {
+  const f=controlFixture(); await f.instance.bootstrap(); await simulateVerifiedActivation(f);
+  const req={id:'one',kind:'vault-v2-mutation',capability:'cap:v1:'+'a'.repeat(64)};
+  const transaction=f.storage.transactionSync; let interrupted=true;
+  f.storage.transactionSync=fn => {
+    if(interrupted && f.archive.objects.has('v2-control/control-one/0000000000000002.json')) { interrupted=false; throw new Error('commit interrupted'); }
+    return transaction(fn);
+  };
+  await assert.rejects(f.instance.beginVault(req),/commit interrupted/);
+  assert.deepEqual(await f.instance.reconcileVault(req),{state:'active',epoch:2});
+  await f.instance.finishVault({...req,epoch:2}); f.storage.db.close();
+});
+
+test('scheduler capabilities bind id, kind, epoch and exclusive owner without persisting bearer values', async () => {
+  const f = controlFixture(); await f.instance.bootstrap(); await simulateVerifiedActivation(f);
+  const request = { id: 'mutation-one', kind: 'scheduler-start', capability: 'cap:v1:' + 'a'.repeat(64) };
+  const other = { id: 'history-one', kind: 'scheduler-v2-history-drain', capability: 'cap:v1:' + 'b'.repeat(64) };
+  const mutation = await f.instance.beginScheduler(request);
+  assert.deepEqual(await f.instance.beginScheduler(request), mutation);
+  await assert.rejects(f.instance.beginScheduler({ ...request, capability: other.capability }), /unavailable/);
+  await assert.rejects(f.instance.beginScheduler({ ...request, kind: 'scheduler-configure' }), /unavailable/);
+  await assert.rejects(f.instance.beginScheduler(other), /unavailable/);
+  await assert.rejects(f.instance.finishScheduler({ ...mutation, capability: other.capability }), /unavailable/);
+  await assert.rejects(f.instance.finishScheduler({ id: mutation.id }), /invalid admission/);
+  await assert.rejects(f.instance.finishScheduler({ ...mutation, epoch: mutation.epoch + 1 }), /unavailable/);
+  await assert.rejects(f.instance.assertHistory(mutation), /history admission/);
+  assert.equal(JSON.stringify([...f.archive.objects.values()]).includes(mutation.capability), false);
+  assert.equal(JSON.stringify(f.storage.sql.exec('SELECT * FROM v2_control_admissions').toArray()).includes(mutation.capability), false);
+  await f.instance.finishScheduler(mutation);
+  await f.instance.finishScheduler(mutation); // exact lost-ack retry is harmless
+  await assert.rejects(f.instance.beginScheduler(request), /unavailable/);
+  const history = await f.instance.beginScheduler(other);
+  await f.instance.assertHistory(history);
+  await assert.rejects(f.instance.finishScheduler({ ...history, capability: mutation.capability }), /unavailable/);
+  assert.equal(JSON.stringify([...f.archive.objects.values()]).includes(history.capability), false);
+  await f.instance.pause();
+  assert.equal((await f.instance.status()).outstanding, 1);
+  await assert.rejects(f.instance.acquireRestore({ id: 'restore-one', expectedRevision: 12, expectedDigest: f.current.digest }), /unavailable/);
+  await f.instance.finishScheduler(history);
+  assert.equal((await f.instance.status()).outstanding, 0); f.storage.db.close();
+});
+
+test('concurrent different scheduler admissions cannot overlap', async () => {
+  const f = controlFixture(); await f.instance.bootstrap(); await simulateVerifiedActivation(f);
+  const requests = Array.from({ length: 8 }, (_, i) => ({ id: 'scheduler-' + i, kind: 'scheduler-start', capability: 'cap:v1:' + i.toString(16).repeat(64) }));
+  const results = await Promise.allSettled(requests.map(request => f.instance.beginScheduler(request)));
+  const winners = results.filter(item => item.status === 'fulfilled');
+  assert.equal(winners.length, 1);
+  assert.equal((await f.instance.status()).outstanding, 1);
+  await f.instance.finishScheduler(winners[0].value); f.storage.db.close();
+});
+
+test('issuer and Scheduler have separate owners and mutually exclusive admissions', async () => {
+  const f = controlFixture(); await f.instance.bootstrap(); await simulateVerifiedActivation(f);
+  const a = { id: 'issuer-one', kind: 'issuer-v2-dispatch', capability: 'cap:v1:' + 'c'.repeat(64) };
+  const b = { id: 'scheduler-one', kind: 'scheduler-start', capability: 'cap:v1:' + 'd'.repeat(64) };
+  const issuer = await f.instance.beginIssuer(a);
+  assert.deepEqual(await f.instance.beginIssuer(a), issuer);
+  await assert.rejects(f.instance.beginIssuer({ ...a, capability: b.capability }), /unavailable/);
+  await assert.rejects(f.instance.beginScheduler(b), /unavailable/);
+  await assert.rejects(f.instance.assertScheduler(issuer), /invalid admission/);
+  await assert.rejects(f.instance.finishScheduler(issuer), /invalid admission/);
+  await assert.rejects(f.instance.assertHistory(issuer), /history admission/);
+  await f.instance.assertIssuer(issuer);
+  assert.equal(JSON.stringify([...f.archive.objects.values()]).includes(a.capability), false);
+  await f.instance.finishIssuer(issuer); await f.instance.finishIssuer(issuer);
+  await assert.rejects(f.instance.beginIssuer(a), /unavailable/);
+  const scheduler = await f.instance.beginScheduler(b);
+  await assert.rejects(f.instance.assertIssuer(scheduler), /invalid admission/);
+  await assert.rejects(f.instance.finishIssuer(scheduler), /invalid admission/);
+  await assert.rejects(f.instance.beginIssuer({...a, id:'issuer-two'}), /unavailable/);
+  await f.instance.finishScheduler(scheduler); f.storage.db.close();
+});
+
+test('vault and issuer admissions are mutually exclusive with separate owners and proofs', async () => {
+  const f=controlFixture(); await f.instance.bootstrap(); await simulateVerifiedActivation(f);
+  const vault={id:'vault-one',kind:'vault-v2-mutation',capability:'cap:v1:'+'a'.repeat(64)};
+  const issuer={id:'issuer-one',kind:'issuer-v2-dispatch',capability:'cap:v1:'+'b'.repeat(64)};
+  const outcomes=await Promise.allSettled([f.instance.beginVault(vault),f.instance.beginIssuer(issuer)]);
+  assert.equal(outcomes.filter(v=>v.status==='fulfilled').length,1);
+  const first=outcomes.find(v=>v.status==='fulfilled').value;
+  if(first.kind==='vault-v2-mutation') {
+    await f.instance.assertVault(first);
+    await assert.rejects(f.instance.assertIssuer(first),/invalid admission/);
+    await assert.rejects(f.instance.finishIssuer(first),/invalid admission/);
+    await assert.rejects(f.instance.beginIssuer(issuer),/unavailable/);
+    await f.instance.finishVault(first);
+    const second=await f.instance.beginIssuer(issuer);
+    await assert.rejects(f.instance.finishVault(second),/invalid admission/);
+    await f.instance.finishIssuer(second);
+  } else {
+    await f.instance.assertIssuer(first);
+    await assert.rejects(f.instance.assertVault(first),/invalid admission/);
+    await assert.rejects(f.instance.finishVault(first),/invalid admission/);
+    await assert.rejects(f.instance.beginVault(vault),/unavailable/);
+    await f.instance.finishIssuer(first);
+    const second=await f.instance.beginVault(vault);
+    await assert.rejects(f.instance.finishIssuer(second),/invalid admission/);
+    await f.instance.finishVault(second);
+  }
+  f.storage.db.close();
+});
+
+test('exact completion retry reconciles ambiguous acknowledgement and never revives a finished id', async () => {
+  const f = controlFixture(); await f.instance.bootstrap(); await simulateVerifiedActivation(f);
+  const request = { id: 'scheduler-one', kind: 'scheduler-start', capability: 'cap:v1:' + 'a'.repeat(64) }, admission = await f.instance.beginScheduler(request);
+  const get = f.archive.get; let blockReadback = true;
+  f.archive.get = async name => { if (blockReadback && name.endsWith('0000000000000003.json')) return null; return get(name); };
+  await assert.rejects(f.instance.finishScheduler(admission), /journal write unavailable/);
+  await assert.rejects(f.instance.finishScheduler({ ...admission, capability: 'cap:v1:' + 'f'.repeat(64) }), /unavailable/);
+  blockReadback = false; await f.instance.finishScheduler(admission);
+  const count = f.archive.objects.size; await f.instance.finishScheduler(admission);
+  assert.equal(f.archive.objects.size, count);
+  await assert.rejects(f.instance.beginScheduler(request), /unavailable/);
+  assert.equal((await f.instance.status()).outstanding, 0);
+  f.storage.db.close();
+});
+
+test('concurrent exact begins create at most one durable admission', async () => {
+  const f = controlFixture(); await f.instance.bootstrap(); await simulateVerifiedActivation(f);
+  const request = { id: 'scheduler-one', kind: 'scheduler-start', capability: 'cap:v1:' + 'a'.repeat(64) };
+  const results = await Promise.allSettled(Array.from({ length: 5 }, () => f.instance.beginScheduler(request)));
+  const successes = results.filter(item => item.status === 'fulfilled');
+  assert.ok(successes.length >= 1);
+  const recovered = await f.instance.beginScheduler(request);
+  assert.ok(successes.every(item => JSON.stringify(item.value) === JSON.stringify(recovered)));
+  assert.equal((await f.instance.status()).outstanding, 1);
+  assert.equal(f.storage.sql.exec('SELECT COUNT(*) AS n FROM v2_control_admissions').toArray()[0].n, 1);
+  await f.instance.finishScheduler(recovered); f.storage.db.close();
+});
+
+test('an ambiguous begin reconciles only its exact id and never persists its capability', async () => {
+  const f = controlFixture(); await f.instance.bootstrap(); await simulateVerifiedActivation(f);
+  const get = f.archive.get; let blockReadback = true;
+  f.archive.get = async name => { if (blockReadback && name.endsWith('0000000000000002.json')) return null; return get(name); };
+  const request = { id: 'history-one', kind: 'scheduler-v2-history-drain', capability: 'cap:v1:' + 'a'.repeat(64) };
+  await assert.rejects(f.instance.beginScheduler(request), /journal write unavailable/);
+  await assert.rejects(f.instance.beginScheduler({ ...request, kind: 'scheduler-start' }), /pending control event differs/);
+  blockReadback = false;
+  const admission = await f.instance.beginScheduler(request);
+  assert.equal((await f.instance.status()).outstanding, 1);
+  assert.equal(JSON.stringify([...f.archive.objects.values()]).includes(admission.capability), false);
+  await f.instance.finishScheduler(admission); f.storage.db.close();
+});
+
+test('delta authority rejects non-history admissions and stores only keyed pending verifier', async () => {
+  const f = await authorityFixture(); await f.instance.bootstrap(f.proofs);
+  const request = { revision: 13, delta: delta(13), admission: testAdmission };
+  await assert.rejects(f.instance.recordSchedulerDelta({ ...request, admission: { ...testAdmission, kind: 'scheduler-start' } }), /invalid admission/);
+  f.archive.put = async () => { throw new Error('unavailable'); };
+  await assert.rejects(f.instance.recordSchedulerDelta(request), /archive write/);
+  const serialized = f.storage.sql.exec('SELECT state FROM v2_history_authority WHERE id=1').toArray()[0].state;
+  assert.equal(serialized.includes(testAdmission.capability), false);
+  assert.match(JSON.parse(serialized).pendingAdmission.verifier, /^hmac-sha256:v2:/);
+  f.storage.db.close();
+});
+
+test('v2 control detects SQL PITR and reconciles exact lost archive acknowledgements', async () => {
+  const f = controlFixture(); const put = f.archive.put;
+  f.archive.put = async (...args) => { await put(...args); throw new Error('lost acknowledgement'); };
+  await f.instance.bootstrap(); const old = f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+  await f.instance.acquireRestore({ id: 'restore-one', expectedRevision: 12, expectedDigest: f.current.digest });
+  f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1', old);
+  await assert.rejects(f.instance.status(), /rollback/);
+  f.storage.db.close();
+});
+
+test('v2 control detects altered local projections or removed admissions', async () => {
+  const f = controlFixture(); await f.instance.bootstrap(); await simulateVerifiedActivation(f);
+  await f.instance.beginScheduler({ id: 'scheduler-one', kind: 'scheduler-start', capability: 'cap:v1:' + 'a'.repeat(64) });
+  f.storage.sql.exec('DELETE FROM v2_control_admissions WHERE id=?', 'scheduler-one');
+  await assert.rejects(f.instance.status(), /differs/);
+  f.storage.db.close();
+});
+
+test('v2 control refuses partial schemas and reconciles interrupted genesis only against exact bytes', async () => {
+  const f = controlFixture(); f.storage.sql.exec('DROP TABLE v2_control_admissions');
+  assert.throws(() => new V2OperationsControl(f.storage, f.archive, f.history, f.config), /partial schema/); f.storage.db.close();
+  const other = controlFixture(), put = other.archive.put;
+  other.archive.put = async () => { throw new Error('unavailable'); };
+  await assert.rejects(other.instance.bootstrap(), /journal write unavailable/);
+  await assert.rejects(other.instance.status(), /pending/);
+  other.archive.put = put; await other.instance.bootstrap();
+  assert.equal((await other.instance.status()).maintenance, true); other.storage.db.close();
+});

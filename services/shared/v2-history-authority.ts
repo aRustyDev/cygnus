@@ -1,0 +1,247 @@
+import { verifyMigrationEvidence, type ExpectedMigrationEvidence } from './scheduler-history-receipt';
+
+// The R2 journal is an independent rollback detector, not a substitute for
+// administrative access controls or an independently pinned bootstrap anchor.
+const DOMAIN = 'cygnus.scheduler-history.authority-event.v1';
+const MAX_DELTA = 512 * 1024;
+const encoder = new TextEncoder();
+const tagPattern = /^hmac-sha256:v2:[0-9a-f]{64}$/;
+type Sql = { exec(query: string, ...bindings: (string | number | null)[]): { toArray(): unknown[] } };
+export interface AuthorityStorage { sql: Sql; transactionSync<T>(fn: () => T): T }
+export interface AuthorityArchive {
+  put(key: string, body: string, options: { onlyIf: Headers }): Promise<unknown | null>;
+  get(key: string): Promise<{ size: number; text(): Promise<string> } | null>;
+  head(key: string): Promise<unknown | null>;
+  list(options: { prefix: string; limit: number }): Promise<{ objects: Array<{ key: string }>; truncated: boolean }>;
+}
+type Admission = { id: string; epoch: number; kind: string; capability: string };
+type AdmissionVerifier = { id: string; epoch: number; kind: string; verifier: string };
+export interface AuthorityControl { assertHistory(input: Admission): Promise<void> }
+type State = { source: string; target: string; migration: string; anchor: string; anchorEvidence: string; receiptEvidence: string; base: number; baseTag: string; revision: number; head: string; lastBody: string; pending: string | null; pendingRevision: number | null; pendingAdmission: AdmissionVerifier | null };
+export interface AuthorityConfig extends ExpectedMigrationEvidence {}
+
+function fail(message: string): never { throw new Error(`scheduler history authority: ${message}`); }
+function bytes(value: string): number { return encoder.encode(value).byteLength; }
+function encodeKey(secret: string): Uint8Array<ArrayBuffer> {
+  if (typeof secret !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(secret)) fail('invalid key');
+  let decoded: string;
+  try { decoded = atob(secret); } catch { return fail('invalid key'); }
+  if (decoded.length !== 32 || btoa(decoded) !== secret) fail('invalid key');
+  return Uint8Array.from(decoded, c => c.charCodeAt(0));
+}
+async function mac(secret: string, fields: unknown[]): Promise<string> {
+  const key = await crypto.subtle.importKey('raw', encodeKey(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const result = await crypto.subtle.sign('HMAC', key, encoder.encode(JSON.stringify(fields)));
+  return 'hmac-sha256:v2:' + Array.from(new Uint8Array(result), b => b.toString(16).padStart(2, '0')).join('');
+}
+async function verifyMac(secret: string, fields: unknown[], value: string): Promise<boolean> {
+  if (!tagPattern.test(value)) return false;
+  const raw = Uint8Array.from(value.slice('hmac-sha256:v2:'.length).match(/../g)!, part => parseInt(part, 16));
+  const key = await crypto.subtle.importKey('raw', encodeKey(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+  return crypto.subtle.verify('HMAC', key, raw, encoder.encode(JSON.stringify(fields)));
+}
+
+/** Parse only a bounded, canonical v2 delta with the declared revision. */
+export function validateSchedulerDelta(delta: string, revision: number): void {
+  if (typeof delta !== 'string' || !delta || delta.length > MAX_DELTA || bytes(delta) > MAX_DELTA || !Number.isSafeInteger(revision) || revision < 1) fail('invalid delta');
+  // Preflight allocation amplification before JSON.parse. Values nested in
+  // SQL rows are scalar; embedded config/job JSON is stored as a string.
+  let quoted = false, escape = false, depth = 0, structural = 0;
+  for (const char of delta) {
+    if (quoted) { if (escape) escape = false; else if (char === '\\') escape = true; else if (char === '"') quoted = false; }
+    else if (char === '"') quoted = true;
+    else if (char === '{' || char === '[') { if (++depth > 4 || ++structural > 1000) fail('delta structure oversized'); }
+    else if (char === '}' || char === ']') { if (--depth < 0 || ++structural > 1000) fail('invalid delta structure'); }
+    else if (char === ',' && ++structural > 1000) fail('delta structure oversized');
+  }
+  if (quoted || depth !== 0) fail('invalid delta structure');
+  let value: unknown;
+  try { value = JSON.parse(delta); } catch { return fail('invalid delta'); }
+  if (!value || typeof value !== 'object' || Array.isArray(value) || JSON.stringify(value) !== delta) fail('noncanonical delta');
+  const object = value as { format?: unknown; revision?: unknown; changes?: unknown };
+  if (Object.keys(object).join(',') !== 'format,revision,changes' || object.format !== 'cygnus-scheduler-delta-v2' || object.revision !== revision || !Array.isArray(object.changes) || object.changes.length > 32) fail('invalid delta envelope');
+  const schemas: Record<string, { primary: string; fields: string[]; numbers: string[] }> = {
+    schedules: { primary: 'path', fields: ['path', 'config', 'next_due'], numbers: ['next_due'] },
+    pending_schedules: { primary: 'path', fields: ['path', 'config'], numbers: [] },
+    jobs: { primary: 'id', fields: ['id', 'path', 'state', 'job'], numbers: [] },
+    adoption: { primary: 'path', fields: ['path', 'version', 'job_id', 'deadline', 'consumers', 'acknowledgements'], numbers: ['version', 'deadline'] },
+  };
+  for (const change of object.changes) {
+    if (!change || typeof change !== 'object' || Array.isArray(change) || Object.keys(change).join(',') !== 'table,op,key,row') fail('invalid delta change');
+    const { table, op, key, row } = change as Record<string, unknown>;
+    if (typeof table !== 'string' || !Object.hasOwn(schemas, table) || !['upsert', 'delete'].includes(op as string) || typeof key !== 'string' || !key || key.length > 512) fail('invalid delta change');
+    if (op === 'delete') { if (row !== null) fail('invalid delta deletion'); continue; }
+    if (!row || typeof row !== 'object' || Array.isArray(row)) fail('invalid delta row');
+    const schema = schemas[table], fields = row as Record<string, unknown>;
+    if (Object.keys(fields).join(',') !== schema.fields.join(',') || fields[schema.primary] !== key) fail('invalid delta row');
+    for (const name of schema.fields) {
+      const v = fields[name];
+      if (schema.numbers.includes(name) ? typeof v !== 'number' || !Number.isSafeInteger(v) || v < 0 : typeof v !== 'string' || v.length > MAX_DELTA) fail('invalid delta row');
+    }
+  }
+}
+
+/**
+ * An independently deployed, append-only v2 history ledger. R2 objects must
+ * be externally protected against overwrite/deletion and other writers.
+ * Administrative ability to roll back or bypass both controls is out of scope.
+ */
+export class V2HistoryAuthority {
+  constructor(private storage: AuthorityStorage, private archive: AuthorityArchive, private config: AuthorityConfig, private control: AuthorityControl) {
+    storage.sql.exec('CREATE TABLE IF NOT EXISTS v2_history_authority (id INTEGER PRIMARY KEY CHECK(id=1), state TEXT NOT NULL)');
+  }
+  private prefix(): string { return `v2-history-authority/${this.config.targetNamespace}/${this.config.migrationId}/`; }
+  private key(sequence: number): string { return `${this.prefix()}${String(sequence).padStart(16, '0')}.json`; }
+  private state(): State | null {
+    const row = this.storage.sql.exec('SELECT state FROM v2_history_authority WHERE id=1').toArray()[0] as { state: string } | undefined;
+    if (!row) return null;
+    let state: State;
+    try { state = JSON.parse(row.state) as State; } catch { return fail('invalid state'); }
+    if (!state || state.source !== this.config.sourceNamespace || state.target !== this.config.targetNamespace || state.migration !== this.config.migrationId || state.anchor !== this.config.anchorId ||
+        typeof state.anchorEvidence !== 'string' || state.anchorEvidence.length > 8192 || typeof state.receiptEvidence !== 'string' || state.receiptEvidence.length > 8192 ||
+        typeof state.lastBody !== 'string' || state.lastBody.length > MAX_DELTA + 4096 ||
+        !Number.isSafeInteger(state.base) || state.base < 1 || state.base >= Number.MAX_SAFE_INTEGER || !tagPattern.test(state.baseTag) || !Number.isSafeInteger(state.revision) || state.revision < state.base ||
+        !tagPattern.test(state.head) || (state.pending === null) !== (state.pendingRevision === null) ||
+        (state.pending !== null && (typeof state.pending !== 'string' || state.pendingRevision !== state.revision + 1)) ||
+        ((state.pending === null || state.pending === 'bootstrap') ? state.pendingAdmission !== null :
+          (!state.pendingAdmission || typeof state.pendingAdmission.id !== 'string' || !state.pendingAdmission.id || state.pendingAdmission.id.length > 256 ||
+            !Number.isSafeInteger(state.pendingAdmission.epoch) || state.pendingAdmission.epoch < 1 || state.pendingAdmission.kind !== 'scheduler-v2-history-drain' || !tagPattern.test(state.pendingAdmission.verifier)))) fail('invalid state');
+    return state;
+  }
+  private same(before: State): void { if (JSON.stringify(this.state()) !== JSON.stringify(before)) fail('state changed'); }
+  private async event(state: State, revision: number, delta: string | null): Promise<{ body: string; digest: string }> {
+    const fields = [DOMAIN, state.source, state.target, state.migration, state.anchor, state.base, state.baseTag, revision, state.head, delta];
+    const digest = await mac(this.config.historyKey, fields);
+    return { body: JSON.stringify([...fields, digest]), digest };
+  }
+  private async readExact(key: string, expected: string): Promise<boolean> {
+    const object = await this.archive.get(key);
+    if (!object || !Number.isSafeInteger(object.size) || object.size < 1 || object.size > MAX_DELTA + 4096) return false;
+    const body = await object.text();
+    return bytes(body) === object.size && body === expected;
+  }
+  private async createExact(key: string, body: string): Promise<void> {
+    try { await this.archive.put(key, body, { onlyIf: new Headers({ 'If-None-Match': '*' }) }); } catch { /* Reconcile an uncertain write by exact readback. */ }
+    if (!await this.readExact(key, body)) fail('archive write unavailable or differs');
+  }
+  private async verifyCurrent(state: State): Promise<void> {
+    const sequence = state.revision - state.base;
+    const evidence = await verifyMigrationEvidence(state.anchorEvidence, state.receiptEvidence, this.config);
+    if (evidence.end !== state.base || evidence.finalCommitment !== state.baseTag) fail('bootstrap evidence differs');
+    if (sequence === 0) {
+      const expectedHead = await mac(this.config.historyKey, [DOMAIN, 'genesis', state.source, state.target, state.migration, state.anchor, state.base, state.baseTag, state.anchorEvidence, state.receiptEvidence]);
+      if (state.head !== expectedHead || state.lastBody !== JSON.stringify([DOMAIN, 'genesis', state.source, state.target, state.migration, state.anchor, state.base, state.baseTag, expectedHead])) fail('genesis differs');
+    } else {
+      let fields: unknown;
+      try { fields = JSON.parse(state.lastBody); } catch { return fail('current event invalid'); }
+      if (!Array.isArray(fields) || fields.length !== 11 || JSON.stringify(fields) !== state.lastBody || fields[0] !== DOMAIN || fields[1] !== state.source ||
+          fields[2] !== state.target || fields[3] !== state.migration || fields[4] !== state.anchor || fields[5] !== state.base || fields[6] !== state.baseTag ||
+          fields[7] !== state.revision || typeof fields[8] !== 'string' || !tagPattern.test(fields[8]) || typeof fields[9] !== 'string' || fields[10] !== state.head) fail('current event differs');
+      validateSchedulerDelta(fields[9] as string, state.revision);
+      if (!await verifyMac(this.config.historyKey, fields.slice(0, 10), state.head)) fail('current event invalid');
+    }
+    if (!await this.readExact(this.key(sequence), state.lastBody)) fail('current archive unavailable or differs');
+    this.same(state);
+  }
+
+  private async stable(state: State): Promise<void> {
+    if (state.pending !== null) fail('archive rollback or pending operation');
+    await this.verifyCurrent(state);
+    if (await this.archive.head(this.key(state.revision - state.base + 1))) fail('archive rollback or pending operation');
+    this.same(state);
+  }
+
+  /** Bootstrap from externally pinned, separately authenticated evidence. */
+  async bootstrap(input: { anchor: string; receipt: string }): Promise<{ revision: number; digest: string }> {
+    if (!input || typeof input.anchor !== 'string' || typeof input.receipt !== 'string') fail('invalid bootstrap');
+    const evidence = await verifyMigrationEvidence(input.anchor, input.receipt, this.config);
+    if (evidence.end >= Number.MAX_SAFE_INTEGER) fail('baseline exhausted');
+    const genesisHead = await mac(this.config.historyKey, [DOMAIN, 'genesis', evidence.sourceNamespace, evidence.targetNamespace, evidence.migrationId, evidence.anchorId, evidence.end, evidence.finalCommitment, input.anchor, input.receipt]);
+    let state = this.state();
+    if (state) {
+      if (state.base !== evidence.end || state.baseTag !== evidence.finalCommitment || state.anchorEvidence !== input.anchor || state.receiptEvidence !== input.receipt) fail('bootstrap differs');
+      if (state.pending === null) { await this.stable(state); return { revision: state.revision, digest: state.head }; }
+      if (state.pendingRevision !== state.base + 1 || state.pending !== 'bootstrap') fail('bootstrap unavailable');
+    } else {
+      // A prior genesis is proof this database was rolled back before init.
+      const listed = await this.archive.list({ prefix: this.prefix(), limit: 1 });
+      if (!listed || !Array.isArray(listed.objects) || listed.objects.length !== 0 || listed.truncated !== false) fail('archive already initialized');
+      const initial: State = { source: evidence.sourceNamespace, target: evidence.targetNamespace, migration: evidence.migrationId, anchor: evidence.anchorId,
+        anchorEvidence: input.anchor, receiptEvidence: input.receipt, base: evidence.end, baseTag: evidence.finalCommitment, revision: evidence.end, head: genesisHead,
+        lastBody: JSON.stringify([DOMAIN, 'genesis', evidence.sourceNamespace, evidence.targetNamespace, evidence.migrationId, evidence.anchorId, evidence.end, evidence.finalCommitment, genesisHead]),
+        pending: 'bootstrap', pendingRevision: evidence.end + 1, pendingAdmission: null };
+      this.storage.transactionSync(() => {
+        if (this.state()) fail('bootstrap changed');
+        this.storage.sql.exec('INSERT INTO v2_history_authority VALUES (1, ?)', JSON.stringify(initial));
+      });
+      state = initial;
+    }
+    const genesis = JSON.stringify([DOMAIN, 'genesis', state.source, state.target, state.migration, state.anchor, state.base, state.baseTag, genesisHead]);
+    if (state.lastBody !== genesis) fail('genesis differs');
+    const existing = await this.archive.list({ prefix: this.prefix(), limit: 2 });
+    if (!existing || !Array.isArray(existing.objects) || existing.truncated !== false || existing.objects.length > 1 ||
+        (existing.objects.length === 1 && existing.objects[0]?.key !== this.key(0)) || state.head !== genesisHead) fail('bootstrap rollback detected');
+    this.same(state);
+    await this.createExact(this.key(0), genesis);
+    if (await this.archive.head(this.key(1))) fail('bootstrap rollback detected');
+    this.storage.transactionSync(() => { this.same(state!); this.storage.sql.exec('UPDATE v2_history_authority SET state=? WHERE id=1', JSON.stringify({ ...state!, pending: null, pendingRevision: null })); });
+    return { revision: state.revision, digest: state.head };
+  }
+
+  async recordSchedulerDelta(input: { revision: number; delta: string; admission: Admission }): Promise<{ revision: number; digest: string }> {
+    if (!input || !input.admission || typeof input.admission.id !== 'string' || !input.admission.id || input.admission.id.length > 256 ||
+        !Number.isSafeInteger(input.admission.epoch) || input.admission.epoch < 1 || input.admission.kind !== 'scheduler-v2-history-drain' ||
+        typeof input.admission.capability !== 'string' || !/^cap:v1:[0-9a-f]{64}$/.test(input.admission.capability)) fail('invalid admission');
+    validateSchedulerDelta(input.delta, input.revision);
+    await this.control.assertHistory(input.admission);
+    const admissionFields = ['cygnus.v2-authority.pending-admission.v1', this.config.targetNamespace, this.config.migrationId,
+      input.admission.id, input.admission.kind, input.admission.epoch, input.admission.capability];
+    let state = this.state();
+    if (!state) fail('not bootstrapped');
+    if (state.pending === 'bootstrap') fail('bootstrap pending');
+    if (state.pending === null && input.revision === state.revision) {
+      await this.stable(state);
+      if (state.revision === state.base) fail('cannot replay baseline as delta');
+      const object = await this.archive.get(this.key(state.revision - state.base));
+      if (!object || object.size > MAX_DELTA + 4096) fail('archive unavailable');
+      const raw = await object.text();
+      let fields: unknown;
+      try { fields = JSON.parse(raw); } catch { return fail('archive differs'); }
+      if (!Array.isArray(fields) || fields.length !== 11 || fields[9] !== input.delta || fields[10] !== state.head || JSON.stringify(fields) !== raw) fail('divergent replay');
+      if (!await verifyMac(this.config.historyKey, fields.slice(0, 10), state.head)) fail('archive differs');
+      await this.control.assertHistory(input.admission);
+      this.same(state);
+      return { revision: state.revision, digest: state.head };
+    }
+    if (input.revision !== state.revision + 1 || !Number.isSafeInteger(input.revision)) fail('revision is not consecutive');
+    if (state.pending === null) {
+      await this.stable(state);
+      const before = state;
+      const verifier = await mac(this.config.historyKey, admissionFields);
+      const pending: State = { ...state, pending: input.delta, pendingRevision: input.revision,
+        pendingAdmission: { id: input.admission.id, epoch: input.admission.epoch, kind: input.admission.kind, verifier } };
+      this.storage.transactionSync(() => { this.same(before); this.storage.sql.exec('UPDATE v2_history_authority SET state=? WHERE id=1', JSON.stringify(pending)); });
+      state = pending;
+    } else if (state.pendingRevision !== input.revision || state.pending !== input.delta || state.pendingAdmission?.id !== input.admission.id ||
+        state.pendingAdmission.epoch !== input.admission.epoch || state.pendingAdmission.kind !== input.admission.kind ||
+        !await verifyMac(this.config.historyKey, admissionFields, state.pendingAdmission.verifier)) fail('pending delta differs');
+    const sequence = input.revision - state.base;
+    await this.verifyCurrent(state);
+    if (await this.archive.head(this.key(sequence + 1))) fail('archive rollback detected');
+    this.same(state);
+    await this.control.assertHistory(input.admission);
+    const event = await this.event(state, input.revision, input.delta);
+    await this.createExact(this.key(sequence), event.body);
+    if (await this.archive.head(this.key(sequence + 1))) fail('archive rollback detected');
+    await this.control.assertHistory(input.admission);
+    this.storage.transactionSync(() => { this.same(state!); this.storage.sql.exec('UPDATE v2_history_authority SET state=? WHERE id=1', JSON.stringify({ ...state!, revision: input.revision, head: event.digest, lastBody: event.body, pending: null, pendingRevision: null, pendingAdmission: null })); });
+    return { revision: input.revision, digest: event.digest };
+  }
+
+  async current(): Promise<{ revision: number; digest: string; anchorId: string; restoreAuthorized: false }> {
+    const state = this.state();
+    if (!state) fail('not bootstrapped');
+    await this.stable(state);
+    return { revision: state.revision, digest: state.head, anchorId: state.anchor, restoreAuthorized: false };
+  }
+}
