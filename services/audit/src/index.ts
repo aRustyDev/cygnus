@@ -26,6 +26,7 @@ export class AuditJournal extends DurableObject<Env> {
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS events (
         id TEXT PRIMARY KEY, payload TEXT NOT NULL, recorded_at TEXT NOT NULL, exported INTEGER NOT NULL DEFAULT 0
       )`);
+      ctx.storage.sql.exec('CREATE INDEX IF NOT EXISTS audit_pending_recorded ON events(recorded_at) WHERE exported = 0');
     });
   }
 
@@ -42,6 +43,16 @@ export class AuditJournal extends DurableObject<Env> {
   async bridgeCutoverState(): Promise<{ bookmark: string; pending: number }> {
     const pending = this.ctx.storage.sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM events WHERE exported = 0').toArray()[0].count;
     return { pending, bookmark: await this.ctx.storage.getCurrentBookmark() };
+  }
+
+  retentionMetrics(): { eventCountLowerBound: number; eventCountCapped: boolean; pendingCountLowerBound: number; pendingCountCapped: boolean; oldestPendingAt: string | null; databaseBytes: number } {
+    const sql = this.ctx.storage.sql;
+    // Query at most 1001 rows; capped values are lower bounds, not exact totals.
+    const total = sql.exec('SELECT 1 FROM events LIMIT 1001').toArray().length;
+    const pending = sql.exec('SELECT 1 FROM events WHERE exported = 0 LIMIT 1001').toArray().length;
+    const oldest = sql.exec<{ recorded_at: string }>('SELECT recorded_at FROM events WHERE exported = 0 ORDER BY recorded_at LIMIT 1').toArray()[0];
+    return { eventCountLowerBound: total, eventCountCapped: total === 1001, pendingCountLowerBound: pending,
+      pendingCountCapped: pending === 1001, oldestPendingAt: oldest?.recorded_at ?? null, databaseBytes: sql.databaseSize };
   }
 
   private async appendAdmitted(input: { id: string; payload: string }): Promise<void> {
@@ -147,6 +158,11 @@ export default class Audit extends WorkerEntrypoint<Env> {
       throw error;
     }
   }
+}
+
+// Expose only aggregate retention observations to a private watchdog binding.
+export class AuditMetrics extends WorkerEntrypoint<Env> {
+  retentionMetrics() { return this.env.JOURNAL.getByName('journal').retentionMetrics(); }
 }
 
 // Operator audit remains available during maintenance without touching the

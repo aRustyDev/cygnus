@@ -8,7 +8,7 @@ globalThis.AuditBase = class { constructor(ctx, env) { this.ctx = ctx; this.env 
 const source = (await readFile(new URL('../services/audit/src/index.ts', import.meta.url), 'utf8'))
   .replace('import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";', 'const DurableObject = globalThis.AuditBase, WorkerEntrypoint = globalThis.AuditBase;');
 const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-const { AuditJournal, AuditOperator } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+const { AuditJournal, AuditOperator, AuditMetrics } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 
 function fixture() {
   const db = new DatabaseSync(':memory:');
@@ -17,7 +17,7 @@ function fixture() {
     alarmTime: null,
     async getAlarm() { return this.alarmTime; },
     async setAlarm(value) { this.alarmTime = value; },
-    sql: { exec(query, ...args) {
+    sql: { databaseSize: 16384, exec(query, ...args) {
       const statement = db.prepare(query);
       if (statement.columns().length) return { toArray: () => statement.all(...args) };
       statement.run(...args);
@@ -50,6 +50,32 @@ function fixture() {
   const journal = new AuditJournal({ storage, blockConcurrencyWhile(fn) { return fn(); } }, env);
   return { journal, env, db, objects, storage, admissions, setFailure(value) { fail = value; }, setMaintenance(value) { maintenance = value; }, get acknowledgements() { return acknowledgements; } };
 }
+
+test('retention metrics are bounded, preserve evidence and identify the oldest unexported event', () => {
+  const f = fixture();
+  assert.deepEqual(f.journal.retentionMetrics(), { eventCountLowerBound: 0, eventCountCapped: false,
+    pendingCountLowerBound: 0, pendingCountCapped: false, oldestPendingAt: null, databaseBytes: 16384 });
+  const insert = f.db.prepare('INSERT INTO events VALUES (?, ?, ?, ?)');
+  insert.run('pending-early', '{"value":"private"}', '2026-01-01T00:00:00.000Z', 0);
+  insert.run('pending-late', '{}', '2026-02-01T00:00:00.000Z', 0);
+  for (let i = 0; i < 1000; i++) insert.run(`exported-${i}`, '{}', '2025-01-01T00:00:00.000Z', 1);
+  const result = f.journal.retentionMetrics();
+  assert.deepEqual(result, { eventCountLowerBound: 1001, eventCountCapped: true,
+    pendingCountLowerBound: 2, pendingCountCapped: false, oldestPendingAt: '2026-01-01T00:00:00.000Z', databaseBytes: 16384 });
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM events').get().n, 1002);
+  assert.equal(JSON.stringify(result).includes('private'), false);
+  for (let i = 0; i < 1000; i++) insert.run(`pending-${i}`, '{}', '2026-03-01T00:00:00.000Z', 0);
+  assert.equal(f.journal.retentionMetrics().pendingCountLowerBound, 1001);
+  assert.equal(f.journal.retentionMetrics().pendingCountCapped, true);
+});
+
+test('audit metrics entrypoint exposes only the journal aggregate snapshot', async () => {
+  const f = fixture();
+  const metrics = new AuditMetrics({}, { JOURNAL: { getByName(name) { assert.equal(name, 'journal'); return f.journal; } } });
+  assert.deepEqual(await metrics.retentionMetrics(), f.journal.retentionMetrics());
+  assert.equal(metrics.record, undefined);
+  assert.equal(metrics.drain, undefined);
+});
 
 test('bridge cutover observes unexported audit journal records', async () => {
   const f = fixture();

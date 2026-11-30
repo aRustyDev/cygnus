@@ -8,11 +8,11 @@ globalThis.OperationsBase = class { constructor(ctx, env) { this.ctx = ctx; this
 const source = (await readFile(new URL('../services/operations/src/index.ts', import.meta.url), 'utf8'))
   .replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.OperationsBase, WorkerEntrypoint = globalThis.OperationsBase;');
 const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-const { OperationsState, OperationsRecovery, OperationsAdmin, default: Operations } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+const { OperationsState, OperationsRecovery, OperationsAdmin, OperationsMetrics, default: Operations } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 
 function fixture(db = new DatabaseSync(':memory:')) {
   const storage = {
-    sql: { exec(query, ...params) {
+    sql: { databaseSize: 32768, exec(query, ...params) {
       const statement = db.prepare(query);
       const rows = statement.columns().length ? statement.all(...params) : (statement.run(...params), []);
       return { toArray: () => rows, one: () => {
@@ -34,6 +34,35 @@ function fixture(db = new DatabaseSync(':memory:')) {
   };
   return new OperationsState({ storage, blockConcurrencyWhile: (fn) => fn() }, { OPERATIONS_ARCHIVE });
 }
+
+test('retention metrics bound observations and do not remove token or admission history', () => {
+  const state = fixture(), sql = state.ctx.storage.sql;
+  assert.deepEqual(state.retentionMetrics(), { registryCountLowerBound: 0, registryCountCapped: false,
+    tokenWritersLowerBound: 0, tokenWritersCapped: false, admissionsCountLowerBound: 0,
+    admissionsCountCapped: false, admissionsOutstandingLowerBound: 0, admissionsOutstandingCapped: false, databaseBytes: 32768 });
+  for (let i = 0; i < 1002; i++) sql.exec('INSERT INTO token_registry(id, generation) VALUES (?, ?)', `id-${i}`, i);
+  state.begin({ id: 'open', kind: 'read' });
+  state.begin({ id: 'done', kind: 'read' });
+  state.finish({ id: 'done' });
+  const result = state.retentionMetrics();
+  assert.equal(result.registryCountLowerBound, 1001);
+  assert.equal(result.registryCountCapped, true);
+  assert.equal(result.admissionsCountLowerBound, 2);
+  assert.equal(result.admissionsOutstandingLowerBound, 1);
+  assert.equal(sql.exec('SELECT count(*) AS n FROM token_registry').one().n, 1002);
+  assert.equal(state.status().outstanding, 1);
+  state.pause();
+  assert.equal(state.retentionMetrics().admissionsOutstandingLowerBound, 1);
+  assert.equal(state.status().maintenance, true);
+});
+
+test('operations metrics entrypoint exposes only the aggregate snapshot', async () => {
+  const state = fixture();
+  const metrics = new OperationsMetrics({}, { OPERATIONS: { getByName(name) { assert.equal(name, 'control'); return state; } } });
+  assert.deepEqual(await metrics.retentionMetrics(), state.retentionMetrics());
+  assert.equal(metrics.begin, undefined);
+  assert.equal(metrics.pause, undefined);
+});
 
 test('maintenance blocks new admissions and cannot resume while admitted work remains', () => {
   const state = fixture();

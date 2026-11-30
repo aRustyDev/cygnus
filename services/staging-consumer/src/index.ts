@@ -1,7 +1,11 @@
 import { importPKCS8, SignJWT } from 'jose';
+import { consumeCandidate } from './replacement.ts';
 
 interface Env {
   GATEWAY: Fetcher;
+  HEARTBEAT: { record(input: { releaseId: string; path: string; version: number }): Promise<void> };
+  CONSUMER_RELEASE_ID: string;
+  CANDIDATE_PATH?: string;
   JWT_ISSUER: string;
   JWT_AUDIENCE: string;
   JWT_SUBJECT: string;
@@ -123,7 +127,16 @@ export default {
     catch { return new Response('Unavailable', { status: 503 }); }
   },
   async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
-    try { const version = await consume(env); console.log(JSON.stringify({ event: 'consumer_acknowledged', version })); }
+    try {
+      const version = await consume(env);
+      console.log(JSON.stringify({ event: 'consumer_acknowledged', version }));
+      try { await env.HEARTBEAT.record({ releaseId: env.CONSUMER_RELEASE_ID, path: env.SECRET_PATH, version }); }
+      catch { console.error(JSON.stringify({ event: 'consumer_heartbeat_report_failed' })); }
+    }
     catch (error) { console.error(JSON.stringify({ event: error instanceof ConsumerSecretMissing ? 'consumer_secret_missing' : 'consumer_refresh_failed' })); }
+    try {
+      const version = await consumeCandidate(env, consume);
+      if (version !== null) console.log(JSON.stringify({ event: 'consumer_candidate_acknowledged', version }));
+    } catch { console.error(JSON.stringify({ event: 'consumer_candidate_failed' })); }
   },
 };

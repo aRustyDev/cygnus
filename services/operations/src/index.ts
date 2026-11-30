@@ -30,6 +30,7 @@ export class OperationsState extends DurableObject<Env> {
       ctx.storage.sql.exec("INSERT OR IGNORE INTO token_replay (id, cursor, next_generation) VALUES (1, '', 0)");
       ctx.storage.sql.exec('UPDATE token_replay SET next_generation = MAX(next_generation, COALESCE((SELECT MAX(generation) FROM token_registry), 0)) WHERE id = 1');
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS admissions (id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, kind TEXT NOT NULL, completed INTEGER NOT NULL DEFAULT 0)');
+      ctx.storage.sql.exec('CREATE INDEX IF NOT EXISTS admissions_outstanding ON admissions(id) WHERE completed = 0');
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS retirement (id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, reason TEXT NOT NULL, operator TEXT NOT NULL, request_id TEXT NOT NULL, created_at TEXT NOT NULL, state TEXT NOT NULL, evidence TEXT NOT NULL)');
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS retirement_admissions (id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, kind TEXT NOT NULL)');
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS bridge_cutovers (id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, operator TEXT NOT NULL, request_id TEXT NOT NULL, evidence TEXT NOT NULL, state TEXT NOT NULL, proof TEXT, commit_operator TEXT, commit_request_id TEXT)');
@@ -959,6 +960,20 @@ export class OperationsState extends DurableObject<Env> {
     return { epoch: state.epoch, maintenance: !!state.maintenance, outstanding };
   }
 
+  retentionMetrics(): { registryCountLowerBound: number; registryCountCapped: boolean; tokenWritersLowerBound: number; tokenWritersCapped: boolean; admissionsCountLowerBound: number; admissionsCountCapped: boolean; admissionsOutstandingLowerBound: number; admissionsOutstandingCapped: boolean; databaseBytes: number } {
+    const sql = this.ctx.storage.sql;
+    // Never enumerate token IDs or unbounded history. Counts at the limit are lower bounds.
+    const registry = sql.exec('SELECT 1 FROM token_registry LIMIT 1001').toArray().length;
+    const writers = sql.exec('SELECT 1 FROM token_writers LIMIT 1001').toArray().length;
+    const admissions = sql.exec('SELECT 1 FROM admissions LIMIT 1001').toArray().length;
+    const outstanding = sql.exec('SELECT 1 FROM admissions WHERE completed = 0 LIMIT 1001').toArray().length;
+    return { registryCountLowerBound: registry, registryCountCapped: registry === 1001,
+      tokenWritersLowerBound: writers, tokenWritersCapped: writers === 1001,
+      admissionsCountLowerBound: admissions, admissionsCountCapped: admissions === 1001,
+      admissionsOutstandingLowerBound: outstanding, admissionsOutstandingCapped: outstanding === 1001,
+      databaseBytes: sql.databaseSize };
+  }
+
   outstandingAdmissions(input: { after?: string; limit: number }): Array<{ id: string; epoch: number; kind: string }> {
     if (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 100 ||
         (input.after !== undefined && (typeof input.after !== 'string' || input.after.length > 256))) {
@@ -1283,6 +1298,11 @@ export class OperationsManifest extends WorkerEntrypoint<Env> {
 /** Target-side append-only record of a verified replacement observation. */
 export class OperationsEvidence extends WorkerEntrypoint<Env> {
   recordReplacementEvidence(input: { id: string; epoch: number; evidence: ReplacementEvidence }) { return this.env.OPERATIONS.getByName('control').recordReplacementEvidence(input); }
+}
+
+/** Aggregate-only read binding for a private retention watchdog. */
+export class OperationsMetrics extends WorkerEntrypoint<Env> {
+  retentionMetrics() { return this.env.OPERATIONS.getByName('control').retentionMetrics(); }
 }
 
 /** Only an authenticated administrative entrypoint should be bound to this service. */
