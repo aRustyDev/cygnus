@@ -892,6 +892,25 @@ test('scheduler history is immutable and reports gaps before reconciliation', as
   await assert.rejects(state.recordSchedulerHistory({ revision: 2, snapshot: '{"jobs":[1]}' }), /history differs/);
 });
 
+test('scheduler archive inspection verifies one exact revision and fails closed on missing or changing data', async () => {
+  const state = fixture();
+  await state.recordSchedulerHistory({ revision: 1, snapshot: '{"jobs":[]}' });
+  assert.deepEqual(await state.inspectSchedulerHistoryArchive({ revision: 1 }), { revision: 1, match: true });
+  assert.deepEqual(await state.inspectSchedulerHistoryArchive({ revision: 2 }), { revision: 2, match: false });
+  await assert.rejects(state.inspectSchedulerHistoryArchive({ revision: 0 }), /invalid/);
+  const get = state.env.OPERATIONS_ARCHIVE.get;
+  state.env.OPERATIONS_ARCHIVE.get = async () => null;
+  assert.equal((await state.inspectSchedulerHistoryArchive({ revision: 1 })).match, false);
+  state.env.OPERATIONS_ARCHIVE.get = async () => ({ text: async () => '{}' });
+  assert.equal((await state.inspectSchedulerHistoryArchive({ revision: 1 })).match, false);
+  state.env.OPERATIONS_ARCHIVE.get = async key => {
+    const object = await get(key);
+    state.ctx.storage.sql.exec('UPDATE scheduler_history SET snapshot = ? WHERE revision = 1', '{}');
+    return object;
+  };
+  assert.equal((await state.inspectSchedulerHistoryArchive({ revision: 1 })).match, false);
+});
+
 test('scheduler history reconciles lost acknowledgements when the archive locks existing objects', async () => {
   const state = fixture();
   const archive = state.env.OPERATIONS_ARCHIVE;

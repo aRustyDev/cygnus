@@ -115,8 +115,19 @@ export class TokenRecord extends DurableObject<Env> {
     try {
       const pending = this.ctx.storage.sql.exec('SELECT id FROM audit_outbox LIMIT 1').toArray().length;
       if (pending && await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(Date.now() + 1000);
-      const active = this.ctx.storage.sql.exec('SELECT id FROM token WHERE expires_at > ? LIMIT 1', Date.now()).toArray().length;
-      if (!pending && !active) await this.env.OPERATIONS.removeTokenIfIdle({ id: this.ctx.id.toString(), generation });
+      // Clear expired identity payloads only after the local audit outbox has
+      // drained. This is logical data minimization, not whole-object storage
+      // reclamation; the independent writer/generation fence still decides
+      // whether the registry entry can be removed.
+      const idle = this.ctx.storage.transactionSync(() => {
+        const sql = this.ctx.storage.sql;
+        const now = Date.now();
+        if (sql.exec('SELECT id FROM audit_outbox LIMIT 1').toArray().length ||
+            sql.exec('SELECT id FROM token WHERE expires_at > ? LIMIT 1', now).toArray().length) return false;
+        sql.exec('DELETE FROM token WHERE expires_at <= ?', now);
+        return true;
+      });
+      if (idle) await this.env.OPERATIONS.removeTokenIfIdle({ id: this.ctx.id.toString(), generation });
     } finally { await this.env.OPERATIONS.finish({ id }); }
   }
 

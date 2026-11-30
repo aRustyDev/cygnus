@@ -681,6 +681,18 @@ export class OperationsState extends DurableObject<Env> {
     return { revision: latest?.revision ?? 0, snapshot: latest?.snapshot ?? null, complete: !!latest && count === latest.revision };
   }
 
+  // Observes one retained revision; this is not a completeness or restore proof.
+  async inspectSchedulerHistoryArchive(input: { revision: number }): Promise<{ revision: number; match: boolean }> {
+    if (!Number.isSafeInteger(input.revision) || input.revision < 1) throw new Error('invalid scheduler history revision');
+    const read = () => this.ctx.storage.sql.exec<{ snapshot: string }>('SELECT snapshot FROM scheduler_history WHERE revision = ?', input.revision).toArray()[0];
+    const before = read();
+    if (!before) return { revision: input.revision, match: false };
+    const archived = await this.env.OPERATIONS_ARCHIVE.get(`scheduler-history/${input.revision}.json`);
+    const match = !!archived && await archived.text() === JSON.stringify({ revision: input.revision, snapshot: before.snapshot });
+    const after = read();
+    return { revision: input.revision, match: match && !!after && after.snapshot === before.snapshot };
+  }
+
   beginRecoveryManifest(input: { id: string; path: string; evidence: string; operator: string; requestId: string; attested: boolean }): void {
     if (!/^[0-9a-f-]{36}$/i.test(input.id) || !input.path || !input.evidence?.trim() || input.evidence.length > 2048 || !input.operator || !input.requestId || input.attested !== true) throw new Error('invalid recovery manifest request');
     this.ctx.storage.transactionSync(() => {
@@ -1389,6 +1401,7 @@ export class OperationsAdmin extends WorkerEntrypoint<Env> {
   cancelBootstrap(input: { id: string }) { return this.state().cancelBootstrap(input); }
   quarantinePage(input: { after?: string; limit: number }) { return this.state().quarantinePage(input); }
   schedulerHistoryStatus() { return this.state().schedulerHistoryStatus(); }
+  inspectSchedulerHistoryArchive(input: { revision: number }) { return this.state().inspectSchedulerHistoryArchive(input); }
   outstandingAdmissions(input: { after?: string; limit: number }) { return this.state().outstandingAdmissions(input); }
   pause() { return this.state().pause(); }
   createRestorePreview(input: RestorePreview) { return this.state().createRestorePreview(input); }

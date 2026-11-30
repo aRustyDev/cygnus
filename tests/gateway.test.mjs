@@ -499,6 +499,24 @@ test('scheduler reconciliation rejects archive gaps, pending history and rolled 
   assert.equal((await report()).matches, false);
 });
 
+test('scheduler archive inspection is authenticated, bounded and fails when maintenance changes', async () => {
+  let maintenance = true, bookmark = 'one', calls = 0, change = false;
+  const tested = { ...env, IDENTITY: { ...env.IDENTITY, verifyOperator: async () => ({ role: 'admin', subject: 'operator' }) },
+    OPERATIONS_ADMIN: { status: async () => ({ maintenance, outstanding: 0, epoch: 1 }), currentBookmark: async () => bookmark,
+      inspectSchedulerHistoryArchive: async ({ revision }) => { calls++; if (change) bookmark = 'two'; return { revision, match: true }; } },
+    AUDIT_OPERATOR: { record: async () => {} } };
+  const headers = { authorization: 'Bearer jwt', 'x-cygnus-operator-role': 'admin' };
+  const request = query => gateway.fetch(req(`operations/inspect-scheduler-archive${query}`, { headers }), tested);
+  assert.equal((await gateway.fetch(req('operations/inspect-scheduler-archive?revision=1'), tested)).status, 403);
+  for (const query of ['', '?revision=0', '?revision=-1', '?revision=1.5', '?revision=01', '?revision=9007199254740992']) assert.equal((await request(query)).status, 400);
+  maintenance = false; assert.equal((await request('?revision=1')).status, 409);
+  maintenance = true;
+  const response = await request('?revision=1');
+  assert.deepEqual((await response.json()).data, { revision: 1, match: true, epoch: 1, operationsBookmark: 'one', coverage: 'single_revision', restoreAuthorized: false });
+  assert.equal(calls, 1);
+  change = true; assert.equal((await request('?revision=1')).status, 409);
+});
+
 test('quarantine inventory and reapplication require authenticated operator access', async () => {
   let applied = 0;
   const jobId = 'a'.repeat(36);

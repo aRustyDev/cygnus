@@ -219,10 +219,16 @@ test('token outbox is indexed before mutation and can be rearmed after alarm exh
   assert.equal(removed, 0);
   db.exec('DELETE FROM audit_outbox');
   await record.rearmOutbox(1);
-  assert.equal(removed, 0);
+  assert.equal(removed, 0, 'an active token stays indexed after audit drains');
+  db.prepare('INSERT INTO audit_outbox VALUES (?, ?)').run('late', '{}');
   db.exec('UPDATE token SET expires_at = 0');
   await record.rearmOutbox(1);
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM token').get().count, 1, 'pending audit prevents cleanup');
+  assert.equal(removed, 0);
+  db.exec('DELETE FROM audit_outbox');
+  await record.rearmOutbox(1);
   assert.equal(removed, 1);
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM token').get().count, 0, 'drained expired identity is removed');
 });
 
 test('delayed token index writes prevent cleanup while a token mutation is in flight', async () => {
@@ -275,6 +281,40 @@ test('delayed token index writes prevent cleanup while a token mutation is in fl
   await record.rearmOutbox(generation);
   assert.equal(control.nextTokenBatch().length, 0);
   assert.equal(control.hasRegisteredToken({ id: objectId }), false, 'only drained, inactive token is removed');
+});
+
+test('expired payload cleanup can safely retry after an uncertain registry removal', async () => {
+  for (const removedBeforeFailure of [false, true]) {
+    const db = new DatabaseSync(':memory:');
+    let calls = 0;
+    let indexed = true;
+    const OPERATIONS = {
+      begin: async () => {}, finish: async () => {},
+      removeTokenIfIdle: async () => {
+        calls++;
+        if (calls === 1) {
+          if (removedBeforeFailure) indexed = false;
+          throw new Error('registry unavailable');
+        }
+        const existed = indexed;
+        indexed = false;
+        return existed;
+      },
+    };
+    const storage = {
+      getAlarm: async () => null, setAlarm: async () => {},
+      transactionSync(fn) { db.exec('BEGIN'); try { const value = fn(); db.exec('COMMIT'); return value; } catch (error) { db.exec('ROLLBACK'); throw error; } },
+      sql: { exec(query, ...params) { const stmt = db.prepare(query); const rows = stmt.columns().length ? stmt.all(...params) : (stmt.run(...params), []); return { toArray: () => rows }; } },
+    };
+    const record = new TokenRecord({ storage, id: { toString: () => 'a'.repeat(64) } }, { OPERATIONS });
+    db.prepare('INSERT INTO token (id, role, subject, expires_at, epoch) VALUES (1, ?, ?, ?, 1)').run('ops', 'expired-workload', 0);
+    await assert.rejects(record.rearmOutbox(1), /registry unavailable/);
+    assert.equal(indexed, !removedBeforeFailure, 'a lost acknowledgement may follow either registry outcome');
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM token').get().count, 0);
+    await record.rearmOutbox(1);
+    assert.equal(indexed, false);
+    assert.equal(calls, 2);
+  }
 });
 
 test('identity alarm finishes local admission on audit timeout while the fenced journal remains outstanding', async () => {
