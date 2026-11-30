@@ -1,0 +1,205 @@
+import { createSchedulerHistorySegment, verifySchedulerHistorySegment, type SchedulerHistorySegmentIdentity } from './scheduler-history-v2';
+import { verifyMigrationEvidence, type VerifiedMigrationEvidence } from './scheduler-history-receipt';
+
+// Experimental import/read-through building block. It is not a Scheduler, a
+// restore protocol, or an authorization to activate a migrated namespace.
+// Limits keep complete-chain lookup within a single bounded Worker invocation.
+const MAX_REVISIONS = 16;
+const MAX_SNAPSHOT_BYTES = 512 * 1024;
+const MAX_JOBS = 2048;
+const MAX_BATCH = 50;
+const MAX_ARCHIVE_BYTES = 8 * 1024 * 1024;
+const encoder = new TextEncoder();
+const uuid = /^[0-9a-zA-Z][0-9a-zA-Z._:-]{0,127}$/;
+const tag = /^hmac-sha256:v2:[0-9a-f]{64}$/;
+
+interface Storage {
+  sql: { exec(query: string, ...bindings: (string | number | null)[]): { toArray(): unknown[] } };
+  transactionSync<T>(operation: () => T): T;
+}
+interface Archive { get(key: string): Promise<{ size: number; text(): Promise<string> } | null> }
+interface TargetConfig { sourceNamespace: string; targetNamespace: string; migrationId: string; keyId: string; epoch: number; anchorId: string; anchorKeyId: string; anchorPublicKey: string; receiptKeyId: string; receiptPublicKey: string; anchor: string; receipt: string; key: string }
+type StoredConfig = VerifiedMigrationEvidence;
+type State = { config: StoredConfig; phase: 'segments' | 'indexing' | 'indexed'; revision: number; previous: string | null; pending: string | null; jobCount: number; cursor: number };
+type JobRow = { id: string; path: string; state: string; job: string };
+type Snapshot = { schedules: unknown[]; pendingSchedules: unknown[]; jobs: JobRow[]; adoption: unknown[] };
+type IndexRow = { job_id: string; revision: number; ordinal: number; identity_tag: string; payload_tag: string; segment_commitment: string; previous_commitment: string | null };
+
+function fail(message: string): never { throw new Error(`scheduler history target: ${message}`); }
+function byteLength(value: string): number { return encoder.encode(value).byteLength; }
+
+// The legacy snapshot is JSON produced by the Scheduler, with inner job JSON
+// stored as a string. Bound structural amplification before JSON.parse.
+function parseSnapshot(value: string): Snapshot {
+  if (typeof value !== 'string' || value.length > MAX_SNAPSHOT_BYTES || byteLength(value) > MAX_SNAPSHOT_BYTES) fail('snapshot oversized');
+  let quoted = false, escaped = false, depth = 0, structural = 0;
+  for (const char of value) {
+    if (quoted) {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') quoted = false;
+    } else if (char === '"') quoted = true;
+    else if (char === '{' || char === '[') { if (++depth > 16 || ++structural > 30000) fail('snapshot structure oversized'); }
+    else if (char === '}' || char === ']') { if (--depth < 0 || ++structural > 30000) fail('invalid snapshot structure'); }
+    else if (char === ',' && ++structural > 30000) fail('snapshot structure oversized');
+  }
+  if (quoted || depth !== 0) fail('invalid snapshot structure');
+  let parsed: unknown;
+  try { parsed = JSON.parse(value); } catch { return fail('invalid snapshot'); }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || JSON.stringify(parsed) !== value) fail('noncanonical snapshot');
+  const snapshot = parsed as Snapshot;
+  if (Object.keys(snapshot).sort().join(',') !== 'adoption,jobs,pendingSchedules,schedules' ||
+      !Array.isArray(snapshot.jobs) || snapshot.jobs.length > MAX_JOBS || !Array.isArray(snapshot.schedules) || snapshot.schedules.length > MAX_JOBS ||
+      !Array.isArray(snapshot.pendingSchedules) || snapshot.pendingSchedules.length > MAX_JOBS || !Array.isArray(snapshot.adoption) || snapshot.adoption.length > MAX_JOBS) fail('invalid snapshot schema');
+  let last = '';
+  for (const row of snapshot.jobs) {
+    if (!row || typeof row !== 'object' || Object.keys(row).sort().join(',') !== 'id,job,path,state' || !uuid.test(row.id) ||
+        row.id <= last || typeof row.path !== 'string' || !row.path || row.path.length > 512 ||
+        typeof row.state !== 'string' || !['reserved', 'issuing', 'needs_recovery', 'recovering', 'quarantining', 'complete', 'superseded'].includes(row.state) ||
+        typeof row.job !== 'string' || row.job.length > 16384) fail('invalid job record');
+    let job: unknown;
+    try { job = JSON.parse(row.job); } catch { return fail('invalid job payload'); }
+    if (!job || typeof job !== 'object' || Array.isArray(job) || JSON.stringify(job) !== row.job) fail('invalid job payload');
+    const details = job as Record<string, unknown>;
+    if (details.jobId !== row.id || details.path !== row.path || details.state !== row.state ||
+        typeof details.accountId !== 'string' || !details.accountId || details.accountId.length > 128 ||
+        typeof details.serviceTokenId !== 'string' || !details.serviceTokenId || details.serviceTokenId.length > 128) fail('job identity differs');
+    last = row.id;
+  }
+  return snapshot;
+}
+
+async function signingKey(secret: string): Promise<CryptoKey> {
+  if (typeof secret !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(secret)) fail('invalid key');
+  let decoded: string;
+  try { decoded = atob(secret); } catch { return fail('invalid key'); }
+  if (decoded.length !== 32 || btoa(decoded) !== secret) fail('invalid key');
+  return crypto.subtle.importKey('raw', Uint8Array.from(decoded, c => c.charCodeAt(0)), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+}
+async function digest(key: CryptoKey, domain: string, parts: unknown[]): Promise<string> {
+  const mac = await crypto.subtle.sign('HMAC', key, encoder.encode(JSON.stringify([domain, ...parts])));
+  return Array.from(new Uint8Array(mac), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+async function jobTags(key: CryptoKey, row: JobRow): Promise<{ identity: string; payload: string }> {
+  const job = JSON.parse(row.job) as { accountId: string; serviceTokenId: string };
+  return { identity: await digest(key, 'cygnus.scheduler-target.job-identity.v1', [row.id, row.path, job.accountId.toLowerCase(), job.serviceTokenId.toLowerCase()]),
+    payload: await digest(key, 'cygnus.scheduler-target.job-payload.v1', [row.id, row.path, row.state, row.job]) };
+}
+
+export class SchedulerHistoryTarget {
+  constructor(private storage: Storage, private archive: Archive, private config: TargetConfig) {
+    storage.sql.exec('CREATE TABLE IF NOT EXISTS scheduler_target_import (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL)');
+    storage.sql.exec('CREATE TABLE IF NOT EXISTS scheduler_target_jobs (job_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, ordinal INTEGER NOT NULL, identity_tag TEXT NOT NULL, payload_tag TEXT NOT NULL, segment_commitment TEXT NOT NULL, previous_commitment TEXT)');
+  }
+  private state(): State | null {
+    const row = this.storage.sql.exec('SELECT state FROM scheduler_target_import WHERE id = 1').toArray()[0] as { state: string } | undefined;
+    return row ? JSON.parse(row.state) as State : null;
+  }
+  private async trusted(): Promise<StoredConfig> {
+    const { sourceNamespace, targetNamespace, migrationId, keyId, epoch, anchorId, anchorKeyId, anchorPublicKey, receiptKeyId, receiptPublicKey, key } = this.config;
+    const config = await verifyMigrationEvidence(this.config.anchor, this.config.receipt,
+      { sourceNamespace, targetNamespace, migrationId, keyId, epoch, anchorId, anchorKeyId, anchorPublicKey, receiptKeyId, receiptPublicKey, historyKey: key });
+    if (config.end > MAX_REVISIONS) fail('invalid target configuration');
+    return config;
+  }
+  private current(config: StoredConfig): State {
+    const state = this.state();
+    if (!state || JSON.stringify(state.config) !== JSON.stringify(config) ||
+        !Number.isSafeInteger(state.revision) || state.revision < 1 || state.revision > state.config.end ||
+        (state.revision === 1 ? state.previous !== null : typeof state.previous !== 'string' || !tag.test(state.previous)) ||
+        !Number.isSafeInteger(state.jobCount) || state.jobCount < 0 || state.jobCount > MAX_JOBS ||
+        !Number.isSafeInteger(state.cursor) || state.cursor < 0 || state.cursor > state.jobCount ||
+        (state.phase === 'segments' ? state.pending !== null || state.cursor !== 0 || state.jobCount !== 0 :
+          state.phase === 'indexing' ? typeof state.pending !== 'string' || !tag.test(state.pending) :
+          state.phase === 'indexed' ? state.revision !== state.config.end || state.pending !== state.config.finalCommitment || state.cursor !== 0 || state.jobCount !== 0 : true)) fail('target state unavailable');
+    return state;
+  }
+  private identity(state: State): SchedulerHistorySegmentIdentity {
+    const { sourceNamespace, targetNamespace, migrationId, keyId, epoch } = state.config;
+    return { sourceNamespace, targetNamespace, migrationId, keyId, epoch, firstRevision: state.revision, previousCommitment: state.previous };
+  }
+  private async segment(state: State): Promise<{ commitment: string; snapshot: Snapshot }> {
+    const object = await this.archive.get(`scheduler-history-v2/${state.config.targetNamespace}/${state.config.migrationId}/${state.revision}.json`);
+    if (!object || !Number.isSafeInteger(object.size) || object.size < 1 || object.size > MAX_ARCHIVE_BYTES) fail('archive unavailable or oversized');
+    const serialized = await object.text();
+    if (byteLength(serialized) !== object.size) fail('archive size differs');
+    const verified = await verifySchedulerHistorySegment(serialized, this.identity(state), this.config.key);
+    if (verified.records.length !== 1 || verified.records[0].revision !== state.revision) fail('archive revision differs');
+    return { commitment: verified.commitment, snapshot: parseSnapshot(verified.records[0].snapshot) };
+  }
+  private cas(before: State, after: State): void {
+    this.storage.transactionSync(() => {
+      if (JSON.stringify(this.state()) !== JSON.stringify(before)) fail('import cursor changed');
+      this.storage.sql.exec('UPDATE scheduler_target_import SET state = ? WHERE id = 1', JSON.stringify(after));
+    });
+  }
+  async begin(): Promise<void> {
+    const config = await this.trusted();
+    // Validate key and all codec identity fields before persisting anything.
+    await createSchedulerHistorySegment({ sourceNamespace: config.sourceNamespace, targetNamespace: config.targetNamespace, migrationId: config.migrationId,
+      keyId: config.keyId, epoch: config.epoch, firstRevision: 1, previousCommitment: null }, [{ revision: 1, snapshot: '{}' }], this.config.key);
+    this.storage.transactionSync(() => {
+      const previous = this.state();
+      if (previous) { if (JSON.stringify(previous.config) !== JSON.stringify(config)) fail('target already initialized'); return; }
+      if (this.storage.sql.exec('SELECT job_id FROM scheduler_target_jobs LIMIT 1').toArray().length) fail('target index is not empty');
+      const state: State = { config, phase: 'segments', revision: 1, previous: null, pending: null, jobCount: 0, cursor: 0 };
+      this.storage.sql.exec('INSERT INTO scheduler_target_import (id, state) VALUES (1, ?)', JSON.stringify(state));
+    });
+  }
+  async importRevision(expectedRevision: number): Promise<void> {
+    const state = this.current(await this.trusted());
+    if (state.phase !== 'segments' || state.revision !== expectedRevision) fail('import revision unavailable');
+    const segment = await this.segment(state);
+    if (state.revision === state.config.end && segment.commitment !== state.config.finalCommitment) fail('final commitment differs');
+    this.cas(state, { ...state, phase: 'indexing', pending: segment.commitment, jobCount: segment.snapshot.jobs.length, cursor: 0 });
+  }
+  async indexBatch(expectedRevision: number, limit = MAX_BATCH): Promise<void> {
+    const state = this.current(await this.trusted());
+    if (state.phase !== 'indexing' || state.revision !== expectedRevision || !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_BATCH) fail('index batch unavailable');
+    const segment = await this.segment(state);
+    if (segment.commitment !== state.pending || segment.snapshot.jobs.length !== state.jobCount) fail('indexed segment differs');
+    const end = Math.min(state.cursor + limit, state.jobCount), signing = await signingKey(this.config.key);
+    const entries = await Promise.all(segment.snapshot.jobs.slice(state.cursor, end).map(async (row, i) => ({ row, ordinal: state.cursor + i, ...await jobTags(signing, row) })));
+    this.storage.transactionSync(() => {
+      if (JSON.stringify(this.state()) !== JSON.stringify(state)) fail('import cursor changed');
+      for (const entry of entries) {
+        const old = this.storage.sql.exec('SELECT identity_tag FROM scheduler_target_jobs WHERE job_id = ?', entry.row.id).toArray()[0] as { identity_tag: string } | undefined;
+        if (old && old.identity_tag !== entry.identity) fail('job identity conflict');
+        this.storage.sql.exec(`INSERT INTO scheduler_target_jobs VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(job_id) DO UPDATE SET revision=excluded.revision, ordinal=excluded.ordinal, payload_tag=excluded.payload_tag, segment_commitment=excluded.segment_commitment, previous_commitment=excluded.previous_commitment`,
+          entry.row.id, state.revision, entry.ordinal, entry.identity, entry.payload, segment.commitment, state.previous);
+      }
+      const done = end === state.jobCount, last = state.revision === state.config.end;
+      const after: State = done ? { ...state, phase: last ? 'indexed' : 'segments', revision: last ? state.revision : state.revision + 1,
+        previous: last ? state.previous : segment.commitment, pending: last ? segment.commitment : null, jobCount: 0, cursor: 0 } : { ...state, cursor: end };
+      this.storage.sql.exec('UPDATE scheduler_target_import SET state = ? WHERE id = 1', JSON.stringify(after));
+    });
+  }
+  async status(): Promise<{ phase: State['phase']; revision: number; cursor: number; evidenceScope: 'historical'; currentArchiveVerified: false; currentSourceVerified: false; activationAuthorized: false; restoreAuthorized: false }> {
+    const state = this.current(await this.trusted());
+    return { phase: state.phase, revision: state.revision, cursor: state.cursor, evidenceScope: 'historical', currentArchiveVerified: false, currentSourceVerified: false, activationAuthorized: false, restoreAuthorized: false };
+  }
+  /** Recheck the entire bounded chain on every lookup; absence is never inferred from the local index alone. */
+  async readJob(jobId: string): Promise<{ job: unknown | null; coverage: 'anchored-revision-range'; throughRevision: number; currentSourceVerified: false; absenceAuthoritative: false; activationAuthorized: false; restoreAuthorized: false }> {
+    const state = this.current(await this.trusted());
+    if (state.phase !== 'indexed' || typeof jobId !== 'string' || !uuid.test(jobId)) fail('historical lookup unavailable');
+    let previous: string | null = null;
+    let candidate: { row: JobRow; revision: number; ordinal: number; commitment: string; previous: string | null; identity: string; payload: string } | null = null;
+    const signing = await signingKey(this.config.key);
+    for (let revision = 1; revision <= state.config.end; revision++) {
+      const segment = await this.segment({ ...state, revision, previous });
+      const ordinal = segment.snapshot.jobs.findIndex(row => row.id === jobId);
+      if (ordinal !== -1) {
+        const row = segment.snapshot.jobs[ordinal], tags = await jobTags(signing, row);
+        if (candidate && candidate.identity !== tags.identity) fail('job identity conflict');
+        candidate = { row, revision, ordinal, commitment: segment.commitment, previous, ...tags };
+      }
+      previous = segment.commitment;
+    }
+    if (previous !== state.config.finalCommitment || JSON.stringify(this.current(await this.trusted())) !== JSON.stringify(state)) fail('history chain changed');
+    const index = this.storage.sql.exec('SELECT job_id, revision, ordinal, identity_tag, payload_tag, segment_commitment, previous_commitment FROM scheduler_target_jobs WHERE job_id = ?', jobId).toArray()[0] as IndexRow | undefined;
+    if ((!candidate && index) || (candidate && (!index || index.revision !== candidate.revision || index.ordinal !== candidate.ordinal ||
+        index.identity_tag !== candidate.identity || index.payload_tag !== candidate.payload || index.segment_commitment !== candidate.commitment || index.previous_commitment !== candidate.previous))) fail('historical index differs');
+    return { job: candidate ? JSON.parse(candidate.row.job) : null, coverage: 'anchored-revision-range', throughRevision: state.config.end,
+      currentSourceVerified: false, absenceAuthoritative: false, activationAuthorized: false, restoreAuthorized: false };
+  }
+}
