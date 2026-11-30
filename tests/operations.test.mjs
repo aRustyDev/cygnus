@@ -29,7 +29,7 @@ function fixture(db = new DatabaseSync(':memory:')) {
   const archived = new Map();
   const OPERATIONS_ARCHIVE = {
     async put(key, value) { if (archived.has(key)) return null; archived.set(key, value); return {}; },
-    async get(key) { const value = archived.get(key); return value === undefined ? null : { text: async () => value }; },
+    async get(key) { const value = archived.get(key); return value === undefined ? null : { size: Buffer.byteLength(value), text: async () => value }; },
     async head(key) { return archived.has(key) ? {} : null; },
   };
   return new OperationsState({ storage, blockConcurrencyWhile: (fn) => fn() }, { OPERATIONS_ARCHIVE });
@@ -924,6 +924,51 @@ test('scheduler high-water preserves a missing middle revision for inventory', a
   assert.equal((await state.inspectSchedulerHistoryArchive({ revision: 2 })).match, false);
   assert.equal((await state.inspectSchedulerHistoryArchive({ revision: 3 })).match, true);
   assert.equal(state.schedulerHistoryStatus().complete, false);
+});
+
+test('scheduler migration exports only contiguous archive-verified pages under its sole recovery admission', async () => {
+  const state = fixture();
+  await state.recordSchedulerHistory({ revision: 1, snapshot: '{"jobs":[]}' });
+  await state.recordSchedulerHistory({ revision: 2, snapshot: '{"jobs":[1]}' });
+  state.pause();
+  const admission = state.beginSchedulerHistoryRecovery({ id: 'migration' });
+  state.currentBookmark = async () => 'bookmark';
+  const input = { id: admission.id, epoch: admission.epoch, after: 0, limit: 1, end: 2, bookmark: 'bookmark' };
+  assert.deepEqual(await state.schedulerMigrationState(admission), { epoch: admission.epoch, bookmark: 'bookmark', end: 2, maintenance: true, outstanding: 1 });
+  const otherAdmission = state.beginSchedulerHistoryRecovery({ id: 'other-recovery' });
+  await assert.rejects(state.schedulerMigrationState(admission), /fence changed/);
+  state.finishRecovery(otherAdmission);
+  assert.deepEqual(await state.schedulerMigrationPage(input), { records: [{ revision: 1, snapshot: '{"jobs":[]}' }], nextAfter: 1, end: 2, epoch: admission.epoch, bookmark: 'bookmark' });
+  assert.deepEqual((await state.schedulerMigrationPage({ ...input, after: 1 })).records, [{ revision: 2, snapshot: '{"jobs":[1]}' }]);
+  await assert.rejects(state.schedulerMigrationPage({ ...input, limit: 9 }), /invalid/);
+  await assert.rejects(state.schedulerMigrationPage({ ...input, end: 3 }), /fence changed/);
+  await assert.rejects(state.schedulerMigrationPage({ ...input, bookmark: 'old' }), /bookmark changed/);
+  const get = state.env.OPERATIONS_ARCHIVE.get;
+  state.env.OPERATIONS_ARCHIVE.get = async () => null;
+  await assert.rejects(state.schedulerMigrationPage(input), /archive missing/);
+  state.env.OPERATIONS_ARCHIVE.get = async () => ({ size: 1, text: async () => '{}' });
+  await assert.rejects(state.schedulerMigrationPage(input), /archive differs/);
+  state.env.OPERATIONS_ARCHIVE.get = async () => ({ size: 4 * 1024 * 1024 + 1, text: async () => { throw new Error('must not read oversized'); } });
+  await assert.rejects(state.schedulerMigrationPage(input), /oversized/);
+  state.env.OPERATIONS_ARCHIVE.get = async key => { const value = await get(key); state.finishRecovery(admission); return value; };
+  await assert.rejects(state.schedulerMigrationPage(input), /fence changed/);
+  await assert.rejects(state.schedulerMigrationState(admission), /fence changed/);
+});
+
+test('scheduler migration rejects bookmark drift and gaps across archive I/O', async () => {
+  const state = fixture();
+  await state.recordSchedulerHistory({ revision: 1, snapshot: '{}' });
+  await state.recordSchedulerHistory({ revision: 2, snapshot: '{}' });
+  state.pause();
+  const admission = state.beginSchedulerHistoryRecovery({ id: 'migration' });
+  let bookmark = 'before'; state.currentBookmark = async () => bookmark;
+  const input = { id: admission.id, epoch: admission.epoch, after: 0, limit: 2, end: 2, bookmark };
+  const get = state.env.OPERATIONS_ARCHIVE.get;
+  state.env.OPERATIONS_ARCHIVE.get = async key => { const value = await get(key); bookmark = 'after'; return value; };
+  await assert.rejects(state.schedulerMigrationPage(input), /bookmark changed/);
+  bookmark = 'before'; state.env.OPERATIONS_ARCHIVE.get = get;
+  state.ctx.storage.sql.exec('DELETE FROM scheduler_history WHERE revision = 1');
+  await assert.rejects(state.schedulerMigrationPage(input), /source missing/);
 });
 
 test('scheduler history reconciles lost acknowledgements when the archive locks existing objects', async () => {

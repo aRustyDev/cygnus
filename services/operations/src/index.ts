@@ -11,6 +11,7 @@ type RestorePreview = { id: string; target: 'vault' | 'scheduler'; bookmark: str
 type RestoreActor = { id: string; operator: string; requestId: string };
 type RecoveryManifest = { id: string; epoch: number; createdAt: string; path: string; accountId: string; serviceTokenId: string; probeUrl: string; consumers: Array<{ role: string; subject: string }>; schedulerRevision: number; schedulerBookmark: string; oldJobId: string | null; oldVersion: number | null; evidence: string; operator: string; attested: true };
 type ReplacementEvidence = { manifestId: string; replacementJobId: string; version: number; sourceEpoch: number; schedulerBookmark: string; schedulerRevision?: number; vaultBookmark: string; checkedAt: string; acknowledged: Array<{ role: string; subject: string }> };
+type SchedulerMigrationPage = { id: string; epoch: number; after: number; limit: number; bookmark: string; end: number };
 interface Env { OPERATIONS: DurableObjectNamespace<OperationsState>; OPERATIONS_ARCHIVE: R2Bucket }
 
 /** State in this namespace must never be included in a vault or scheduler restore. */
@@ -696,6 +697,64 @@ export class OperationsState extends DurableObject<Env> {
     const match = !!archived && await archived.text() === JSON.stringify({ revision: input.revision, snapshot: before.snapshot });
     const after = read();
     return { revision: input.revision, match: match && !!after && after.snapshot === before.snapshot };
+  }
+
+  // Private migration source. A dedicated recovery admission keeps the source
+  // paused; this method never mutates history or releases that admission.
+  private schedulerMigrationFence(input: { id: string; epoch: number }): { end: number } {
+    this.assertNotRetired();
+    const status = this.status();
+    const admission = this.ctx.storage.sql.exec<{ epoch: number; kind: string; completed: number }>('SELECT epoch, kind, completed FROM admissions WHERE id = ?', input.id).toArray()[0];
+    if (!status.maintenance || status.epoch !== input.epoch || status.outstanding !== 1 || !admission ||
+        admission.epoch !== input.epoch || admission.completed !== 0 || admission.kind !== 'scheduler-history-recovery') throw new Error('conflict: scheduler migration fence changed');
+    return { end: this.schedulerHistoryHighWater() };
+  }
+
+  async schedulerMigrationState(input: { id: string; epoch: number }): Promise<{ epoch: number; bookmark: string; end: number; maintenance: true; outstanding: 1 }> {
+    if (!input || typeof input.id !== 'string' || !input.id || input.id.length > 128 || !Number.isSafeInteger(input.epoch) || input.epoch < 1) throw new Error('invalid scheduler migration admission');
+    const before = this.schedulerMigrationFence(input);
+    const bookmark = await this.currentBookmark();
+    if (!bookmark || bookmark.length > 1024 || this.schedulerMigrationFence(input).end !== before.end) throw new Error('conflict: scheduler migration state changed');
+    if (await this.currentBookmark() !== bookmark || this.schedulerMigrationFence(input).end !== before.end) throw new Error('conflict: scheduler migration state changed');
+    return { epoch: input.epoch, bookmark, end: before.end, maintenance: true, outstanding: 1 };
+  }
+
+  async schedulerMigrationPage(input: SchedulerMigrationPage): Promise<{ records: Array<{ revision: number; snapshot: string }>; nextAfter: number | null; end: number; bookmark: string; epoch: number }> {
+    const maxRecordBytes = 4 * 1024 * 1024, maxPageBytes = 8 * 1024 * 1024;
+    if (!input || typeof input.id !== 'string' || !input.id || input.id.length > 128 ||
+        !Number.isSafeInteger(input.epoch) || input.epoch < 1 || !Number.isSafeInteger(input.after) || input.after < 0 ||
+        !Number.isSafeInteger(input.end) || input.end < input.after || !Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 8 ||
+        typeof input.bookmark !== 'string' || !input.bookmark || input.bookmark.length > 1024) throw new Error('invalid scheduler migration page');
+    const checkFence = () => {
+      if (this.schedulerMigrationFence(input).end !== input.end) throw new Error('conflict: scheduler migration fence changed');
+    };
+    checkFence();
+    if (await this.currentBookmark() !== input.bookmark) throw new Error('conflict: scheduler migration bookmark changed');
+    checkFence();
+    const records: Array<{ revision: number; snapshot: string }> = [];
+    let bytes = 0;
+    while (records.length < input.limit && input.after + records.length < input.end) {
+      const revision = input.after + records.length + 1;
+      const size = this.ctx.storage.sql.exec<{ bytes: number }>('SELECT length(CAST(snapshot AS BLOB)) AS bytes FROM scheduler_history WHERE revision = ?', revision).toArray()[0];
+      if (!size || !Number.isSafeInteger(size.bytes) || size.bytes < 1 || size.bytes > maxRecordBytes) throw new Error('conflict: scheduler migration source missing or oversized');
+      const row = this.ctx.storage.sql.exec<{ snapshot: string }>('SELECT snapshot FROM scheduler_history WHERE revision = ?', revision).toArray()[0];
+      if (!row) throw new Error('conflict: scheduler migration source missing');
+      const archive = await this.env.OPERATIONS_ARCHIVE.get(`scheduler-history/${revision}.json`);
+      if (!archive || !Number.isSafeInteger(archive.size) || archive.size < 1 || archive.size > maxRecordBytes) throw new Error('conflict: scheduler migration archive missing or oversized');
+      if (bytes + archive.size > maxPageBytes) break;
+      if (await archive.text() !== JSON.stringify({ revision, snapshot: row.snapshot })) throw new Error('conflict: scheduler migration archive differs');
+      bytes += archive.size;
+      records.push({ revision, snapshot: row.snapshot });
+      checkFence();
+    }
+    if (await this.currentBookmark() !== input.bookmark) throw new Error('conflict: scheduler migration bookmark changed');
+    checkFence();
+    for (const record of records) {
+      const current = this.ctx.storage.sql.exec<{ snapshot: string }>('SELECT snapshot FROM scheduler_history WHERE revision = ?', record.revision).toArray()[0];
+      if (!current || current.snapshot !== record.snapshot) throw new Error('conflict: scheduler migration source changed');
+    }
+    const last = input.after + records.length;
+    return { records, nextAfter: last < input.end ? last : null, end: input.end, bookmark: input.bookmark, epoch: input.epoch };
   }
 
   beginRecoveryManifest(input: { id: string; path: string; evidence: string; operator: string; requestId: string; attested: boolean }): void {
@@ -1393,6 +1452,12 @@ export class OperationsEvidence extends WorkerEntrypoint<Env> {
 /** Aggregate-only read binding for a private retention watchdog. */
 export class OperationsMetrics extends WorkerEntrypoint<Env> {
   retentionMetrics() { return this.env.OPERATIONS.getByName('control').retentionMetrics(); }
+}
+
+/** Private read-only history source for a fenced migration coordinator. */
+export class OperationsMigration extends WorkerEntrypoint<Env> {
+  sourceState(input: { id: string; epoch: number }) { return this.env.OPERATIONS.getByName('control').schedulerMigrationState(input); }
+  historyPage(input: SchedulerMigrationPage) { return this.env.OPERATIONS.getByName('control').schedulerMigrationPage(input); }
 }
 
 /** Only an authenticated administrative entrypoint should be bound to this service. */
