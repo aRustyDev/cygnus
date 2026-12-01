@@ -10,8 +10,10 @@ export default defineConfig({ worker: {
     GATE_ADMIN: bindings.worker({ worker: 'cygnus-v2-gate-placeholder', exportName: 'IssuanceGateAdmin' }),
     GATE_RESTORE: bindings.worker({ worker: 'cygnus-v2-gate-placeholder', exportName: 'IssuanceGateRestore' }),
     OPERATIONS_CONTROL: bindings.worker({ worker: 'cygnus-v2-control-placeholder', exportName: 'V2OperationsRestore' }),
-    OPERATIONS_AUTHORITY: bindings.worker({ worker: 'cygnus-v2-history-placeholder', exportName: 'V2HistoryRecorder' }),
+    OPERATIONS_AUTHORITY: bindings.worker({ worker: 'cygnus-v2-history-placeholder', exportName: 'V2HistoryReader' }),
     SCHEDULER: bindings.worker({ worker: 'cygnus-v2-scheduler-placeholder', exportName: 'SchedulerV2Recovery' }),
     EXPECTED_SCHEDULER_OBJECT_ID: bindings.text(''), TARGET_NAMESPACE: bindings.text(''),
+    VERIFIER_DIAGNOSTIC: bindings.worker({worker:'cygnus-v2-verifier-placeholder',exportName:'RestoreVerifierEvidence'}), VERIFIER_PUBLIC_KEY:bindings.text(''),
+    SCHEDULER_HISTORY:bindings.worker({worker:'cygnus-v2-history-placeholder',exportName:'V2HistoryReader'}),
     PITR_EVIDENCE: bindings.r2({name:'cygnus-v2-pitr-evidence-unconfigured'}), PITR_EVIDENCE_KEY: bindings.secret() },
 } });

@@ -20,6 +20,9 @@ interface Env {
   SCHEDULER: { currentBookmark(): Promise<string>; applyRestore(input: { id: string }): Promise<void>; observeRestoreIdentity(input: { id: string }): Promise<string>; verifyRestore(input: { id: string }): Promise<void> };
   // Derived and pinned by an independent deployment topology check.
   EXPECTED_SCHEDULER_OBJECT_ID: string;
+  VERIFIER_DIAGNOSTIC: { diagnostic(input:{id:string}):Promise<string> };
+  VERIFIER_PUBLIC_KEY: string;
+  SCHEDULER_HISTORY: { current():Promise<{revision:number;digest:string;anchorId:string;restoreAuthorized:false}> };
   TARGET_NAMESPACE: string;
   PITR_EVIDENCE: R2Bucket;
   PITR_EVIDENCE_KEY: string;
@@ -237,19 +240,36 @@ export class RestoreCoordinator extends DurableObject<Env> {
     if (JSON.stringify(this.#active()) !== JSON.stringify(state)) throw new Error('restore state changed');
   }
   /** Journal-verified operation context for a separate read-only verifier. */
-  async verifierCapture(input:{id:string}):Promise<PitrCapture & {baseline:string;undo:string;undoOf:string|null;schedulerObjectId:string;restoreAuthorized:false;activationAuthorized:false}> {
+  async verifierCapture(input:{id:string}):Promise<PitrCapture & {baseline:string;undo:string;undoOf:string|null;schedulerObjectId:string;verifierPublicKey:string;restoreAuthorized:false;activationAuthorized:false}> {
     const state=this.#active();
     if(!input || !uuid(input.id) || !state || state.id!==input.id || state.phase!=='undo_recorded' || !state.baseline || !state.undo) throw new Error('restore verification capture unavailable');
     const schedulerObjectId=this.env.EXPECTED_SCHEDULER_OBJECT_ID;
     if(typeof schedulerObjectId!=='string' || !/^[0-9a-f]{64}$/.test(schedulerObjectId)) throw new Error('conflict: expected Scheduler identity unavailable');
+    const verifierPublicKey=this.env.VERIFIER_PUBLIC_KEY;
+    if(typeof verifierPublicKey!=='string'||verifierPublicKey.length>2048||!/^[A-Za-z0-9+/]+={0,2}$/.test(verifierPublicKey))throw new Error('conflict: verifier key unavailable');
+    try{const raw=atob(verifierPublicKey);if(btoa(raw)!==verifierPublicKey)throw Error();await crypto.subtle.importKey('spki',Uint8Array.from(raw,c=>c.charCodeAt(0)),{name:'ECDSA',namedCurve:'P-256'},false,['verify']);}catch{throw new Error('conflict: verifier key unavailable');}
     const capture=this.#capture(state);
     await this.#held(state);
     await this.#journal().assertUndo(capture,state.baseline,state.undo);
     await this.#held(state);
     await this.#journal().assertUndo(capture,state.baseline,state.undo);
     await this.#held(state);
-    if(JSON.stringify(this.#active())!==JSON.stringify(state) || this.env.EXPECTED_SCHEDULER_OBJECT_ID!==schedulerObjectId) throw new Error('restore state changed');
-    return {...capture,baseline:state.baseline,undo:state.undo,undoOf:state.undoOf,schedulerObjectId,restoreAuthorized:false,activationAuthorized:false};
+    if(JSON.stringify(this.#active())!==JSON.stringify(state) || this.env.EXPECTED_SCHEDULER_OBJECT_ID!==schedulerObjectId || this.env.VERIFIER_PUBLIC_KEY!==verifierPublicKey) throw new Error('restore state changed');
+    return {...capture,baseline:state.baseline,undo:state.undo,undoOf:state.undoOf,schedulerObjectId,verifierPublicKey,restoreAuthorized:false,activationAuthorized:false};
+  }
+  /** Read a verifier diagnostic for this exact held operation. Never authorizes release. */
+  async businessDiagnostic(input:{id:string}):Promise<{diagnostic:string;restoreAuthorized:false;activationAuthorized:false}> {
+    const diagnostic=await this.env.VERIFIER_DIAGNOSTIC.diagnostic(input);
+    if(typeof diagnostic!=='string' || new TextEncoder().encode(diagnostic).length>16384) throw new Error('conflict: verifier diagnostic unavailable');
+    let fields:unknown;try{fields=JSON.parse(diagnostic);}catch{throw new Error('conflict: verifier diagnostic invalid');}
+    if(!Array.isArray(fields)||fields.length!==5||JSON.stringify(fields)!==diagnostic||fields[0]!=='cygnus.restore-verifier.business-diagnostic.v1'||typeof fields[2]!=='string'||!/^hmac-sha256:v2:[0-9a-f]{64}$/.test(fields[2])||!fields[3]||typeof fields[3]!=='object'||Object.keys(fields[3]).sort().join(',')!=='anchorId,digest,restoreAuthorized,revision'||fields[3].restoreAuthorized!==false||!Number.isSafeInteger(fields[3].revision)||fields[3].revision<1||typeof fields[3].anchorId!=='string'||typeof fields[3].digest!=='string'||!/^hmac-sha256:v2:[0-9a-f]{64}$/.test(fields[3].digest)||typeof fields[4]!=='string'||!/^ecdsa-p256-sha256:[0-9a-f]{128}$/.test(fields[4])) throw new Error('conflict: verifier diagnostic invalid');
+    const encoded=this.env.VERIFIER_PUBLIC_KEY;if(typeof encoded!=='string'||encoded.length>2048||!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded))throw new Error('conflict: verifier key unavailable');
+    let raw:string;try{raw=atob(encoded);}catch{throw new Error('conflict: verifier key unavailable');}if(btoa(raw)!==encoded)throw new Error('conflict: verifier key unavailable');
+    let valid=false;try{const key=await crypto.subtle.importKey('spki',Uint8Array.from(raw,c=>c.charCodeAt(0)),{name:'ECDSA',namedCurve:'P-256'},false,['verify']);const tag=Uint8Array.from(fields[4].slice('ecdsa-p256-sha256:'.length).match(/../g)!,x=>parseInt(x,16));valid=await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},key,tag,new TextEncoder().encode(JSON.stringify(fields.slice(0,4))));}catch{throw new Error('conflict: verifier key unavailable');}
+    if(!valid)throw new Error('conflict: verifier diagnostic authentication failed');
+    if(JSON.stringify(await this.env.SCHEDULER_HISTORY.current())!==JSON.stringify(fields[3]))throw new Error('conflict: verifier history changed');
+    if(JSON.stringify(await this.verifierCapture(input))!==JSON.stringify(fields[1]))throw new Error('conflict: verifier capture changed');
+    return {diagnostic,restoreAuthorized:false,activationAuthorized:false};
   }
   async recordRestoreVerified(_input: { id: string; bookmark: string }): Promise<void> {
     // A Scheduler-provided bookmark is not independent proof that PITR crossed
@@ -370,6 +390,7 @@ export class RestoreAdmin extends WorkerEntrypoint<Env> {
   reconcileUndo(input: {id:string}) { return this.#state().reconcileRestoreUndo(input); }
   prepareUndo(input: { id: string; undoOf: string }) { return this.#state().prepareUndo(input); }
   status(input: { id: string }) { return this.#state().status(input); }
+  businessDiagnostic(input:{id:string}) { return this.#state().businessDiagnostic(input); }
 }
 
 /** Only the v2 Scheduler recovery entrypoint should bind this capability. */

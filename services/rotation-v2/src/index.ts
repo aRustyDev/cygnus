@@ -950,7 +950,8 @@ export class RotationSchedulerV2 extends RotationScheduler {
       if(sql.exec('SELECT 1 FROM scheduler_target_lookup LIMIT 1').toArray().length) throw new Error('conflict: restore historical lookup requires reconciliation');
       const markers=schema.some(item=>item.name==='cygnus_v2_restore_markers') ? sql.exec<{id:string}>('SELECT id FROM cygnus_v2_restore_markers ORDER BY id LIMIT 33').toArray() : [];
       if(markers.length>32 || markers.some(row=>!RESTORE_ID.test(row.id)) || (!includeMarkers && markers.length)) throw new Error('conflict: restore marker state requires reconciliation');
-      for(const table of ['history_revision','v2_scheduler_control','v2_scheduler_bootstrap','scheduler_target_import']) if(sql.exec(`SELECT 1 FROM ${table} LIMIT 2`).toArray().length!==1) throw new Error('conflict: restore singleton state differs');
+      const singletons=Object.fromEntries(['history_revision','v2_scheduler_control','v2_scheduler_bootstrap','scheduler_target_import'].map(table=>[table,sql.exec(`SELECT 1 FROM ${table} LIMIT 2`).toArray().length]));
+      if(Object.values(singletons).some(count=>count!==1)) throw new Error('conflict: restore singleton state differs');
       const indexSize=sql.exec<{count:number;bytes:number}>(`SELECT count(*) count,COALESCE(sum(length(CAST(job_id AS BLOB))+length(CAST(revision AS BLOB))+length(CAST(ordinal AS BLOB))+length(CAST(identity_tag AS BLOB))+length(CAST(payload_tag AS BLOB))+length(CAST(segment_commitment AS BLOB))+COALESCE(length(CAST(previous_commitment AS BLOB)),0)),0) bytes FROM (SELECT * FROM scheduler_target_jobs LIMIT ${MAX_RESTORE_HISTORICAL_ROWS+1})`).toArray()[0];
       const indexStateSize=sql.exec<{bytes:number}>('SELECT length(CAST(state AS BLOB)) bytes FROM scheduler_target_import WHERE id=1').toArray()[0];
       if(!indexSize || !Number.isSafeInteger(indexSize.count) || indexSize.count>MAX_RESTORE_HISTORICAL_ROWS || !Number.isSafeInteger(indexSize.bytes) || indexSize.bytes>MAX_BOOTSTRAP_SNAPSHOT || !indexStateSize || !Number.isSafeInteger(indexStateSize.bytes) || indexStateSize.bytes>32_768) throw new Error('conflict: restore historical index exceeds bound');
@@ -959,7 +960,8 @@ export class RotationSchedulerV2 extends RotationScheduler {
       const indexState=sql.exec<{state:string}>('SELECT state FROM scheduler_target_import WHERE id=1').toArray()[0]?.state;
       const rows=sql.exec<{revision:number;rebased:number;base_revision:number;ready:number;acknowledged_revision:number;acknowledged_digest:string|null}>(
         'SELECT h.revision,h.rebased,h.base_revision,c.ready,c.acknowledged_revision,c.acknowledged_digest FROM history_revision h JOIN v2_scheduler_control c ON h.id=c.id WHERE h.id=1').toArray();
-      for(const table of ['history_outbox','v2_scheduler_dirty','v2_scheduler_outbox','v2_scheduler_admission','v2_scheduler_dispatch']) if(sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).toArray().length) throw new Error('conflict: restore pending state requires reconciliation');
+      const pending=Object.fromEntries(['history_outbox','v2_scheduler_dirty','v2_scheduler_outbox','v2_scheduler_admission','v2_scheduler_dispatch','scheduler_target_lookup'].map(table=>[table,sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).toArray().length]));
+      if(Object.values(pending).some(count=>count!==0)) throw new Error('conflict: restore pending state requires reconciliation');
       const head=rows[0];if(rows.length!==1 || !head || head.ready!==1 || head.rebased!==0 || head.base_revision!==0 || !Number.isSafeInteger(head.revision) || head.revision<1 || head.revision!==head.acknowledged_revision || !head.acknowledged_digest || !DIGEST.test(head.acknowledged_digest)) throw new Error('conflict: restore Scheduler head invalid');
       let count=0,bytes=0;
       for(const table of [...tables,...auditTables]) {
@@ -972,7 +974,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
       bootstrapRows(snapshot);
       const audit=Object.fromEntries(auditTables.map(table=>[table.name,sql.exec<{id:string;event:string}>(`SELECT id,event FROM ${table.name} ORDER BY id LIMIT 2049`).toArray()]));
       if(new TextEncoder().encode(JSON.stringify(audit)).byteLength>MAX_BOOTSTRAP_SNAPSHOT) throw new Error('conflict: restore audit state exceeds bound');
-      return {head,snapshot,audit,schema,index,indexState,bootstrap:JSON.stringify(this.#bootstrapState()),markers};
+      return {head,snapshot,audit,schema,index,indexState,bootstrap:JSON.stringify(this.#bootstrapState()),markers,controls:{singletons,pending}};
   }
 
   /** Compare the restored business rows to an authenticated historical revision.
@@ -1078,16 +1080,16 @@ export class RotationSchedulerV2 extends RotationScheduler {
     await auxiliary();await preflightSchema(this.ctx.storage);
     const local=this.#readRestoreLocal(true);
     const objectId=this.ctx.id.toString();
-    const body=JSON.stringify(['cygnus.scheduler.restore-observation.v1',input.id,objectId,local]);
+    const observation=()=>({...this.#readRestoreLocal(true),auxiliary:{userKvEmpty:true,alarmAbsent:true}});
+    const body=JSON.stringify(['cygnus.scheduler.restore-observation.v1',input.id,objectId,{...local,auxiliary:{userKvEmpty:true,alarmAbsent:true}}]);
     const bytes=new TextEncoder().encode(body);
     if(bytes.length<1 || bytes.length>2*1024*1024 || input.offset>=bytes.length || input.offset%8192!==0) throw new Error('conflict: restore observation bounds invalid');
     const digest=await dispatchCommitment((this.env as V2Env).RESTORE_OBSERVATION_KEY,['cygnus.scheduler.restore-observation.commitment.v1',body]);
     if(input.commitment!==null && input.commitment!==digest) throw new Error('conflict: restore observation changed');
-    await control.authorizeRestoreVerification({id:input.id});
     await auxiliary();await preflightSchema(this.ctx.storage);
-    if(this.#admissionInFlight || this.#historyPageInFlight || JSON.stringify(['cygnus.scheduler.restore-observation.v1',input.id,this.ctx.id.toString(),this.#readRestoreLocal(true)])!==body) throw new Error('conflict: restore observation changed');
+    if(this.#admissionInFlight || this.#historyPageInFlight || JSON.stringify(['cygnus.scheduler.restore-observation.v1',input.id,this.ctx.id.toString(),observation()])!==body) throw new Error('conflict: restore observation changed');
     await control.authorizeRestoreVerification({id:input.id});
-    if(this.#admissionInFlight || this.#historyPageInFlight || JSON.stringify(['cygnus.scheduler.restore-observation.v1',input.id,this.ctx.id.toString(),this.#readRestoreLocal(true)])!==body) throw new Error('conflict: restore observation changed');
+    if(this.#admissionInFlight || this.#historyPageInFlight || JSON.stringify(['cygnus.scheduler.restore-observation.v1',input.id,this.ctx.id.toString(),observation()])!==body) throw new Error('conflict: restore observation changed');
     const end=Math.min(input.offset+8192,bytes.length);
     return {id:input.id,objectId,revision:local.head.revision,commitment:digest,total:bytes.length,offset:input.offset,next:end<bytes.length?end:null,data:btoa(String.fromCharCode(...bytes.subarray(input.offset,end))),restoreAuthorized:false};
   }

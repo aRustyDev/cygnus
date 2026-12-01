@@ -17,6 +17,12 @@ const code = (await load('../services/rotation-v2/src/index.ts')).replace("impor
   .replace("'../../rotation/src/index'", `'${baseUrl}'`).replace("'../../shared/scheduler-history-receipt'", `'${receiptUrl}'`)
   .replace("'../../shared/scheduler-history-v2'", `'${codecUrl}'`).replace("'../../shared/scheduler-history-target'", `'${targetUrl}'`);
 const { RotationSchedulerV2, SchedulerV2ReplacementEvidence, SchedulerV2Issue, SchedulerV2RestoreSource, SchedulerV2IndexObservation } = await import(url(code));
+const restoreValidationCode=(await load('../services/shared/scheduler-restore-validation.ts')).replace("'./scheduler-history-receipt'",`'${receiptUrl}'`).replace("'./scheduler-history-v2'",`'${codecUrl}'`).replace("'./scheduler-history-target'",`'${targetUrl}'`);
+const {verifyRestoreHistory}=await import(url(restoreValidationCode));
+const readOnlyAdapter=reader=>({async get(key){const item=await reader.get(key);return item?{size:item.size,text:async()=>item.body}:null;},list:input=>reader.list(input)});
+const restoreValidationUrl=url(restoreValidationCode);
+const verifierCode=(await load('../services/v2-restore-verifier/src/index.ts')).replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';",'const DurableObject = globalThis.V2TestBase, WorkerEntrypoint = globalThis.V2TestBase;').replace("'../../shared/scheduler-restore-validation'",`'${restoreValidationUrl}'`).replace("'../../shared/scheduler-history-receipt'",`'${receiptUrl}'`);
+const {RestoreVerifier}=await import(url(verifierCode));
 const authorityCode=(await load('../services/shared/v2-history-authority.ts')).replaceAll("'./scheduler-history-receipt'",`'${receiptUrl}'`).replaceAll("'./scheduler-history-v2'",`'${codecUrl}'`);
 const {V2HistoryAuthority}=await import(url(authorityCode));
 const { createSchedulerHistorySegment } = await import(codecUrl);
@@ -462,14 +468,14 @@ test('lost undo acknowledgement still aborts and restore verification rejects a 
   f.db.close();
 });
 
-async function bootstrapFixture(extraRevisions=0) {
+async function bootstrapFixture(extraRevisions=0,twoJobs=false) {
   const f = await sqlFixture();
   const schedules = Array.from({ length: 20 }, (_, i) => {
     const item = { ...config, path: `access/item-${String(i).padStart(2, '0')}`, serviceTokenId: i.toString(16).padStart(36, '0') };
     return { path: item.path, config: JSON.stringify(item), next_due: 1000 + i };
   });
   const historical = { id: 'job-old', path: 'access/old', state: 'complete', job: JSON.stringify({ ...config, path: 'access/old', jobId: 'job-old', state: 'complete', createdAt: 1, previousExpiresAt: 1 }) };
-  const snapshots = [JSON.stringify({ schedules: [], pendingSchedules: [], jobs: [historical], adoption: [] }),
+  const snapshots = [JSON.stringify({ schedules: [], pendingSchedules: [], jobs: twoJobs ? [historical,{...historical,id:'job-old-two',job:JSON.stringify({...JSON.parse(historical.job),jobId:'job-old-two'})}] : [historical], adoption: [] }),
     JSON.stringify({ schedules, pendingSchedules: [{ path: schedules[0].path, config: schedules[0].config }], jobs: [], adoption: [] })];
   for(let i=0;i<extraRevisions;i++) snapshots.push(snapshots[1]);
   const objects = new Map(); let previous = null;
@@ -488,8 +494,8 @@ async function bootstrapFixture(extraRevisions=0) {
   return { ...f, evidence, objects, snapshots };
 }
 
-async function readyFixture(withHistory=false,extraRevisions=0) {
-  const f = await bootstrapFixture(extraRevisions);
+async function readyFixture(withHistory=false,extraRevisions=0,twoJobs=false) {
+  const f = await bootstrapFixture(extraRevisions,twoJobs);
   await f.scheduler.bootstrapBegin(f.evidence);
   for(let i=0;i<2+extraRevisions;i++) await f.scheduler.bootstrapVerifyNext();
   await f.scheduler.bootstrapImportBatch(); await f.scheduler.bootstrapImportBatch();
@@ -516,8 +522,8 @@ async function readyFixture(withHistory=false,extraRevisions=0) {
   return {...f,history,prefix};
 }
 
-async function restoreHistoryFixture(extraRevisions=0) {
- const f=await readyFixture(true,extraRevisions),id='11111111-1111-4111-8111-111111111111';let authorized=true,recorded=0;
+async function restoreHistoryFixture(extraRevisions=0,twoJobs=false) {
+ const f=await readyFixture(true,extraRevisions,twoJobs),id='11111111-1111-4111-8111-111111111111';let authorized=true,recorded=0;
  f.env.RESTORE_CONTROL={async authorizeRestoreVerification(){if(!authorized)throw Error('restore fence changed');},async recordRestoreVerified(){recorded++;}};
  return {...f,id,setAuthorized(value){authorized=value;},recorded:()=>recorded};
 }
@@ -930,4 +936,149 @@ test('restore observation rejects an in-flight Scheduler admission',async()=>{
 
 test('restore observation entrypoint exposes only read-only page RPC',()=>{
  assert.deepEqual(Object.getOwnPropertyNames(SchedulerV2RestoreSource.prototype).sort(),['constructor','observePage']);
+});
+
+test('independent restore comparison reconstructs observed history and rejects altered rows and archives',async()=>{
+ const f=await restoreHistoryFixture();
+ try {
+  f.scheduler.ctx.id={toString(){return 'c'.repeat(64);}};f.env.RESTORE_OBSERVATION_KEY=key;
+  const pages=[];let offset=0,commitment=null;
+  do{const page=await f.scheduler.observeRestorePage({id:f.id,offset,commitment});pages.push(Buffer.from(page.data,'base64'));commitment=page.commitment;offset=page.next;}while(offset!==null);
+  const local=JSON.parse(Buffer.concat(pages).toString())[3];
+  const expected={...baseId,anchorId:'anchor-one',anchorKeyId:'anchor-key',anchorPublicKey:f.evidence.anchorPublic,receiptKeyId:'receipt-key',receiptPublicKey:f.evidence.receiptPublic,historyKey:key};
+  const env={MIGRATION_HISTORY_KEY:key,MIGRATION_ARCHIVE:readOnlyAdapter(f.env.MIGRATION_ARCHIVE),RESTORE_HISTORY_ARCHIVE:readOnlyAdapter(f.env.RESTORE_HISTORY_ARCHIVE),DELTA_AUTHORITY:f.env.DELTA_AUTHORITY,checkFence:async()=>{}};
+  const result=await verifyRestoreHistory(local,expected,env);assert.equal(result.restoreAuthorized,false);assert.equal(result.revision,2);
+  const changed=structuredClone(local);changed.index[0].payload_tag='f'.repeat(64);await assert.rejects(verifyRestoreHistory(changed,expected,env),/historical index differs/);
+  const duplicateIndex=structuredClone(local);duplicateIndex.index.push({...duplicateIndex.index[0]});await assert.rejects(verifyRestoreHistory(duplicateIndex,expected,env),/index invalid/);
+  const extra=structuredClone(local);extra.markers=[{id:f.id}];await assert.rejects(verifyRestoreHistory(extra,expected,env),/observation invalid/);
+  const duplicate=structuredClone(local);duplicate.audit.audit_identities=[{id:'duplicate',event:'{}'},{id:'duplicate',event:'{}'}];await assert.rejects(verifyRestoreHistory(duplicate,expected,env),/audit invalid/);
+  const badHead=structuredClone(local);badHead.head.ready=0;await assert.rejects(verifyRestoreHistory(badHead,expected,env),/head differs/);
+  const badSchema=structuredClone(local);badSchema.schema[0].sql='altered';await assert.rejects(verifyRestoreHistory(badSchema,expected,env),/schema differs/);
+  const pending=structuredClone(local);pending.controls.pending.v2_scheduler_dispatch=1;await assert.rejects(verifyRestoreHistory(pending,expected,env),/control state differs/);
+  const kv=structuredClone(local);kv.auxiliary.userKvEmpty=false;await assert.rejects(verifyRestoreHistory(kv,expected,env),/auxiliary state differs/);
+  const tooMany=structuredClone(local);tooMany.audit.audit_identities=Array.from({length:2048},(_,i)=>({id:'row-'+i,event:'{}'}));await assert.rejects(verifyRestoreHistory(tooMany,expected,env),/observation exceeds bound/);
+  const key0=f.prefix+'0000000000000000.json',original=f.history.get(key0);f.history.delete(key0);
+  await assert.rejects(verifyRestoreHistory(local,expected,env),/archive unavailable/);f.history.set(key0,original);
+  env.checkFence=async()=>{throw Error('independent fence changed')};await assert.rejects(verifyRestoreHistory(local,expected,env),/independent fence changed/);
+ }finally{f.db.close();}
+});
+
+test('independent history comparison rejects duplicate index IDs even when row count is correct',async()=>{
+ const f=await restoreHistoryFixture(0,true);
+ try {
+  f.scheduler.ctx.id={toString(){return 'c'.repeat(64);}};f.env.RESTORE_OBSERVATION_KEY=key;
+  const chunks=[];let offset=0,commitment=null;do{const p=await f.scheduler.observeRestorePage({id:f.id,offset,commitment});chunks.push(Buffer.from(p.data,'base64'));offset=p.next;commitment=p.commitment;}while(offset!==null);
+  const local=JSON.parse(Buffer.concat(chunks).toString())[3];assert.equal(local.index.length,2);
+  const expected={...baseId,anchorId:'anchor-one',anchorKeyId:'anchor-key',anchorPublicKey:f.evidence.anchorPublic,receiptKeyId:'receipt-key',receiptPublicKey:f.evidence.receiptPublic,historyKey:key};
+  const env={MIGRATION_HISTORY_KEY:key,MIGRATION_ARCHIVE:readOnlyAdapter(f.env.MIGRATION_ARCHIVE),RESTORE_HISTORY_ARCHIVE:readOnlyAdapter(f.env.RESTORE_HISTORY_ARCHIVE),DELTA_AUTHORITY:f.env.DELTA_AUTHORITY,checkFence:async()=>{}};
+  await verifyRestoreHistory(local,expected,env);
+  local.index[1]={...local.index[0]};await assert.rejects(verifyRestoreHistory(local,expected,env),/index invalid/);
+ }finally{f.db.close();}
+});
+
+test('independent verifier journals pages across restarts and emits only a business diagnostic',async()=>{
+ const f=await restoreHistoryFixture(),db=new DatabaseSync(':memory:'),objects=new Map();
+ const storage={sql:{exec(query,...args){const stmt=db.prepare(query),rows=stmt.columns().length?stmt.all(...args):(stmt.run(...args),[]);return {toArray:()=>rows};}},transactionSync(fn){db.exec('BEGIN');try{const result=fn();db.exec('COMMIT');return result;}catch(e){db.exec('ROLLBACK');throw e;}}};
+ let loseAck=true;const journal={async get(k){const value=objects.get(k);return value===undefined?null:{size:Buffer.byteLength(value),text:async()=>value};},async put(k,v){if(objects.has(k))return null;objects.set(k,v);if(loseAck){loseAck=false;throw Error('lost acknowledgement');}return {};},async list({prefix,limit}){const keys=[...objects.keys()].filter(k=>k.startsWith(prefix)).sort();return {objects:keys.slice(0,limit).map(key=>({key})),truncated:keys.length>limit};}};
+ const capture={rootId:f.id,operationId:f.id,target:'a'.repeat(32),gateGeneration:1,gateEpoch:2,selected:'0001',before:'0010',operationsEpoch:1,operationsRevision:6,operationsDigest:'sha256:'+'d'.repeat(64),operationsAnchorId:'anchor-1',baseline:'0011',undo:'0012',undoOf:null,schedulerObjectId:'c'.repeat(64),restoreAuthorized:false,activationAuthorized:false};
+ const observationKey=Buffer.alloc(32,45).toString('base64');f.scheduler.ctx.id={toString(){return capture.schedulerObjectId;}};f.env.RESTORE_OBSERVATION_KEY=observationKey;
+ const pair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);const privateKey=Buffer.from(await crypto.subtle.exportKey('pkcs8',pair.privateKey)).toString('base64'),publicKey=Buffer.from(await crypto.subtle.exportKey('spki',pair.publicKey)).toString('base64');
+ capture.verifierPublicKey=publicKey;
+ let current=structuredClone(capture);const env={...f.env,VERIFIER_SIGNING_KEY:privateKey,VERIFIER_PUBLIC_KEY:publicKey,CAPTURE:{async capture(){return structuredClone(current);}},SOURCE:{observePage(input){return f.scheduler.observeRestorePage(input);}},VERIFIER_JOURNAL:journal,RESTORE_OBSERVATION_KEY:observationKey,VERIFIER_JOURNAL_KEY:Buffer.alloc(32,44).toString('base64')};
+ env.VERIFIER={idFromName(id){return {toString(){return id;}}}};
+ const instance=()=>new RestoreVerifier({storage,id:{toString(){return f.id;}}},env);
+ try{
+  const wrongPair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);env.VERIFIER_PUBLIC_KEY=Buffer.from(await crypto.subtle.exportKey('spki',wrongPair.publicKey)).toString('base64');await assert.rejects(instance().begin({id:f.id}),/verifier pin differs/);assert.equal(objects.size,0);env.VERIFIER_PUBLIC_KEY=publicKey;
+  await instance().begin({id:f.id});await instance().begin({id:f.id});
+  assert.throws(()=>new RestoreVerifier({storage,id:{toString(){return '22222222-2222-4222-8222-222222222222';}}},env),/object identity differs/);
+  const manifestPath=`v2-restore-verifier/${f.id}/manifest.json`,savedManifest=objects.get(manifestPath);objects.delete(manifestPath);await assert.rejects(instance().begin({id:f.id}),/journal unavailable/);objects.set(manifestPath,'tampered');await assert.rejects(instance().begin({id:f.id}),/journal unavailable/);objects.set(manifestPath,savedManifest);
+  let result;do{result=await instance().next({id:f.id});}while(!result.complete);
+  const firstPath=`v2-restore-verifier/${f.id}/page-00000000.json`,first=objects.get(firstPath);objects.delete(firstPath);
+  await assert.rejects(instance().auditNext({id:f.id}),/journal unavailable/);objects.set(firstPath,first);
+  const beforeAudit=db.prepare('SELECT state FROM v2_observation_state').get().state;
+  result=await instance().auditNext({id:f.id});
+  db.prepare('UPDATE v2_observation_state SET state=? WHERE id=1').run(beforeAudit);
+  result=await instance().auditNext({id:f.id});
+  while(!result.complete)result=await instance().auditNext({id:f.id});
+  await instance().archiveBegin({id:f.id});do{result=await instance().archiveNext({id:f.id});}while(!result.complete);await instance().archiveInventory({id:f.id});
+  const archivedPath=`v2-restore-verifier/${f.id}/archive-0000.json`,savedArchive=objects.get(archivedPath);objects.delete(archivedPath);
+  await assert.rejects(instance().compare({id:f.id}),/journal inventory differs/);objects.set(archivedPath,savedArchive);
+  objects.delete(firstPath);await assert.rejects(instance().compare({id:f.id}),/journal inventory differs/);objects.set(firstPath,first);
+  assert.deepEqual(await instance().compare({id:f.id}),{candidate:true,restoreAuthorized:false});
+  await instance().confirmInventory({id:f.id});await instance().confirmSource({id:f.id});
+  const confirmPath=`v2-restore-verifier/${f.id}/source-confirmed.json`,savedConfirm=objects.get(confirmPath);objects.delete(confirmPath);
+  await assert.rejects(instance().prepareDiagnostic({id:f.id}),/journal unavailable/);objects.set(confirmPath,savedConfirm);
+  current={...current,gateEpoch:3};await assert.rejects(instance().prepareDiagnostic({id:f.id}),/capture changed/);current=structuredClone(capture);
+  const otherPair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);env.VERIFIER_SIGNING_KEY=Buffer.from(await crypto.subtle.exportKey('pkcs8',otherPair.privateKey)).toString('base64');
+  await assert.rejects(instance().prepareDiagnostic({id:f.id}),/signing key differs/);assert.equal(objects.has(`v2-restore-verifier/${f.id}/diagnostic.json`),false);env.VERIFIER_SIGNING_KEY=privateKey;
+  const beforePrepare=db.prepare('SELECT state FROM v2_observation_state').get().state;
+  assert.deepEqual(await instance().prepareDiagnostic({id:f.id}),{prepared:true,restoreAuthorized:false});
+  const firstDiagnostic=objects.get(`v2-restore-verifier/${f.id}/diagnostic.json`);
+  db.prepare('UPDATE v2_observation_state SET state=? WHERE id=1').run(beforePrepare);
+  assert.deepEqual(await instance().prepareDiagnostic({id:f.id}),{prepared:true,restoreAuthorized:false});assert.equal(objects.get(`v2-restore-verifier/${f.id}/diagnostic.json`),firstDiagnostic);
+  objects.delete(manifestPath);await assert.rejects(instance().finish({id:f.id}),/journal unavailable/);objects.set(manifestPath,savedManifest);
+  const auditPath=`v2-restore-verifier/${f.id}/audit-00000000.json`,savedAudit=objects.get(auditPath);objects.delete(auditPath);await assert.rejects(instance().finish({id:f.id}),/journal inventory differs/);objects.set(auditPath,savedAudit);
+  current={...current,gateEpoch:3};await assert.rejects(instance().finish({id:f.id}),/capture changed/);current=structuredClone(capture);
+  const historyCurrent=env.DELTA_AUTHORITY.current;env.DELTA_AUTHORITY.current=async()=>{const value=await historyCurrent();current={...current,gateEpoch:3};return value;};
+  await assert.rejects(instance().finish({id:f.id}),/capture changed/);env.DELTA_AUTHORITY.current=historyCurrent;current=structuredClone(capture);
+  const done=await instance().finish({id:f.id});assert.equal(done.restoreAuthorized,false);assert.equal(done.activationAuthorized,false);
+  const diagnostic=JSON.parse(done.diagnostic);assert.equal(diagnostic[0],'cygnus.restore-verifier.business-diagnostic.v1');assert.deepEqual(diagnostic[1],capture);
+  assert.equal(instance().status({id:f.id}).phase,'compared');assert.ok(objects.has(`v2-restore-verifier/${f.id}/diagnostic.json`));
+  assert.equal(await instance().diagnostic({id:f.id}),done.diagnostic);objects.delete(firstPath);await assert.rejects(instance().diagnostic({id:f.id}),/journal inventory differs/);objects.set(firstPath,first);
+  await assert.rejects(instance().next({id:f.id}),/page unavailable/);
+ }finally{db.close();f.db.close();}
+});
+
+test('source observation rejects a changed fence and a concurrent local change across awaited reads',async()=>{
+ const f=await restoreHistoryFixture();
+ try {
+  f.scheduler.ctx.id={toString(){return 'c'.repeat(64);}};f.env.RESTORE_OBSERVATION_KEY=key;
+  let checks=0;f.env.RESTORE_CONTROL.authorizeRestoreVerification=async()=>{if(++checks===2)throw Error('changed restore lease');};
+  await assert.rejects(f.scheduler.observeRestorePage({id:f.id,offset:0,commitment:null}),/changed restore lease/);
+  f.env.RESTORE_CONTROL.authorizeRestoreVerification=async()=>{};
+  let lists=0;f.storage.list=async()=>{if(++lists===2){f.db.exec('UPDATE v2_scheduler_control SET ready=0');f.db.prepare('UPDATE schedules SET next_due=next_due+1 WHERE path=?').run('access/item-00');f.db.exec('UPDATE v2_scheduler_control SET ready=1');}return new Map();};
+  await assert.rejects(f.scheduler.observeRestorePage({id:f.id,offset:0,commitment:null}),/observation changed/);
+ }finally{f.db.close();}
+});
+
+test('workerd verifier consumes scoped RPC source and readers across persisted stages',async()=>{
+ const {Miniflare,convertV4MiniflareOptions}=await import('miniflare');const {mkdtemp,rm}=await import('node:fs/promises');const {tmpdir}=await import('node:os');const {join}=await import('node:path');const persist=await mkdtemp(join(tmpdir(),'cygnus-verifier-'));const f=await restoreHistoryFixture();let mf;
+ try{
+  const objectId='c'.repeat(64),capture={rootId:f.id,operationId:f.id,target:'a'.repeat(32),gateGeneration:1,gateEpoch:2,selected:'0001',before:'0010',operationsEpoch:1,operationsRevision:6,operationsDigest:'sha256:'+'d'.repeat(64),operationsAnchorId:'anchor-1',baseline:'0011',undo:'0012',undoOf:null,schedulerObjectId:objectId,restoreAuthorized:false,activationAuthorized:false};
+  const observationKey=Buffer.alloc(32,45).toString('base64');f.scheduler.ctx.id={toString(){return objectId;}};f.env.RESTORE_OBSERVATION_KEY=observationKey;
+  const pages=[];let offset=0,commitment=null;do{const p=await f.scheduler.observeRestorePage({id:f.id,offset,commitment});pages.push(p);offset=p.next;commitment=p.commitment;}while(offset!==null);
+  const pair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);const privateKey=Buffer.from(await crypto.subtle.exportKey('pkcs8',pair.privateKey)).toString('base64'),publicKey=Buffer.from(await crypto.subtle.exportKey('spki',pair.publicKey)).toString('base64');
+  capture.verifierPublicKey=publicKey;
+  const second='22222222-2222-4222-8222-222222222222',secondCapture={...capture,rootId:second,operationId:second},secondPages=[];offset=0;commitment=null;
+  do{const p=await f.scheduler.observeRestorePage({id:second,offset,commitment});secondPages.push(p);offset=p.next;commitment=p.commitment;}while(offset!==null);
+  const schedulerArchive=Object.fromEntries(f.objects),historyArchive=Object.fromEntries(f.history),high=await f.env.DELTA_AUTHORITY.current();
+  const fixture=`import {WorkerEntrypoint} from 'cloudflare:workers';const pages=${JSON.stringify([...pages,...secondPages])},captures=${JSON.stringify([capture,secondCapture])},migration=${JSON.stringify(schedulerArchive)},history=${JSON.stringify(historyArchive)},high=${JSON.stringify(high)};export class Capture extends WorkerEntrypoint{capture(x){const c=captures.find(c=>c.operationId===x.id);if(!c)throw Error('stale');return c}}export class Source extends WorkerEntrypoint{observePage(x){const p=pages.find(p=>p.id===x.id&&p.offset===x.offset);if(!p||(x.offset&&x.commitment!==p.commitment))throw Error('changed');return p}}export class High extends WorkerEntrypoint{current(){return high}}function get(x,k){return x[k]===undefined?null:{size:new TextEncoder().encode(x[k]).length,body:x[k]}}function list(x,i){const keys=Object.keys(x).filter(k=>k.startsWith(i.prefix)).sort();return {objects:keys.slice(0,i.limit).map(key=>({key})),truncated:keys.length>i.limit}}export class Migration extends WorkerEntrypoint{get(k){return get(migration,k)}list(i){return list(migration,i)}}export class History extends WorkerEntrypoint{get(k){return get(history,k)}list(i){return list(history,i)}}export default {fetch(){return new Response(null,{status:404})}}`;
+  const client=`export default {async fetch(req,env){try{const {method,input}=await req.json();return Response.json({value:(await env.VERIFIER[method](input))??null})}catch(e){return Response.json({error:String(e)},{status:409})}}}`;
+  const main=(await load('../services/v2-restore-verifier/src/index.ts')).replace("'../../shared/scheduler-restore-validation'","'../../shared/scheduler-restore-validation.js'").replace("'../../shared/scheduler-history-receipt'","'../../shared/scheduler-history-receipt.js'");
+  const validation=(await load('../services/shared/scheduler-restore-validation.ts')).replace("'./scheduler-history-receipt'","'./scheduler-history-receipt.js'").replace("'./scheduler-history-v2'","'./scheduler-history-v2.js'").replace("'./scheduler-history-target'","'./scheduler-history-target.js'");
+  const target=(await load('../services/shared/scheduler-history-target.ts')).replace("'./scheduler-history-v2'","'./scheduler-history-v2.js'").replace("'./scheduler-history-receipt'","'./scheduler-history-receipt.js'");
+  const options=convertV4MiniflareOptions({resourcePersistencePath:persist,workers:[
+   {name:'fixture',modules:true,script:fixture,compatibilityDate:'2026-11-30'},
+   {name:'verifier',compatibilityDate:'2026-11-30',modules:[{type:'ESModule',path:'services/v2-restore-verifier/src/index.js',contents:main},{type:'ESModule',path:'services/shared/scheduler-restore-validation.js',contents:validation},{type:'ESModule',path:'services/shared/scheduler-history-v2.js',contents:await load('../services/shared/scheduler-history-v2.ts')},{type:'ESModule',path:'services/shared/scheduler-history-receipt.js',contents:await load('../services/shared/scheduler-history-receipt.ts')},{type:'ESModule',path:'services/shared/scheduler-history-target.js',contents:target}],durableObjects:{VERIFIER:{className:'RestoreVerifier',useSQLite:true}},r2Buckets:{VERIFIER_JOURNAL:'journal'},bindings:{...Object.fromEntries(Object.entries(f.env).filter(([k,v])=>k.startsWith('MIGRATION_')&&typeof v==='string')),RESTORE_OBSERVATION_KEY:observationKey,VERIFIER_JOURNAL_KEY:Buffer.alloc(32,44).toString('base64'),VERIFIER_SIGNING_KEY:privateKey,VERIFIER_PUBLIC_KEY:publicKey},serviceBindings:{CAPTURE:{name:'fixture',entrypoint:'Capture'},SOURCE:{name:'fixture',entrypoint:'Source'},DELTA_AUTHORITY:{name:'fixture',entrypoint:'High'},MIGRATION_ARCHIVE:{name:'fixture',entrypoint:'Migration'},RESTORE_HISTORY_ARCHIVE:{name:'fixture',entrypoint:'History'}}},
+   {name:'client',compatibilityDate:'2026-11-30',modules:true,script:client,serviceBindings:{VERIFIER:{name:'verifier',entrypoint:'RestoreVerifierAdmin'}}},
+  ]});mf=new Miniflare(options);
+  const call=async(method,id=f.id)=>{const response=await (await mf.getWorker('client')).fetch('http://localhost/',{method:'POST',body:JSON.stringify({method,input:{id}})});const body=await response.json();assert.equal(response.status,200,JSON.stringify(body));return body.value;};
+  await call('begin');let result=await call('next');await mf.dispose();mf=new Miniflare(options);while(!result.complete)result=await call('next');
+  do{result=await call('auditNext');}while(!result.complete);await call('archiveBegin');do{result=await call('archiveNext');}while(!result.complete);
+  await call('archiveInventory');assert.equal((await call('compare')).restoreAuthorized,false);await call('confirmInventory');await call('confirmSource');await call('prepareDiagnostic');const done=await call('finish');
+  assert.equal(done.restoreAuthorized,false);assert.equal(done.activationAuthorized,false);assert.equal((await call('status')).phase,'compared');
+  await call('begin',second);assert.equal((await call('status',second)).phase,'collecting');assert.equal((await call('status')).phase,'compared');
+  result=await call('next',second);await mf.dispose();mf=new Miniflare(options);while(!result.complete)result=await call('next',second);
+  do{result=await call('auditNext',second);}while(!result.complete);await call('archiveBegin',second);do{result=await call('archiveNext',second);}while(!result.complete);
+  await call('archiveInventory',second);await call('compare',second);await call('confirmInventory',second);await call('confirmSource',second);await call('prepareDiagnostic',second);const doneSecond=await call('finish',second);
+  assert.equal(doneSecond.restoreAuthorized,false);assert.equal(JSON.parse(doneSecond.diagnostic)[1].operationId,second);assert.equal(JSON.parse(done.diagnostic)[1].operationId,f.id);assert.equal((await call('status')).phase,'compared');
+
+ }finally{if(mf)await mf.dispose();await rm(persist,{recursive:true,force:true});f.db.close();}
+});
+
+test('verifier restart rejects unexpected schema objects',()=>{
+ for(const ddl of ['CREATE TABLE surprise(id TEXT)',"CREATE TRIGGER __cf_kv AFTER INSERT ON v2_observation_pages BEGIN SELECT RAISE(ABORT,'unexpected'); END","CREATE TRIGGER _cf_METADATA AFTER INSERT ON v2_observation_pages BEGIN SELECT RAISE(ABORT,'unexpected'); END","CREATE TRIGGER sqliteXevil AFTER INSERT ON v2_observation_pages BEGIN SELECT RAISE(ABORT,'unexpected'); END","CREATE TRIGGER surprise AFTER INSERT ON v2_observation_pages BEGIN SELECT RAISE(ABORT,'unexpected'); END"]){
+  const db=new DatabaseSync(':memory:');const storage={sql:{exec(query,...args){const stmt=db.prepare(query),rows=stmt.columns().length?stmt.all(...args):(stmt.run(...args),[]);return {toArray:()=>rows};}},transactionSync(fn){db.exec('BEGIN');try{const value=fn();db.exec('COMMIT');return value;}catch(e){db.exec('ROLLBACK');throw e;}}};
+  try{new RestoreVerifier({storage},{});db.exec(ddl);assert.throws(()=>new RestoreVerifier({storage},{}),/schema incompatible/);}finally{db.close();}
+ }
 });
