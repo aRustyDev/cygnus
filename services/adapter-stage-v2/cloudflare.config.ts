@@ -13,6 +13,7 @@ export default defineConfig({worker:{
     ISSUER_STAGE_PROOF:bindings.worker({worker:'cygnus-v2-vault-unconfigured',exportName:'IssuerStageProof'}),
     PREPARED_PERMIT:bindings.worker({worker:'cygnus-v2-issuer-permit-unconfigured',exportName:'IssuerPrePostPermit'}),
     ISSUER_GATE_PROOF:bindings.worker({worker:'cygnus-v2-issuer-gate-unconfigured',exportName:'IssuerGateProof'}),PREPARED_STAGE_ENABLED:bindings.text('false'),
+    RECOVERY_INTEGRITY_ENABLED:bindings.text('false'),RECOVERY_INTEGRITY_KEY:bindings.secret(),
     BRIDGE_NAMESPACE:bindings.text(''),BRIDGE_STATE_KEY:bindings.secret(),STAGE_ENABLED:bindings.text('false'),
     VAULT_INTEGRITY_KEY_FINGERPRINT:bindings.text(''),ISSUER_INTEGRITY_KEY_FINGERPRINT:bindings.text(''),VAULT_STATE_KEY_FINGERPRINT:bindings.text(''),
   },

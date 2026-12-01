@@ -294,9 +294,17 @@ test('nonempty signer uses a separately journaled target migration gate and exac
  vault=new VaultV2(ctx,envV);await ready;
  await assert.rejects(vault.bootstrapMigration({lease,bundle}),/lost authority acknowledgement/);
  vault=new VaultV2(ctx,envV);await ready;
+ const priorMarkerPut=vaultHistoryArchive.put;let blockMarker=true;vaultHistoryArchive.put=async(k,v,o)=>{if(k.includes('v2-vault-migration-markers/')&&blockMarker){blockMarker=false;throw Error('marker unavailable');}return priorMarkerPut(k,v,o);};
+ await assert.rejects(vault.bootstrapMigration({lease,bundle}),/marker archive differs/);await assert.rejects(vault.observeMigrationGenesis({lease,bundle,nonce:'blocked-marker'}),/not attested/);
+ let lostMarkerAck=true;vaultHistoryArchive.put=async(k,v,o)=>{const result=await priorMarkerPut(k,v,o);if(k.includes('v2-vault-migration-markers/')&&lostMarkerAck){lostMarkerAck=false;throw Error('lost marker acknowledgement');}return result;};
  assert.deepEqual(await vault.bootstrapMigration({lease,bundle}),{imported:true,activationAuthorized:false});
  vault=new VaultV2(ctx,envV);await ready;
  assert.deepEqual(await vault.bootstrapMigration({lease,bundle}),{imported:true,activationAuthorized:false});
+ const marker=vaultStore.db.prepare('SELECT lease_id,lease_epoch,verifier,bundle_digest,phase,state_digest,authority_digest FROM v2_migration_intent WHERE singleton=1').get(),repairAdmission={id:'issuer:job',kind:'issuer-v2-dispatch',epoch:2,capability:'cap:v1:'+'a'.repeat(64)};
+ const markerReader=new V2VaultAuthority(vaultHistoryStore,vaultHistoryArchive,allowGate,names.targetVaultNamespace,Buffer.alloc(32,71).toString('base64'),targetPublicKeys[1],importProof);
+ await markerReader.assertRepairMarker({admission:repairAdmission,marker});
+ for(const bad of [null,{...marker,phase:'installed'},{...marker,verifier:'hmac-sha256:v2:'+'f'.repeat(64)},{...marker,lease_id:'other'},{...marker,bundle_digest:'sha256:'+'e'.repeat(64)}])await assert.rejects(markerReader.assertRepairMarker({admission:repairAdmission,marker:bad}));
+ const markerKey=`v2-vault-migration-markers/${names.targetVaultNamespace}/marker.json`,savedMarker=vaultHistoryArchive.map.get(markerKey);assert.ok(savedMarker);vaultHistoryArchive.map.delete(markerKey);await assert.rejects(markerReader.assertRepairMarker({admission:repairAdmission,marker}),/not attested/);vaultHistoryArchive.map.set(markerKey,savedMarker);
  assert.equal(vaultStore.db.prepare('SELECT count(*) n FROM versions').get().n,1);
  assert.equal(JSON.stringify([...vaultArchive.map.values()]).includes('never-return-this-secret'),false);
  // Real source, bound lease, Ledger/Vault and independent authorities; no

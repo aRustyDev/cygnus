@@ -5,13 +5,17 @@ export default defineConfig({ worker: {
   exports: {
     VaultV2: exports.durableObject({ storage: 'sqlite' }), VaultIdentityV2: exports.worker(), VaultMigrationTargetV2: exports.worker(),
     IssuerReservationProof: exports.worker(), OrdinaryStageProof: exports.worker(), IssuerStageProof: exports.worker(), KVReadV2: exports.worker(), RotationKVV2: exports.worker(), IssuerKVV2: exports.worker(),
-    AuditKVV2: exports.worker(), VaultLedgerRecovery: exports.worker(), ReplacementVaultReader: exports.worker(),
+    AuditKVV2: exports.worker(), VaultLedgerRecovery: exports.worker(), VaultIssuerReceiptRepair: exports.worker(), ReplacementVaultReader: exports.worker(),
   },
   env: {
     VAULT: bindings.durableObject({ worker: 'cygnus-v2-vault-unconfigured', exportName: 'VaultV2' }),
     ADAPTER: bindings.worker({ worker: 'cygnus-v2-read-adapter-unconfigured', exportName: 'PasswordReadAdapter' }),
     V2_STAGE: bindings.worker({ worker: 'cygnus-v2-stage-unconfigured', exportName: 'VaultStageWriter' }),
     V2_STAGE_RECEIPT: bindings.worker({ worker: 'cygnus-v2-stage-unconfigured', exportName: 'IssuerStageReceipt' }),
+    V2_STAGE_RECOVERY: bindings.worker({worker:'cygnus-v2-stage-unconfigured',exportName:'IssuerStageRecovery'}),
+    V2_GATE_RECOVERY: bindings.worker({worker:'cygnus-v2-issuer-gate-unconfigured',exportName:'IssuerGateProof'}),
+    V2_CLAIM_RECOVERY: bindings.worker({worker:'cygnus-v2-ledger-unconfigured',exportName:'LedgerIssuerClaimRecoveryV2'}),
+    V2_RECEIPT_REPAIR_ENABLED: bindings.text(''),
     OPERATIONS: bindings.worker({ worker: 'cygnus-v2-legacy-operations-unconfigured' }),
     RECOVERY_OPERATIONS: bindings.worker({ worker: 'cygnus-v2-recovery-operations-unconfigured' }),
     // Placeholder binding; v2 remains disabled pending end-to-end proof.

@@ -7,6 +7,7 @@ interface Archive { list(input:{prefix:string;limit:number}):Promise<{objects:Ar
 interface Control { assertEpoch(input: VaultAdmission): Promise<void>; assertReconcile?(input: VaultAdmission): Promise<void> }
 type AdmissionVerifier = {id:string;kind:string;epoch:number;verifier:string};
 type State = { revision: number; digest: string; stateDigest: string; body: string; pending: { revision: number; stateDigest: string; admission: AdmissionVerifier } | null };
+export type VaultMigrationMarker={lease_id:string;lease_epoch:number;verifier:string;bundle_digest:string;phase:string;state_digest:string|null;authority_digest:string|null};
 const tag = /^hmac-sha256:v2:[0-9a-f]{64}$/;
 const hash = /^sha256:[0-9a-f]{64}$/;
 const enc = new TextEncoder();
@@ -177,6 +178,74 @@ export class V2VaultAuthority {
   async current(): Promise<{revision:number;digest:string;stateDigest:string}> {
     const s=this.state(); if (!s) fail('not bootstrapped'); await this.stable(s);
     return {revision:s.revision,digest:s.digest,stateDigest:s.stateDigest};
+  }
+  /** Bind the full local marker while its original migration lease is held. */
+  async bindMigrationMarker(input:MigrationInput & {marker:VaultMigrationMarker;proof:string}):Promise<void> {
+    const m=input?.marker,lease=input?.lease;
+    if(!this.migrationProof || !m || !lease || Object.keys(m).sort().join(',')!=='authority_digest,bundle_digest,lease_epoch,lease_id,phase,state_digest,verifier' || m.phase!=='complete' || m.lease_id!==lease.id || m.lease_epoch!==lease.epoch || !tag.test(m.verifier) || !hash.test(m.bundle_digest) || !tag.test(m.state_digest??'') || !tag.test(m.authority_digest??''))fail('invalid migration marker');
+    const digest=await migrationBundleDigest(input.bundle);if(m.bundle_digest!==digest)fail('migration marker bundle differs');
+    await this.migrationProof.assertBound(input);
+    await this.verifyProof(['cygnus.v2-vault-migration-marker-proof.v1',this.namespace,lease.id,lease.epoch,lease.capability,m],input.proof);
+    const state=this.state();if(!state || state.revision!==0 || state.digest!==m.authority_digest || state.stateDigest!==m.state_digest)fail('migration genesis differs');
+    await this.stable(state);
+    let genesis:unknown;try{genesis=JSON.parse(state.body);}catch{return fail('invalid migration genesis');}
+    const identity=Array.isArray(genesis)?genesis[5]:null;
+    if(!identity || typeof identity!=='object' || (identity as Record<string,unknown>).kind!=='migration' || (identity as Record<string,unknown>).id!==m.lease_id || (identity as Record<string,unknown>).epoch!==m.lease_epoch || (identity as Record<string,unknown>).bundleDigest!==m.bundle_digest)fail('migration marker identity differs');
+    const fields=['cygnus.v2-vault-migration-marker.v1',this.namespace,m],body=JSON.stringify([...fields,await this.sign(fields)]);
+    const path=`v2-vault-migration-markers/${this.namespace}/marker.json`;
+    try{await this.archive.put(path,body,{onlyIf:new Headers({'If-None-Match':'*'})});}catch{/* Exact readback safely reconciles this observation. */}
+    if(!await this.exact(path,body))fail('migration marker archive differs');
+    await this.migrationProof.assertBound(input);this.same(state);
+  }
+  /** Migration observation requires the exact retained marker before release. */
+  async assertMigrationMarkerBound(input:MigrationInput & {marker:VaultMigrationMarker}):Promise<void>{
+    const m=input?.marker,lease=input?.lease;if(!this.migrationProof || !m || !lease || m.phase!=='complete' || m.lease_id!==lease.id || m.lease_epoch!==lease.epoch || m.bundle_digest!==await migrationBundleDigest(input.bundle))fail('invalid migration marker');
+    await this.migrationProof.assertBound(input);
+    const state=this.state();if(!state || state.revision!==0 || state.digest!==m.authority_digest || state.stateDigest!==m.state_digest)fail('migration genesis differs');await this.stable(state);
+    const fields=['cygnus.v2-vault-migration-marker.v1',this.namespace,m],body=JSON.stringify([...fields,await this.sign(fields)]);
+    if(!await this.exact(`v2-vault-migration-markers/${this.namespace}/marker.json`,body))fail('migration marker not attested');
+    await this.migrationProof.assertBound(input);this.same(state);
+  }
+  /** Compare a local marker to independently retained genesis and attestation. */
+  async assertRepairMarker(input:{admission:VaultAdmission;marker:VaultMigrationMarker|null}):Promise<void>{
+    if(!input || input.admission?.kind!=='issuer-v2-dispatch')fail('invalid repair marker');
+    await (this.control.assertReconcile?.(input.admission) ?? Promise.reject(new Error('reconciliation proof unavailable')));
+    const state=this.state();if(!state)fail('not bootstrapped');await this.verify(state);
+    const object=await this.archive.get(this.path(0));if(!object || object.size>8192)fail('genesis unavailable');const body=await object.text();let genesis:unknown;
+    try{genesis=JSON.parse(body);}catch{return fail('invalid genesis');}
+    if(!Array.isArray(genesis) || genesis.length!==7 || JSON.stringify(genesis)!==body || object.size!==enc.encode(body).byteLength || genesis[0]!=='cygnus.v2-vault-history.v1' || genesis[1]!==this.namespace || genesis[2]!==0 || genesis[3]!==null || !tag.test(genesis[4]) || !tag.test(genesis[6]) || await this.sign(genesis.slice(0,6))!==genesis[6])fail('genesis differs');
+    const identity=genesis[5] as Record<string,unknown>;
+    if(identity?.kind==='migration'){
+      const m=input.marker;if(!m || Object.keys(m).sort().join(',')!=='authority_digest,bundle_digest,lease_epoch,lease_id,phase,state_digest,verifier' || m.phase!=='complete' || m.lease_id!==identity.id || m.lease_epoch!==identity.epoch || m.bundle_digest!==identity.bundleDigest || m.state_digest!==genesis[4] || m.authority_digest!==genesis[6] || !tag.test(m.verifier))fail('migration marker differs');
+      const fields=['cygnus.v2-vault-migration-marker.v1',this.namespace,m],expected=JSON.stringify([...fields,await this.sign(fields)]);
+      if(!await this.exact(`v2-vault-migration-markers/${this.namespace}/marker.json`,expected))fail('migration marker not attested');
+    } else if(identity?.kind!=='vault-v2-mutation' || input.marker!==null)fail('genesis marker differs');
+    await (this.control.assertReconcile?.(input.admission) ?? Promise.reject(new Error('reconciliation proof unavailable')));this.same(state);
+    if(!await this.exact(this.path(0),body))fail('genesis changed');
+    await (this.control.assertReconcile?.(input.admission) ?? Promise.reject(new Error('reconciliation proof unavailable')));this.same(state);
+  }
+  /** Verify the exact retained prior event, including a lost-next-ack case. */
+  async assertRepairPrior(input:{revision:number;digest:string;stateDigest:string;nextStateDigest:string;admission:VaultAdmission}):Promise<void> {
+    if(!input || !Number.isSafeInteger(input.revision) || input.revision<0 || !tag.test(input.digest) || !tag.test(input.stateDigest) || !tag.test(input.nextStateDigest) || input.admission?.kind!=='issuer-v2-dispatch')fail('invalid repair prior');
+    await (this.control.assertReconcile?.(input.admission) ?? Promise.reject(new Error('reconciliation proof unavailable')));
+    const state=this.state();if(!state)fail('not bootstrapped');
+    const verifier=await this.admissionVerifier(input.admission);
+    if(state.revision===input.revision){
+      if(state.digest!==input.digest || state.stateDigest!==input.stateDigest)fail('repair prior differs');
+      await this.verify(state);
+      if(state.pending && JSON.stringify(state.pending)!==JSON.stringify({revision:input.revision+1,stateDigest:input.nextStateDigest,admission:verifier}))fail('repair pending differs');
+      if(!state.pending && await this.archive.head(this.path(input.revision+1)))fail('journal rollback');
+      if(await this.archive.head(this.path(input.revision+2)))fail('journal rollback');
+    } else if(state.revision===input.revision+1){
+      await this.stable(state);let event:unknown;try{event=JSON.parse(state.body);}catch{return fail('invalid repair event');}
+      if(!Array.isArray(event) || event[3]!==input.digest || event[4]!==input.nextStateDigest || JSON.stringify(event[5])!==JSON.stringify(verifier))fail('repair successor differs');
+    } else fail('repair revision differs');
+    const object=await this.archive.get(this.path(input.revision));if(!object || object.size>8192)fail('repair prior unavailable');
+    const body=await object.text();let fields:unknown;try{fields=JSON.parse(body);}catch{return fail('invalid repair prior');}
+    if(!Array.isArray(fields) || fields.length!==7 || JSON.stringify(fields)!==body || object.size!==enc.encode(body).byteLength || fields[0]!=='cygnus.v2-vault-history.v1' || fields[1]!==this.namespace || fields[2]!==input.revision || fields[4]!==input.stateDigest || fields[6]!==input.digest || await this.sign(fields.slice(0,6))!==input.digest)fail('repair prior differs');
+    await (this.control.assertReconcile?.(input.admission) ?? Promise.reject(new Error('reconciliation proof unavailable')));this.same(state);
+    if(!await this.exact(this.path(input.revision),body))fail('repair prior changed');
+    await (this.control.assertReconcile?.(input.admission) ?? Promise.reject(new Error('reconciliation proof unavailable')));this.same(state);
   }
   async record(input: { revision:number; previousDigest:string; stateDigest:string; admission:VaultAdmission }): Promise<{revision:number;digest:string;stateDigest:string}> {
     return this.recordInner(input,false);

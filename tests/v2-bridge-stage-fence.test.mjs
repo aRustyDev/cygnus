@@ -156,11 +156,11 @@ test('paused recovery positively verifies staged bytes against immutable intent 
  const gate={async assertEpoch(){},async assertStage(){},async assertFinal(){},async assertReconcile(a){assert.deepEqual(a,issuer);if(!reconcile)throw Error('not in maintenance');}};
  const bridge=new StageFence(f.storage,f.archive,gate,f.provider,'sha256:'+'1'.repeat(64),Buffer.alloc(32,21).toString('base64'));
  await assert.rejects(bridge.stagePrepared(req),/reconciliation/);assert.equal(f.calls,1);
- const observation={admission:issuer,operationId:'job-1',path:'example/path',version:1};const result=await bridge.observeIssuerStage(observation);
+ const observation={admission:issuer,operationId:'job-1',path:'example/path',version:1},sign=async()=>({receiptDigest:'hmac-sha256:v2:'+'c'.repeat(64),itemDigest:'hmac-sha256:v2:'+'d'.repeat(64)});const result=await bridge.observeIssuerStage(observation,sign);
  assert.equal(result.itemId,'immutable-item-id');assert.match(result.commitment,/^hmac-sha256:v2:/);assert.equal(result.quiescenceProven,false);assert.equal(result.promotionAuthorized,false);assert.ok(!JSON.stringify(result).includes('never-log-this-secret'));
- f.setItem({...input,data:{password:'tampered'}});await assert.rejects(bridge.observeIssuerStage(observation),/reconciliation/);
- f.setItem(input);const intent=[...f.objects.keys()].find(k=>k.endsWith('intent.json'));f.objects.delete(intent);await assert.rejects(bridge.observeIssuerStage(observation),/reconciliation/);
- f.provider.find=async()=>null;await assert.rejects(bridge.observeIssuerStage(observation),/reconciliation/);reconcile=false;await assert.rejects(bridge.observeIssuerStage(observation),/reconciliation/);assert.equal(f.calls,1);
+ f.setItem({...input,data:{password:'tampered'}});await assert.rejects(bridge.observeIssuerStage(observation,sign),/reconciliation/);
+ f.setItem(input);const intent=[...f.objects.keys()].find(k=>k.endsWith('intent.json'));f.objects.delete(intent);await assert.rejects(bridge.observeIssuerStage(observation,sign),/reconciliation/);
+ f.provider.find=async()=>null;await assert.rejects(bridge.observeIssuerStage(observation,sign),/reconciliation/);reconcile=false;await assert.rejects(bridge.observeIssuerStage(observation,sign),/reconciliation/);assert.equal(f.calls,1);
 });
 test('prepared stage evidence cannot satisfy legacy Vault promotion proof',async()=>{
  const f=fixture(),issuer={id:'issuer:job-1',kind:'issuer-v2-dispatch',epoch:1,capability:'cap:v1:'+'b'.repeat(64)},req={...input,admission:issuer};

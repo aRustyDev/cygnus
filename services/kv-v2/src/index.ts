@@ -4,8 +4,11 @@ import { signSecret, verifySecret } from '../../shared/integrity';
 import { targetIdentity, migrationBundleDigest, assertGenesisPrefix, type MigrationInput, type BoundMigrationProof } from '../../shared/v2-migration-target';
 import { captureMigrationRows, vaultMigrationSchema, validateMigrationRows } from '../../shared/migration-inventory-schema';
 import { reconcileLegacySource, validateTargetIdentifiers } from '../../ledger-v2/src/reconcile-source';
+import type { Issuance } from '../../v2-issuer/src/index';
+import type { VaultMigrationMarker } from '../../shared/v2-vault-authority';
 
 type Admission = { id: string; kind: string; epoch: number; capability: string };
+type IssuerRepair={issuance:Issuance;admission:Admission;gateProof:{gate:{jobId:string;generation:number;epoch:number};signature:string}};
 type Identity = Omit<Admission, 'epoch'>;
 type VaultAdmissions = {
   runningEpoch():Promise<{epoch:number}>;
@@ -22,6 +25,9 @@ type MutationKind = 'preparePublication'|'completePublication'|'prepareDeletion'
 type LedgerFn<K extends keyof LegacyLedger> = LegacyLedger[K] extends (input: infer I) => infer R ? (input: I & {admission: Admission} & (K extends MutationKind ? {expectedRevision:number;intentDigest:string} : object)) => R : never;
 type V2Ledger = { [K in Exclude<keyof LegacyLedger,'begin'|'finish'|'status'>]: LedgerFn<K> } & { assertNeverIssued(input: {admission:Admission;path:string;jobId:string;version:number}): Promise<void>; nextRevision(input: {admission:Admission}): Promise<number>; verifyCommittedBatch(input: {admission:Admission;intents:Array<{revision:number;step:string;intentDigest:string}>}): Promise<void>; fenceNeverIssued(input: {admission:Admission;path:string;jobId:string;version:number;expectedRevision:number;intentDigest:string}): Promise<void>; reconcile(input: {admission:Admission;expectedRevision:number;step:string;intentDigest:string}): Promise<void>; fenceAbsent(input: {admission:Admission;expectedRevision:number;step:string;intentDigest:string;jobId:string}): Promise<void> };
 type ExtraEnv = { V2_VAULT_RECEIPT_SIGNING_KEY: string; V2_ISSUER_RECONCILE_PROOF: {assertReconcile(input:Admission):Promise<void>}; V2_VAULT_RECONCILE_PROOF: {assertReconcile(input:Admission):Promise<void>}; V2_LEDGER: V2Ledger; V2_ISSUER_LEDGER: Pick<V2Ledger,'publicationHighWater'>; V2_STAGE:{stage(input:{admission:Admission;operationId:string;path:string;version:number;data:Record<string,unknown>}):Promise<{itemId:string}>}; V2_STAGE_RECEIPT:{assertIssuerReceipt(input:{admission:Admission;operationId:string;path:string;version:number;itemId:string;data:Record<string,unknown>}):Promise<void>}; V2_LEDGER_RECOVERY: Pick<V2Ledger,'reconcile'|'fenceAbsent'|'verifyCommittedBatch'>; V2_VAULT_NAMESPACE: string; V2_VAULT_STATE_KEY: string; V2_VAULT_ADMISSIONS: VaultAdmissions; V2_ISSUER_PROOF: { assertEpoch(input: Admission): Promise<void> };
+  V2_RECEIPT_REPAIR_ENABLED:string; V2_GATE_RECOVERY:{assertConsumedReconcile(input:IssuerRepair):Promise<void>};
+  V2_CLAIM_RECOVERY:{assertIssuerClaimReconcile(input:{admission:Admission;jobId:string;path:string;version:number;accountId:string;serviceTokenId:string}):Promise<void>};
+  V2_STAGE_RECOVERY:{observe(input:{admission:Admission;operationId:string;path:string;version:number}):Promise<{itemId:string;receiptDigest:string;itemDigest:string;quiescenceProven:false;promotionAuthorized:false}>};
   V2_MIGRATION_PROOF?:BoundMigrationProof; V2_VAULT_MIGRATION_ARCHIVE?:R2Bucket;
   V2_VAULT_HISTORY: {
     assertEmptyReady(input:{proof:string}):Promise<void>;
@@ -31,6 +37,10 @@ type ExtraEnv = { V2_VAULT_RECEIPT_SIGNING_KEY: string; V2_ISSUER_RECONCILE_PROO
     bootstrapReconcile(input: {stateDigest:string;admission:Admission;proof:string}): Promise<{revision:number;digest:string;stateDigest:string}>;
     record(input: { revision:number; previousDigest:string; stateDigest:string; admission:Admission }): Promise<{revision:number;digest:string;stateDigest:string}>;
     recordReconcile(input: {revision:number;previousDigest:string;stateDigest:string;admission:Admission;proof:string}): Promise<{revision:number;digest:string;stateDigest:string}>;
+    assertRepairPrior(input:{revision:number;digest:string;stateDigest:string;nextStateDigest:string;admission:Admission}):Promise<void>;
+    assertRepairMarker(input:{admission:Admission;marker:VaultMigrationMarker|null}):Promise<void>;
+    bindMigrationMarker(input:MigrationInput & {marker:VaultMigrationMarker;proof:string}):Promise<void>;
+    assertMigrationMarkerBound(input:MigrationInput & {marker:VaultMigrationMarker}):Promise<void>;
     assertMigrationReady?(input:MigrationInput & {proof:string;stateDigest:string|null}):Promise<void>;
     bootstrapMigration?(input:MigrationInput & {stateDigest:string;proof:string}):Promise<{revision:number;digest:string;stateDigest:string}>;
   };
@@ -138,7 +148,7 @@ export class VaultV2 extends Vault {
     const signature=await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},key,new TextEncoder().encode(JSON.stringify(fields)));
     return 'ecdsa-p256-sha256:'+Array.from(new Uint8Array(signature),x=>x.toString(16).padStart(2,'0')).join('');
   }
-  async #stateDigest(): Promise<string> {
+  async #stateDigest(undo?:{path:string;jobId:string;version:number;digest:string}): Promise<string> {
     const raw=Uint8Array.from(atob(this.#env().V2_VAULT_STATE_KEY), c => c.charCodeAt(0));
     const key=await crypto.subtle.importKey('raw',raw,{name:'HMAC',hash:'SHA-256'},false,['sign']);
     const sign=async (value: unknown) => {
@@ -149,8 +159,10 @@ export class VaultV2 extends Vault {
     };
     let chain=await sign(['cygnus.v2-vault-state.v2',this.#env().V2_VAULT_NAMESPACE]);
     const tables: Array<[string,string[]]>=[['paths',['path']],['versions',['path','version']],['pending',['path']],['audit_outbox',['id']],['operations',['operation_id']],['stage_attempts',['operation_id']],['rotation_receipts',['operation_id']],['publication_outbox',['operation_id']],['deletion_outbox',['operation_id']],['quarantined_paths',['path']],['v2_capacity_reservations',['path']],['v2_cancel_intents',['singleton']],['v2_issuer_receipt_absences',['path']]];
+    let removed=0,restored=0;
     for (const [table,keys] of tables) {
       let cursor: Array<string | number> | null=null, count=0;
+      let page:Record<string,unknown>[]=[];
       while (true) {
         const where=cursor ? (keys.length===1 ? `WHERE ${keys[0]} > ?` : `WHERE (${keys[0]} > ? OR (${keys[0]} = ? AND ${keys[1]} > ?))`) : '';
         const args=cursor ? (keys.length===1 ? [cursor[0]] : [cursor[0],cursor[0],cursor[1]]) : [];
@@ -161,12 +173,21 @@ export class VaultV2 extends Vault {
           if (values.some(v => typeof v!=='string' && !(typeof v==='number' && Number.isSafeInteger(v)))) fail('invalid snapshot key');
           if (new TextEncoder().encode(JSON.stringify(row)).byteLength>16_384) fail('metadata row exceeds capacity');
           cursor=values as Array<string | number>;
-          count++;
+          if(undo && table==='rotation_receipts' && row.operation_id===undo.jobId){
+            if(row.path!==undo.path || row.version!==undo.version || row.digest!==undo.digest)fail('repair receipt differs');removed++;continue;
+          }
+          let projected=row;
+          if(undo && table==='v2_capacity_reservations' && row.path===undo.path){
+            if(row.job_id!==undo.jobId || row.version!==undo.version || row.remaining!==6)fail('repair capacity differs');restored++;projected={...row,remaining:8};
+          }
+          count++;page.push(projected);
+          if(page.length===32){chain=await sign(['cygnus.v2-vault-state-page.v2',chain,table,page]);page=[];}
         }
-        chain=await sign(['cygnus.v2-vault-state-page.v2',chain,table,rows]);
       }
+      if(page.length)chain=await sign(['cygnus.v2-vault-state-page.v2',chain,table,page]);
       chain=await sign(['cygnus.v2-vault-state-table.v2',chain,table,count]);
     }
+    if(undo && (removed!==1 || restored!==1))fail('repair projection incomplete');
     return 'hmac-sha256:v2:' + chain;
   }
   async #writeIntentTag(admission:Admission, value:{path:string;operationId:string;cas:number|null;digest:string}, head:{revision:number;digest:string}):Promise<string> {
@@ -243,6 +264,7 @@ export class VaultV2 extends Vault {
       const verifier='hmac-sha256:v2:'+Array.from(new Uint8Array(ver),x=>x.toString(16).padStart(2,'0')).join('');
       const sql=this.ctx.storage.sql;
       const marker=()=>sql.exec<{lease_id:string;lease_epoch:number;verifier:string;bundle_digest:string;phase:string;state_digest:string|null;authority_digest:string|null}>('SELECT lease_id,lease_epoch,verifier,bundle_digest,phase,state_digest,authority_digest FROM v2_migration_intent WHERE singleton=1').toArray()[0];
+      const attest=async()=>{const m=marker();if(!m || m.phase!=='complete')fail('migration marker unavailable');const before=JSON.stringify(m),signature=await this.#signRecoveryProof(['cygnus.v2-vault-migration-marker-proof.v1',env.V2_VAULT_NAMESPACE,lease.id,lease.epoch,lease.capability,m]);await history.bindMigrationMarker({...input,marker:m,proof:signature});await proofService.assertBound(input);if(JSON.stringify(marker())!==before)fail('migration marker changed');};
       let current=marker();
       if (current && (current.lease_id!==lease.id || current.lease_epoch!==lease.epoch || current.verifier!==verifier || current.bundle_digest!==bundleDigest || !['installed','complete'].includes(current.phase))) fail('migration intent differs');
       const expectedDigest=current ? await this.#stateDigest() : null;
@@ -274,7 +296,7 @@ export class VaultV2 extends Vault {
       if (current.phase==='complete') {
         const h=this.#head(),remote=await history.current();
         if (!h || h.dirty || h.revision!==0 || h.state_digest!==digest || h.digest!==current.authority_digest || !remote || remote.revision!==0 || remote.digest!==h.digest || remote.stateDigest!==digest || !await exact()) fail('migration genesis differs');
-        await proofService.assertBound(input);return {imported:true,activationAuthorized:false};
+        await attest();await proofService.assertBound(input);return {imported:true,activationAuthorized:false};
       }
       if (this.#head()) fail('migration head already exists');
       sql.exec("UPDATE v2_migration_intent SET state_digest=? WHERE singleton=1 AND phase='installed' AND (state_digest IS NULL OR state_digest=?)",digest,digest);
@@ -291,6 +313,7 @@ export class VaultV2 extends Vault {
         sql.exec('INSERT INTO v2_vault_head VALUES (1,0,?,?,0)',genesis.digest,digest);
         sql.exec("UPDATE v2_migration_intent SET phase='complete',authority_digest=? WHERE singleton=1",genesis.digest);
       });
+      await attest();
       return {imported:true,activationAuthorized:false};
     } finally {this.#inFlight=false;}
   }
@@ -423,6 +446,19 @@ export class VaultV2 extends Vault {
         !['beginning','active','finishing'].includes(r.phase) ||
         (r.epoch !== null && (!Number.isSafeInteger(r.epoch) || r.epoch < 1)) || (r.phase !== 'beginning' && r.epoch === null)) fail('admission invalid');
     return r;
+  }
+  #assertRepairAuxiliaryEmpty():void {
+    for(const table of ['v2_vault_genesis_intent','v2_vault_commit_intents','v2_write_intents','v2_ledger_intents'])
+      if(this.ctx.storage.sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).toArray().length)fail('issuer repair auxiliary state requires reconciliation');
+  }
+  #repairMarker():VaultMigrationMarker|null {
+    const rows=this.ctx.storage.sql.exec<VaultMigrationMarker>('SELECT lease_id,lease_epoch,verifier,bundle_digest,phase,state_digest,authority_digest FROM v2_migration_intent WHERE singleton=1').toArray();
+    if(rows.length>1)fail('migration marker invalid');return rows[0]??null;
+  }
+  async #assertRepairMarker(admission:Admission):Promise<string>{
+    const marker=this.#repairMarker(),before=JSON.stringify(marker);
+    await this.#env().V2_VAULT_HISTORY.assertRepairMarker({admission,marker});
+    if(JSON.stringify(this.#repairMarker())!==before)fail('migration marker changed');return before;
   }
   #delete(input: Identity): void {
     this.ctx.storage.sql.exec('DELETE FROM v2_vault_admission WHERE singleton=1 AND id=? AND capability=?', input.id, input.capability);
@@ -959,6 +995,56 @@ export class VaultV2 extends Vault {
       });
     } finally { this.#inFlight=false; this.#issuerInFlight=false; }
   }
+  /** Prepare an exact positive readback receipt during maintenance only.
+   * This does not archive the intent, establish drain, or permit promotion. */
+  async prepareRecoveredIssuerReceipt(source:IssuerRepair):Promise<{itemId:string;digest:string;itemDigest:string;archiveRequired:boolean;quiescenceProven:false;promotionAuthorized:false}> {
+    const env=this.#env();if(env.V2_RECEIPT_REPAIR_ENABLED!=='true')fail('issuer receipt repair disabled');
+    const input=structuredClone(source),i=input?.issuance,a=input?.admission;
+    if(!i || !a || a.kind!=='issuer-v2-dispatch' || a.id!==`issuer:${i.jobId}` || typeof i.jobId!=='string' || !/^[A-Za-z0-9-]{1,121}$/.test(i.jobId) || typeof i.path!=='string' || !i.path || i.path.length>512 || !Number.isSafeInteger(i.version) || i.version<1)fail('invalid issuer receipt repair');
+    if(this.#inFlight || this.#issuerInFlight || this.#local())fail('admission in flight');this.#issuerInFlight=true;
+    try {
+      this.#assertRepairAuxiliaryEmpty();
+      const ops=()=>env.V2_ISSUER_RECONCILE_PROOF.assertReconcile(a);
+      await ops();const marker=await this.#assertRepairMarker(a);await env.V2_GATE_RECOVERY.assertConsumedReconcile(input);
+      await env.V2_CLAIM_RECOVERY.assertIssuerClaimReconcile({admission:a,jobId:i.jobId,path:i.path,version:i.version,accountId:i.accountId,serviceTokenId:i.serviceTokenId});
+      const observed=await env.V2_STAGE_RECOVERY.observe({admission:a,operationId:i.jobId,path:i.path,version:i.version});
+      if(!observed || observed.quiescenceProven!==false || observed.promotionAuthorized!==false || typeof observed.itemId!=='string' || !observed.itemId || observed.itemId.length>512 || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(observed.receiptDigest) || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(observed.itemDigest))fail('issuer stage observation differs');
+      const actual=await this.env.ADAPTER.readVersion({itemId:observed.itemId});
+      if(!actual || !actual.data || !await verifySecret(this.env.INTEGRITY_KEY,i.path,actual.data,observed.receiptDigest,i.version,`rotation-receipt:${i.jobId}`) || !await verifySecret(this.env.INTEGRITY_KEY,i.path,actual.data,observed.itemDigest,i.version,observed.itemId))fail('issuer stage integrity differs');
+      await ops();await env.V2_GATE_RECOVERY.assertConsumedReconcile(input);await ops();
+      const pending=super.pending({path:i.path});
+      if(!pending || pending.kind!=='rotation' || pending.operation_id!==i.jobId || pending.version!==i.version || pending.digest!==null || this.ctx.storage.sql.exec('SELECT path FROM v2_issuer_receipt_absences WHERE job_id=? OR (path=? AND version=?) LIMIT 1',i.jobId,i.path,i.version).toArray().length)fail('issuer reservation differs');
+      const path=this.ctx.storage.sql.exec<{current_version:number;managed:number}>('SELECT current_version,managed FROM paths WHERE path=?',i.path).toArray()[0];
+      if(!path || path.managed!==1 || path.current_version+1!==i.version || super.recoveryQuarantine({path:i.path}) || super.completed({operationId:i.jobId}))fail('issuer reservation unavailable');
+      const rows=this.ctx.storage.sql.exec<{admission_id:string;admission_epoch:number;admission_capability:string;path:string;job_id:string;version:number;digest:string;previous_revision:number;previous_digest:string;mode:string}>('SELECT * FROM v2_issuer_receipt_intents WHERE singleton=1').toArray();
+      const receipt=super.rotationReceipt({path:i.path,jobId:i.jobId,version:i.version}),head=this.#head();
+      let archiveRequired=rows.length!==0;
+      if(rows.length) {
+        const row=rows[0];if(rows.length!==1 || !head?.dirty || row.mode!=='repair' || row.admission_id!==a.id || row.admission_epoch!==a.epoch || row.admission_capability!==a.capability || row.path!==i.path || row.job_id!==i.jobId || row.version!==i.version || row.digest!==observed.receiptDigest || receipt!==row.digest || head.revision!==row.previous_revision || head.digest!==row.previous_digest)fail('issuer receipt intent differs');
+        const undo={path:i.path,jobId:i.jobId,version:i.version,digest:row.digest},prior=await this.#stateDigest(undo),current=await this.#stateDigest();
+        if(prior!==head.state_digest)fail('issuer repair pre-state differs');
+        await env.V2_VAULT_HISTORY.assertRepairPrior({revision:head.revision,digest:head.digest,stateDigest:prior,nextStateDigest:current,admission:a});
+        await ops();this.#assertRepairAuxiliaryEmpty();if(JSON.stringify(this.#repairMarker())!==marker || JSON.stringify(this.#head())!==JSON.stringify(head) || prior!==await this.#stateDigest(undo) || current!==await this.#stateDigest())fail('issuer repair changed');
+      } else {
+        const previous=await this.#assertHistory(ops);
+        if(receipt && receipt!==observed.receiptDigest)fail('issuer receipt differs');
+        if(!receipt){
+          this.#capacity('recordRotationReceipt',{path:i.path,jobId:i.jobId,version:i.version});
+          await env.V2_GATE_RECOVERY.assertConsumedReconcile(input);await ops();
+          this.ctx.storage.transactionSync(()=>{
+            this.#assertRepairAuxiliaryEmpty();
+            if(JSON.stringify(this.#repairMarker())!==marker || JSON.stringify(this.#head())!==JSON.stringify(previous) || JSON.stringify(super.pending({path:i.path}))!==JSON.stringify(pending) || JSON.stringify(this.ctx.storage.sql.exec('SELECT current_version,managed FROM paths WHERE path=?',i.path).toArray()[0])!==JSON.stringify(path) || super.recoveryQuarantine({path:i.path}) || super.completed({operationId:i.jobId}) || super.rotationReceipt({path:i.path,jobId:i.jobId,version:i.version}) || this.ctx.storage.sql.exec('SELECT singleton FROM v2_issuer_receipt_intents LIMIT 1').toArray().length || this.ctx.storage.sql.exec('SELECT path FROM v2_issuer_receipt_absences WHERE job_id=? OR (path=? AND version=?) LIMIT 1',i.jobId,i.path,i.version).toArray().length)fail('issuer receipt repair changed');
+            this.ctx.storage.sql.exec('UPDATE v2_vault_head SET dirty=1 WHERE singleton=1');
+            this.ctx.storage.sql.exec("INSERT INTO v2_issuer_receipt_intents VALUES (1,?,?,?,?,?,?,?,?,?,'repair')",a.id,a.epoch,a.capability,i.path,i.jobId,i.version,observed.receiptDigest,previous.revision,previous.digest);
+            this.ctx.storage.sql.exec('INSERT INTO rotation_receipts VALUES (?,?,?,?)',i.jobId,i.path,i.version,observed.receiptDigest);
+            if(!this.ctx.storage.sql.exec('UPDATE v2_capacity_reservations SET remaining=remaining-2 WHERE path=? AND job_id=? AND version=? AND remaining=8 RETURNING path',i.path,i.jobId,i.version).toArray().length)fail('receipt capacity reservation changed');
+          });
+          archiveRequired=true;
+        }
+      }
+      return {itemId:observed.itemId,digest:observed.receiptDigest,itemDigest:observed.itemDigest,archiveRequired,quiescenceProven:false,promotionAuthorized:false};
+    } finally {this.#issuerInFlight=false;}
+  }
   /** Burn an absent receipt before any delayed receipt RPC can complete. */
   async fenceAbsentIssuerReceipt(input: {admission:Admission;path:string;jobId:string;version:number;digest:string}): Promise<{revision:number}> {
     if (!input || input.admission?.kind!=='issuer-v2-dispatch' || typeof input.path!=='string' || !input.path || input.path.length>512 || typeof input.jobId!=='string' || !/^[A-Za-z0-9-]{1,121}$/.test(input.jobId) || input.admission.id!==`issuer:${input.jobId}` || !Number.isSafeInteger(input.version) || input.version<1 || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(input.digest)) fail('invalid issuer receipt absence');
@@ -998,7 +1084,7 @@ export class VaultV2 extends Vault {
     if (this.#inFlight || this.#issuerInFlight || this.#local()) fail('admission in flight');
     const rows=this.ctx.storage.sql.exec<{admission_id:string;admission_epoch:number;admission_capability:string;path:string;job_id:string;version:number;digest:string;previous_revision:number;previous_digest:string;mode:string}>('SELECT * FROM v2_issuer_receipt_intents WHERE singleton=1').toArray();
     const row=rows[0],head=this.#head();
-    if (rows.length!==1 || !row || !head?.dirty || head.revision!==row.previous_revision || head.digest!==row.previous_digest || !Number.isSafeInteger(row.admission_epoch) || row.admission_epoch<1 || !/^cap:v1:[0-9a-f]{64}$/.test(row.admission_capability) || row.admission_id!==`issuer:${row.job_id}` || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(row.digest) || !['receipt','absence'].includes(row.mode)) fail('issuer receipt intent unavailable');
+    if (rows.length!==1 || !row || !head?.dirty || head.revision!==row.previous_revision || head.digest!==row.previous_digest || !Number.isSafeInteger(row.admission_epoch) || row.admission_epoch<1 || !/^cap:v1:[0-9a-f]{64}$/.test(row.admission_capability) || row.admission_id!==`issuer:${row.job_id}` || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(row.digest) || !['receipt','absence','repair'].includes(row.mode)) fail('issuer receipt intent unavailable');
     const admission:Admission={id:row.admission_id,kind:'issuer-v2-dispatch',epoch:row.admission_epoch,capability:row.admission_capability};
     if (admission.id!==input.admission.id || admission.kind!==input.admission.kind || admission.epoch!==input.admission.epoch || admission.capability!==input.admission.capability || row.path!==input.path || row.job_id!==input.jobId || row.version!==input.version || row.digest!==input.digest) fail('issuer receipt recovery differs');
     this.#issuerInFlight=true;
@@ -1007,16 +1093,27 @@ export class VaultV2 extends Vault {
       await proof.assertReconcile(admission);
       const pending=super.pending({path:row.path}),receipt=super.rotationReceipt({path:row.path,jobId:row.job_id,version:row.version});
       if (!pending || pending.kind!=='rotation' || pending.operation_id!==row.job_id || pending.version!==row.version) fail('issuer receipt intent differs');
-      if (row.mode==='receipt' && receipt!==row.digest) fail('issuer receipt intent differs');
+      if (['receipt','repair'].includes(row.mode) && receipt!==row.digest) fail('issuer receipt intent differs');
       if (row.mode==='absence' && (receipt || !this.ctx.storage.sql.exec('SELECT path FROM v2_issuer_receipt_absences WHERE path=? AND job_id=? AND version=? AND admission_id=? AND admission_epoch=? AND digest=?',row.path,row.job_id,row.version,row.admission_id,row.admission_epoch,row.digest).toArray().length)) fail('issuer receipt absence differs');
       const stateDigest=await this.#stateDigest(),revision=row.previous_revision+1;
       if (!Number.isSafeInteger(revision)) fail('revision exhausted');
+      let marker:string|null=null;
+      if(row.mode==='repair') {
+        this.#assertRepairAuxiliaryEmpty();
+        marker=await this.#assertRepairMarker(admission);
+        const prior=await this.#stateDigest({path:row.path,jobId:row.job_id,version:row.version,digest:row.digest});
+        if(prior!==head.state_digest)fail('issuer repair pre-state differs');
+        await this.#env().V2_VAULT_HISTORY.assertRepairPrior({revision:head.revision,digest:head.digest,stateDigest:prior,nextStateDigest:stateDigest,admission});
+        await proof.assertReconcile(admission);
+        this.#assertRepairAuxiliaryEmpty();if(JSON.stringify(this.#repairMarker())!==marker || JSON.stringify(this.#head())!==JSON.stringify(head) || prior!==await this.#stateDigest({path:row.path,jobId:row.job_id,version:row.version,digest:row.digest}) || stateDigest!==await this.#stateDigest())fail('issuer repair changed');
+      }
       const fields=['cygnus.v2-vault-dirty-proof.v1',this.#env().V2_VAULT_NAMESPACE,revision,row.previous_digest,stateDigest,admission.id,admission.kind,admission.epoch,admission.capability];
       const signed=await this.#signRecoveryProof(fields);
       const next=await this.#env().V2_VAULT_HISTORY.recordReconcile({revision,previousDigest:row.previous_digest,stateDigest,admission,proof:signed});
       await proof.assertReconcile(admission);
       if (!next || next.revision!==revision || next.stateDigest!==stateDigest || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(next.digest) || stateDigest!==await this.#stateDigest()) fail('issuer receipt history differs');
       this.ctx.storage.transactionSync(()=>{
+        if(row.mode==='repair'){this.#assertRepairAuxiliaryEmpty();if(JSON.stringify(this.#repairMarker())!==marker)fail('migration marker changed');}
         if (JSON.stringify(this.#head())!==JSON.stringify(head) || !this.ctx.storage.sql.exec('SELECT singleton FROM v2_issuer_receipt_intents WHERE singleton=1 AND admission_id=? AND admission_epoch=? AND admission_capability=? AND path=? AND job_id=? AND version=? AND digest=? AND previous_revision=? AND previous_digest=? AND mode=?',row.admission_id,row.admission_epoch,row.admission_capability,row.path,row.job_id,row.version,row.digest,row.previous_revision,row.previous_digest,row.mode).toArray().length) fail('issuer receipt intent changed');
         this.ctx.storage.sql.exec('UPDATE v2_vault_head SET revision=?,digest=?,state_digest=?,dirty=0 WHERE singleton=1',revision,next.digest,stateDigest);
         this.ctx.storage.sql.exec('DELETE FROM v2_issuer_receipt_intents WHERE singleton=1');
@@ -1122,6 +1219,7 @@ export class VaultV2 extends Vault {
       const marker=()=>sql.exec<{lease_id:string;lease_epoch:number;verifier:string;bundle_digest:string;phase:string;state_digest:string|null;authority_digest:string|null}>('SELECT lease_id,lease_epoch,verifier,bundle_digest,phase,state_digest,authority_digest FROM v2_migration_intent WHERE singleton=1').toArray()[0];
       const first=marker(),head=this.#head(),digest=await this.#stateDigest(),remote=await history.current();
       if(!first || first.phase!=='complete' || first.lease_id!==lease.id || first.lease_epoch!==lease.epoch || first.verifier!==verifier || first.bundle_digest!==bundleDigest || first.state_digest!==digest || !head || head.dirty || head.revision!==0 || head.state_digest!==digest || head.digest!==first.authority_digest || remote.revision!==0 || remote.digest!==head.digest || remote.stateDigest!==digest) fail('migration observation head differs');
+      await history.assertMigrationMarkerBound({...input,marker:first});
       const archiveKey=`v2-vault-migration/${encodeURIComponent(input.bundle.fields.names.migrationId)}/source.json`,body=JSON.stringify(['cygnus.v2-vault-migration-source.v1',env.V2_VAULT_NAMESPACE,bundleDigest,input.bundle.vaultSnapshot]);
       await assertGenesisPrefix(archive,`v2-vault-migration/${encodeURIComponent(input.bundle.fields.names.migrationId)}/`,{key:archiveKey,body},false);
       const ready=await this.#signRecoveryProof(['cygnus.v2-vault-migration-ready.v1',env.V2_VAULT_NAMESPACE,lease.id,lease.epoch,lease.capability,bundleDigest,digest]);
@@ -1129,6 +1227,7 @@ export class VaultV2 extends Vault {
       const observation={kind:'vault' as const,namespace:env.V2_VAULT_NAMESPACE,bundleDigest,leaseId:lease.id,leaseEpoch:lease.epoch,revision:0 as const,digest:head.digest,stateDigest:digest,nonce:input.nonce};
       const signature=await this.#signRecoveryProof(['cygnus.v2-migration.genesis-observation.v1',observation.kind,observation.namespace,observation.bundleDigest,observation.leaseId,observation.leaseEpoch,observation.revision,observation.digest,observation.stateDigest,observation.nonce]);
       await proof.assertBound(input);
+      await history.assertMigrationMarkerBound({...input,marker:first});
       if(await targetIdentity('vault',this.ctx.id.toString())!==env.V2_VAULT_NAMESPACE || JSON.stringify(marker())!==JSON.stringify(first) || JSON.stringify(this.#head())!==JSON.stringify(head) || await this.#stateDigest()!==digest || JSON.stringify(await history.current())!==JSON.stringify(remote) || this.#local() || !noExtraState()) fail('migration observation changed');
       return {...observation,signature};
     } finally {this.#inFlight=false;}
@@ -1208,6 +1307,10 @@ export class VaultLedgerRecovery extends WorkerEntrypoint<ProofEnv> {
   reconcileIssuerReceipt(input: {admission:Admission;path:string;jobId:string;version:number;digest:string}) { return this.env.VAULT.getByName('default').reconcileV2IssuerReceipt(input); }
   fenceAbsentIssuerReceipt(input: {admission:Admission;path:string;jobId:string;version:number;digest:string}) { return this.env.VAULT.getByName('default').fenceAbsentIssuerReceipt(input); }
   inspectIssuerReceiptRecovery(input: {admission:Admission;path:string;jobId:string;version:number;digest:string}) { return this.env.VAULT.getByName('default').inspectIssuerReceiptRecovery(input); }
+}
+/** Only the isolated maintenance coordinator may prepare missing receipts. */
+export class VaultIssuerReceiptRepair extends WorkerEntrypoint<ProofEnv> {
+  prepare(input:IssuerRepair){return this.env.VAULT.getByName('default').prepareRecoveredIssuerReceipt(input);}
 }
 
 /** Pins observer reads to one separately configured replacement and job. */

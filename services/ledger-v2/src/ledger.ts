@@ -670,6 +670,19 @@ export class V2Ledger {
           capacity[0].path!==captured.path || capacity[0].version!==captured.version || capacity[0].admission_id!==captured.admission.id || capacity[0].attempt_slot!==0) fail('issuer claim differs');
     });
   }
+  /** Maintenance proof only; never changes a claim or authorizes reissuance. */
+  async assertIssuerClaimReconcile(input: WithAdmission<Attempt>): Promise<void> {
+    if (!input || input.admission?.kind!=='issuer-v2-dispatch' || input.admission.id!==`issuer:${input.jobId}` || !name(input.jobId) || !name(input.path) || !version(input.version) || !/^[0-9a-f]{32}$/i.test(input.accountId) || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(input.serviceTokenId)) fail('invalid issuer claim proof');
+    const x=structuredClone(input);
+    if(this.#busy) fail('operation in flight');this.#busy=true;
+    try {
+      await this.#ensureInitialized();const before=await this.#stablePaused(x.admission);
+      const rows=this.storage.sql.exec<{path:string;version:number;account_id:string;token_id:string;admission_id:string;receipt:string|null;settled:number}>('SELECT path,version,account_id,token_id,admission_id,receipt,settled FROM ledger_attempts WHERE job_id=?',x.jobId).toArray();
+      const capacity=this.storage.sql.exec<{path:string;version:number;admission_id:string;attempt_slot:number}>('SELECT path,version,admission_id,attempt_slot FROM ledger_capacity_reservations WHERE job_id=?',x.jobId).toArray();
+      if(rows.length!==1 || capacity.length!==1 || rows[0].path!==x.path || rows[0].version!==x.version || rows[0].account_id!==x.accountId.toLowerCase() || rows[0].token_id!==x.serviceTokenId.toLowerCase() || rows[0].admission_id!==x.admission.id || rows[0].receipt!==null || rows[0].settled!==0 || capacity[0].path!==x.path || capacity[0].version!==x.version || capacity[0].admission_id!==x.admission.id || capacity[0].attempt_slot!==0) fail('issuer claim differs');
+      const after=await this.#stablePaused(x.admission);if(JSON.stringify(after)!==JSON.stringify(before))fail('issuer claim changed');
+    } finally {this.#busy=false;}
+  }
   async recordReceipt(input: WithAdmission<{jobId:string;digest:string;expectedRevision:number;intentDigest:string}>): Promise<void> {
     if (input?.admission?.kind!=='issuer-v2-dispatch' || !name(input.jobId) || !version(input.expectedRevision) || !tag.test(input.digest)) fail('invalid receipt');
     const action=await this.#intent('receipt',input.jobId,[input.digest],input.intentDigest);

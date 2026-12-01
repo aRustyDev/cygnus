@@ -26,7 +26,7 @@ export class StageFence {
   }
   async #exact(key:string,body:string):Promise<boolean>{const o=await this.archive.get(key);return !!o && o.size===enc.encode(body).byteLength && await o.text()===body;}
   /** Positive readback is a candidate, never proof that in-flight writes stopped. */
-  async observeIssuerStage(input:{admission:BridgeAdmission;operationId:string;path:string;version:number}):Promise<{itemId:string;commitment:string;quiescenceProven:false;promotionAuthorized:false}> {
+  async observeIssuerStage(input:{admission:BridgeAdmission;operationId:string;path:string;version:number},sign:(itemId:string,data:Record<string,unknown>)=>Promise<{receiptDigest:string;itemDigest:string}>):Promise<{itemId:string;commitment:string;receiptDigest:string;itemDigest:string;quiescenceProven:false;promotionAuthorized:false}> {
     if(this.#busy) fail();this.#busy=true;
     try {
       const captured=structuredClone(input),a=captured?.admission;
@@ -44,7 +44,12 @@ export class StageFence {
       const body=JSON.stringify(['cygnus.v2-bridge-intent.v1',this.namespace,opKey,commitment,verifier]);
       if(!await this.#exact(`v2-bridge/${this.namespace}/${opKey}/intent.json`,body))fail();
       await this.gate.assertReconcile(a);
-      return {itemId:found.itemId,commitment,quiescenceProven:false,promotionAuthorized:false};
+      const signed=await sign(found.itemId,item.data);
+      if(!signed || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(signed.receiptDigest) || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(signed.itemDigest))fail();
+      await this.gate.assertReconcile(a);
+      if(!await this.#exact(`v2-bridge/${this.namespace}/${opKey}/intent.json`,body))fail();
+      await this.gate.assertReconcile(a);
+      return {itemId:found.itemId,commitment,receiptDigest:signed.receiptDigest,itemDigest:signed.itemDigest,quiescenceProven:false,promotionAuthorized:false};
     } catch{return fail();} finally{this.#busy=false;}
   }
   /** Prove a prior issuer stage to the current exclusive Vault admission. */

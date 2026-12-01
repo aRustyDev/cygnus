@@ -2,7 +2,7 @@ import {migrationImports} from './migration-test-imports.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import ts from 'typescript';
 globalThis.TestDurableObject = class { constructor(ctx, env) { this.ctx = ctx; this.env = env; } };
@@ -15,7 +15,7 @@ const base = toUrl((await readFile(new URL('../services/kv/src/index.ts', import
 const v2 = toUrl((await readFile(new URL('../services/kv-v2/src/index.ts', import.meta.url), 'utf8'))
   .replace("import { WorkerEntrypoint } from 'cloudflare:workers';", 'const WorkerEntrypoint=globalThis.TestWorkerEntrypoint;')
   .replace("'../../kv/src/index'", JSON.stringify(base))
-  .replace("'../../shared/integrity'", JSON.stringify(integrity)));
+  .replace("'../../shared/integrity'", JSON.stringify(integrity)).replaceAll('#stateDigest(', 'stateDigestTest('));
 const { VaultV2, KVReadV2, default: KVWorkerV2, RotationKVV2, IssuerKVV2, AuditKVV2, ReplacementVaultReader } = await import(v2);
 const { signSecret } = await import(integrity);
 const authoritySource=await readFile(new URL('../services/shared/v2-vault-authority.ts', import.meta.url),'utf8');
@@ -535,7 +535,7 @@ async function actualLedgerFixture(realVaultHistory=false,skipVaultBootstrap=fal
     f.env.V2_VAULT_RECEIPT_SIGNING_KEY=Buffer.from(await crypto.subtle.exportKey('pkcs8',pair.privateKey)).toString('base64');
     vaultArchive=archiveFactory();
     const vaultAuthority=new V2VaultAuthority(storageFactory(),vaultArchive,gate,f.env.V2_VAULT_NAMESPACE,Buffer.alloc(32,5).toString('base64'),Buffer.from(await crypto.subtle.exportKey('spki',pair.publicKey)).toString('base64'));
-    f.env.V2_VAULT_HISTORY={assertEmptyReady:vaultAuthority.assertEmptyReady.bind(vaultAuthority),assertRecoveryReady:vaultAuthority.assertRecoveryReady.bind(vaultAuthority),current:vaultAuthority.current.bind(vaultAuthority),bootstrap:vaultAuthority.bootstrap.bind(vaultAuthority),bootstrapReconcile:vaultAuthority.bootstrapReconcile.bind(vaultAuthority),recordReconcile:vaultAuthority.recordReconcile.bind(vaultAuthority),async record(input){if(loseVaultAck==='before'){loseVaultAck=null;throw Error('lost Vault receipt acknowledgement');}const result=await vaultAuthority.record(input);if(loseVaultAck==='after'){loseVaultAck=null;throw Error('lost Vault receipt acknowledgement');}return result;}};
+    f.env.V2_VAULT_HISTORY={assertRepairMarker:vaultAuthority.assertRepairMarker.bind(vaultAuthority),assertRepairPrior:vaultAuthority.assertRepairPrior.bind(vaultAuthority),assertEmptyReady:vaultAuthority.assertEmptyReady.bind(vaultAuthority),assertRecoveryReady:vaultAuthority.assertRecoveryReady.bind(vaultAuthority),current:vaultAuthority.current.bind(vaultAuthority),bootstrap:vaultAuthority.bootstrap.bind(vaultAuthority),bootstrapReconcile:vaultAuthority.bootstrapReconcile.bind(vaultAuthority),recordReconcile:vaultAuthority.recordReconcile.bind(vaultAuthority),async record(input){if(loseVaultAck==='before'){loseVaultAck=null;throw Error('lost Vault receipt acknowledgement');}const result=await vaultAuthority.record(input);if(loseVaultAck==='after'){loseVaultAck=null;throw Error('lost Vault receipt acknowledgement');}return result;}};
     if (!skipVaultBootstrap) await f.vault.bootstrapEmpty();
   }
   return {f,control,ledger,controlStore,ledgerStore,vaultArchive,loseLedgerAck(revision){loseAck=revision ?? 'any';},loseVaultAck(mode='after'){loseVaultAck=mode;}};
@@ -1131,4 +1131,72 @@ test('ordinary stage proof binds active admission, path, operation and version a
  },async readVersion({itemId}){return {data:items.get(itemId)};}};
  const api=new KVWorkerV2({}, {VAULT:{getByName:()=>f.vault}}),pending=api.write({path:'key',requestId:'operation',data:{value:'secret'}});
  await ready;await control.pause();release();await assert.rejects(pending,/stage outcome unknown/);assert.equal((await control.status()).outstanding,1);
+});
+
+test('maintenance prepares and archives a positive bridge receipt without provider retry or promotion',async()=>{
+ const {f,control,ledger,vaultArchive}=await actualLedgerFixture(true),rotation=new RotationKVV2({}, {VAULT:{getByName:()=>f.vault}});
+ await rotation.markManaged({path:'managed',requestId:'manage'});await rotation.reserveRotation({path:'managed',jobId:'job'});
+ const admission=await control.beginIssuer({id:'issuer:job',kind:'issuer-v2-dispatch',capability:'cap:v1:'+'a'.repeat(64)}),accountId='a'.repeat(32),serviceTokenId='bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+ const digest=(step,fields)=>'sha256:'+createHash('sha256').update(JSON.stringify(['cygnus.v2-issuer-ledger-intent.v1',step,'job',...fields])).digest('hex');
+ await ledger.reserveIssuerCapacity({admission,jobId:'job',path:'managed',version:1,expectedRevision:await ledger.nextRevision({admission}),intentDigest:digest('capacity',['managed',1])});
+ await ledger.claimIssue({admission,jobId:'job',path:'managed',version:1,accountId,serviceTokenId,expectedRevision:await ledger.nextRevision({admission}),intentDigest:digest('claim',['managed',1,accountId,serviceTokenId])});
+ const data={client_id:'id',client_secret:'secret'},receiptDigest=await signSecret(f.env.INTEGRITY_KEY,'managed',data,1,'rotation-receipt:job'),itemDigest=await signSecret(f.env.INTEGRITY_KEY,'managed',data,1,'item');let stages=0,gateChecks=0,providers=0;
+ f.env.ADAPTER={async readVersion({itemId}){assert.equal(itemId,'item');return {data};}};
+ f.env.V2_RECEIPT_REPAIR_ENABLED='true';f.env.V2_GATE_RECOVERY={async assertConsumedReconcile(x){gateChecks++;await control.assertIssuerReconcile(x.admission);}};f.env.V2_CLAIM_RECOVERY={assertIssuerClaimReconcile:x=>ledger.assertIssuerClaimReconcile(x)};
+ f.env.V2_STAGE_RECOVERY={async observe(x){stages++;await control.assertIssuerReconcile(x.admission);return {itemId:'item',receiptDigest,itemDigest,quiescenceProven:false,promotionAuthorized:false};}};
+ const issuance={jobId:'job',path:'managed',version:1,accountId,serviceTokenId,probeUrl:'https://probe.example',previousExpiresAt:Date.now()+3600000,refreshSeconds:300},request={issuance,admission,gateProof:{gate:{jobId:'job',generation:1,epoch:2},signature:'hmac-sha256:v2:'+'e'.repeat(64)}};
+ await assert.rejects(f.vault.prepareRecoveredIssuerReceipt(request),/fenced/);
+ let entered,release;const started=new Promise(r=>entered=r),waiting=new Promise(r=>release=r),actualProof=f.env.V2_ISSUER_PROOF.assertEpoch;
+ f.env.V2_ISSUER_PROOF.assertEpoch=async a=>{entered();await waiting;return actualProof(a);};
+ const delayed=f.vault.recordIssuerReceipt({admission,path:'managed',jobId:'job',version:1,digest:receiptDigest});await started;await control.pause();
+ await assert.rejects(f.vault.prepareRecoveredIssuerReceipt(request),/admission in flight/);release();await assert.rejects(delayed,/fenced/);f.env.V2_ISSUER_PROOF.assertEpoch=actualProof;
+ await assert.rejects(f.vault.prepareRecoveredIssuerReceipt({...request,issuance:{...issuance,accountId:'c'.repeat(32)}}),/claim differs/);
+ f.db.prepare("INSERT INTO v2_migration_intent VALUES(1,'fake',1,?,?,'complete',?,?)").run('hmac-sha256:v2:'+'c'.repeat(64),'sha256:'+'d'.repeat(64),'hmac-sha256:v2:'+'e'.repeat(64),'hmac-sha256:v2:'+'f'.repeat(64));await assert.rejects(f.vault.prepareRecoveredIssuerReceipt(request),/genesis marker differs/);f.db.prepare('DELETE FROM v2_migration_intent').run();
+ const first=await f.vault.prepareRecoveredIssuerReceipt(request);assert.deepEqual(first,{itemId:'item',digest:receiptDigest,itemDigest,archiveRequired:true,quiescenceProven:false,promotionAuthorized:false});
+ assert.equal(f.db.prepare('SELECT dirty FROM v2_vault_head').get().dirty,1);assert.equal(f.db.prepare('SELECT digest FROM rotation_receipts WHERE operation_id=?').get('job').digest,receiptDigest);
+ assert.deepEqual(await f.vault.prepareRecoveredIssuerReceipt(request),first);
+ f.db.prepare("INSERT INTO v2_write_intents VALUES(1,'other','other','op',NULL,?,1,?,?)").run('hmac-sha256:v2:'+'1'.repeat(64),'hmac-sha256:v2:'+'2'.repeat(64),'hmac-sha256:v2:'+'3'.repeat(64));await assert.rejects(f.vault.reconcileV2IssuerReceipt({admission,path:'managed',jobId:'job',version:1,digest:receiptDigest}),/auxiliary state/);f.db.prepare('DELETE FROM v2_write_intents').run();
+ f.db.prepare("INSERT INTO paths(path,current_version,managed) VALUES('injected',0,0)").run();await assert.rejects(f.vault.reconcileV2IssuerReceipt({admission,path:'managed',jobId:'job',version:1,digest:receiptDigest}),/pre-state differs/);f.db.prepare("DELETE FROM paths WHERE path='injected'").run();
+ f.db.prepare("UPDATE v2_capacity_reservations SET remaining=5 WHERE path='managed'").run();await assert.rejects(f.vault.reconcileV2IssuerReceipt({admission,path:'managed',jobId:'job',version:1,digest:receiptDigest}),/capacity differs/);f.db.prepare("UPDATE v2_capacity_reservations SET remaining=6 WHERE path='managed'").run();
+ f.db.prepare("UPDATE rotation_receipts SET digest=? WHERE operation_id='job'").run('hmac-sha256:v2:'+'f'.repeat(64));await assert.rejects(f.vault.reconcileV2IssuerReceipt({admission,path:'managed',jobId:'job',version:1,digest:receiptDigest}),/intent differs/);f.db.prepare("UPDATE rotation_receipts SET digest=? WHERE operation_id='job'").run(receiptDigest);
+ f.db.prepare("UPDATE v2_issuer_receipt_intents SET previous_digest=? WHERE singleton=1").run('hmac-sha256:v2:'+'f'.repeat(64));await assert.rejects(f.vault.reconcileV2IssuerReceipt({admission,path:'managed',jobId:'job',version:1,digest:receiptDigest}),/intent unavailable/);f.db.prepare("UPDATE v2_issuer_receipt_intents SET previous_digest=(SELECT digest FROM v2_vault_head WHERE singleton=1) WHERE singleton=1").run();
+ const correct=f.env.V2_STAGE_RECOVERY.observe;f.env.V2_STAGE_RECOVERY.observe=async x=>({...await correct(x),receiptDigest:'hmac-sha256:v2:'+'f'.repeat(64)});
+ await assert.rejects(f.vault.prepareRecoveredIssuerReceipt(request),/integrity differs/);f.env.V2_STAGE_RECOVERY.observe=correct;
+ const put=vaultArchive.put;let blockArchive=true;vaultArchive.put=async(...args)=>{if(blockArchive){blockArchive=false;throw Error('archive unavailable');}return put(...args);};
+ await assert.rejects(f.vault.reconcileV2IssuerReceipt({admission,path:'managed',jobId:'job',version:1,digest:receiptDigest}),/journal write unavailable/);vaultArchive.put=put;
+ assert.deepEqual(await f.vault.prepareRecoveredIssuerReceipt(request),first);
+ const record=f.env.V2_VAULT_HISTORY.recordReconcile;let loseAck=true;f.env.V2_VAULT_HISTORY.recordReconcile=async x=>{const value=await record(x);if(loseAck){loseAck=false;throw Error('lost repair archive acknowledgement');}return value;};
+ await assert.rejects(f.vault.reconcileV2IssuerReceipt({admission,path:'managed',jobId:'job',version:1,digest:receiptDigest}),/lost repair archive/);
+ assert.equal(f.db.prepare('SELECT dirty FROM v2_vault_head').get().dirty,1);assert.deepEqual(await f.vault.prepareRecoveredIssuerReceipt(request),first);
+ assert.deepEqual(await f.vault.reconcileV2IssuerReceipt({admission,path:'managed',jobId:'job',version:1,digest:receiptDigest}),{revision:3});
+ assert.equal((await f.vault.prepareRecoveredIssuerReceipt(request)).archiveRequired,false);assert.equal((await control.status()).outstanding,1);assert.equal(providers,0);assert.ok(stages>=3);assert.ok(gateChecks>=3);
+ await assert.rejects(f.vault.promoteManaged({path:'managed',jobId:'job',itemId:'item',digest:itemDigest}));
+});
+
+test('Vault digest framing remains identical at page boundaries and reverses receipt insertions',async()=>{
+ const tables=[['paths',['path']],['versions',['path','version']],['pending',['path']],['audit_outbox',['id']],['operations',['operation_id']],['stage_attempts',['operation_id']],['rotation_receipts',['operation_id']],['publication_outbox',['operation_id']],['deletion_outbox',['operation_id']],['quarantined_paths',['path']],['v2_capacity_reservations',['path']],['v2_cancel_intents',['singleton']],['v2_issuer_receipt_absences',['path']]];
+ const original=(f)=>{const sign=x=>createHmac('sha256',Buffer.from(f.env.V2_VAULT_STATE_KEY,'base64')).update(JSON.stringify(x)).digest('hex');let chain=sign(['cygnus.v2-vault-state.v2',f.env.V2_VAULT_NAMESPACE]);for(const [table,keys] of tables){const rows=f.db.prepare(`SELECT * FROM ${table} ORDER BY ${keys.join(',')}`).all();for(let n=0;n<rows.length;n+=32)chain=sign(['cygnus.v2-vault-state-page.v2',chain,table,rows.slice(n,n+32)]);chain=sign(['cygnus.v2-vault-state-table.v2',chain,table,rows.length]);}return 'hmac-sha256:v2:'+chain;};
+ for(const count of [31,32,33,63,64,65])for(const position of [0,31,32,63,64]){
+  const f=await fixture(),db=f.db,receipt='hmac-sha256:v2:'+'b'.repeat(64);
+  for(let n=0;n<count;n++)db.prepare('INSERT INTO rotation_receipts VALUES(?,?,?,?)').run(`item-${String(n*2).padStart(4,'0')}`,'other',1,receipt);
+  db.prepare('INSERT INTO v2_capacity_reservations VALUES(?,?,?,?)').run('managed','job',1,8);
+  const before=original(f);assert.equal(await f.vault.stateDigestTest(),before,`before ${count}/${position}`);
+  const id=`item-${String(Math.min(position,count)*2+1).padStart(4,'0')}`;db.prepare('INSERT INTO rotation_receipts VALUES(?,?,?,?)').run(id,'managed',1,receipt);db.prepare('UPDATE v2_capacity_reservations SET job_id=?,remaining=6 WHERE path=?').run(id,'managed');
+  assert.equal(await f.vault.stateDigestTest(),original(f),`after ${count}/${position}`);
+  // The reverse projection recreates the authenticated pre-repair capacity row.
+  db.prepare('UPDATE v2_capacity_reservations SET job_id=? WHERE path=?').run(id,'managed');
+  const restoredRef=()=>{db.prepare('DELETE FROM rotation_receipts WHERE operation_id=?').run(id);db.prepare('UPDATE v2_capacity_reservations SET remaining=8 WHERE path=?').run('managed');const value=original(f);db.prepare('INSERT INTO rotation_receipts VALUES(?,?,?,?)').run(id,'managed',1,receipt);db.prepare('UPDATE v2_capacity_reservations SET remaining=6 WHERE path=?').run('managed');return value;};
+  const expected=restoredRef();assert.equal(await f.vault.stateDigestTest({path:'managed',jobId:id,version:1,digest:receipt}),expected,`undo ${count}/${position}`);
+ }
+});
+test('an independently archived absence fence blocks positive receipt repair',async()=>{
+ const {f,control,ledger}=await actualLedgerFixture(true),rotation=new RotationKVV2({}, {VAULT:{getByName:()=>f.vault}});await rotation.markManaged({path:'managed',requestId:'manage'});await rotation.reserveRotation({path:'managed',jobId:'job'});
+ const admission=await control.beginIssuer({id:'issuer:job',kind:'issuer-v2-dispatch',capability:'cap:v1:'+'a'.repeat(64)}),accountId='a'.repeat(32),serviceTokenId='bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+ const digest=(step,fields)=>'sha256:'+createHash('sha256').update(JSON.stringify(['cygnus.v2-issuer-ledger-intent.v1',step,'job',...fields])).digest('hex');
+ await ledger.reserveIssuerCapacity({admission,jobId:'job',path:'managed',version:1,expectedRevision:await ledger.nextRevision({admission}),intentDigest:digest('capacity',['managed',1])});await ledger.claimIssue({admission,jobId:'job',path:'managed',version:1,accountId,serviceTokenId,expectedRevision:await ledger.nextRevision({admission}),intentDigest:digest('claim',['managed',1,accountId,serviceTokenId])});
+ const data={client_id:'id',client_secret:'secret'},receiptDigest=await signSecret(f.env.INTEGRITY_KEY,'managed',data,1,'rotation-receipt:job'),itemDigest=await signSecret(f.env.INTEGRITY_KEY,'managed',data,1,'item');
+ f.env.ADAPTER={async readVersion(){return {data};}};f.env.V2_RECEIPT_REPAIR_ENABLED='true';f.env.V2_GATE_RECOVERY={async assertConsumedReconcile(x){await control.assertIssuerReconcile(x.admission);}};f.env.V2_CLAIM_RECOVERY={assertIssuerClaimReconcile:x=>ledger.assertIssuerClaimReconcile(x)};f.env.V2_STAGE_RECOVERY={async observe(){return {itemId:'item',receiptDigest,itemDigest,quiescenceProven:false,promotionAuthorized:false};}};
+ const request={issuance:{jobId:'job',path:'managed',version:1,accountId,serviceTokenId,probeUrl:'https://probe.example',previousExpiresAt:Date.now()+3600000,refreshSeconds:300},admission,gateProof:{gate:{jobId:'job',generation:1,epoch:2},signature:'hmac-sha256:v2:'+'e'.repeat(64)}};
+ await control.pause();await f.vault.fenceAbsentIssuerReceipt({admission,path:'managed',jobId:'job',version:1,digest:receiptDigest});await assert.rejects(f.vault.prepareRecoveredIssuerReceipt(request),/reservation differs/);
+ assert.equal(f.db.prepare('SELECT COUNT(*) n FROM rotation_receipts').get().n,0);assert.equal((await control.status()).outstanding,1);
 });

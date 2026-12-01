@@ -10,6 +10,10 @@ export class VaultHistory extends DurableObject<Env> {
     this.#authority = new V2VaultAuthority(ctx.storage, env.ARCHIVE, { assertEpoch: input => input.kind === 'vault-v2-mutation' ? env.VAULT_PROOF.assertEpoch(input) : input.kind === 'issuer-v2-dispatch' ? env.ISSUER_PROOF.assertEpoch(input) : Promise.reject(new Error('invalid authority admission')), assertReconcile: input => input.kind === 'vault-v2-mutation' ? env.VAULT_PROOF.assertReconcile(input) : input.kind === 'issuer-v2-dispatch' ? env.ISSUER_PROOF.assertReconcile(input) : Promise.reject(new Error('invalid authority admission')) }, env.NAMESPACE, env.HISTORY_KEY, env.RECEIPT_PROOF_PUBLIC_KEY,env.MIGRATION_PROOF);
   }
   current() { return this.#authority.current(); }
+  assertRepairPrior(input:Parameters<V2VaultAuthority['assertRepairPrior']>[0]) { return this.#authority.assertRepairPrior(input); }
+  bindMigrationMarker(input:Parameters<V2VaultAuthority['bindMigrationMarker']>[0]) { return this.#authority.bindMigrationMarker(input); }
+  assertMigrationMarkerBound(input:Parameters<V2VaultAuthority['assertMigrationMarkerBound']>[0]) { return this.#authority.assertMigrationMarkerBound(input); }
+  assertRepairMarker(input:Parameters<V2VaultAuthority['assertRepairMarker']>[0]) { return this.#authority.assertRepairMarker(input); }
   assertEmptyReady(input:{proof:string}) { return this.#authority.assertEmptyReady(input); }
   assertRecoveryReady(input: {admission:VaultAdmission;proof:string}) { return this.#authority.assertRecoveryReady(input); }
   bootstrap(input: { stateDigest:string; admission:VaultAdmission;proof:string }) { return this.#authority.bootstrap(input); }
@@ -23,6 +27,10 @@ export class VaultHistory extends DurableObject<Env> {
 export class VaultHistoryWriter extends WorkerEntrypoint<Env> {
   #state() { return this.env.VAULT_HISTORY.getByName('default'); }
   current() { return this.#state().current(); }
+  assertRepairPrior(input:Parameters<V2VaultAuthority['assertRepairPrior']>[0]) { return this.#state().assertRepairPrior(input); }
+  bindMigrationMarker(input:Parameters<V2VaultAuthority['bindMigrationMarker']>[0]) { return this.#state().bindMigrationMarker(input); }
+  assertMigrationMarkerBound(input:Parameters<V2VaultAuthority['assertMigrationMarkerBound']>[0]) { return this.#state().assertMigrationMarkerBound(input); }
+  assertRepairMarker(input:Parameters<V2VaultAuthority['assertRepairMarker']>[0]) { return this.#state().assertRepairMarker(input); }
   assertEmptyReady(input:{proof:string}) { return this.#state().assertEmptyReady(input); }
   assertRecoveryReady(input: {admission:VaultAdmission;proof:string}) { return this.#state().assertRecoveryReady(input); }
   bootstrap(input: { stateDigest:string; admission:VaultAdmission;proof:string }) { return this.#state().bootstrap(input); }

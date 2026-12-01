@@ -13,7 +13,7 @@ test('private ledger RPC enforces scoped capabilities with real control, ledger 
  const modules=[{type:'ESModule',path:'entry.js',contents:`export * from './services/ledger-v2/src/index.js';export default {fetch(){return new Response('not found',{status:404})}};`},...await Promise.all(files.map(module))];
  const vaultFiles=['services/kv-v2/src/index.ts','services/kv/src/index.ts','services/shared/v2-source-manifest.ts','services/shared/integrity.ts','services/shared/v2-migration-target.ts','services/shared/migration-inventory-schema.ts','services/ledger-v2/src/reconcile-source.ts'];
  const vaultModules=[{type:'ESModule',path:'vault-entry.js',contents:`export * from './services/kv-v2/src/index.js';export {default as KVWorkerV2} from './services/kv-v2/src/index.js';export default {fetch(){return new Response(null,{status:404})}};`},...await Promise.all(vaultFiles.map(module))];
- const stageModules=await Promise.all(['services/adapter/src/stage-fence-worker.ts','services/adapter/src/stage-fence.ts'].map(module));
+ const stageModules=await Promise.all(['services/adapter/src/stage-fence-worker.ts','services/adapter/src/stage-fence.ts','services/shared/integrity.ts'].map(module));
  const controlModules=await Promise.all(['services/v2-control/src/index.ts','services/shared/v2-operations-control.ts'].map(module));
  const dispatchModules=await Promise.all(['services/v2-issuer-dispatch/src/index.ts'].map(module));
  const issuerModules=await Promise.all(['services/v2-issuer/src/index.ts','services/shared/integrity.ts','services/shared/v2-issuer-ledger-intent.ts'].map(module));

@@ -2,6 +2,7 @@ import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
 import { StageFence, type BridgeAdmission, type StageInput } from './stage-fence';
 import type { PasswordBridge } from './index';
 import type { Issuance } from '../../v2-issuer/src/index';
+import { signSecret } from '../../shared/integrity';
 
 type Scope=StageInput;
 type IssuerAdmission=BridgeAdmission & {kind:'issuer-v2-dispatch'};
@@ -13,6 +14,7 @@ type Env={
   VAULT_CONTROL:{assertEpoch(input:BridgeAdmission):Promise<void>}; ISSUER_CONTROL:{assertEpoch(input:BridgeAdmission):Promise<void>;assertReconcile(input:BridgeAdmission):Promise<void>};
   VAULT_STAGE_PROOF:{assertStage(input:Scope):Promise<void>}; ISSUER_STAGE_PROOF:{assertStage(input:Scope):Promise<void>};
   PREPARED_STAGE_ENABLED:string;
+  RECOVERY_INTEGRITY_ENABLED:string; RECOVERY_INTEGRITY_KEY:string;
   PREPARED_PERMIT:{assertPrepared(input:PreparedRequest):Promise<void>};
   ISSUER_GATE_PROOF:{assertConsumed(input:PreparedRequest):Promise<void>};
 };
@@ -54,7 +56,18 @@ export class StageFenceState extends DurableObject<Env> {
   async #run<T>(fn:()=>Promise<T>):Promise<T>{if(this.#busy)throw Error('stage fence busy');this.#busy=true;try{return await fn();}finally{this.#busy=false;}}
   stage(input:StageInput){if(this.env.STAGE_ENABLED!=='true')throw Error('stage fence disabled');return this.#run(()=>this.#fence.stage(input));}
   assertIssuerReceipt(input:Parameters<StageFence['assertIssuerReceipt']>[0]){if(this.env.STAGE_ENABLED!=='true')throw Error('stage fence disabled');return this.#run(()=>this.#fence.assertIssuerReceipt(input));}
-  observeIssuerStage(input:Parameters<StageFence['observeIssuerStage']>[0]){if(this.env.STAGE_ENABLED!=='true')throw Error('stage fence disabled');return this.#run(()=>this.#fence.observeIssuerStage(input));}
+  observeIssuerStage(input:Parameters<StageFence['observeIssuerStage']>[0]){
+    if(this.env.STAGE_ENABLED!=='true'||this.env.RECOVERY_INTEGRITY_ENABLED!=='true')throw Error('stage recovery disabled');
+    return this.#run(async()=>{
+      const captured=structuredClone(input),key=this.env.RECOVERY_INTEGRITY_KEY;
+      if(typeof key!=='string' || !/^[A-Za-z0-9+/]{43}=$/.test(key))throw Error('recovery integrity unavailable');
+      let bytes:Uint8Array<ArrayBuffer>;try{bytes=Uint8Array.from(atob(key),x=>x.charCodeAt(0));}catch{throw Error('recovery integrity unavailable');}
+      if(bytes.length!==32 || btoa(String.fromCharCode(...bytes))!==key)throw Error('recovery integrity unavailable');
+      const raw=await crypto.subtle.digest('SHA-256',bytes),fingerprint='sha256:'+Array.from(new Uint8Array(raw),x=>x.toString(16).padStart(2,'0')).join('');
+      if(fingerprint!==this.env.VAULT_INTEGRITY_KEY_FINGERPRINT || fingerprint!==this.env.ISSUER_INTEGRITY_KEY_FINGERPRINT || key===this.env.BRIDGE_STATE_KEY)throw Error('recovery integrity unavailable');
+      return this.#fence.observeIssuerStage(captured,async(itemId,data)=>({receiptDigest:await signSecret(key,captured.path,data,captured.version,`rotation-receipt:${captured.operationId}`),itemDigest:await signSecret(key,captured.path,data,captured.version,itemId)}));
+    });
+  }
   /** Only a trusted issuer may pass the provider response over this private RPC. */
   stagePrepared(input:{request:PreparedRequest;data:{client_id:string;client_secret:string}}):Promise<{itemId:string}>{
     if(this.env.STAGE_ENABLED!=='true' || this.env.PREPARED_STAGE_ENABLED!=='true')throw Error('prepared stage disabled');
