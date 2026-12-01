@@ -1,5 +1,5 @@
 import {DurableObject,WorkerEntrypoint} from 'cloudflare:workers';
-interface Env {SUCCESSOR:DurableObjectNamespace<IndexSuccessor>;ARCHIVE_EVIDENCE:{evidence(x:{id:string}):Promise<string>};JOURNAL:R2Bucket;EXPECTED_SCHEDULER_OBJECT_ID:string;ARCHIVE_EVIDENCE_PUBLIC_KEY:string;SUCCESSOR_KEY:string;}
+interface Env {SUCCESSOR:DurableObjectNamespace<IndexSuccessor>;ARCHIVE_EVIDENCE:{evidence(x:{id:string}):Promise<string>};POST_EVIDENCE:{evidence(x:{id:string}):Promise<string>};POST_PUBLIC_KEY:string;JOURNAL:R2Bucket;EXPECTED_SCHEDULER_OBJECT_ID:string;ARCHIVE_EVIDENCE_PUBLIC_KEY:string;SUCCESSOR_KEY:string;}
 const encoder=new TextEncoder();
 const uuid=(x:unknown):x is string=>typeof x==='string'&&/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(x);
 const tagged=(x:unknown):x is string=>typeof x==='string'&&/^hmac-sha256:v2:[0-9a-f]{64}$/.test(x);
@@ -24,6 +24,19 @@ export class IndexSuccessor extends DurableObject<Env>{
    return {state:'orphaned',quiescenceProven:false,applyAuthorized:false,activationAuthorized:false};
   }finally{this.#busy=false;}
  }
+ /** Record signed observed poststate without authorizing the next successor. */
+ async recordPoststate(input:{id:string}):Promise<{poststateRecorded:true;currentSourceVerified:false;quiescenceProven:false;applyAuthorized:false;activationAuthorized:false}>{
+  if(!input||!uuid(input.id)||!this.env.POST_PUBLIC_KEY||this.env.POST_PUBLIC_KEY===this.env.ARCHIVE_EVIDENCE_PUBLIC_KEY)fail();
+  // Do not hold the DO busy across this call: post evidence itself checks this
+  // service's read-only status and may reenter this object.
+  const body=await this.env.POST_EVIDENCE.evidence(input);if(typeof body!=='string'||encoder.encode(body).length>16384)fail();let proof:unknown;try{proof=JSON.parse(body);}catch{return fail();}
+  if(!Array.isArray(proof)||proof.length!==13||JSON.stringify(proof)!==body||proof[0]!=='cygnus.index-poststate.evidence.v1'||proof[1]!==this.env.EXPECTED_SCHEDULER_OBJECT_ID||proof[2]!==input.id||typeof proof[3]!=='string'||!/^[0-9a-f]{64}$/.test(proof[3])||!tagged(proof[4])||!tagged(proof[5])||!tagged(proof[6])||proof[7]!==true||proof[8]!==false||proof[9]!==false||proof[10]!==false||proof[11]!==false||!await verify(this.env.POST_PUBLIC_KEY,proof.slice(0,-1),proof.at(-1)))fail();
+  const status=await this.status(input);if(status.state!=='selected'||status.quiescenceProven!==false)fail();if(this.#busy)fail();this.#busy=true;
+  try{const object=this.env.EXPECTED_SCHEDULER_OBJECT_ID,genesis=await mac(this.env.SUCCESSOR_KEY,['cygnus.index-successor.genesis.v1',object,this.env.ARCHIVE_EVIDENCE_PUBLIC_KEY]),root=`v2-index-successor/${object}/`,item=await this.env.JOURNAL.get(`${root}successor-${genesis.slice('hmac-sha256:v2:'.length)}.json`);if(!item||item.size<1||item.size>32768)fail();const selected=await item.text();if(encoder.encode(selected).length!==item.size)fail();let r:unknown;try{r=JSON.parse(selected);}catch{return fail();}if(!Array.isArray(r)||r.length!==18||r[1]!==object||r[3]!==input.id||r[5]!==proof[4]||await mac(this.env.SUCCESSOR_KEY,r.slice(0,-1))!==r.at(-1))fail();const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',encoder.encode(selected))),x=>x.toString(16).padStart(2,'0')).join('');if(hash!==proof[3])fail();
+   const fields=['cygnus.index-successor.poststate.v1',object,input.id,hash,body],record=JSON.stringify([...fields,await mac(this.env.SUCCESSOR_KEY,fields)]);await this.#exact(`${root}post-${input.id}.json`,record);
+   return {poststateRecorded:true,currentSourceVerified:false,quiescenceProven:false,applyAuthorized:false,activationAuthorized:false};
+  }finally{this.#busy=false;}
+ }
  async reserve(input:{id:string}):Promise<{receipt:string;poststateVerified:false;applyAuthorized:false;activationAuthorized:false}>{
   if(this.#busy)fail();this.#busy=true;
   try{const object=this.env.EXPECTED_SCHEDULER_OBJECT_ID;if(!input||!uuid(input.id)||typeof object!=='string'||!/^[0-9a-f]{64}$/.test(object))fail();
@@ -43,5 +56,5 @@ export class IndexSuccessor extends DurableObject<Env>{
   }finally{this.#busy=false;}
  }
 }
-export class IndexSuccessorAdmin extends WorkerEntrypoint<Env>{#state(){return this.env.SUCCESSOR.getByName('successor');}reserve(x:{id:string}){return this.#state().reserve(x);}status(x:{id:string}){return this.#state().status(x);}}
+export class IndexSuccessorAdmin extends WorkerEntrypoint<Env>{#state(){return this.env.SUCCESSOR.getByName('successor');}reserve(x:{id:string}){return this.#state().reserve(x);}status(x:{id:string}){return this.#state().status(x);}recordPoststate(x:{id:string}){return this.#state().recordPoststate(x);}}
 export default {fetch(){return new Response('Not Found',{status:404});}};
