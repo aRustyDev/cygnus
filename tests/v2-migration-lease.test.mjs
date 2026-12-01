@@ -468,8 +468,9 @@ test('held target lease imports thirteen authenticated quarantine tombstones, re
  const {captureQuarantinedRetirement:capture,readQuarantinedRetirement:read}=await import(url(qcode));
  const targetStorage=storage('target'),targetArchive=archive(),journal=archive();
  try {
-  for(let i=0;i<12;i++)f.opStore.db.prepare('INSERT INTO admissions VALUES (?,1,?,0)').run('unresolved-'+String(i).padStart(2,'0'),'old-writer');
-  const ids=[f.config.sourceLease.id,...Array.from({length:12},(_,i)=>'unresolved-'+String(i).padStart(2,'0'))].sort();
+  const legacyIds=['normal-00','\uFEFFleading-id','bad space','z','z\0tail','é','e\u0301','\uE000','🧪','x'.repeat(256),'alpha\tbeta','案'];
+  for(const id of legacyIds)f.opStore.db.prepare('INSERT INTO admissions VALUES (?,1,?,0)').run(id,id==='\uFEFFleading-id'?'\uFEFFold-writer':'old-writer');
+  const ids=[f.config.sourceLease.id,...legacyIds].sort((a,b)=>Buffer.compare(Buffer.from(a),Buffer.from(b)));
   await f.state.retire({id:retirementId,expectedAdmissionIds:ids,reason:'migration',operator:'operator',requestId:'request',confirm:true});
   const source=new OperationsRetiredMigration({}, {OPERATIONS:{getByName:()=>f.state,idFromName:()=>({toString:()=> '1'.repeat(64)})}});
   const keys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
@@ -486,20 +487,29 @@ test('held target lease imports thirteen authenticated quarantine tombstones, re
   journal.map.set('v1-quarantine-provisional/'+retirementId+'.json',saved.replace(/.$/,' '));await assert.rejects(gate.importQuarantinedAdmissions(request));
   assert.equal(targetStorage.db.prepare('SELECT count(*) n FROM v2_control_admissions').get().n,0);
   journal.map.set('v1-quarantine-provisional/'+retirementId+'.json',saved);
-  const unsupported=await fixture(),unsupportedId='44444444-4444-4444-8444-444444444444';
+  // Ill-formed UTF-16 cannot round-trip through SQLite's UTF-8 text storage.
+  // Even a compromised witness cannot cause the target to record a replacement ID.
+  const readQuarantine=qproof.read;
+  qproof.read=async x=>{const observed=await readQuarantine(x);return {...observed,unresolvedAdmissions:[{id:'\ud800',epoch:1,kind:'old-writer'}]};};
+  await assert.rejects(gate.importQuarantinedAdmissions(request),/quarantine inventory invalid/);
+  qproof.read=async x=>{const observed=await readQuarantine(x);return {...observed,unresolvedAdmissions:[{id:'valid',epoch:1,kind:'\ud800'}]};};
+  await assert.rejects(gate.importQuarantinedAdmissions(request),/quarantine inventory invalid/);
+  assert.equal(targetStorage.db.prepare('SELECT count(*) n FROM v2_control_admissions').get().n,0);qproof.read=readQuarantine;
+  await assert.rejects(gate.beginScheduler({id:'bad space',kind:'scheduler-configure',capability:'cap:v1:'+'e'.repeat(64),expectedEpoch:1}),/invalid admission/);
+  // A syntactically valid v1 ID still conflicts with a compacted v2 identity.
+  const collisionStore=storage('collision'),collisionArchive=archive();
   try {
-   unsupported.opStore.db.prepare('INSERT INTO admissions VALUES (?,1,?,0)').run('bad space','old-writer');
-   await unsupported.state.retire({id:unsupportedId,expectedAdmissionIds:[unsupported.config.sourceLease.id,'bad space'],reason:'test',operator:'operator',requestId:'request',confirm:true});
-   const badSource=new OperationsRetiredMigration({}, {OPERATIONS:{getByName:()=>unsupported.state,idFromName:()=>({toString:()=> '1'.repeat(64)})}});
-   await capture({retirementId:unsupportedId},badSource,journal,qconfig);
-   await assert.rejects(gate.importQuarantinedAdmissions({...request,retirementId:unsupportedId}),/quarantine inventory invalid/);
-   assert.equal(targetStorage.db.prepare('SELECT count(*) n FROM v2_control_admissions').get().n,0);
-  }finally{unsupported.opStore.db.close();unsupported.vaultStore.db.close();}
+   const collision=new V2OperationsControl(collisionStore,collisionArchive,history,targetConfig,legacy,qproof);await collision.bootstrap();
+   await collision.cancelScheduler({id:'z',kind:'scheduler-start',capability:'cap:v1:'+'f'.repeat(64)});
+   await collision.enableAdmissionIndex();await collision.compactAdmission({id:'z'});await collision.acquireMigration(lease);await collision.bindMigrationEvidence(lease);
+   await assert.rejects(collision.importQuarantinedAdmissions(request),/admission already compacted/);
+   assert.equal(collisionStore.db.prepare('SELECT count(*) n FROM v2_control_admissions').get().n,0);
+  } finally {collisionStore.db.close();}
   const put=targetArchive.put;let failed=false;targetArchive.put=async(...args)=>{if(!failed){failed=true;throw Error('lost before write');}return put(...args);};
   await assert.rejects(gate.importQuarantinedAdmissions(request),/journal write unavailable/);targetArchive.put=put;
   const other=await fixture(),otherId='22222222-2222-4222-8222-222222222222';
   try {
-   for(let i=0;i<12;i++)other.opStore.db.prepare('INSERT INTO admissions VALUES (?,1,?,0)').run('unresolved-'+String(i).padStart(2,'0'),'old-writer');
+   for(const id of legacyIds)other.opStore.db.prepare('INSERT INTO admissions VALUES (?,1,?,0)').run(id,id==='\uFEFFleading-id'?'\uFEFFold-writer':'old-writer');
    await other.state.retire({id:otherId,expectedAdmissionIds:ids,reason:'second retirement',operator:'operator',requestId:'request',confirm:true});
    const otherSource=new OperationsRetiredMigration({}, {OPERATIONS:{getByName:()=>other.state,idFromName:()=>({toString:()=> '1'.repeat(64)})}});
    await capture({retirementId:otherId},otherSource,journal,qconfig);
@@ -513,6 +523,15 @@ test('held target lease imports thirteen authenticated quarantine tombstones, re
   assert.deepEqual(await gate.importQuarantinedAdmissions({...request,offset:8}),{nextOffset:13,total:13,complete:true,quiescenceVerified:false,activationAuthorized:false});
   assert.deepEqual(targetStorage.db.prepare('SELECT id FROM v2_control_admissions ORDER BY id').all().map(x=>x.id),ids);
   assert.equal(targetStorage.db.prepare("SELECT count(*) n FROM v2_control_admissions WHERE owner='legacy-v1-quarantine' AND completed=2").get().n,13);
+  // A legal v2 spelling remains an unusable legacy tombstone, not a capability.
+  await assert.rejects(gate.lookupScheduler({id:'z',kind:'scheduler-start',capability:'cap:v1:'+'f'.repeat(64)}),/admission unavailable/);
+  await assert.rejects(gate.compactAdmission({id:'z'}),/compaction unavailable/);
+  const finalControl=JSON.parse(targetStorage.db.prepare('SELECT state FROM v2_control WHERE id=1').get().state);
+  assert.equal(finalControl.rawQuarantineProtocol,1);assert.equal(JSON.parse(finalControl.lastBody)[0],'cygnus.v2-operations.control-event.v6-raw-quarantine');
+  assert.deepEqual(targetStorage.db.prepare("SELECT id,kind FROM v2_control_admissions WHERE owner='legacy-v1-quarantine' ORDER BY id COLLATE BINARY").all().map(r=>({...r})),ids.map(id=>({id,kind:id===f.config.sourceLease.id?'scheduler-history-recovery':id==='\uFEFFleading-id'?'\uFEFFold-writer':'old-writer'})));
+  // The immediately previous binary cannot interpret unrestricted legacy rows.
+  const previousSource=await loadText('./fixtures/v2-operations-control-before-raw-quarantine.ts'),{V2OperationsControl:PreviousControl}=await import(url(compile(previousSource)));
+  const previous=new PreviousControl(targetStorage,targetArchive,history,targetConfig,legacy,qproof);await assert.rejects(previous.status(),/invalid or oversized admissions/);
   const oldSource=await loadText('./fixtures/v2-operations-control-before-quarantine.ts'),{V2OperationsControl:OldControl}=await import(url(compile(oldSource)));
   const old=new OldControl(targetStorage,targetArchive,history,targetConfig);await assert.rejects(old.status(),/invalid admissions|state invalid|invalid control|rollback|admission/);
   const status=await gate.status();assert.equal(status.legacyUnresolved,13);assert.equal(status.maintenance,true);assert.equal(status.quiescenceVerified,false);

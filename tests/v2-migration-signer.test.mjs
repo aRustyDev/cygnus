@@ -312,7 +312,7 @@ test('workerd quarantine RPC observes a real retired Operations object with thir
  const keys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
  const keyConfig={QUARANTINE_PUBLIC_KEY:Buffer.from(await crypto.subtle.exportKey('spki',keys.publicKey)).toString('base64'),QUARANTINE_PRIVATE_KEY:Buffer.from(await crypto.subtle.exportKey('pkcs8',keys.privateKey)).toString('base64'),QUARANTINE_COMMIT_KEY:Buffer.alloc(32,31).toString('base64'),QUARANTINE_ENCRYPTION_KEY:Buffer.alloc(32,32).toString('base64'),QUARANTINE_CAPTURE_ENABLED:'true',QUARANTINE_READ_ENABLED:'true'};
  const dir=await mkdtemp(join(tmpdir(),'cygnus-quarantine-real-'));let mf;
- const optionsFor=namespace=>convertV4MiniflareOptions({durableObjectsPersist:join(dir,'do'),r2Persist:join(dir,'r2'),workers:[
+ const optionsFor=namespace=>convertV4MiniflareOptions({unsafeInspectDurableObjects:true,durableObjectsPersist:join(dir,'do'),r2Persist:join(dir,'r2'),workers:[
   {name:'source-real',compatibilityDate:'2026-11-30',modules:ops,durableObjects:{OPERATIONS:{className:'OperationsState',useSQLite:true,uniqueKey:'quarantine-test'}},r2Buckets:{OPERATIONS_ARCHIVE:'source-archive'}},
   {name:'witness-real',compatibilityDate:'2026-11-30',modules:witness,r2Buckets:{WITNESS_JOURNAL:'quarantine'},bindings:{...keyConfig,QUARANTINE_SOURCE_NAMESPACE:namespace},serviceBindings:{SOURCE:{name:'source-real',entrypoint:'OperationsRetiredMigration'}}},
   {name:'history-real',compatibilityDate:'2026-11-30',modules:true,script:`import {WorkerEntrypoint} from 'cloudflare:workers';export class History extends WorkerEntrypoint{current(){return {revision:1,digest:'hmac-sha256:v2:'+'e'.repeat(64),anchorId:'anchor',restoreAuthorized:false};}}export default {fetch(){return new Response(null,{status:404})}};`},
@@ -324,10 +324,12 @@ test('workerd quarantine RPC observes a real retired Operations object with thir
   mf=new Miniflare(optionsFor('sha256:'+'0'.repeat(64)));
   let ns=await mf.getDurableObjectNamespace('OPERATIONS','source-real');const id=ns.idFromName('control').toString(),namespace=objectIdentity('operations',id);
   await mf.setOptions(optionsFor(namespace));ns=await mf.getDurableObjectNamespace('OPERATIONS','source-real');const state=ns.get(ns.idFromName('control'));
-  const ids=Array.from({length:13},(_,i)=>'legacy-'+String(i).padStart(2,'0'));
-  for(const admissionId of ids)await state.begin({id:admissionId,kind:'old-writer'});
+  const ids=['legacy-00','\uFEFFleading-id','bad space','z','z\0tail','é','e\u0301','\uE000','🧪','x'.repeat(256),'alpha\tbeta','案','legacy-12'].sort((a,b)=>Buffer.compare(Buffer.from(a),Buffer.from(b)));
+  for(const admissionId of ids)await state.begin({id:admissionId,kind:admissionId==='\uFEFFleading-id'?'\uFEFFold-writer':'old-writer'});
   await state.pause();const retirementId='33333333-3333-4333-8333-333333333333';
-  await state.retire({id:retirementId,expectedAdmissionIds:ids,reason:'migration',operator:'operator',requestId:'request',confirm:true});
+  const retired=await state.retire({id:retirementId,expectedAdmissionIds:ids,reason:'migration',operator:'operator',requestId:'request',confirm:true});
+  const retried=await state.retire({id:retirementId,expectedAdmissionIds:[...ids].reverse(),reason:'migration',operator:'operator',requestId:'request',confirm:true});
+  assert.equal(retried.id,retired.id);assert.equal(retried.epoch,retired.epoch);assert.equal(retried.preserved,retired.preserved);
   // Miniflare PITR is unsupported; this fixture replaces only currentBookmark with a constant.
   assert.equal(await state.currentBookmark(),'test-only-stable-bookmark');
   const client=await mf.getWorker('client-real'),call=async()=>await(await client.fetch('http://local/',{method:'POST',body:JSON.stringify({retirementId})})).json();
@@ -340,5 +342,7 @@ test('workerd quarantine RPC observes a real retired Operations object with thir
   const first=await rpc('IMPORT','import',{lease,retirementId,offset:0});assert.equal(first.ok,true,first.error);assert.equal(first.result.nextOffset,8);
   const last=await rpc('IMPORT','import',{lease,retirementId,offset:8});assert.equal(last.ok,true,last.error);assert.equal(last.result.complete,true);assert.equal(last.result.activationAuthorized,false);
   const status=await rpc('RESTORE','status',{});assert.equal(status.result.legacyUnresolved,13);assert.equal(status.result.quiescenceVerified,false);
+  const controlStorage=await mf.unsafeGetDurableObjectStorage('control-real','ControlState',{name:'control'});
+  assert.deepEqual([...(await controlStorage.exec("SELECT id,kind FROM v2_control_admissions WHERE owner='legacy-v1-quarantine' ORDER BY id COLLATE BINARY"))].map(row=>({...row})),ids.map(id=>({id,kind:id==='\uFEFFleading-id'?'\uFEFFold-writer':'old-writer'})));
  } finally {if(mf)await mf.dispose();await rm(dir,{recursive:true,force:true});}
 });

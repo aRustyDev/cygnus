@@ -5,6 +5,8 @@ const DOMAIN = 'cygnus.v2-operations.control-event.v2';
 const INDEX_DOMAIN = 'cygnus.v2-operations.control-event.v3';
 const APPLY_DOMAIN = 'cygnus.v2-operations.control-event.v4';
 const COMPLETE_DOMAIN = 'cygnus.v2-operations.control-event.v5';
+// Older binaries do not understand non-v2 IDs in legacy quarantine rows.
+const RAW_QUARANTINE_DOMAIN = 'cygnus.v2-operations.control-event.v6-raw-quarantine';
 const MAX_ADMISSION_ROWS = 4096, MAX_ADMISSION_BYTES = 1024 * 1024;
 type AdmissionRow = { id: string; epoch: number; kind: string; owner: string; verifier: string; completed: number };
 const encoder = new TextEncoder();
@@ -13,7 +15,7 @@ const tagged=(value:unknown):value is string=>typeof value==='string' && tag.tes
 export type SchedulerAdmission = { id: string; epoch: number; kind: string; capability: string };
 type Lease = { id: string; epoch: number; revision: number; digest: string; anchorId: string; kind?: 'migration'; contextDigest?: string; migrationVerifier?: string; evidenceDigest?: string; indexClaim?:{id:string;guardTag:string;postDigest?:string;claimSeq?:number;claimHead?:string} };
 type Action = { kind: 'initialize' | 'begin' | 'finish' | 'cancel' | 'pause' | 'restore' | 'migration' | 'migration-evidence' | 'legacy-import' | 'index-enable' | 'compact' | 'scheduler-index-claim' | 'scheduler-index-complete'; id?: string; admissionKind?: string; owner?: string; admissionEpoch?: number; verifier?: string; restoreId?: string; restoreEpoch?: number; revision?: number; digest?: string; anchorId?: string; contextDigest?: string; evidenceDigest?: string; legacyRows?:AdmissionRow[]; compactRow?:AdmissionRow; indexRoot?:string; indexKeyId?:string; baseHead?:string; baseSeq?:number; baseRoot?:string|null; indexClaimId?:string; indexGuardTag?:string; indexPostDigest?:string; indexClaimSeq?:number; indexClaimHead?:string; priorIndexClaimId?:string; priorIndexPostDigest?:string };
-type State = { seq: number; epoch: number; maintenance: boolean; outstanding: number; totalAdmissions: number; admissionSet: string; indexRoot?:string|null; indexKeyId?:string; indexClaimProtocol?:1; indexCompletionProtocol?:1; head: string; lastBody: string; pending: Action | null; lease: Lease | null };
+type State = { seq: number; epoch: number; maintenance: boolean; outstanding: number; totalAdmissions: number; admissionSet: string; indexRoot?:string|null; indexKeyId?:string; indexClaimProtocol?:1; indexCompletionProtocol?:1; rawQuarantineProtocol?:1; head: string; lastBody: string; pending: Action | null; lease: Lease | null };
 interface History { current(): Promise<{ revision: number; digest: string; anchorId: string; restoreAuthorized: false }> }
 interface Config { controlId: string; targetNamespace: string; historyKey: string; admissionKey: string; indexKey?: string }
 type LegacyBundle=SignedMigrationBundle;
@@ -25,6 +27,11 @@ interface LegacyProofs {assertRetiredBound(input:{lease:LegacyInput['lease'];bun
 function fail(message: string): never { throw new Error(`v2 operations control: ${message}`); }
 function snapshot<T>(input:T):T { try { return structuredClone(input); } catch { return fail('invalid request'); } }
 const ident = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value);
+// Legacy v1 quarantine IDs are SQLite text, not v2 capabilities. Preserve
+// their exact, round-trippable identity without extending the v2 ID grammar.
+const quarantineId = (value:unknown):value is string => typeof value==='string' && value.length>0 && value.length<=256 && new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(encoder.encode(value))===value;
+// Match SQLite's BINARY collation over UTF-8 rather than JavaScript UTF-16.
+function binaryCompare(a:string,b:string):number {let i=0,j=0;while(i<a.length && j<b.length){const x=a.codePointAt(i)!,y=b.codePointAt(j)!;if(x!==y)return x-y;i+=x>0xffff?2:1;j+=y>0xffff?2:1;}return (a.length-i)-(b.length-j);}
 const OWNER = 'scheduler-v2';
 const ISSUER_OWNER = 'issuer-v2';
 const VAULT_OWNER = 'vault-v2';
@@ -114,7 +121,7 @@ export class V2OperationsControl {
     let state: State;
     try { state = JSON.parse(row.state) as State; } catch { return fail('invalid state'); }
     if (!state || !Number.isSafeInteger(state.seq) || state.seq < 0 || !Number.isSafeInteger(state.epoch) || state.epoch < 1 ||
-        typeof state.maintenance !== 'boolean' || !Number.isSafeInteger(state.outstanding) || state.outstanding < 0 || !Number.isSafeInteger(state.totalAdmissions) || state.totalAdmissions < state.outstanding || !tagged(state.admissionSet) || (state.indexRoot!==undefined && state.indexRoot!==null && !tagged(state.indexRoot)) || (state.indexRoot===undefined ? state.indexKeyId!==undefined : !tagged(state.indexKeyId)) || (state.indexClaimProtocol!==undefined && state.indexClaimProtocol!==1) || (state.indexCompletionProtocol!==undefined && (state.indexCompletionProtocol!==1 || state.indexClaimProtocol!==1)) || !tagged(state.head) || typeof state.lastBody !== 'string' || state.lastBody.length > 32768 ||
+        typeof state.maintenance !== 'boolean' || !Number.isSafeInteger(state.outstanding) || state.outstanding < 0 || !Number.isSafeInteger(state.totalAdmissions) || state.totalAdmissions < state.outstanding || !tagged(state.admissionSet) || (state.indexRoot!==undefined && state.indexRoot!==null && !tagged(state.indexRoot)) || (state.indexRoot===undefined ? state.indexKeyId!==undefined : !tagged(state.indexKeyId)) || (state.indexClaimProtocol!==undefined && state.indexClaimProtocol!==1) || (state.indexCompletionProtocol!==undefined && (state.indexCompletionProtocol!==1 || state.indexClaimProtocol!==1)) || (state.rawQuarantineProtocol!==undefined && state.rawQuarantineProtocol!==1) || !tagged(state.head) || typeof state.lastBody !== 'string' || state.lastBody.length > 32768 ||
         (state.pending !== null && (!state.pending || !['initialize', 'begin', 'finish', 'cancel', 'pause', 'restore', 'migration', 'migration-evidence', 'legacy-import', 'index-enable', 'compact', 'scheduler-index-claim', 'scheduler-index-complete'].includes(state.pending.kind))) ||
         (state.lease !== null && (!state.lease || !ident(state.lease.id) || !Number.isSafeInteger(state.lease.epoch) || state.lease.epoch !== state.epoch ||
           !Number.isSafeInteger(state.lease.revision) || state.lease.revision < 1 || !tagged(state.lease.digest) || !ident(state.lease.anchorId) || (state.lease.kind !== undefined && (state.lease.kind !== 'migration' || !tagged(state.lease.contextDigest ?? '') || !tagged(state.lease.migrationVerifier ?? '') || (state.lease.evidenceDigest !== undefined && !tagged(state.lease.evidenceDigest)) || (state.lease.indexClaim!==undefined && (!state.indexClaimProtocol || !ident(state.lease.indexClaim.id) || !tagged(state.lease.indexClaim.guardTag) || (state.lease.indexClaim.postDigest!==undefined && (!state.indexCompletionProtocol || !tagged(state.lease.indexClaim.postDigest) || !Number.isSafeInteger(state.lease.indexClaim.claimSeq) || state.lease.indexClaim.claimSeq!<1 || !tagged(state.lease.indexClaim.claimHead ?? ''))))))) || !state.maintenance || state.outstanding !== 0))) fail('invalid state');
@@ -135,7 +142,7 @@ export class V2OperationsControl {
     this.same(state);
     let fields: unknown;
     try { fields = JSON.parse(state.lastBody); } catch { return fail('invalid current event'); }
-    if (!Array.isArray(fields) || fields.length !== 9 || JSON.stringify(fields) !== state.lastBody || fields[0] !== (state.indexCompletionProtocol===1?COMPLETE_DOMAIN:state.indexClaimProtocol===1?APPLY_DOMAIN:state.indexRoot===undefined?DOMAIN:INDEX_DOMAIN) || fields[1] !== this.config.controlId ||
+    if (!Array.isArray(fields) || fields.length !== 9 || JSON.stringify(fields) !== state.lastBody || fields[0] !== (state.rawQuarantineProtocol===1?RAW_QUARANTINE_DOMAIN:state.indexCompletionProtocol===1?COMPLETE_DOMAIN:state.indexClaimProtocol===1?APPLY_DOMAIN:state.indexRoot===undefined?DOMAIN:INDEX_DOMAIN) || fields[1] !== this.config.controlId ||
         fields[2] !== this.config.targetNamespace || fields[3] !== state.seq || JSON.stringify(fields[7]) !== JSON.stringify(this.summary(state)) ||
         fields[8] !== state.head || await hmac(this.config.historyKey, fields.slice(0, 8)) !== state.head || this.outstanding() !== state.outstanding || this.totalAdmissions() !== state.totalAdmissions) fail('current event differs');
     if (!await this.readExact(this.key(state.seq), state.lastBody)) fail('journal rollback or missing event');
@@ -163,8 +170,8 @@ export class V2OperationsControl {
   }
   private admissionRows(): AdmissionRow[] {
     const rows = this.storage.sql.exec(`SELECT id,epoch,kind,owner,verifier,completed FROM v2_control_admissions ORDER BY id COLLATE BINARY LIMIT ${MAX_ADMISSION_ROWS + 1}`).toArray() as AdmissionRow[];
-    if (rows.length > MAX_ADMISSION_ROWS || rows.some(row => !ident(row.id) || !Number.isSafeInteger(row.epoch) || row.epoch < 1 ||
-      (!(row.owner===LEGACY_DONE || row.owner===LEGACY_UNRESOLVED || row.owner===LEGACY_QUARANTINE) ? !ownerKindValid(row.owner,row.kind) : typeof row.kind!=='string' || !row.kind || row.kind.length>256 || row.completed!==2) || !tagged(row.verifier) || ![0,1,2].includes(row.completed))) fail('invalid or oversized admissions');
+    if (rows.length > MAX_ADMISSION_ROWS || rows.some(row => !(row.owner===LEGACY_QUARANTINE ? quarantineId(row.id) : ident(row.id)) || !Number.isSafeInteger(row.epoch) || row.epoch < 1 ||
+      (!(row.owner===LEGACY_DONE || row.owner===LEGACY_UNRESOLVED || row.owner===LEGACY_QUARANTINE) ? !ownerKindValid(row.owner,row.kind) : (row.owner===LEGACY_QUARANTINE ? !quarantineId(row.kind) : typeof row.kind!=='string' || !row.kind || row.kind.length>256) || row.completed!==2) || !tagged(row.verifier) || ![0,1,2].includes(row.completed))) fail('invalid or oversized admissions');
     if (encoder.encode(JSON.stringify(rows)).byteLength > MAX_ADMISSION_BYTES) fail('admission set exceeds bound');
     return rows;
   }
@@ -181,11 +188,11 @@ export class V2OperationsControl {
     else if (action.kind==='legacy-import') next.push(...action.legacyRows!.map(row=>({...row})));
     else if (action.kind==='compact') {const pos=next.findIndex(row=>row.id===action.compactRow?.id);if(pos<0 || JSON.stringify(next[pos])!==JSON.stringify(action.compactRow))fail('compact row differs');next.splice(pos,1);}
     else if (action.kind === 'finish') {const row=next.find(item => item.id===action.id);if(!row || row.completed!==0) fail('admission unavailable');row.completed=1;}
-    next.sort((a,b)=>a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    next.sort((a,b)=>binaryCompare(a.id,b.id));
     if(next.length>MAX_ADMISSION_ROWS || encoder.encode(JSON.stringify(next)).byteLength>MAX_ADMISSION_BYTES) fail('admission set exceeds bound');
     return next;
   }
-  private summary(state: State): unknown[] { return [state.epoch, state.maintenance, state.outstanding, state.totalAdmissions, state.lease, state.admissionSet,...(state.indexRoot===undefined?[]:[state.indexRoot,state.indexKeyId]),...(state.indexClaimProtocol===1?[1]:[]),...(state.indexCompletionProtocol===1?[1]:[])]; }
+  private summary(state: State): unknown[] { return [state.epoch, state.maintenance, state.outstanding, state.totalAdmissions, state.lease, state.admissionSet,...(state.indexRoot===undefined?[]:[state.indexRoot,state.indexKeyId]),...(state.indexClaimProtocol===1?[1]:[]),...(state.indexCompletionProtocol===1?[1]:[]),...(state.rawQuarantineProtocol===1?[1]:[])]; }
   private async verifier(owner: string, input: SchedulerAdmission): Promise<string> {
     return hmac(this.config.admissionKey, ['cygnus.v2-operations.admission-verifier.v1', this.config.controlId, owner, input.kind, input.id, input.epoch, input.capability]);
   }
@@ -203,7 +210,7 @@ export class V2OperationsControl {
     if (action.kind === 'begin') { next.outstanding++; next.totalAdmissions++; }
     else if (action.kind === 'finish') next.outstanding--;
     else if (action.kind === 'cancel') next.totalAdmissions++;
-    else if (action.kind === 'legacy-import') next.totalAdmissions+=action.legacyRows!.length;
+    else if (action.kind === 'legacy-import') {next.totalAdmissions+=action.legacyRows!.length;if(action.legacyRows!.some(row=>row.owner===LEGACY_QUARANTINE && !ident(row.id)))next.rawQuarantineProtocol=1;}
     else if (action.kind === 'index-enable') {next.indexRoot=null;next.indexKeyId=action.indexKeyId!;}
     else if (action.kind === 'compact') {next.totalAdmissions--;next.indexRoot=action.indexRoot!;}
     else if (action.kind === 'pause') { next.maintenance = true; next.epoch++; }
@@ -291,7 +298,7 @@ export class V2OperationsControl {
     } else if (action.kind==='legacy-import') {
       const batch=action.legacyRows;
       if(!state.maintenance || state.outstanding!==0 || state.lease?.kind!=='migration' || !state.lease.evidenceDigest || state.lease.indexClaim || state.lease.id!==action.id || !Array.isArray(batch) || !batch.length || batch.length>8 ||
-        batch.some(row=>!ident(row.id)||!Number.isSafeInteger(row.epoch)||row.epoch<1||typeof row.kind!=='string'||!row.kind||row.kind.length>256||![LEGACY_DONE,LEGACY_UNRESOLVED,LEGACY_QUARANTINE].includes(row.owner)||row.completed!==2||!tagged(row.verifier)) ||
+        batch.some(row=>!(row.owner===LEGACY_QUARANTINE?quarantineId(row.id):ident(row.id))||!Number.isSafeInteger(row.epoch)||row.epoch<1||(row.owner===LEGACY_QUARANTINE?!quarantineId(row.kind):typeof row.kind!=='string'||!row.kind||row.kind.length>256)||![LEGACY_DONE,LEGACY_UNRESOLVED,LEGACY_QUARANTINE].includes(row.owner)||row.completed!==2||!tagged(row.verifier)) ||
         new Set(batch.map(row=>row.id)).size!==batch.length || batch.some(row=>this.storage.sql.exec('SELECT id FROM v2_control_admissions WHERE id=?',row.id).toArray().length) || !Number.isSafeInteger(state.totalAdmissions+batch.length)) fail('legacy import unavailable');
     } else fail('invalid control event');
   }
@@ -305,7 +312,9 @@ export class V2OperationsControl {
       if(action.kind==='index-enable' && await this.indexKeyId()!==action.indexKeyId)fail('admission index key changed');
       if(state.indexRoot!==undefined){
         const ids=action.kind==='begin'||action.kind==='cancel'?[action.id!]:action.kind==='legacy-import'?action.legacyRows!.map(row=>row.id):[];
-        for(const id of ids)if(await this.indexed(state,id))fail('admission already compacted');
+        // Compacted v2 IDs are restricted to ident(); a non-v2 legacy ID
+        // cannot equal an indexed ID and must remain an exact local tombstone.
+        for(const id of ids)if(ident(id) && await this.indexed(state,id))fail('admission already compacted');
         if(action.kind==='compact' && await this.index().insert(state.indexRoot,action.compactRow!)!==action.indexRoot)fail('compaction index differs');
         if(await this.indexKeyId()!==state.indexKeyId)fail('admission index key changed');
       }
@@ -321,7 +330,9 @@ export class V2OperationsControl {
     if(action.kind==='index-enable' && await this.indexKeyId()!==action.indexKeyId)fail('admission index key changed');
     if(state.indexRoot!==undefined){
       const ids=action.kind==='begin'||action.kind==='cancel'?[action.id!]:action.kind==='legacy-import'?action.legacyRows!.map(row=>row.id):[];
-      for(const id of ids)if(await this.indexed(state,id))fail('admission already compacted');
+      // Compacted v2 IDs are restricted to ident(); a non-v2 legacy ID
+        // cannot equal an indexed ID and must remain an exact local tombstone.
+        for(const id of ids)if(ident(id) && await this.indexed(state,id))fail('admission already compacted');
       if(action.kind==='compact' && await this.index().insert(state.indexRoot,action.compactRow!)!==action.indexRoot)fail('compaction index differs');
       if(await this.indexKeyId()!==state.indexKeyId)fail('admission index key changed');this.sameRows(state,verifiedRows);
     }
@@ -330,7 +341,7 @@ export class V2OperationsControl {
     projected.admissionSet = await this.admissionCommitment(nextRows);
     this.same(state);
     if (JSON.stringify(this.admissionRows()) !== JSON.stringify(rows)) fail('admission set changed');
-    const fields = [projected.indexCompletionProtocol===1?COMPLETE_DOMAIN:projected.indexClaimProtocol===1?APPLY_DOMAIN:projected.indexRoot===undefined?DOMAIN:INDEX_DOMAIN, this.config.controlId, this.config.targetNamespace, state.seq + 1, state.head, action.kind, action, this.summary(projected)];
+    const fields = [projected.rawQuarantineProtocol===1?RAW_QUARANTINE_DOMAIN:projected.indexCompletionProtocol===1?COMPLETE_DOMAIN:projected.indexClaimProtocol===1?APPLY_DOMAIN:projected.indexRoot===undefined?DOMAIN:INDEX_DOMAIN, this.config.controlId, this.config.targetNamespace, state.seq + 1, state.head, action.kind, action, this.summary(projected)];
     const digest = await hmac(this.config.historyKey, fields), body = JSON.stringify([...fields, digest]);
     await this.createExact(this.key(state.seq + 1), body);
     if (await this.archive.head(this.key(state.seq + 2))) fail('control rollback detected');
@@ -736,7 +747,7 @@ export class V2OperationsControl {
       if(!x||x.retained!==true||x.provisional!==true||!/^sha256:[0-9a-f]{64}$/.test(this.quarantine!.sourceNamespace)||x.sourceNamespace!==this.quarantine!.sourceNamespace||x.retirementId!==input.retirementId||!tagged(x.commitment)||x.quiescenceVerified!==false||x.externalWriterFenceVerified!==false||x.credentialFenceVerified!==false||x.currentSourceVerified!==false||x.restoreAuthorized!==false||x.importAuthorized!==false||x.activationAuthorized!==false||!Array.isArray(x.unresolvedAdmissions)||x.unresolvedAdmissions.length<1||x.unresolvedAdmissions.length>100)fail('quarantine evidence unavailable');
       await this.assertRetirementEvidence(input.lease);return x;};
     const observed=await proof(),source=observed.unresolvedAdmissions;
-    if(source.some((row,i)=>!row||Object.keys(row).sort().join(',')!=='epoch,id,kind'||!ident(row.id)||!Number.isSafeInteger(row.epoch)||row.epoch<1||typeof row.kind!=='string'||!row.kind||row.kind.length>256||(i>0&&source[i-1].id>=row.id)))fail('quarantine inventory invalid');
+    if(source.some((row,i)=>!row||Object.keys(row).sort().join(',')!=='epoch,id,kind'||!quarantineId(row.id)||!Number.isSafeInteger(row.epoch)||row.epoch<1||!quarantineId(row.kind)||(i>0&&binaryCompare(source[i-1].id,row.id)>=0)))fail('quarantine inventory invalid');
     const expected:AdmissionRow[]=[];
     for(const row of source)expected.push({id:row.id,epoch:row.epoch,kind:row.kind,owner:LEGACY_QUARANTINE,verifier:await hmac(this.config.admissionKey,['cygnus.v2-operations.quarantine-admission.v1',this.config.controlId,this.config.targetNamespace,input.lease.id,input.lease.epoch,observed.sourceNamespace,input.retirementId,observed.commitment,row]),completed:2});
     const state=this.read();if(!state||state.lease?.kind!=='migration'||state.lease.id!==input.lease.id||state.lease.epoch!==input.lease.epoch)fail('quarantine lease unavailable');

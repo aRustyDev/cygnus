@@ -1,6 +1,9 @@
 import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
 import { captureMigrationRows, operationsMigrationSchema } from '../../shared/migration-inventory-schema';
 
+// SQLite BINARY orders text by UTF-8 bytes, not JavaScript UTF-16 units.
+function sqliteBinaryCompare(a:string,b:string):number {let i=0,j=0;while(i<a.length && j<b.length){const x=a.codePointAt(i)!,y=b.codePointAt(j)!;if(x!==y)return x-y;i+=x>0xffff?2:1;j+=y>0xffff?2:1;}return (a.length-i)-(b.length-j);}
+
 type Admission = { id: string; epoch: number; kind: string };
 type Issue = { jobId: string; path: string; version: number; accountId: string; serviceTokenId: string; epoch: number; admissionId: string };
 type Publication = { operationId: string; path: string; version: number; itemId: string; digest: string };
@@ -1259,13 +1262,13 @@ export class OperationsState extends DurableObject<Env> {
 
   async retire(input: { id: string; expectedAdmissionIds: string[]; reason: string; operator: string; requestId: string; confirm: boolean }): Promise<ReturnType<OperationsState['retirementStatus']>> {
     if (!/^[0-9a-f-]{36}$/i.test(input.id) || input.confirm !== true || !Array.isArray(input.expectedAdmissionIds) || input.expectedAdmissionIds.length < 1 || input.expectedAdmissionIds.length > 100 || input.expectedAdmissionIds.some(id => typeof id !== 'string' || !id || id.length > 256) || new Set(input.expectedAdmissionIds).size !== input.expectedAdmissionIds.length || typeof input.reason !== 'string' || !input.reason.trim() || input.reason.length > 512 || !input.operator || input.operator.length > 512 || !input.requestId || input.requestId.length > 256) throw new Error('invalid retirement request');
-    const expected = [...input.expectedAdmissionIds].sort();
+    const expected = [...input.expectedAdmissionIds].sort(sqliteBinaryCompare);
     const evidence = this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
       const previous = sql.exec<{ id: string; reason: string; evidence: string }>('SELECT id, reason, evidence FROM retirement LIMIT 1').toArray()[0];
       if (previous) {
         const original = JSON.parse(previous.evidence) as { admissions: Array<{ id: string }> };
-        if (previous.id !== input.id || previous.reason !== input.reason || JSON.stringify(original.admissions.map(row => row.id).sort()) !== JSON.stringify(expected)) throw new Error('conflict: namespace is already retired');
+        if (previous.id !== input.id || previous.reason !== input.reason || JSON.stringify(original.admissions.map(row => row.id).sort(sqliteBinaryCompare)) !== JSON.stringify(expected)) throw new Error('conflict: namespace is already retired');
         return previous.evidence;
       }
       if(sql.exec('SELECT id FROM scheduler_history_dispatch LIMIT 1').toArray().length)throw new Error('conflict: scheduler history dispatch requires reconciliation');
