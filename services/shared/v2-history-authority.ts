@@ -305,6 +305,45 @@ export class V2HistoryAuthority {
     return {revision:input.revision,digest:event.digest};
   }
 
+  private async retirementBody(state: State, input: {id:string;epoch:number;capability:string;contextDigest:string}): Promise<{body:string;seal:string}> {
+    if (!input || typeof input.id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(input.id) ||
+        !Number.isSafeInteger(input.epoch) || input.epoch < 1 || typeof input.capability !== 'string' || !/^cap:v1:[0-9a-f]{64}$/.test(input.capability) ||
+        typeof input.contextDigest !== 'string' || !tagPattern.test(input.contextDigest)) fail('invalid retirement seal');
+    const capability = await mac(this.config.historyKey, [DOMAIN, 'retired-capability', state.target, state.migration, input.id, input.epoch, input.capability, input.contextDigest]);
+    const fields = [DOMAIN, 'retired-seal', state.source, state.target, state.migration, state.anchor, state.base, state.baseTag, state.revision, state.head, input.id, input.epoch, input.contextDigest, capability];
+    const seal = await mac(this.config.historyKey, fields);
+    return { body: JSON.stringify([...fields, seal]), seal };
+  }
+
+  /** Exact marker observation only. Does not attest that the lease is current. */
+  async observeRetiredHead(input: {id:string;epoch:number;capability:string;contextDigest:string}): Promise<{revision:number;digest:string;seal:string;slotKey:string;scope:'scheduler-history-next-slot';leaseCurrent:false;quiescenceVerified:false;restoreAuthorized:false;activationAuthorized:false}|null> {
+    input = structuredClone(input);
+    const state = this.state(); if (!state || state.pending !== null) fail('retirement head unavailable');
+    await this.verifyCurrent(state);
+    const sequence = state.revision - state.base + 1, expected = await this.retirementBody(state,input);
+    if (await this.archive.head(this.key(sequence+1))) fail('retirement archive differs');
+    const item = await this.archive.get(this.key(sequence));
+    if (!item) { this.same(state); return null; }
+    if (item.size !== bytes(expected.body) || await item.text() !== expected.body) fail('retirement archive differs');
+    this.same(state);
+    return { revision:state.revision,digest:state.head,seal:expected.seal,slotKey:this.key(sequence),scope:'scheduler-history-next-slot',leaseCurrent:false,quiescenceVerified:false,restoreAuthorized:false,activationAuthorized:false };
+  }
+
+  /** Private caller prechecks gate and pins head. Only a journal-slot fence. */
+  async sealRetiredHead(input: {id:string;epoch:number;capability:string;contextDigest:string}, expectedHead:{revision:number;digest:string;anchorId:string}): Promise<{revision:number;digest:string;seal:string;slotKey:string;scope:'scheduler-history-next-slot';leaseCurrent:false;quiescenceVerified:false;restoreAuthorized:false;activationAuthorized:false}> {
+    input=structuredClone(input);expectedHead=structuredClone(expectedHead);
+    const state=this.state();if(!state || state.pending!==null || !expectedHead || state.revision!==expectedHead.revision || state.head!==expectedHead.digest || state.anchor!==expectedHead.anchorId) fail('retirement head changed');
+    await this.verifyCurrent(state);
+    const sequence=state.revision-state.base+1, expected=await this.retirementBody(state,input);
+    if(await this.archive.head(this.key(sequence+1)))fail('retirement archive differs');
+    this.same(state);
+    // Old append and marker contend at the same key, even after SQL restore.
+    await this.createExact(this.key(sequence),expected.body);
+    if(await this.archive.head(this.key(sequence+1)))fail('retirement archive differs');
+    await this.verifyCurrent(state);this.same(state);
+    return {revision:state.revision,digest:state.head,seal:expected.seal,slotKey:this.key(sequence),scope:'scheduler-history-next-slot',leaseCurrent:false,quiescenceVerified:false,restoreAuthorized:false,activationAuthorized:false};
+  }
+
   async current(): Promise<{ revision: number; digest: string; anchorId: string; restoreAuthorized: false }> {
     const state = this.state();
     if (!state) fail('not bootstrapped');

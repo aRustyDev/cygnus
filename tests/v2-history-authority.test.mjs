@@ -1065,3 +1065,49 @@ test('a restored control observation cannot release a held migration lease while
     await assert.rejects(f.instance.status(), /rollback/);
   } finally { release?.(); if (binding) await binding.catch(() => {}); f.storage.db.close(); }
 });
+
+const retiredLease={id:'retire-one',epoch:7,capability:'cap:v1:'+'e'.repeat(64),contextDigest:'hmac-sha256:v2:'+'d'.repeat(64)};
+async function oldAuthorityClass(){
+ const source=await readFile(new URL('./fixtures/v2-history-authority-before-retirement.ts',import.meta.url),'utf8');
+ assert.equal(hex(await crypto.subtle.digest('SHA-256',enc.encode(source))),'f07bddee26e5bc5d3e933682a4f80c0db81de2e6801e77168d49e13298f71a40');
+ const code=ts.transpileModule(source,options).outputText.replace("'./scheduler-history-receipt'",`'${receiptUrl}'`).replaceAll("'./scheduler-history-v2'",`'${codecUrl}'`);
+ return (await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`)).V2HistoryAuthority;
+}
+function signal(){let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve};}
+
+test('terminal marker wins against a previously dispatched append after local restore',async()=>{
+ const f=await authorityFixture();await f.instance.bootstrap(f.proofs);const head=await f.instance.current();
+ const before=f.storage.db.prepare('SELECT state FROM v2_history_authority WHERE id=1').get().state;
+ const dispatched=signal(),resume=signal(),put=f.archive.put;
+ f.archive.put=async(key,body,opts)=>{assert.equal(opts.onlyIf.get('If-None-Match'),'*');if(body.includes('authority-event.v1')&&!body.includes('retired-seal')){dispatched.resolve();await resume.promise;}return put(key,body,opts);};
+ const write=f.instance.recordSchedulerDelta({revision:13,delta:delta(13),admission:testAdmission});await dispatched.promise;
+ f.storage.db.prepare('UPDATE v2_history_authority SET state=? WHERE id=1').run(before);
+ const result=await f.instance.sealRetiredHead(retiredLease,head);
+ assert.deepEqual(await f.instance.observeRetiredHead(retiredLease),result);
+ assert.equal(result.revision,12);assert.equal(result.scope,'scheduler-history-next-slot');assert.equal(result.slotKey,`v2-history-authority/${base.targetNamespace}/${base.migrationId}/0000000000000001.json`);assert.equal(result.leaseCurrent,false);assert.equal(result.quiescenceVerified,false);assert.equal(result.restoreAuthorized,false);assert.equal(result.activationAuthorized,false);
+ await assert.rejects(f.instance.observeRetiredHead({...retiredLease,id:'other'}),/differs/);
+ resume.resolve();await assert.rejects(write,/archive write/);
+ const Old=await oldAuthorityClass(),old=new Old(f.storage,f.archive,f.config,f.control);
+ await assert.rejects(old.current(),/rollback/);await assert.rejects(old.recordSchedulerDelta({revision:13,delta:delta(13),admission:testAdmission}),/rollback/);
+ f.storage.db.close();
+});
+
+test('append winning the slot prevents the prior-head seal',async()=>{
+ const f=await authorityFixture();await f.instance.bootstrap(f.proofs);const head=await f.instance.current();
+ const dispatched=signal(),resume=signal(),put=f.archive.put;
+ f.archive.put=async(key,body,opts)=>{assert.equal(opts.onlyIf.get('If-None-Match'),'*');if(body.includes('retired-seal')){dispatched.resolve();await resume.promise;}return put(key,body,opts);};
+ const seal=f.instance.sealRetiredHead(retiredLease,head);await dispatched.promise;
+ await f.instance.recordSchedulerDelta({revision:13,delta:delta(13),admission:testAdmission});resume.resolve();await assert.rejects(seal,/archive write/);
+ assert.equal((await f.instance.current()).revision,13);
+ await assert.rejects(f.instance.sealRetiredHead(retiredLease,head),/head changed/);f.storage.db.close();
+});
+
+test('unknown successor and lost acknowledgement allow only exact marker observation',async()=>{
+ const f=await authorityFixture();await f.instance.bootstrap(f.proofs);const head=await f.instance.current();
+ const next=`v2-history-authority/${base.targetNamespace}/${base.migrationId}/0000000000000001.json`;
+ f.archive.objects.set(next,'unknown');await assert.rejects(f.instance.observeRetiredHead(retiredLease),/differs/);
+ const Old=await oldAuthorityClass(),old=new Old(f.storage,f.archive,f.config,f.control);await assert.rejects(old.current(),/rollback/);f.archive.objects.delete(next);
+ const put=f.archive.put;f.archive.put=async(...args)=>{await put(...args);throw Error('lost acknowledgement');};
+ const result=await f.instance.sealRetiredHead(retiredLease,head);assert.deepEqual(await f.instance.observeRetiredHead(retiredLease),result);
+ await assert.rejects(f.instance.observeRetiredHead({...retiredLease,capability:'cap:v1:'+'f'.repeat(64)}),/differs/);f.storage.db.close();
+});

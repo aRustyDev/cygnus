@@ -1,0 +1,63 @@
+/**
+ * Irreversibly occupies one Operations event slot. This is a retirement
+ * primitive, not evidence that the prior process or its external requests
+ * stopped. Callers must independently pin the predecessor and protect the
+ * archive against deletion, overwrites, restore and unauthorised writers.
+ */
+export interface ControlArchive {
+  get(key: string): Promise<{size:number;text():Promise<string>} | null>;
+  put(key: string, body: string, options: {onlyIf:Headers}): Promise<unknown>;
+}
+export interface FenceConfig {controlId:string;targetNamespace:string;predecessorSeq:number;predecessorHead:string;controlKey:string;fenceKey:string;fenceId:string}
+const enc = new TextEncoder();
+const ident = (x:unknown):x is string => typeof x === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(x);
+const tag = (x:unknown):x is string => typeof x === 'string' && /^hmac-sha256:v2:[0-9a-f]{64}$/.test(x);
+const domains = new Set(['cygnus.v2-operations.control-event.v2','cygnus.v2-operations.control-event.v3','cygnus.v2-operations.control-event.v4','cygnus.v2-operations.control-event.v5','cygnus.v2-operations.control-event.v6-raw-quarantine','cygnus.v2-operations.control-event.v7-retired-checkpoint']);
+function fail():never { throw new Error('conflict: Operations retirement fence unavailable'); }
+function keyBytes(secret:string):Uint8Array<ArrayBuffer> {
+  if (typeof secret !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(secret)) fail();
+  let raw:string; try { raw=atob(secret); } catch { return fail(); }
+  if(raw.length!==32 || btoa(raw)!==secret) fail();
+  return Uint8Array.from(raw,c=>c.charCodeAt(0));
+}
+async function mac(secret:string, fields:unknown[]):Promise<string> {
+  const key=await crypto.subtle.importKey('raw',keyBytes(secret),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+  return 'hmac-sha256:v2:'+Array.from(new Uint8Array(await crypto.subtle.sign('HMAC',key,enc.encode(JSON.stringify(fields)))),v=>v.toString(16).padStart(2,'0')).join('');
+}
+export class ControlRetirementFence {
+  constructor(private readonly archive:ControlArchive,private readonly config:FenceConfig) {
+    if(!ident(config.controlId)||!/^sha256:[0-9a-f]{64}$/.test(config.targetNamespace)||!Number.isSafeInteger(config.predecessorSeq)||config.predecessorSeq<1||config.predecessorSeq>Number.MAX_SAFE_INTEGER-2||!tag(config.predecessorHead)||!ident(config.fenceId))fail();
+    const a=keyBytes(config.controlKey),b=keyBytes(config.fenceKey);if(a.every((v,i)=>v===b[i]))fail();
+  }
+  private path(seq:number):string {return `v2-control/${this.config.controlId}/${String(seq).padStart(16,'0')}.json`;}
+  private async read(seq:number):Promise<string|null> {
+    const item=await this.archive.get(this.path(seq));if(!item)return null;
+    if(!Number.isSafeInteger(item.size)||item.size<1||item.size>32768)fail();
+    const body=await item.text();if(enc.encode(body).length!==item.size)fail();return body;
+  }
+  private async predecessor():Promise<string> {
+    const body=await this.read(this.config.predecessorSeq);if(!body)fail();
+    let fields:unknown;try{fields=JSON.parse(body);}catch{return fail();}
+    if(!Array.isArray(fields)||fields.length!==9||JSON.stringify(fields)!==body||!domains.has(fields[0])||fields[1]!==this.config.controlId||fields[2]!==this.config.targetNamespace||fields[3]!==this.config.predecessorSeq||fields[8]!==this.config.predecessorHead||await mac(this.config.controlKey,fields.slice(0,8))!==fields[8])fail();
+    const summary=fields[7];if(!Array.isArray(summary)||summary.length<6||!Number.isSafeInteger(summary[0])||summary[0]<1||summary[1]!==true||summary[2]!==0||!Number.isSafeInteger(summary[3])||summary[3]<0||!tag(summary[5]))fail();
+    const lease=summary[4];if(!lease||typeof lease!=='object'||Array.isArray(lease)||lease.kind!=='migration'||!ident(lease.id)||lease.epoch!==summary[0]||!Number.isSafeInteger(lease.revision)||lease.revision<1||!tag(lease.digest)||!ident(lease.anchorId)||!tag(lease.contextDigest)||!tag(lease.migrationVerifier))fail();
+    return body;
+  }
+  private async marker():Promise<string> {
+    const c=this.config,fields=['cygnus.v2-operations.retirement-fence.v1',c.controlId,c.targetNamespace,c.predecessorSeq,c.predecessorHead,c.fenceId,false,false,false];
+    return JSON.stringify([...fields,await mac(c.fenceKey,fields)]);
+  }
+  /** An exact retry observes the same immutable fence; a competing write fails. */
+  async fence():Promise<{fenced:true;quiescenceProven:false;restoreAuthorized:false;activationAuthorized:false}> {
+    const seq=this.config.predecessorSeq,previous=await this.predecessor(),marker=await this.marker();
+    if(await this.read(seq+2))fail();
+    try {await this.archive.put(this.path(seq+1),marker,{onlyIf:new Headers({'If-None-Match':'*'})});} catch {/* unknown response; exact retained bytes are required */}
+    if(await this.read(seq+1)!==marker||await this.read(seq+2)||await this.predecessor()!==previous)fail();
+    return {fenced:true,quiescenceProven:false,restoreAuthorized:false,activationAuthorized:false};
+  }
+  async observe():Promise<{fenced:true;quiescenceProven:false;restoreAuthorized:false;activationAuthorized:false}> {
+    const seq=this.config.predecessorSeq,previous=await this.predecessor();
+    if(await this.read(seq+1)!==await this.marker()||await this.read(seq+2)||await this.predecessor()!==previous)fail();
+    return {fenced:true,quiescenceProven:false,restoreAuthorized:false,activationAuthorized:false};
+  }
+}
