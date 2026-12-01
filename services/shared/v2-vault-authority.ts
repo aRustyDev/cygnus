@@ -70,7 +70,9 @@ export class V2VaultAuthority {
     this.same(s);
   }
   private async createExact(revision: number, body: string): Promise<void> {
-    try { await this.archive.put(this.path(revision), body, { onlyIf: new Headers({ 'If-None-Match': '*' }) }); } catch { /* Confirm the exact object below. */ }
+    // A rejected request may still finish later, even if the exact object is
+    // already visible. Propagate ambiguity so a guarded writer remains open.
+    try { await this.archive.put(this.path(revision), body, { onlyIf: new Headers({ 'If-None-Match': '*' }) }); } catch { fail('journal write unavailable or differs'); }
     if (!await this.exact(this.path(revision), body)) fail('journal write unavailable or differs');
   }
   /** Verify the private recovery key matches before any issuer call. */

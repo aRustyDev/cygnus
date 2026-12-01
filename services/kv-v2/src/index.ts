@@ -24,7 +24,7 @@ type LegacyLedger = ConstructorParameters<typeof Vault>[1]['OPERATIONS'];
 type MutationKind = 'preparePublication'|'completePublication'|'prepareDeletion'|'completeDeletion';
 type LedgerFn<K extends keyof LegacyLedger> = LegacyLedger[K] extends (input: infer I) => infer R ? (input: I & {admission: Admission} & (K extends MutationKind ? {expectedRevision:number;intentDigest:string} : object)) => R : never;
 type V2Ledger = { [K in Exclude<keyof LegacyLedger,'begin'|'finish'|'status'>]: LedgerFn<K> } & { assertNeverIssued(input: {admission:Admission;path:string;jobId:string;version:number}): Promise<void>; nextRevision(input: {admission:Admission}): Promise<number>; verifyCommittedBatch(input: {admission:Admission;intents:Array<{revision:number;step:string;intentDigest:string}>}): Promise<void>; fenceNeverIssued(input: {admission:Admission;path:string;jobId:string;version:number;expectedRevision:number;intentDigest:string}): Promise<void>; reconcile(input: {admission:Admission;expectedRevision:number;step:string;intentDigest:string}): Promise<void>; fenceAbsent(input: {admission:Admission;expectedRevision:number;step:string;intentDigest:string;jobId:string}): Promise<void> };
-type ExtraEnv = { V2_VAULT_RECEIPT_SIGNING_KEY: string; V2_ISSUER_RECONCILE_PROOF: {assertReconcile(input:Admission):Promise<void>}; V2_VAULT_RECONCILE_PROOF: {assertReconcile(input:Admission):Promise<void>}; V2_LEDGER: V2Ledger; V2_ISSUER_LEDGER: Pick<V2Ledger,'publicationHighWater'>; V2_STAGE:{stage(input:{admission:Admission;operationId:string;path:string;version:number;data:Record<string,unknown>}):Promise<{itemId:string}>}; V2_STAGE_RECEIPT:{assertIssuerReceipt(input:{admission:Admission;operationId:string;path:string;version:number;itemId:string;data:Record<string,unknown>}):Promise<void>}; V2_LEDGER_RECOVERY: Pick<V2Ledger,'reconcile'|'fenceAbsent'|'verifyCommittedBatch'>; V2_VAULT_NAMESPACE: string; V2_VAULT_STATE_KEY: string; V2_VAULT_ADMISSIONS: VaultAdmissions; V2_ISSUER_PROOF: { assertEpoch(input: Admission): Promise<void> };
+type ExtraEnv = { ISSUER_WRITER_FENCE:{begin(input:{admission:Admission;writerId:string;writerCapability:string;method:string}):Promise<void>;complete(input:{admission:Admission;writerId:string;writerCapability:string;method:string}):Promise<void>}; V2_VAULT_RECEIPT_SIGNING_KEY: string; V2_ISSUER_RECONCILE_PROOF: {assertReconcile(input:Admission):Promise<void>}; V2_VAULT_RECONCILE_PROOF: {assertReconcile(input:Admission):Promise<void>}; V2_LEDGER: V2Ledger; V2_ISSUER_LEDGER: Pick<V2Ledger,'publicationHighWater'>; V2_STAGE:{stage(input:{admission:Admission;operationId:string;path:string;version:number;data:Record<string,unknown>}):Promise<{itemId:string}>}; V2_STAGE_RECEIPT:{assertIssuerReceipt(input:{admission:Admission;operationId:string;path:string;version:number;itemId:string;data:Record<string,unknown>}):Promise<void>}; V2_LEDGER_RECOVERY: Pick<V2Ledger,'reconcile'|'fenceAbsent'|'verifyCommittedBatch'>; V2_VAULT_NAMESPACE: string; V2_VAULT_STATE_KEY: string; V2_VAULT_ADMISSIONS: VaultAdmissions; V2_ISSUER_PROOF: { assertEpoch(input: Admission): Promise<void> };
   V2_RECEIPT_REPAIR_ENABLED:string; V2_GATE_RECOVERY:{assertConsumedReconcile(input:IssuerRepair):Promise<void>};
   V2_SUCCESSOR_OBSERVATION_ENABLED:string;
   V2_SUCCESSOR_LEDGER:{assertSuccessorPublication(input:{admission:Admission;path:string;previousJobId:string;previousVersion:number;nextJobId:string;nextVersion:number;accountId:string;serviceTokenId:string;itemId:string;itemDigest:string;receiptDigest:string}):Promise<void>};
@@ -986,14 +986,20 @@ export class VaultV2 extends Vault {
   }
   /** Issuer owns the existing admission throughout provider issuance. */
   async recordIssuerReceipt(input: {admission:Admission;path:string;jobId:string;version:number;digest:string}): Promise<void> {
+    input=structuredClone(input);
     if (!input || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(input.digest)) fail('invalid receipt');
     if (this.#issuerInFlight) fail('issuer proof in flight');
     this.#issuerInFlight=true;
+    let ownsFlight=false;
     try {
+      const writer={admission:input.admission,writerId:crypto.randomUUID(),writerCapability:capability(),method:'recordIssuerReceipt'};
+      // Registration precedes all Vault/history side effects. Any uncertain
+      // result stays outstanding; only a fully returned mutation closes it.
+      await this.#env().ISSUER_WRITER_FENCE.begin(writer);
       await this.#assertIssuerReservation({admission:input.admission,path:input.path,operationId:input.jobId,version:input.version});
       this.#capacity('recordRotationReceipt',{path:input.path,jobId:input.jobId,version:input.version});
       if (this.#inFlight || this.#local()) fail('admission requires reconciliation');
-      this.#inFlight=true;
+      this.#inFlight=true; ownsFlight=true;
       const assertIssuer=() => this.#env().V2_ISSUER_PROOF.assertEpoch(input.admission);
       const previous=await this.#assertHistory(assertIssuer);
       if (!Number.isSafeInteger(previous.revision+1)) fail('revision exhausted');
@@ -1020,7 +1026,8 @@ export class VaultV2 extends Vault {
         this.ctx.storage.sql.exec('UPDATE v2_vault_head SET revision=?,digest=?,state_digest=?,dirty=0 WHERE singleton=1',next.revision,next.digest,stateDigest);
         this.ctx.storage.sql.exec('DELETE FROM v2_issuer_receipt_intents WHERE singleton=1 AND admission_id=?',input.admission.id);
       });
-    } finally { this.#inFlight=false; this.#issuerInFlight=false; }
+      await this.#env().ISSUER_WRITER_FENCE.complete(writer);
+    } finally { if (ownsFlight) this.#inFlight=false; this.#issuerInFlight=false; }
   }
   /** Prepare an exact positive readback receipt during maintenance only.
    * This does not archive the intent, establish drain, or permit promotion. */

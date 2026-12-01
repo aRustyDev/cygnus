@@ -71,6 +71,7 @@ async function fixture(legacyState = false, realHistory = false, options = {}) {
   v2Ledger.nextRevision=async ({admission})=>{await gate.assertEpoch(admission);return ledgerRevision+1;};
   v2Ledger.fenceNeverIssued=async ({admission})=>{await gate.assertEpoch(admission);ledgerRevision++;};
   const env = { V2_VAULT_RECEIPT_SIGNING_KEY:recoveryPrivate, V2_LEDGER:v2Ledger, V2_ISSUER_LEDGER:v2Ledger, V2_LEDGER_RECOVERY:v2Ledger, INTEGRITY_KEY:Buffer.alloc(32,7).toString('base64'), ADAPTER:{ async readVersion() { throw Error('unconfigured adapter'); } }, V2_VAULT_STATE_KEY: Buffer.alloc(32,3).toString('base64'), V2_VAULT_NAMESPACE: 'sha256:' + '1'.repeat(64), OPERATIONS: legacy, RECOVERY_OPERATIONS: {}, V2_VAULT_ADMISSIONS: gate, V2_ISSUER_PROOF: { assertEpoch: gate.assertEpoch.bind(gate) }, V2_VAULT_HISTORY: { head:null, async assertEmptyReady() {}, async assertRecoveryReady() {}, async bootstrap({stateDigest}) { return this.head={revision:0,digest:'hmac-sha256:v2:'+'1'.repeat(64),stateDigest}; }, async current() { return this.head; }, async record({revision,stateDigest}) { return this.head={revision,digest:'hmac-sha256:v2:'+(revision%10).toString().repeat(64),stateDigest}; } } };
+  env.ISSUER_WRITER_FENCE={async begin(){},async complete(){}};
   env.V2_STAGE={stage: input=>env.ADAPTER.stageVersion(input)};
   env.V2_STAGE_RECEIPT={async assertIssuerReceipt(input){await gate.assertEpoch(input.admission);}};
   let historyArchive;
@@ -1229,4 +1230,28 @@ test('held successor observes actual Vault, Ledger and 1Password item without au
  f.db.prepare("INSERT INTO v2_migration_intent VALUES(1,'fake',1,?,?,'complete',?,?)").run('hmac-sha256:v2:'+'c'.repeat(64),'sha256:'+'d'.repeat(64),'hmac-sha256:v2:'+'e'.repeat(64),'hmac-sha256:v2:'+'f'.repeat(64));await assert.rejects(f.vault.observeSuccessor(request),/genesis marker differs/);f.db.prepare('DELETE FROM v2_migration_intent').run();
  ledgerStore.db.prepare('INSERT INTO ledger_quarantines VALUES(?,?,?,?)').run(path,'different',accountId,serviceTokenId);await assert.rejects(f.vault.observeSuccessor(request),/diverged|differs/);ledgerStore.db.prepare('DELETE FROM ledger_quarantines WHERE path=?').run(path);
  let entered,release;const started=new Promise(r=>entered=r),waiting=new Promise(r=>release=r);f.env.ADAPTER.readVersion=async()=>{entered();await waiting;return {data};};const delayed=f.vault.observeSuccessor(request);await started;await control.pause();release();await assert.rejects(delayed,/fenced/);assert.equal((await control.status()).outstanding,1);
+});
+
+// Exercise the real Vault receipt, Vault history and writer registry together.
+test('ambiguous Vault history write keeps the receipt writer fenced despite exact readback', async()=>{
+  const source=(await readFile(new URL('../services/ledger-writer-fence/src/index.ts',import.meta.url),'utf8')).replace("import {DurableObject,WorkerEntrypoint} from 'cloudflare:workers';",'const DurableObject=globalThis.TestDurableObject,WorkerEntrypoint=globalThis.TestWorkerEntrypoint;');
+  const {LedgerWriterFence}=await import(toUrl(source));
+  const f=await fixture(false,true);await f.vault.bootstrapEmpty();await f.vault.markManaged({path:'managed',requestId:'manage'});await f.vault.reserve({path:'managed',operationId:'job',kind:'rotation',digest:null});
+  const admission=await f.issuer();let state;const objects=new Map();
+  const fenceArchive={async get(k){const v=objects.get(k);return v===undefined?null:{size:Buffer.byteLength(v),async text(){return v;}};},async put(k,v){if(objects.has(k))return null;objects.set(k,v);return {};},async list({prefix}){return {objects:[...objects.keys()].filter(k=>k.startsWith(prefix)).map(key=>({key})),truncated:false};}};
+  const gate=new LedgerWriterFence({id:{toString:()=> 'fence-id'},storage:{async get(){return structuredClone(state);},async put(_k,v){state=structuredClone(v);}}},{FENCE_ENABLED:'true',FENCE_NAMESPACE:'sha256:'+'d'.repeat(64),FENCE_KEY:Buffer.alloc(32,44).toString('base64'),FENCE_ARCHIVE:fenceArchive,FENCE:{idFromName:()=>({toString:()=> 'fence-id'})},ISSUER_PROOF:{assertEpoch:f.gate.assertEpoch.bind(f.gate)}});
+  f.env.ISSUER_WRITER_FENCE=gate;
+  const put=f.historyArchive.archive.put;let release,late;const wait=new Promise(r=>release=r);
+  f.historyArchive.archive.put=async(k,v,o)=>{await put(k,v,o);late=(async()=>{await wait;return put(k,v,o);})();throw Error('unknown history write');};
+  await assert.rejects(f.vault.recordIssuerReceipt({admission,path:'managed',jobId:'job',version:1,digest:'hmac-sha256:v2:'+'b'.repeat(64)}),/journal write unavailable/);
+  assert.equal(state.writers.length,1);assert.equal(state.writers[0].method,'recordIssuerReceipt');await assert.rejects(gate.seal({admission}));
+  release();await late;await assert.rejects(gate.seal({admission}));assert.equal(state.writers.length,1);
+});
+
+test('receipt snapshots caller input before registration and seals before mutation',async()=>{
+  const f=await fixture();await f.vault.bootstrapEmpty();await f.vault.markManaged({path:'managed',requestId:'manage'});await f.vault.reserve({path:'managed',operationId:'job',kind:'rotation',digest:null});const admission=await f.issuer();
+  let entered,release,registered,completed;const start=new Promise(r=>entered=r),wait=new Promise(r=>release=r);
+  f.env.ISSUER_WRITER_FENCE={async begin(x){registered=structuredClone(x);entered();await wait;},async complete(x){completed=structuredClone(x);}};
+  const input={admission:structuredClone(admission),path:'managed',jobId:'job',version:1,digest:'hmac-sha256:v2:'+'b'.repeat(64)},writing=f.vault.recordIssuerReceipt(input);await start;input.path='altered';input.admission.id='issuer:altered';release();await writing;
+  assert.equal(registered.admission.id,'issuer:job');assert.deepEqual(completed,registered);assert.equal(f.db.prepare('SELECT path FROM rotation_receipts').get().path,'managed');
 });

@@ -10,6 +10,7 @@ export default defineConfig({ worker: {
   env: {
     VAULT: bindings.durableObject({ worker: 'cygnus-v2-vault-unconfigured', exportName: 'VaultV2' }),
     ADAPTER: bindings.worker({ worker: 'cygnus-v2-read-adapter-unconfigured', exportName: 'PasswordReadAdapter' }),
+    ISSUER_WRITER_FENCE: bindings.worker({ worker: 'cygnus-v2-ledger-writer-fence-unconfigured', exportName: 'LedgerWriterFenceMutation' }),
     V2_STAGE: bindings.worker({ worker: 'cygnus-v2-stage-unconfigured', exportName: 'VaultStageWriter' }),
     V2_STAGE_RECEIPT: bindings.worker({ worker: 'cygnus-v2-stage-unconfigured', exportName: 'IssuerStageReceipt' }),
     V2_STAGE_RECOVERY: bindings.worker({worker:'cygnus-v2-stage-unconfigured',exportName:'IssuerStageRecovery'}),
