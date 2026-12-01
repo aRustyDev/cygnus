@@ -5,7 +5,7 @@ import { bindings, defineConfig, exports } from 'cf/config';
 export default defineConfig({ worker: {
   name: 'cygnus-issuer-gate', entrypoint: './src/index.ts', compatibilityDate: '2026-11-30',
   workersDev: false, previewUrls: false, observability: { enabled: true, redactQueryString: true, traces: { enabled: true } },
-  exports: { IssuanceGate: exports.durableObject({ storage: 'sqlite' }), IssuanceGateAdmin: exports.worker(), IssuanceGateRestore: exports.worker(), IssuanceGateObservation: exports.worker(), IssuerGateProof: exports.worker(), GuardedIssuer: exports.worker(), GuardedIssuerV2: exports.worker() },
+  exports: { IssuanceGate: exports.durableObject({ storage: 'sqlite' }), IssuanceGateAdmin: exports.worker(), IssuanceGateRestore: exports.worker(), IssuanceGateObservation: exports.worker(), IssuerGateProof: exports.worker(), IssuerTargetSuccessorObservation: exports.worker(), GuardedIssuer: exports.worker(), GuardedIssuerV2: exports.worker() },
   env: { GATE: bindings.durableObject({ worker: 'cygnus-issuer-gate', exportName: 'IssuanceGate' }),
     PROVIDER: bindings.worker({ worker: 'cygnus-v2-issuer-placeholder' }),
     PROVIDER_V2: bindings.worker({ worker: 'cygnus-v2-issuer-unconfigured', exportName: 'V2Issuer' }),

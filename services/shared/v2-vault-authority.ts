@@ -207,9 +207,10 @@ export class V2VaultAuthority {
     await this.migrationProof.assertBound(input);this.same(state);
   }
   /** Compare a local marker to independently retained genesis and attestation. */
-  async assertRepairMarker(input:{admission:VaultAdmission;marker:VaultMigrationMarker|null}):Promise<void>{
+  async #assertMarker(input:{admission:VaultAdmission;marker:VaultMigrationMarker|null},reconcile:boolean):Promise<void>{
     if(!input || input.admission?.kind!=='issuer-v2-dispatch')fail('invalid repair marker');
-    await (this.control.assertReconcile?.(input.admission) ?? Promise.reject(new Error('reconciliation proof unavailable')));
+    const proof=()=>reconcile?(this.control.assertReconcile?.(input.admission) ?? Promise.reject(new Error('reconciliation proof unavailable'))):this.control.assertEpoch(input.admission);
+    await proof();
     const state=this.state();if(!state)fail('not bootstrapped');await this.verify(state);
     const object=await this.archive.get(this.path(0));if(!object || object.size>8192)fail('genesis unavailable');const body=await object.text();let genesis:unknown;
     try{genesis=JSON.parse(body);}catch{return fail('invalid genesis');}
@@ -220,10 +221,12 @@ export class V2VaultAuthority {
       const fields=['cygnus.v2-vault-migration-marker.v1',this.namespace,m],expected=JSON.stringify([...fields,await this.sign(fields)]);
       if(!await this.exact(`v2-vault-migration-markers/${this.namespace}/marker.json`,expected))fail('migration marker not attested');
     } else if(identity?.kind!=='vault-v2-mutation' || input.marker!==null)fail('genesis marker differs');
-    await (this.control.assertReconcile?.(input.admission) ?? Promise.reject(new Error('reconciliation proof unavailable')));this.same(state);
+    await proof();this.same(state);
     if(!await this.exact(this.path(0),body))fail('genesis changed');
-    await (this.control.assertReconcile?.(input.admission) ?? Promise.reject(new Error('reconciliation proof unavailable')));this.same(state);
+    await proof();this.same(state);
   }
+  assertRepairMarker(input:{admission:VaultAdmission;marker:VaultMigrationMarker|null}){return this.#assertMarker(input,true);}
+  assertSuccessorMarker(input:{admission:VaultAdmission;marker:VaultMigrationMarker|null}){return this.#assertMarker(input,false);}
   /** Verify the exact retained prior event, including a lost-next-ack case. */
   async assertRepairPrior(input:{revision:number;digest:string;stateDigest:string;nextStateDigest:string;admission:VaultAdmission}):Promise<void> {
     if(!input || !Number.isSafeInteger(input.revision) || input.revision<0 || !tag.test(input.digest) || !tag.test(input.stateDigest) || !tag.test(input.nextStateDigest) || input.admission?.kind!=='issuer-v2-dispatch')fail('invalid repair prior');

@@ -381,6 +381,12 @@ export class IssuanceGate extends DurableObject<Env> {
     const row=this.ctx.storage.sql.exec<{generation:number;epoch:number;completed:number}>('SELECT generation,epoch,completed FROM issuer_gate_admissions WHERE job_id=?',input.jobId.toLowerCase()).toArray()[0];
     if(!state.paused || state.generation!==input.generation || state.epoch<=input.epoch || !row || row.generation!==input.generation || row.epoch!==input.epoch || row.completed!==2) throw new Error('issuer gate reconciliation unavailable');
   }
+  /** Completed local row is only an observation; it is not a drain proof. */
+  assertCompleted(input:Admission):void {
+    if(!input || !uuid(input.jobId) || !integer(input.generation) || !integer(input.epoch))throw new Error('invalid issuer gate admission');
+    const state=this.status(),row=this.ctx.storage.sql.exec<{generation:number;epoch:number;completed:number}>('SELECT generation,epoch,completed FROM issuer_gate_admissions WHERE job_id=?',input.jobId.toLowerCase()).toArray()[0];
+    if(state.paused || state.generation<input.generation || state.epoch<input.epoch || !row || row.generation!==input.generation || row.epoch!==input.epoch || row.completed!==1)throw new Error('issuer completed evidence unavailable');
+  }
 
   /** Atomically consumes the gate permission before a provider POST. */
   consume(input:Admission):void {
@@ -509,6 +515,26 @@ export class IssuerGateProof extends WorkerEntrypoint<Env> {
     await owner.consume(gate);
   }
 
+}
+
+/** Private observation of the original target claim; never releases it. */
+export class IssuerTargetSuccessorObservation extends WorkerEntrypoint<Env> {
+  async observe(source:{admission:IssuerAdmission;issuance:Issuance;previousJobId:string}):Promise<{targetId:string;claimTag:string;quiescenceProven:false;successorAuthorized:false}>{
+    const x=structuredClone(source),i=x?.issuance,a=x?.admission;
+    if(!i || !a || a.kind!=='issuer-v2-dispatch' || a.id!==`issuer:${i.jobId}` || !uuid(i.jobId) || !uuid(x.previousJobId) || x.previousJobId!==x.previousJobId.toLowerCase() || i.jobId===x.previousJobId || !/^[0-9a-f]{32}$/i.test(i.accountId) || !uuid(i.serviceTokenId))throw Error('invalid target observation');
+    if(this.env.ISSUER_TARGET_FENCE_KEY===this.env.ISSUER_GATE_PROOF_KEY)throw Error('issuer target fence unavailable');
+    await this.env.V2_ISSUER_PROOF.assertEpoch(a);
+    const key=await proofKey(this.env.ISSUER_TARGET_FENCE_KEY,['sign']),targetBytes=await crypto.subtle.sign('HMAC',key,encoder.encode(JSON.stringify(['cygnus.issuer-gate.target-key.v1',i.accountId.toLowerCase(),i.serviceTokenId.toLowerCase()]))),targetId=Array.from(new Uint8Array(targetBytes),v=>v.toString(16).padStart(2,'0')).join('');
+    const targetKey=`v2-issuer-target/${targetId}.json`,target=await this.env.ISSUER_TARGET_JOURNAL.get(targetKey);if(!target || target.size<1 || target.size>1024)throw Error('target observation unavailable');const body=await target.text();let fields:unknown;try{fields=JSON.parse(body);}catch{throw Error('target observation unavailable');}
+    if(!Array.isArray(fields) || fields.length!==6 || JSON.stringify(fields)!==body || target.size!==encoder.encode(body).length || fields[0]!=='cygnus.issuer-gate.target-claim.v1' || fields[1]!==targetId || fields[2]!==x.previousJobId || !integer(fields[3]) || fields[3]<1 || !integer(fields[4]) || fields[4]<1 || typeof fields[5]!=='string' || !proofTag.test(fields[5]))throw Error('target observation differs');
+    const prior={jobId:x.previousJobId,generation:fields[3] as number,epoch:fields[4] as number},jobBody=JSON.stringify(['cygnus.issuer-gate.dispatch.v1',prior.jobId,prior.generation,prior.epoch,fields[5]]),jobKey=`v2-issuer-dispatch/${prior.jobId}.json`,owner=this.env.GATE.getByName('issuance');
+    await owner.assertCompleted(prior);const job=await this.env.ISSUER_DISPATCH_JOURNAL.get(jobKey);if(!job || job.size!==encoder.encode(jobBody).length || await job.text()!==jobBody)throw Error('target observation differs');
+    const tagBytes=await crypto.subtle.sign('HMAC',key,encoder.encode(JSON.stringify(['cygnus.issuer-gate.target-observation.v1',body,jobBody]))),claimTag='hmac-sha256:v2:'+Array.from(new Uint8Array(tagBytes),v=>v.toString(16).padStart(2,'0')).join('');
+    await this.env.V2_ISSUER_PROOF.assertEpoch(a);await owner.assertCompleted(prior);
+    const again=await this.env.ISSUER_TARGET_JOURNAL.get(targetKey),jobAgain=await this.env.ISSUER_DISPATCH_JOURNAL.get(jobKey);if(!again || again.size!==target.size || await again.text()!==body || !jobAgain || jobAgain.size!==encoder.encode(jobBody).length || await jobAgain.text()!==jobBody)throw Error('target observation changed');
+    await this.env.V2_ISSUER_PROOF.assertEpoch(a);await owner.assertCompleted(prior);
+    return {targetId,claimTag,quiescenceProven:false,successorAuthorized:false};
+  }
 }
 
 /** Dedicated v2 facade: only the dispatch Worker receives this binding. */

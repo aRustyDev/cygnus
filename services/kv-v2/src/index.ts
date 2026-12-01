@@ -26,6 +26,8 @@ type LedgerFn<K extends keyof LegacyLedger> = LegacyLedger[K] extends (input: in
 type V2Ledger = { [K in Exclude<keyof LegacyLedger,'begin'|'finish'|'status'>]: LedgerFn<K> } & { assertNeverIssued(input: {admission:Admission;path:string;jobId:string;version:number}): Promise<void>; nextRevision(input: {admission:Admission}): Promise<number>; verifyCommittedBatch(input: {admission:Admission;intents:Array<{revision:number;step:string;intentDigest:string}>}): Promise<void>; fenceNeverIssued(input: {admission:Admission;path:string;jobId:string;version:number;expectedRevision:number;intentDigest:string}): Promise<void>; reconcile(input: {admission:Admission;expectedRevision:number;step:string;intentDigest:string}): Promise<void>; fenceAbsent(input: {admission:Admission;expectedRevision:number;step:string;intentDigest:string;jobId:string}): Promise<void> };
 type ExtraEnv = { V2_VAULT_RECEIPT_SIGNING_KEY: string; V2_ISSUER_RECONCILE_PROOF: {assertReconcile(input:Admission):Promise<void>}; V2_VAULT_RECONCILE_PROOF: {assertReconcile(input:Admission):Promise<void>}; V2_LEDGER: V2Ledger; V2_ISSUER_LEDGER: Pick<V2Ledger,'publicationHighWater'>; V2_STAGE:{stage(input:{admission:Admission;operationId:string;path:string;version:number;data:Record<string,unknown>}):Promise<{itemId:string}>}; V2_STAGE_RECEIPT:{assertIssuerReceipt(input:{admission:Admission;operationId:string;path:string;version:number;itemId:string;data:Record<string,unknown>}):Promise<void>}; V2_LEDGER_RECOVERY: Pick<V2Ledger,'reconcile'|'fenceAbsent'|'verifyCommittedBatch'>; V2_VAULT_NAMESPACE: string; V2_VAULT_STATE_KEY: string; V2_VAULT_ADMISSIONS: VaultAdmissions; V2_ISSUER_PROOF: { assertEpoch(input: Admission): Promise<void> };
   V2_RECEIPT_REPAIR_ENABLED:string; V2_GATE_RECOVERY:{assertConsumedReconcile(input:IssuerRepair):Promise<void>};
+  V2_SUCCESSOR_OBSERVATION_ENABLED:string;
+  V2_SUCCESSOR_LEDGER:{assertSuccessorPublication(input:{admission:Admission;path:string;previousJobId:string;previousVersion:number;nextJobId:string;nextVersion:number;accountId:string;serviceTokenId:string;itemId:string;itemDigest:string;receiptDigest:string}):Promise<void>};
   V2_CLAIM_RECOVERY:{assertIssuerClaimReconcile(input:{admission:Admission;jobId:string;path:string;version:number;accountId:string;serviceTokenId:string}):Promise<void>};
   V2_STAGE_RECOVERY:{observe(input:{admission:Admission;operationId:string;path:string;version:number}):Promise<{itemId:string;receiptDigest:string;itemDigest:string;quiescenceProven:false;promotionAuthorized:false}>};
   V2_MIGRATION_PROOF?:BoundMigrationProof; V2_VAULT_MIGRATION_ARCHIVE?:R2Bucket;
@@ -39,6 +41,7 @@ type ExtraEnv = { V2_VAULT_RECEIPT_SIGNING_KEY: string; V2_ISSUER_RECONCILE_PROO
     recordReconcile(input: {revision:number;previousDigest:string;stateDigest:string;admission:Admission;proof:string}): Promise<{revision:number;digest:string;stateDigest:string}>;
     assertRepairPrior(input:{revision:number;digest:string;stateDigest:string;nextStateDigest:string;admission:Admission}):Promise<void>;
     assertRepairMarker(input:{admission:Admission;marker:VaultMigrationMarker|null}):Promise<void>;
+    assertSuccessorMarker(input:{admission:Admission;marker:VaultMigrationMarker|null}):Promise<void>;
     bindMigrationMarker(input:MigrationInput & {marker:VaultMigrationMarker;proof:string}):Promise<void>;
     assertMigrationMarkerBound(input:MigrationInput & {marker:VaultMigrationMarker}):Promise<void>;
     assertMigrationReady?(input:MigrationInput & {proof:string;stateDigest:string|null}):Promise<void>;
@@ -842,6 +845,30 @@ export class VaultV2 extends Vault {
     finally { this.#issuerInFlight=false; }
   }
 
+  /** Observe the exact active prior credential while the next issuer holds Ops. */
+  async observeSuccessor(source:{admission:Admission;issuance:Issuance;previousJobId:string;previousVersion:number}):Promise<{itemId:string;itemDigest:string;receiptDigest:string;historyVerified:true;providerCurrentVerified:false;quiescenceProven:false;successorAuthorized:false}> {
+    const env=this.#env();if(env.V2_SUCCESSOR_OBSERVATION_ENABLED!=='true')fail('successor observation disabled');
+    const x=structuredClone(source),a=x?.admission,i=x?.issuance,uuid=(v:unknown)=>typeof v==='string'&&/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(v);
+    if(!a || a.kind!=='issuer-v2-dispatch' || !i || !uuid(i.jobId) || a.id!==`issuer:${i.jobId}` || !uuid(x.previousJobId) || x.previousJobId===i.jobId || typeof i.path!=='string' || !i.path || i.path.length>512 || !Number.isSafeInteger(x.previousVersion) || x.previousVersion<1 || !Number.isSafeInteger(i.version) || i.version!==x.previousVersion+1 || typeof i.accountId!=='string' || !/^[0-9a-f]{32}$/i.test(i.accountId) || typeof i.serviceTokenId!=='string' || !uuid(i.serviceTokenId.toLowerCase()))fail('invalid successor observation');
+    if(this.#inFlight || this.#issuerInFlight || this.#local())fail('admission in flight');this.#issuerInFlight=true;
+    try {
+      const ops=()=>env.V2_ISSUER_PROOF.assertEpoch(a);
+      const auxiliary=()=>{this.#assertRepairAuxiliaryEmpty();if(this.ctx.storage.sql.exec('SELECT 1 FROM v2_issuer_receipt_intents LIMIT 1').toArray().length || this.ctx.storage.sql.exec('SELECT 1 FROM v2_cancel_intents LIMIT 1').toArray().length)fail('successor auxiliary state requires reconciliation');};
+      const capture=()=>{
+        const sql=this.ctx.storage.sql,path=sql.exec<{current_version:number;managed:number}>('SELECT current_version,managed FROM paths WHERE path=?',i.path).toArray(),versions=sql.exec<{version:number;item_id:string;digest:string;deleted_at:string|null}>('SELECT version,item_id,digest,deleted_at FROM versions WHERE path=? AND version=?',i.path,x.previousVersion).toArray(),operations=sql.exec<{path:string;version:number;digest:string}>('SELECT path,version,digest FROM operations WHERE operation_id=?',x.previousJobId).toArray(),receipt=super.rotationReceipt({path:i.path,jobId:x.previousJobId,version:x.previousVersion}),pending=super.pending({path:i.path}),capacity=sql.exec<{job_id:string;version:number;remaining:number}>('SELECT job_id,version,remaining FROM v2_capacity_reservations WHERE path=?',i.path).toArray();
+        if(path.length!==1 || path[0].managed!==1 || path[0].current_version!==x.previousVersion || versions.length!==1 || versions[0].deleted_at!==null || typeof versions[0].item_id!=='string' || !versions[0].item_id || versions[0].item_id.length>512 || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(versions[0].digest) || operations.length!==1 || operations[0].path!==i.path || operations[0].version!==x.previousVersion || operations[0].digest!==versions[0].digest || !receipt || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(receipt) || !pending || pending.kind!=='rotation' || pending.operation_id!==i.jobId || pending.version!==i.version || pending.digest!==null || capacity.length!==1 || capacity[0].job_id!==i.jobId || capacity[0].version!==i.version || capacity[0].remaining!==8 || super.recoveryQuarantine({path:i.path}) || super.completed({operationId:i.jobId}) || sql.exec('SELECT path FROM v2_issuer_receipt_absences WHERE job_id=? OR (path=? AND version=?) LIMIT 1',i.jobId,i.path,i.version).toArray().length)fail('successor Vault state differs');
+        return {path:path[0],version:versions[0],operation:operations[0],receipt,pending,capacity:capacity[0]};
+      };
+      await ops();auxiliary();const marker=this.#repairMarker(),markerSnapshot=JSON.stringify(marker);await env.V2_VAULT_HISTORY.assertSuccessorMarker({admission:a,marker});if(JSON.stringify(this.#repairMarker())!==markerSnapshot)fail('successor migration marker changed');
+      const head=await this.#assertHistory(ops),before=capture(),actual=await this.env.ADAPTER.readVersion({itemId:before.version.item_id});
+      if(!actual || !actual.data || !await verifySecret(this.env.INTEGRITY_KEY,i.path,actual.data,before.version.digest,x.previousVersion,before.version.item_id) || !await verifySecret(this.env.INTEGRITY_KEY,i.path,actual.data,before.receipt,x.previousVersion,`rotation-receipt:${x.previousJobId}`))fail('successor item integrity differs');
+      await env.V2_SUCCESSOR_LEDGER.assertSuccessorPublication({admission:a,path:i.path,previousJobId:x.previousJobId,previousVersion:x.previousVersion,nextJobId:i.jobId,nextVersion:i.version,accountId:i.accountId,serviceTokenId:i.serviceTokenId,itemId:before.version.item_id,itemDigest:before.version.digest,receiptDigest:before.receipt});
+      const after=await this.#assertHistory(ops);await ops();
+      auxiliary();if(JSON.stringify(this.#repairMarker())!==markerSnapshot || JSON.stringify(after)!==JSON.stringify(head) || JSON.stringify(capture())!==JSON.stringify(before))fail('successor Vault observation changed');
+      return {itemId:before.version.item_id,itemDigest:before.version.digest,receiptDigest:before.receipt,historyVerified:true,providerCurrentVerified:false,quiescenceProven:false,successorAuthorized:false};
+    } finally {this.#issuerInFlight=false;}
+  }
+
   /** Stage only the issuer payload bound to the committed receipt. */
   async assertIssuerStage(input:{admission:Admission;operationId:string;path:string;version:number;data:Record<string,unknown>}):Promise<void> {
     if(this.#issuerInFlight) fail('issuer proof in flight');this.#issuerInFlight=true;
@@ -1290,6 +1317,10 @@ export class IssuerKVV2 extends WorkerEntrypoint<ProofEnv> {
   #vault() { return this.env.VAULT.getByName('default'); }
   recordIssuerReceipt(input: {admission:Admission;path:string;jobId:string;version:number;digest:string}) { return this.#vault().recordIssuerReceipt(input); }
   getReceipt(input: {path:string;jobId:string;version:number}) { return this.#vault().readReceipt(input); }
+}
+/** Private current-value observation; it never releases or promotes. */
+export class VaultSuccessorObservation extends WorkerEntrypoint<ProofEnv> {
+  observe(input:Parameters<VaultV2['observeSuccessor']>[0]){return this.env.VAULT.getByName('default').observeSuccessor(input);}
 }
 
 export class AuditKVV2 extends WorkerEntrypoint<ProofEnv> {

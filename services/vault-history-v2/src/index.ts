@@ -14,6 +14,7 @@ export class VaultHistory extends DurableObject<Env> {
   bindMigrationMarker(input:Parameters<V2VaultAuthority['bindMigrationMarker']>[0]) { return this.#authority.bindMigrationMarker(input); }
   assertMigrationMarkerBound(input:Parameters<V2VaultAuthority['assertMigrationMarkerBound']>[0]) { return this.#authority.assertMigrationMarkerBound(input); }
   assertRepairMarker(input:Parameters<V2VaultAuthority['assertRepairMarker']>[0]) { return this.#authority.assertRepairMarker(input); }
+  assertSuccessorMarker(input:Parameters<V2VaultAuthority['assertSuccessorMarker']>[0]) { return this.#authority.assertSuccessorMarker(input); }
   assertEmptyReady(input:{proof:string}) { return this.#authority.assertEmptyReady(input); }
   assertRecoveryReady(input: {admission:VaultAdmission;proof:string}) { return this.#authority.assertRecoveryReady(input); }
   bootstrap(input: { stateDigest:string; admission:VaultAdmission;proof:string }) { return this.#authority.bootstrap(input); }
@@ -31,6 +32,7 @@ export class VaultHistoryWriter extends WorkerEntrypoint<Env> {
   bindMigrationMarker(input:Parameters<V2VaultAuthority['bindMigrationMarker']>[0]) { return this.#state().bindMigrationMarker(input); }
   assertMigrationMarkerBound(input:Parameters<V2VaultAuthority['assertMigrationMarkerBound']>[0]) { return this.#state().assertMigrationMarkerBound(input); }
   assertRepairMarker(input:Parameters<V2VaultAuthority['assertRepairMarker']>[0]) { return this.#state().assertRepairMarker(input); }
+  assertSuccessorMarker(input:Parameters<V2VaultAuthority['assertSuccessorMarker']>[0]) { return this.#state().assertSuccessorMarker(input); }
   assertEmptyReady(input:{proof:string}) { return this.#state().assertEmptyReady(input); }
   assertRecoveryReady(input: {admission:VaultAdmission;proof:string}) { return this.#state().assertRecoveryReady(input); }
   bootstrap(input: { stateDigest:string; admission:VaultAdmission;proof:string }) { return this.#state().bootstrap(input); }

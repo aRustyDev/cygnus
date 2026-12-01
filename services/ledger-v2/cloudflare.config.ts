@@ -2,7 +2,7 @@ import { bindings, defineConfig, exports } from 'cf/config';
 // All resource names are placeholders; live bindings and activation remain disabled.
 export default defineConfig({ worker: {
   name: 'cygnus-v2-ledger-unconfigured', entrypoint: './src/worker.ts', compatibilityDate: '2026-11-30', workersDev: false, previewUrls: false,
-  exports: { LedgerStateV2: exports.durableObject({ storage: 'sqlite' }), LedgerIdentityV2: exports.worker(), LedgerMigrationTargetV2: exports.worker(), LedgerHistoryReaderV2: exports.worker(), LedgerVaultV2: exports.worker(), LedgerIssuerV2: exports.worker(), LedgerIssuerClaimV2: exports.worker(), LedgerIssuerClaimRecoveryV2: exports.worker(), LedgerVaultRecoveryV2: exports.worker(), LedgerIssuerRecoveryV2: exports.worker() },
+  exports: { LedgerStateV2: exports.durableObject({ storage: 'sqlite' }), LedgerIdentityV2: exports.worker(), LedgerMigrationTargetV2: exports.worker(), LedgerHistoryReaderV2: exports.worker(), LedgerVaultV2: exports.worker(), LedgerIssuerV2: exports.worker(), LedgerIssuerClaimV2: exports.worker(), LedgerSuccessorPublicationV2: exports.worker(), LedgerIssuerClaimRecoveryV2: exports.worker(), LedgerVaultRecoveryV2: exports.worker(), LedgerIssuerRecoveryV2: exports.worker() },
   env: {
     LEDGER: bindings.durableObject({ worker: 'cygnus-v2-ledger-unconfigured', exportName: 'LedgerStateV2' }),
     LEDGER_HISTORY: bindings.worker({ worker: 'cygnus-v2-ledger-history-unconfigured', exportName: 'LedgerHistoryWriterV2' }),
