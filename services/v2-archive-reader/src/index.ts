@@ -1,7 +1,7 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
 
 interface Env { MIGRATION_ARCHIVE: R2Bucket; HISTORY_ARCHIVE: R2Bucket; TARGET_NAMESPACE: string; MIGRATION_ID: string }
-type ArchivePage = { objects: Array<{key:string}>; truncated: boolean };
+type ArchivePage = { objects: Array<{key:string}>; truncated: boolean; cursor?:string };
 const encoder = new TextEncoder();
 function prefix(env:Env, kind:'migration'|'history'):string {
   if (!env || !/^sha256:[0-9a-f]{64}$/.test(env.TARGET_NAMESPACE) || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(env.MIGRATION_ID)) throw new Error('archive reader unavailable');
@@ -16,20 +16,21 @@ async function read(env:Env,kind:'migration'|'history',key:string):Promise<{size
   const body=await object.text();if(encoder.encode(body).byteLength!==object.size) throw new Error('archive object differs');
   return {size:object.size,body};
 }
-async function list(env:Env,kind:'migration'|'history',input:{prefix:string;limit:number}):Promise<ArchivePage> {
+async function list(env:Env,kind:'migration'|'history',input:{prefix:string;limit:number;cursor?:string}):Promise<ArchivePage> {
   const root=prefix(env,kind);
-  if(!input || input.prefix!==root || !Number.isSafeInteger(input.limit) || input.limit<1 || input.limit>41) throw new Error('archive inventory outside scope');
-  const result=await (kind==='migration'?env.MIGRATION_ARCHIVE:env.HISTORY_ARCHIVE).list({prefix:root,limit:input.limit});
+  if(!input || input.prefix!==root || !Number.isSafeInteger(input.limit) || input.limit<1 || input.limit>41 || (input.cursor!==undefined && (typeof input.cursor!=='string' || !input.cursor || input.cursor.length>2048))) throw new Error('archive inventory outside scope');
+  const result=await (kind==='migration'?env.MIGRATION_ARCHIVE:env.HISTORY_ARCHIVE).list({prefix:root,limit:input.limit,...(input.cursor===undefined?{}:{cursor:input.cursor})});
   if(!result || typeof result.truncated!=='boolean' || !Array.isArray(result.objects) || result.objects.length>input.limit || result.objects.some(x=>typeof x.key!=='string' || !x.key.startsWith(root))) throw new Error('archive inventory invalid');
-  return {objects:result.objects.map(x=>({key:x.key})),truncated:result.truncated};
+  if(result.truncated && (typeof result.cursor!=='string' || !result.cursor || result.cursor.length>2048)) throw new Error('archive inventory cursor invalid');
+  return {objects:result.objects.map(x=>({key:x.key})),truncated:result.truncated,...(result.truncated?{cursor:result.cursor}: {})};
 }
 /** Read-only private RPC entrypoints. No R2 binding is returned to the caller. */
 export class MigrationArchiveReader extends WorkerEntrypoint<Env> {
   get(key:string) {return read(this.env,'migration',key);}
-  list(input:{prefix:string;limit:number}) {return list(this.env,'migration',input);}
+  list(input:{prefix:string;limit:number;cursor?:string}) {return list(this.env,'migration',input);}
 }
 export class AuthorityArchiveReader extends WorkerEntrypoint<Env> {
   get(key:string) {return read(this.env,'history',key);}
-  list(input:{prefix:string;limit:number}) {return list(this.env,'history',input);}
+  list(input:{prefix:string;limit:number;cursor?:string}) {return list(this.env,'history',input);}
 }
 export default {fetch():Response {return new Response('Not Found',{status:404});}};
