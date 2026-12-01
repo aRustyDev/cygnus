@@ -116,6 +116,19 @@ export class PitrEvidenceJournal {
     if(!await this.#exact(record(c,'capture',null,null)) || !await this.#exact(record(c,'armed',null,null)) || !await this.#exact(record(c,'consumed',null,null)) || !await this.#exact(record(c,'dispatch',baseline,null)) || !await this.#exact(record(c,'undo',baseline,undo))) fail();
     return {activationAuthorized:false};
   }
+  /** Recover only an exact authenticated baseline; it does not prove PITR was dispatched. */
+  async readDispatch(input:PitrCapture):Promise<{baseline:string;dispatchAuthorized:false;activationAuthorized:false}> {
+    const c=capture(input),item=await this.archive.get(this.#path(c,'dispatch'));
+    if(!item || !Number.isSafeInteger(item.size) || item.size<1 || item.size>8192) fail();
+    const body=await item.text();if(encoder.encode(body).byteLength!==item.size) fail();
+    let value:unknown;try {value=JSON.parse(body);} catch {return fail();}
+    if(!Array.isArray(value) || value.length!==16 || !bookmark(value[9])) fail();
+    const baseline=value[9] as string;
+    if(body!==await this.#body(record(c,'dispatch',baseline,null))) fail();
+    await this.assertArmed(c);
+    if(!await this.#exact(record(c,'consumed',null,null)) || !await this.#exact(record(c,'dispatch',baseline,null))) fail();
+    return {baseline,dispatchAuthorized:false,activationAuthorized:false};
+  }
   /** Recover the exact retained undo after an interrupted acknowledgement. */
   async readUndo(input:PitrCapture,baseline:string):Promise<{undo:string;activationAuthorized:false}> {
     const c=capture(input),item=await this.archive.get(this.#path(c,'undo'));

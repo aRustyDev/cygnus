@@ -39,11 +39,11 @@ function fixture({real=false}={}) {
   const db = new DatabaseSync(':memory:');
   const storage = { sql: { exec(query, ...params) { const statement = db.prepare(query), rows = statement.columns().length ? statement.all(...params) : (statement.run(...params), []); return { toArray: () => rows }; } },
     transactionSync(fn) { db.exec('BEGIN'); try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; } } };
-  let gate = { generation: 1, epoch: 1, paused: false, outstanding: 0, drained: false }, lease = null, mark = 10, calls = 0, claim = null;
+  let gate = { generation: 1, epoch: 1, paused: false, outstanding: 0, drained: false }, lease = null, mark = 10, calls = 0, pitrCalls = 0, claim = null;
   let ops = { epoch: 1, maintenance: true, outstanding: 0 }, opsLease = null;
   let authority = { revision: 6, digest: 'sha256:' + 'd'.repeat(64), anchorId: 'anchor-1', restoreAuthorized: false };
-  const evidence=new Map();let lostUndo=false,lostArm=false,lostConsume=false;
-  const archive={async get(key){const body=evidence.get(key);return body===undefined?null:{size:Buffer.byteLength(body),async text(){return body;}};},async put(key,body){if(evidence.has(key))return null;evidence.set(key,body);if((lostUndo&&key.endsWith('/undo.json'))||(lostArm&&key.endsWith('/armed.json'))||(lostConsume&&key.endsWith('/consumed.json'))){lostUndo=false;lostArm=false;lostConsume=false;throw Error('lost evidence acknowledgment');}return {};}};
+  const evidence=new Map();let lostUndo=false,lostArm=false,lostConsume=false,lostBaseline=false;
+  const archive={async get(key){const body=evidence.get(key);return body===undefined?null:{size:Buffer.byteLength(body),async text(){return body;}};},async put(key,body){if(evidence.has(key))return null;evidence.set(key,body);if((lostUndo&&key.endsWith('/undo.json'))||(lostArm&&key.endsWith('/armed.json'))||(lostConsume&&key.endsWith('/consumed.json'))||(lostBaseline&&key.endsWith('/dispatch.json'))){lostUndo=false;lostArm=false;lostConsume=false;lostBaseline=false;throw Error('lost evidence acknowledgment');}return {};}};
   const env = { TARGET_NAMESPACE: target, EXPECTED_SCHEDULER_OBJECT_ID:'a'.repeat(64), PITR_EVIDENCE:archive,PITR_EVIDENCE_KEY:Buffer.alloc(32,55).toString('base64'),
     GATE_ADMIN: { async pause() { if (!gate.paused) gate = { ...gate, paused: true, epoch: gate.epoch + 1, drained: gate.outstanding === 0 }; return { ...gate }; }, async status() { return { ...gate }; } },
     GATE_RESTORE: { async acquire(input) { if (!gate.drained) throw new Error('gate not drained'); if (lease && JSON.stringify(lease) !== JSON.stringify({ ...input, generation: gate.generation, epoch: gate.epoch, state: 'held' })) throw new Error('lease differs'); lease = { ...input, generation: gate.generation, epoch: gate.epoch, state: 'held' }; return { ...gate }; }, async lease({ id }) { return lease?.id === id ? { ...lease } : null; },
@@ -56,10 +56,10 @@ function fixture({real=false}={}) {
     OPERATIONS_AUTHORITY: { async current() { return { ...authority }; } },
     SCHEDULER: { async observeRestoreIdentity(){return 'a'.repeat(64);}, async currentBookmark() { return String(mark).padStart(4, '0'); }, async applyRestore({ id }) {
       calls++; await state.consumeRestore({ id }); mark++; await state.recordRestoreBaseline({ id, bookmark: String(mark).padStart(4, '0') });
-      mark++; await state.recordRestoreUndo({ id, bookmark: String(mark).padStart(4, '0') }); mark++; throw new Error('scheduled abort');
+      pitrCalls++; mark++; await state.recordRestoreUndo({ id, bookmark: String(mark).padStart(4, '0') }); mark++; throw new Error('scheduled abort');
     }, async verifyRestore({ id }) { await state.authorizeRestoreVerification({ id }); await state.recordRestoreVerified({ id, bookmark: String(mark).padStart(4, '0') }); } } };
   const state = new (real ? rawExports.RestoreCoordinator : SyntheticVerifiedCoordinator)({ storage }, env);
-  return { db, storage, env, state, evidence,loseUndo:()=>{lostUndo=true;},loseArm:()=>{lostArm=true;},loseConsume:()=>{lostConsume=true;},calls: () => calls, gate: () => gate, setGate: value => { gate = value; }, lease: () => lease,
+  return { db, storage, env, state, evidence,loseBaseline:()=>{lostBaseline=true;},loseUndo:()=>{lostUndo=true;},loseArm:()=>{lostArm=true;},loseConsume:()=>{lostConsume=true;},calls: () => calls, pitrCalls: () => pitrCalls, gate: () => gate, setGate: value => { gate = value; }, lease: () => lease,
     setOps: value => { ops = value; }, setAuthority: value => { authority = value; }, claim: () => claim };
 }
 
@@ -453,4 +453,97 @@ test('restore coordinator has no raw Scheduler namespace binding',async()=>{
  const source=await readFile(new URL('../services/v2-restore/cloudflare.config.ts',import.meta.url),'utf8');
  assert.match(source,/EXPECTED_SCHEDULER_OBJECT_ID: bindings\.text\(''\)/);
  assert.doesNotMatch(source,/SCHEDULER_IDENTITY|RotationSchedulerV2|SCHEDULER_V2/);
+});
+
+test('restore callbacks retain the validated bookmarks across delayed fence checks',async()=>{
+ const f=fixture();
+ try {
+  await f.state.prepare({id,target,bookmark:'0001'});
+  let initial, undo;
+  f.env.SCHEDULER.applyRestore=async({id})=>{
+   await f.state.consumeRestore({id});
+   const status=f.env.GATE_ADMIN.status;
+   initial={id,bookmark:'0011'};
+   f.env.GATE_ADMIN.status=async()=>{initial.bookmark='0012';return status();};
+   await f.state.recordRestoreBaseline(initial);
+   f.env.GATE_ADMIN.status=status;
+   undo={id,bookmark:'0012'};
+   f.env.GATE_ADMIN.status=async()=>{undo.bookmark='0014';return status();};
+   await f.state.recordRestoreUndo(undo);
+   f.env.GATE_ADMIN.status=status;
+  };
+  await f.state.dispatch({id});
+  const saved=JSON.parse(f.db.prepare('SELECT record FROM v2_restore_ops WHERE id=?').get(id).record);
+  assert.equal(initial.bookmark,'0012');assert.equal(undo.bookmark,'0014');
+  assert.equal(saved.baseline,'0011');assert.equal(saved.undo,'0012');
+  const undoRecord=JSON.parse(f.evidence.get(`v2-pitr-evidence/${id}/undo.json`));
+  assert.equal(undoRecord[9],'0011');assert.equal(undoRecord[10],'0012');
+ }finally{f.db.close();}
+});
+
+test('exact undo snapshots its operation ID before awaiting the held fence',async()=>{
+ const f=fixture();const other='44444444-4444-4444-8444-444444444444';
+ try {
+  await f.state.prepare({id,target,bookmark:'0001'});await f.state.dispatch({id});await f.state.verify({id});
+  const request={id:undoId,undoOf:id},status=f.env.GATE_ADMIN.status;
+  f.env.GATE_ADMIN.status=async()=>{request.id=other;return status();};
+  await f.state.prepareUndo(request);
+  assert.equal(request.id,other);assert.equal(f.state.status({id:undoId}).phase,'ready');
+  assert.equal(f.state.status({id:other}),null);
+  const record=JSON.parse(f.evidence.get(`v2-pitr-evidence/${id}/successor.json`));
+  assert.equal(record[2][3],undoId);
+ }finally{f.db.close();}
+});
+
+
+test('lost baseline acknowledgement reconciles authenticated evidence without rescheduling PITR',async()=>{
+ const f=fixture();
+ try {
+  await f.state.prepare({id,target,bookmark:'0001'});f.loseBaseline();
+  await assert.rejects(f.state.dispatch({id}),/outcome unknown/);
+  assert.equal(f.calls(),1);assert.equal(f.state.status({id}).phase,'claimed');
+  const real=new rawExports.RestoreCoordinator({storage:f.storage},f.env);
+  await real.reconcileRestoreBaseline({id});
+  assert.equal(real.status({id}).phase,'baseline_recorded');
+  assert.equal(JSON.parse(f.db.prepare('SELECT record FROM v2_restore_ops WHERE id=?').get(id).record).baseline,'0011');
+  await assert.rejects(real.reconcileRestoreBaseline({id}),/baseline reconciliation unavailable/);
+  await assert.rejects(real.reconcileRestoreUndo({id}),/PITR evidence unavailable/);
+  await assert.rejects(real.dispatch({id}),/dispatch unavailable/);
+  assert.equal(f.calls(),1);assert.equal(f.lease().state,'held');
+ }finally{f.db.close();}
+});
+
+test('baseline reconciliation rejects altered evidence and leaves the dispatch claimed',async()=>{
+ const f=fixture();
+ try {
+  await f.state.prepare({id,target,bookmark:'0001'});f.loseBaseline();
+  await assert.rejects(f.state.dispatch({id}),/outcome unknown/);
+  const key=`v2-pitr-evidence/${id}/dispatch.json`, data=JSON.parse(f.evidence.get(key));
+  data[9]='0012';f.evidence.set(key,JSON.stringify(data));
+  const real=new rawExports.RestoreCoordinator({storage:f.storage},f.env);
+  await assert.rejects(real.reconcileRestoreBaseline({id}),/PITR evidence unavailable/);
+  assert.equal(real.status({id}).phase,'claimed');assert.equal(f.calls(),1);assert.equal(f.lease().state,'held');
+ }finally{f.db.close();}
+});
+
+test('baseline reconciliation racing an in-flight callback never reissues PITR',async()=>{
+ const f=fixture();let release,ready;
+ const started=new Promise(resolve=>{ready=resolve;});const held=new Promise(resolve=>{release=resolve;});
+ try {
+  await f.state.prepare({id,target,bookmark:'0001'});
+  const put=f.env.PITR_EVIDENCE.put.bind(f.env.PITR_EVIDENCE);
+  f.env.PITR_EVIDENCE.put=async(key,body,opts)=>{
+   const result=await put(key,body,opts);
+   if(key.endsWith('/dispatch.json')) {ready();await held;}
+   return result;
+  };
+  const original=f.state.dispatch({id});await started;
+  const real=new rawExports.RestoreCoordinator({storage:f.storage},f.env);
+  await real.reconcileRestoreBaseline({id});
+  release();await assert.rejects(original,/outcome unknown/);
+  assert.equal(real.status({id}).phase,'baseline_recorded');
+  await assert.rejects(real.reconcileRestoreUndo({id}),/PITR evidence unavailable/);
+  await assert.rejects(real.dispatch({id}),/dispatch unavailable/);
+  assert.equal(f.calls(),1);assert.equal(f.pitrCalls(),0);assert.equal(f.lease().state,'held');
+ }finally{release?.();f.db.close();}
 });

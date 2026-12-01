@@ -119,6 +119,7 @@ export class RestoreCoordinator extends DurableObject<Env> {
 
   /** Persist intent before pausing. Retrying preparation never dispatches PITR. */
   async prepare(input: { id: string; bookmark: string; target: string }): Promise<void> {
+    input=structuredClone(input);
     if (!input || !uuid(input.id) || !bookmark(input.bookmark) || !/^[0-9a-f]{32}$/.test(input.target) || input.target !== this.env.TARGET_NAMESPACE) throw new Error('invalid restore request');
     this.ctx.storage.transactionSync(() => {
       const active = this.#active();
@@ -177,6 +178,7 @@ export class RestoreCoordinator extends DurableObject<Env> {
 
   /** Persist dispatch before calling Scheduler. Never retry a claimed or ambiguous PITR. */
   async dispatch(input: { id: string }): Promise<{ scheduled: boolean; outcome: 'unknown' }> {
+    input=structuredClone(input);
     const state = this.#active();
     if (!input || !uuid(input.id) || !state || state.id !== input.id || state.phase !== 'ready') throw new Error('restore dispatch unavailable');
     if (!this.#independentVerifierAvailable()) throw new Error('conflict: independent restore verifier unavailable');
@@ -196,6 +198,7 @@ export class RestoreCoordinator extends DurableObject<Env> {
 
   // Called only by the private Scheduler recovery binding.
   async consumeRestore(input: { id: string }): Promise<{ bookmark: string }> {
+    input=structuredClone(input);
     const state = this.#active();
     if (!input || !state || state.id !== input.id || state.phase !== 'dispatching') throw new Error('restore permit unavailable');
     if (!this.#independentVerifierAvailable()) throw new Error('conflict: independent restore verifier unavailable');
@@ -206,6 +209,7 @@ export class RestoreCoordinator extends DurableObject<Env> {
     return { bookmark: state.selected };
   }
   async recordRestoreBaseline(input: { id: string; bookmark: string }): Promise<void> {
+    input=structuredClone(input);
     const state = this.#active();
     if (!input || !state || state.id !== input.id || state.phase !== 'claimed' || !bookmark(input.bookmark) || !state.before || input.bookmark <= state.before) throw new Error('restore baseline unavailable');
     await this.#held(state);
@@ -214,6 +218,7 @@ export class RestoreCoordinator extends DurableObject<Env> {
     this.#cas(state, { ...state, phase: 'baseline_recorded', baseline: input.bookmark });
   }
   async recordRestoreUndo(input: { id: string; bookmark: string }): Promise<void> {
+    input=structuredClone(input);
     const state = this.#active();
     if (!input || !state || state.id !== input.id || state.phase !== 'baseline_recorded' || !bookmark(input.bookmark) || !state.baseline || input.bookmark < state.baseline) throw new Error('restore undo unavailable');
     await this.#held(state);
@@ -221,8 +226,19 @@ export class RestoreCoordinator extends DurableObject<Env> {
     await this.#held(state);
     this.#cas(state, { ...state, phase: 'undo_recorded', undo: input.bookmark });
   }
+  /** Recover the recorded baseline only; no new PITR is dispatched or authorized. */
+  async reconcileRestoreBaseline(input:{id:string}):Promise<void> {
+    input=structuredClone(input);
+    const state=this.#active();
+    if(!input || !state || state.id!==input.id || state.phase!=='claimed') throw new Error('restore baseline reconciliation unavailable');
+    await this.#held(state);
+    const evidence=await this.#journal().readDispatch(this.#capture(state));
+    await this.#held(state);
+    this.#cas(state,{...state,phase:'baseline_recorded',baseline:evidence.baseline});
+  }
   /** Reconcile only the exact archived response; never repeat PITR. */
   async reconcileRestoreUndo(input:{id:string}):Promise<void> {
+    input=structuredClone(input);
     const state=this.#active();
     if(!input || !state || state.id!==input.id || state.phase!=='baseline_recorded' || !state.baseline) throw new Error('restore undo reconciliation unavailable');
     await this.#held(state);
@@ -231,6 +247,7 @@ export class RestoreCoordinator extends DurableObject<Env> {
     this.#cas(state,{...state,phase:'undo_recorded',undo:evidence.undo});
   }
   async authorizeRestoreVerification(input: { id: string }): Promise<void> {
+    input=structuredClone(input);
     const state = this.#active();
     if (!input || !state || state.id !== input.id || !['undo_recorded', 'verified'].includes(state.phase)) throw new Error('restore verification unavailable');
     if(state.phase==='verified' && !this.#independentVerificationPresent(state)) throw new Error('conflict: independent restore verification receipt required');
@@ -241,6 +258,7 @@ export class RestoreCoordinator extends DurableObject<Env> {
   }
   /** Journal-verified operation context for a separate read-only verifier. */
   async verifierCapture(input:{id:string}):Promise<PitrCapture & {baseline:string;undo:string;undoOf:string|null;schedulerObjectId:string;verifierPublicKey:string;restoreAuthorized:false;activationAuthorized:false}> {
+    input=structuredClone(input);
     const state=this.#active();
     if(!input || !uuid(input.id) || !state || state.id!==input.id || state.phase!=='undo_recorded' || !state.baseline || !state.undo) throw new Error('restore verification capture unavailable');
     const schedulerObjectId=this.env.EXPECTED_SCHEDULER_OBJECT_ID;
@@ -259,6 +277,7 @@ export class RestoreCoordinator extends DurableObject<Env> {
   }
   /** Read a verifier diagnostic for this exact held operation. Never authorizes release. */
   async businessDiagnostic(input:{id:string}):Promise<{diagnostic:string;restoreAuthorized:false;activationAuthorized:false}> {
+    input=structuredClone(input);
     const diagnostic=await this.env.VERIFIER_DIAGNOSTIC.diagnostic(input);
     if(typeof diagnostic!=='string' || new TextEncoder().encode(diagnostic).length>16384) throw new Error('conflict: verifier diagnostic unavailable');
     let fields:unknown;try{fields=JSON.parse(diagnostic);}catch{throw new Error('conflict: verifier diagnostic invalid');}
@@ -279,6 +298,7 @@ export class RestoreCoordinator extends DurableObject<Env> {
     throw new Error('conflict: independent restore verification receipt required');
   }
   async verify(input: { id: string }): Promise<void> {
+    input=structuredClone(input);
     const state = this.#active();
     if (!input || !state || state.id !== input.id || !['undo_recorded', 'verified'].includes(state.phase)) throw new Error('restore verification unavailable');
     if(state.phase==='verified' && !this.#independentVerificationPresent(state)) throw new Error('conflict: independent restore verification receipt required');
@@ -296,6 +316,7 @@ export class RestoreCoordinator extends DurableObject<Env> {
 
   /** Undo uses the exact independently recorded bookmark and retains the root lease. */
   async prepareUndo(input: { id: string; undoOf: string }): Promise<void> {
+    input=structuredClone(input);
     if (!input || !uuid(input.id) || !uuid(input.undoOf) || input.id === input.undoOf) throw new Error('invalid restore undo');
     const prior = this.#active();
     if (!prior || prior.id !== input.undoOf || prior.phase !== 'verified' || !prior.undo) throw new Error('restore undo unavailable');
@@ -322,6 +343,7 @@ export class RestoreCoordinator extends DurableObject<Env> {
   // signer services are wired. Once frozen, no further restore/undo dispatch is
   // possible. A failed gate claim stays frozen and may only retry the same data.
   async #freezeRelease(input: { id: string; claimId: string }): Promise<{ claimDigest: string }> {
+    input=structuredClone(input);
     if (!input || !uuid(input.id) || !uuid(input.claimId)) throw new Error('invalid restore release claim');
     let state = this.#active();
     if (!state || state.id !== input.id || !['verified', 'release_frozen'].includes(state.phase)) throw new Error('restore release unavailable');
@@ -358,6 +380,7 @@ export class RestoreCoordinator extends DurableObject<Env> {
   }
   /** Read-only frozen facts. This cannot create a claim or authorize release. */
   async frozenEvidence(input: { id: string }): Promise<{ rootId: string; operationId: string; target: string; selected: string; before: string; restored: string; undo: string; claim: FrozenClaim; claimDigest: string; activationAuthorized: false }> {
+    input=structuredClone(input);
     if (!input || !uuid(input.id)) throw new Error('invalid restore id');
     const state = this.#active();
     if (!state || state.id !== input.id || state.phase !== 'release_frozen' || !state.release || !state.restored || !state.undo) throw new Error('restore frozen evidence unavailable');
@@ -387,6 +410,7 @@ export class RestoreAdmin extends WorkerEntrypoint<Env> {
   prepare(input: { id: string; bookmark: string; target: string }) { return this.#state().prepare(input); }
   dispatch(input: { id: string }) { return this.#state().dispatch(input); }
   verify(input: { id: string }) { return this.#state().verify(input); }
+  reconcileBaseline(input: {id:string}) { return this.#state().reconcileRestoreBaseline(input); }
   reconcileUndo(input: {id:string}) { return this.#state().reconcileRestoreUndo(input); }
   prepareUndo(input: { id: string; undoOf: string }) { return this.#state().prepareUndo(input); }
   status(input: { id: string }) { return this.#state().status(input); }
