@@ -1260,6 +1260,37 @@ export class OperationsState extends DurableObject<Env> {
     return {bookmark,...before,retirementArchive};
   }
 
+  /** Historical read only. A retired source can still have external writers. */
+  async retiredSchedulerHistoryState(input:{id:string}):Promise<{retirementId:string;epoch:number;bookmark:string;end:number}> {
+    input=structuredClone(input);
+    if(!input || typeof input.id!=='string' || !/^[0-9a-f-]{36}$/i.test(input.id)) throw new Error('conflict: retired scheduler history unavailable');
+    const capture=()=>{
+      const status=this.status(),retirement=this.retirementStatus();
+      if(!retirement || retirement.id!==input.id || retirement.state!=='archived' || !status.maintenance || status.epoch!==retirement.epoch) throw new Error('conflict: retired scheduler history unavailable');
+      const row=this.ctx.storage.sql.exec<{n:number;min:number|null;max:number|null}>('SELECT COUNT(*) AS n,MIN(revision) AS min,MAX(revision) AS max FROM scheduler_history').one();
+      if(!Number.isSafeInteger(row.n) || row.n<0 || row.n>4096 || (row.n===0 ? row.min!==null || row.max!==null : row.min!==1 || row.max!==row.n)) throw new Error('conflict: retired scheduler history incomplete');
+      return {retirementId:input.id,epoch:status.epoch,end:row.n};
+    };
+    const before=capture(),bookmark=await this.currentBookmark();
+    if(!bookmark || bookmark.length>1024 || JSON.stringify(capture())!==JSON.stringify(before) || await this.currentBookmark()!==bookmark || JSON.stringify(capture())!==JSON.stringify(before)) throw new Error('conflict: retired scheduler history changed');
+    return {...before,bookmark};
+  }
+
+  /** Reads one committed SQL row and its exact retained v1 archive bytes. */
+  async retiredSchedulerHistoryRecord(input:{id:string;epoch:number;bookmark:string;end:number;revision:number}):Promise<{revision:number;snapshot:string;archive:string}> {
+    input=structuredClone(input);
+    if(!input || !Number.isSafeInteger(input.revision) || input.revision<1 || !Number.isSafeInteger(input.end) || input.revision>input.end || !Number.isSafeInteger(input.epoch) || typeof input.bookmark!=='string') throw new Error('conflict: retired scheduler history unavailable');
+    const expected={retirementId:input.id,epoch:input.epoch,end:input.end,bookmark:input.bookmark};
+    if(JSON.stringify(await this.retiredSchedulerHistoryState({id:input.id}))!==JSON.stringify(expected)) throw new Error('conflict: retired scheduler history changed');
+    const read=()=>this.ctx.storage.sql.exec<{snapshot:string}>('SELECT snapshot FROM scheduler_history WHERE revision=?',input.revision).toArray()[0];
+    const row=read();if(!row || typeof row.snapshot!=='string' || !row.snapshot || new TextEncoder().encode(row.snapshot).length>4*1024*1024) throw new Error('conflict: retired scheduler history unavailable');
+    const object=await this.env.OPERATIONS_ARCHIVE.get(`scheduler-history/${input.revision}.json`);
+    if(!object || !Number.isSafeInteger(object.size) || object.size<1 || object.size>8*1024*1024) throw new Error('conflict: retired scheduler archive unavailable');
+    const archive=await object.text();if(new TextEncoder().encode(archive).length!==object.size || archive!==JSON.stringify({revision:input.revision,snapshot:row.snapshot})) throw new Error('conflict: retired scheduler archive differs');
+    if(JSON.stringify(await this.retiredSchedulerHistoryState({id:input.id}))!==JSON.stringify(expected) || read()?.snapshot!==row.snapshot) throw new Error('conflict: retired scheduler history changed');
+    return {revision:input.revision,snapshot:row.snapshot,archive};
+  }
+
   async retire(input: { id: string; expectedAdmissionIds: string[]; reason: string; operator: string; requestId: string; confirm: boolean }): Promise<ReturnType<OperationsState['retirementStatus']>> {
     if (!/^[0-9a-f-]{36}$/i.test(input.id) || input.confirm !== true || !Array.isArray(input.expectedAdmissionIds) || input.expectedAdmissionIds.length < 1 || input.expectedAdmissionIds.length > 100 || input.expectedAdmissionIds.some(id => typeof id !== 'string' || !id || id.length > 256) || new Set(input.expectedAdmissionIds).size !== input.expectedAdmissionIds.length || typeof input.reason !== 'string' || !input.reason.trim() || input.reason.length > 512 || !input.operator || input.operator.length > 512 || !input.requestId || input.requestId.length > 256) throw new Error('invalid retirement request');
     const expected = [...input.expectedAdmissionIds].sort(sqliteBinaryCompare);
@@ -1634,6 +1665,8 @@ export class OperationsRetiredMigration extends WorkerEntrypoint<Env> {
     return 'sha256:'+Array.from(new Uint8Array(digest),x=>x.toString(16).padStart(2,'0')).join('');
   }
   observe(input:{id:string}) { return this.env.OPERATIONS.getByName('control').retiredMigrationObservation(input); }
+  historyState(input:{id:string}) { return this.env.OPERATIONS.getByName('control').retiredSchedulerHistoryState(input); }
+  historyRecord(input:{id:string;epoch:number;bookmark:string;end:number;revision:number}) { return this.env.OPERATIONS.getByName('control').retiredSchedulerHistoryRecord(input); }
 }
 
 /** Vault's read-only fence proof: it cannot read inventories or alter the lease. */

@@ -102,3 +102,16 @@ export async function readQuarantinedRetirement(input:{retirementId:string},jour
  const again=await journal.get(key);if(!again||again.size!==object.size||await again.text()!==body)fail();
  return {retained:true,provisional:true,sourceNamespace:config.sourceNamespace,retirementId:input.retirementId,commitment:data[6],unresolvedAdmissions:unresolved,quiescenceVerified:false,externalWriterFenceVerified:false,credentialFenceVerified:false,currentSourceVerified:false,restoreAuthorized:false,importAuthorized:false,activationAuthorized:false};
 }
+
+/** Bind a caller's exact source observation to the encrypted retained capture. */
+export async function verifyQuarantineExportBinding(input:{retirementId:string;observation:Observation},journal:Bucket,config:{sourceNamespace:string;publicKey:string;commitKey:string;encryptionKey:string}):Promise<{sourceNamespace:string;retirementId:string;bookmark:string;epoch:number;commitment:string;unresolvedAdmissions:Admission[];quiescenceVerified:false;currentSourceVerified:false;activationAuthorized:false}> {
+ input=structuredClone(input);config=structuredClone(config);
+ if(!input || !input.observation)fail();
+ const saved=await readQuarantinedRetirement({retirementId:input.retirementId},journal,config),rows=validateObservation(input.observation,input.retirementId);
+ const rawKey=raw(config.commitKey);if(rawKey.length!==32)fail();
+ const key=await crypto.subtle.importKey('raw',rawKey,{name:'HMAC',hash:'SHA-256'},false,['verify']);
+ const message=JSON.stringify(['cygnus.v1-retirement-snapshot.v1',config.sourceNamespace,input.retirementId,input.observation]);
+ const mac=unhex(saved.commitment.slice('hmac-sha256:v2:'.length));
+ if(!await crypto.subtle.verify('HMAC',key,mac,enc.encode(message)) || JSON.stringify(rows)!==JSON.stringify(saved.unresolvedAdmissions))fail();
+ return {sourceNamespace:config.sourceNamespace,retirementId:input.retirementId,bookmark:input.observation.bookmark,epoch:input.observation.epoch,commitment:saved.commitment,unresolvedAdmissions:rows,quiescenceVerified:false,currentSourceVerified:false,activationAuthorized:false};
+}
