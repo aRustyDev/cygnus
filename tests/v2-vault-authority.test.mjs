@@ -1,0 +1,48 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { readFile } from 'node:fs/promises';
+import ts from 'typescript';
+const source=await readFile(new URL('../services/shared/v2-vault-authority.ts',import.meta.url),'utf8');
+const js=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;
+const {V2VaultAuthority}=await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+const admission={id:'id',kind:'vault-v2-mutation',epoch:1,capability:'cap:v1:'+'a'.repeat(64)};
+const genesis='hmac-sha256:v2:'+'0'.repeat(64), next='hmac-sha256:v2:'+'1'.repeat(64);
+function fixture() {
+ const db=new DatabaseSync(':memory:'), objects=new Map();
+ const storage={sql:{exec(q,...p){const s=db.prepare(q); if(s.columns().length)return {toArray:()=>s.all(...p)};s.run(...p);return {toArray:()=>[]};}},transactionSync(fn){db.exec('BEGIN');try{const x=fn();db.exec('COMMIT');return x;}catch(e){db.exec('ROLLBACK');throw e;}}};
+ const archive={async head(k){return objects.has(k)?{}:null;}, async get(k){const body=objects.get(k);return body===undefined?null:{size:Buffer.byteLength(body),async text(){return body;}};}, async put(k,body){if(!objects.has(k))objects.set(k,body);}};
+ let allowed=true;
+ const control={async assertEpoch(a){if(!allowed||JSON.stringify(a)!==JSON.stringify(admission))throw Error('fenced');}};
+ const authority=new V2VaultAuthority(storage,archive,control,'sha256:'+'f'.repeat(64),Buffer.alloc(32,4).toString('base64'));
+ return {authority,db,objects,archive,fence(){allowed=false;},unfence(){allowed=true;}};
+}
+test('vault authority commits exact authenticated history and detects local rollback', async()=>{
+ const f=fixture();const head=await f.authority.bootstrap({stateDigest:genesis,admission});
+ const saved=f.db.prepare('SELECT state FROM v2_vault_authority').get().state;
+ const result=await f.authority.record({revision:1,previousDigest:head.digest,stateDigest:next,admission});
+ assert.deepEqual(await f.authority.current(),result);
+ assert.deepEqual(await f.authority.record({revision:1,previousDigest:head.digest,stateDigest:next,admission}),result);
+ await assert.rejects(f.authority.record({revision:1,previousDigest:head.digest,stateDigest:genesis,admission}),/differs/);
+ f.db.prepare('UPDATE v2_vault_authority SET state=?').run(saved);
+ await assert.rejects(f.authority.current(),/rollback/);
+});
+test('lost journal acknowledgement is resumed exactly; altered retry is refused',async()=>{
+ const f=fixture(),head=await f.authority.bootstrap({stateDigest:genesis,admission});
+ const put=f.archive.put.bind(f.archive);let first=true;
+ f.archive.put=async(...args)=>{await put(...args);if(first){first=false;f.fence();}};
+ const input={revision:1,previousDigest:head.digest,stateDigest:next,admission};
+ await assert.rejects(f.authority.record(input),/fenced/);
+ await assert.rejects(f.authority.current(),/pending/);
+ f.unfence();
+ await assert.rejects(f.authority.record({...input,stateDigest:genesis}),/differs/);
+ const completed=await f.authority.record(input);
+ assert.equal(completed.revision,1);
+ assert.deepEqual(await f.authority.current(),completed);
+});
+test('missing or modified journal and fenced admission are rejected',async()=>{
+ const f=fixture(),head=await f.authority.bootstrap({stateDigest:genesis,admission});
+ f.fence();await assert.rejects(f.authority.record({revision:1,previousDigest:head.digest,stateDigest:next,admission}),/fenced/);f.unfence();
+ const k=[...f.objects.keys()][0];f.objects.set(k,'corrupt');
+ await assert.rejects(f.authority.current(),/journal differs/);
+});

@@ -41,10 +41,11 @@ export class V2Ledger {
     return [
       ['table','ledger_identity','CREATE TABLE ledger_identity (id INTEGER PRIMARY KEY CHECK(id=1), namespace TEXT NOT NULL)'],
       ['table','ledger_head','CREATE TABLE ledger_head (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, digest TEXT NOT NULL, state_digest TEXT NOT NULL, dirty INTEGER NOT NULL)'],
-      ['table','ledger_dirty_admission','CREATE TABLE ledger_dirty_admission (id INTEGER PRIMARY KEY CHECK(id=1), admission_id TEXT NOT NULL, kind TEXT NOT NULL, epoch INTEGER NOT NULL, verifier TEXT NOT NULL, action_step TEXT, intent_digest TEXT)'],
+      ['table','ledger_dirty_admission','CREATE TABLE ledger_dirty_admission (id INTEGER PRIMARY KEY CHECK(id=1), admission_id TEXT NOT NULL, kind TEXT NOT NULL, epoch INTEGER NOT NULL, verifier TEXT NOT NULL, action_step TEXT, intent_digest TEXT, action_phase TEXT NOT NULL)'],
       ['table','ledger_genesis_intent','CREATE TABLE ledger_genesis_intent (id INTEGER PRIMARY KEY CHECK(id=1), admission_id TEXT NOT NULL, kind TEXT NOT NULL, epoch INTEGER NOT NULL, verifier TEXT NOT NULL, state_digest TEXT NOT NULL)'],
       ['table','ledger_completed_receipts','CREATE TABLE ledger_completed_receipts (admission_id TEXT NOT NULL, kind TEXT NOT NULL, epoch INTEGER NOT NULL, verifier TEXT NOT NULL, revision INTEGER NOT NULL, digest TEXT NOT NULL, state_digest TEXT NOT NULL, phase TEXT NOT NULL, action_step TEXT, intent_digest TEXT, PRIMARY KEY(admission_id,revision))'],
       ['table','ledger_operation_intents','CREATE TABLE ledger_operation_intents (admission_id TEXT NOT NULL, revision INTEGER NOT NULL, action_step TEXT NOT NULL, intent_digest TEXT NOT NULL, PRIMARY KEY(admission_id,revision))'],
+      ['table','ledger_absence_fences','CREATE TABLE ledger_absence_fences (admission_id TEXT NOT NULL, revision INTEGER NOT NULL, job_id TEXT NOT NULL, action_step TEXT NOT NULL, intent_digest TEXT NOT NULL, PRIMARY KEY(admission_id,revision))'],
       ['table','ledger_publications','CREATE TABLE ledger_publications (operation_id TEXT PRIMARY KEY, path TEXT NOT NULL, version INTEGER NOT NULL, item_id TEXT NOT NULL, digest TEXT NOT NULL, completed INTEGER NOT NULL, UNIQUE(path,version))'],
       ['index','ledger_one_pending_publication','CREATE UNIQUE INDEX ledger_one_pending_publication ON ledger_publications(path) WHERE completed=0'],
       ['table','ledger_deletions','CREATE TABLE ledger_deletions (operation_id TEXT PRIMARY KEY, path TEXT NOT NULL, version INTEGER NOT NULL, deleted_at TEXT NOT NULL, completed INTEGER NOT NULL, UNIQUE(path,version))'],
@@ -86,7 +87,7 @@ export class V2Ledger {
     return h;
   }
   #snapshot(): string {
-    const tables = [['ledger_publications','operation_id'],['ledger_deletions','operation_id'],['ledger_attempts','job_id'],['ledger_quarantines','path'],['ledger_issuance_fences','path,version'],['ledger_capacity_reservations','job_id'],['ledger_operation_intents','admission_id,revision']];
+    const tables = [['ledger_publications','operation_id'],['ledger_deletions','operation_id'],['ledger_attempts','job_id'],['ledger_quarantines','path'],['ledger_issuance_fences','path,version'],['ledger_capacity_reservations','job_id'],['ledger_operation_intents','admission_id,revision'],['ledger_absence_fences','admission_id,revision']];
     const data = tables.map(([table, order]) => { const rows = this.storage.sql.exec(`SELECT * FROM ${table} ORDER BY ${order} LIMIT 1001`).toArray(); if (rows.length > 1000) fail('inventory exceeds bound'); return [table, rows]; });
     const body = JSON.stringify(['cygnus.v2-ledger-state.v1', data]);
     if (enc.encode(body).byteLength > 2_000_000) fail('inventory exceeds bound');
@@ -155,6 +156,16 @@ export class V2Ledger {
     if (JSON.stringify(h) !== JSON.stringify(this.#head()) || h.state_digest !== digest || remote.revision !== h.revision || remote.digest !== h.digest || remote.stateDigest !== digest || await this.#digest() !== digest) fail('history diverged');
     return h;
   }
+  async #stablePaused(admission: Admission): Promise<Head> {
+    await this.gate.assertReconcile(admission);
+    const h=this.#head();
+    if (!h || h.dirty || this.storage.sql.exec('SELECT id FROM ledger_dirty_admission LIMIT 1').toArray().length || this.storage.sql.exec('SELECT id FROM ledger_genesis_intent LIMIT 1').toArray().length) fail('history requires reconciliation');
+    const digest=await this.#digest(), remote=await this.history.current(), body=this.#archiveBody(h.revision,digest);
+    if (!await this.#exact(h.revision,body) || await this.archive.head(this.#archiveKey(h.revision+1))) fail('snapshot archive diverged');
+    await this.gate.assertReconcile(admission);
+    if (JSON.stringify(h)!==JSON.stringify(this.#head()) || h.state_digest!==digest || remote.revision!==h.revision || remote.digest!==h.digest || remote.stateDigest!==digest || digest!==await this.#digest()) fail('history diverged');
+    return h;
+  }
   async #run<T>(admission: Admission, write: boolean, f: () => T, expectedRevision?: number, chargeJob?: string, releaseJob = false, action?: Action): Promise<T> {
     if (this.#busy) fail('operation in flight');
     this.#busy = true;
@@ -172,11 +183,11 @@ export class V2Ledger {
       const result = this.storage.transactionSync(() => {
         if (JSON.stringify(this.#head()) !== JSON.stringify(h)) fail('head changed');
         const prior=this.#snapshot(), priorSize=enc.encode(prior).byteLength;
-        this.storage.sql.exec('INSERT INTO ledger_dirty_admission VALUES (1,?,?,?,?,?,?)',admission.id,admission.kind,admission.epoch,verifier,action?.step ?? null,action?.intentDigest ?? null);
+        this.storage.sql.exec("INSERT INTO ledger_dirty_admission VALUES (1,?,?,?,?,?,?,'mutation')",admission.id,admission.kind,admission.epoch,verifier,action?.step ?? null,action?.intentDigest ?? null);
         this.storage.sql.exec('UPDATE ledger_head SET dirty=1 WHERE id=1');
         const result = f();
         let after=this.#snapshot();
-        if (after===prior) {
+        if (after===prior && !action) {
           this.storage.sql.exec('UPDATE ledger_head SET dirty=0 WHERE id=1');
           this.storage.sql.exec('DELETE FROM ledger_dirty_admission WHERE id=1');
           return {value:result,changed:false};
@@ -203,8 +214,8 @@ export class V2Ledger {
       return result.value;
     } finally { this.#busy = false; }
   }
-  async #finishDirty(h: Head, admission: Admission, verifier: string, maintenance = false, action?: Action): Promise<void> {
-    const matches=()=>this.storage.sql.exec('SELECT id FROM ledger_dirty_admission WHERE id=1 AND admission_id=? AND kind=? AND epoch=? AND verifier=? AND action_step IS ? AND intent_digest IS ?',admission.id,admission.kind,admission.epoch,verifier,action?.step ?? null,action?.intentDigest ?? null).toArray().length===1;
+  async #finishDirty(h: Head, admission: Admission, verifier: string, maintenance = false, action?: Action, phase: 'mutation'|'absence' = 'mutation'): Promise<void> {
+    const matches=()=>this.storage.sql.exec('SELECT id FROM ledger_dirty_admission WHERE id=1 AND admission_id=? AND kind=? AND epoch=? AND verifier=? AND action_step IS ? AND intent_digest IS ? AND action_phase=?',admission.id,admission.kind,admission.epoch,verifier,action?.step ?? null,action?.intentDigest ?? null,phase).toArray().length===1;
     if (!matches()) fail('dirty admission differs');
     const digest = await this.#digest();
     const proof=maintenance ? await this.#dirtyProof(h.revision+1,h.digest,digest,admission) : undefined;
@@ -217,7 +228,7 @@ export class V2Ledger {
       const current=this.#head();
       if (!current || current.revision!==h.revision || current.digest!==h.digest || current.state_digest!==h.state_digest || current.dirty!==1 || !matches()) fail('head changed');
       this.storage.sql.exec('UPDATE ledger_head SET revision=?,digest=?,state_digest=?,dirty=0 WHERE id=1',next.revision,next.digest,digest);
-      this.storage.sql.exec("INSERT INTO ledger_completed_receipts VALUES (?,?,?,?,?,?,?,'mutation',?,?)",admission.id,admission.kind,admission.epoch,verifier,next.revision,next.digest,digest,action?.step ?? null,action?.intentDigest ?? null);
+      this.storage.sql.exec('INSERT INTO ledger_completed_receipts VALUES (?,?,?,?,?,?,?,?,?,?)',admission.id,admission.kind,admission.epoch,verifier,next.revision,next.digest,digest,phase,action?.step ?? null,action?.intentDigest ?? null);
       this.storage.sql.exec('DELETE FROM ledger_dirty_admission WHERE id=1');
     });
   }
@@ -241,6 +252,51 @@ export class V2Ledger {
       if (expectedRevision !== undefined && expectedRevision !== h.revision+1) fail('dirty revision differs');
       await this.#finishDirty(h,admission,verifier,true,action);
     } finally { this.#busy=false; }
+  }
+  /**
+   * Burn an undelivered issuer revision while the original admission remains
+   * held in maintenance. This proves only ledger-step absence, never the
+   * outcome of an issuer/provider request.
+   */
+  async fenceAbsent(input: {admission:Admission;expectedRevision:number;step:string;intentDigest:string;jobId:string}): Promise<void> {
+    if (!input || input.admission?.kind!=='issuer-v2-dispatch' || !version(input.expectedRevision) || !['capacity','claim','receipt','complete'].includes(input.step) || !/^sha256:[0-9a-f]{64}$/.test(input.intentDigest) || !name(input.jobId)) fail('invalid absence fence');
+    if (this.#busy) fail('operation in flight');this.#busy=true;
+    try {
+      await this.#ensureInitialized();await this.gate.assertReconcile(input.admission);
+      const verifier=await this.#admissionVerifier(input.admission), action={step:input.step,intentDigest:input.intentDigest};
+      const h=this.#head(); if (!h) fail('history unavailable');
+      const fence=()=>this.storage.sql.exec('SELECT admission_id FROM ledger_absence_fences WHERE admission_id=? AND revision=? AND job_id=? AND action_step=? AND intent_digest=?',input.admission.id,input.expectedRevision,input.jobId,input.step,input.intentDigest).toArray().length===1;
+      if (h.dirty) {
+        if (h.revision+1!==input.expectedRevision || !fence()) fail('prior mutation requires reconciliation');
+        await this.#finishDirty(h,input.admission,verifier,true,action,'absence');
+        return;
+      }
+      if (h.revision===input.expectedRevision) {
+        if (!fence()) fail('revision was not fenced absent');
+        await this.#verifyCompleted(input.admission,verifier,input.expectedRevision,'absence',action,input.jobId);
+        return;
+      }
+      if (h.revision+1!==input.expectedRevision) fail('absence revision differs');
+      const prior=await this.#stablePaused(input.admission);
+      await this.gate.assertReconcile(input.admission);
+      this.storage.transactionSync(()=>{
+        const sql=this.storage.sql;
+        if (JSON.stringify(this.#head())!==JSON.stringify(prior) || sql.exec('SELECT admission_id FROM ledger_operation_intents WHERE admission_id=? AND revision=?',input.admission.id,input.expectedRevision).toArray().length) fail('absence state changed');
+        const before=enc.encode(this.#snapshot()).byteLength;
+        sql.exec("INSERT INTO ledger_dirty_admission VALUES (1,?,?,?,?,?,?,'absence')",input.admission.id,input.admission.kind,input.admission.epoch,verifier,input.step,input.intentDigest);
+        sql.exec('UPDATE ledger_head SET dirty=1 WHERE id=1');
+        sql.exec('INSERT INTO ledger_absence_fences VALUES (?,?,?,?,?)',input.admission.id,input.expectedRevision,input.jobId,input.step,input.intentDigest);
+        const after=enc.encode(this.#snapshot()).byteLength;
+        const reservation=sql.exec<{remaining:number;receipt_slots:number;admission_id:string}>('SELECT remaining,receipt_slots,admission_id FROM ledger_capacity_reservations WHERE job_id=?',input.jobId).toArray()[0];
+        if (reservation) {
+          const delta=Math.max(0,after-before);
+          if (reservation.admission_id!==input.admission.id || reservation.remaining<delta || reservation.receipt_slots<1) fail('issuer capacity exhausted');
+          sql.exec('UPDATE ledger_capacity_reservations SET remaining=remaining-?,receipt_slots=receipt_slots-1 WHERE job_id=?',delta,input.jobId);
+        }
+        this.#checkCapacity(1);
+      });
+      await this.#finishDirty(prior,input.admission,verifier,true,action,'absence');
+    } finally {this.#busy=false;}
   }
   /** Only fresh empty namespace; nonempty migration needs separately verified source. */
   async bootstrapEmpty(admission: Admission): Promise<void> {
@@ -293,13 +349,14 @@ export class V2Ledger {
     } finally { this.#busy=false; }
   }
   /** Acknowledges only the exact previously committed head under its live paused admission. */
-  async #verifyCompleted(admission: Admission, verifier: string, revision: number, phase: 'genesis'|'mutation', action?: Action): Promise<void> {
+  async #verifyCompleted(admission: Admission, verifier: string, revision: number, phase: 'genesis'|'mutation'|'absence', action?: Action, jobId?: string): Promise<void> {
     const sql=this.storage.sql;
     const get=()=>sql.exec<{digest:string;state_digest:string}>('SELECT digest,state_digest FROM ledger_completed_receipts WHERE admission_id=? AND kind=? AND epoch=? AND verifier=? AND revision=? AND phase=? AND action_step IS ? AND intent_digest IS ?',admission.id,admission.kind,admission.epoch,verifier,revision,phase,action?.step ?? null,action?.intentDigest ?? null).toArray()[0];
     const receipt=get(), head=this.#head();
     if (!receipt || !head || head.dirty || head.revision!==revision || head.digest!==receipt.digest || head.state_digest!==receipt.state_digest ||
         sql.exec('SELECT id FROM ledger_dirty_admission LIMIT 1').toArray().length || sql.exec('SELECT id FROM ledger_genesis_intent LIMIT 1').toArray().length) fail('completed receipt differs');
-    if (action && !sql.exec('SELECT admission_id FROM ledger_operation_intents WHERE admission_id=? AND revision=? AND action_step=? AND intent_digest=?',admission.id,revision,action.step,action.intentDigest).toArray().length) fail('completed intent differs');
+    if (action && phase==='mutation' && !sql.exec('SELECT admission_id FROM ledger_operation_intents WHERE admission_id=? AND revision=? AND action_step=? AND intent_digest=?',admission.id,revision,action.step,action.intentDigest).toArray().length) fail('completed intent differs');
+    if (action && phase==='absence' && !sql.exec('SELECT admission_id FROM ledger_absence_fences WHERE admission_id=? AND revision=? AND job_id=? AND action_step=? AND intent_digest=?',admission.id,revision,jobId ?? null,action.step,action.intentDigest).toArray().length) fail('absence intent differs');
     const digest=await this.#digest(), body=this.#archiveBody(revision,digest);
     if (digest!==receipt.state_digest || !await this.#exact(revision,body) || await this.archive.head(this.#archiveKey(revision+1))) fail('completed archive differs');
     const remote=await this.history.current();

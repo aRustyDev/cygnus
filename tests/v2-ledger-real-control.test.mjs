@@ -169,3 +169,73 @@ test('concurrent reservation attempts under real control cannot share one ledger
  assert.equal(ledgerStore.sql.exec('SELECT count(*) AS n FROM ledger_capacity_reservations').one().n,1);
  assert.equal((await control.status()).outstanding,1);
 });
+
+async function resumeForTestOnly(store,archive){
+ const before=JSON.parse(store.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state),seq=before.seq+1,epoch=before.epoch+1;
+ assert.equal(before.maintenance,true);assert.equal(before.outstanding,0);assert.equal(before.lease,null);
+ const fields=['cygnus.v2-operations.control-event.v1','control',namespace,seq,before.head,'test-activation',{},[epoch,false,0,before.totalAdmissions,null]];
+ const k=await crypto.subtle.importKey('raw',Buffer.from(controlKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+ const digest='hmac-sha256:v2:'+Buffer.from(await crypto.subtle.sign('HMAC',k,new TextEncoder().encode(JSON.stringify(fields)))).toString('hex'),body=JSON.stringify([...fields,digest]);
+ archive.objects.set(`v2-control/control/${String(seq).padStart(16,'0')}.json`,body);
+ store.sql.exec('UPDATE v2_control SET state=? WHERE id=1',JSON.stringify({...before,seq,epoch,maintenance:false,head:digest,lastBody:body}));
+}
+async function absenceFixture(){
+ const cStore=storage(),cArchive=bucket(),schedulerHistory={async current(){return {revision:1,digest:tag,anchorId:'anchor',restoreAuthorized:false};}};
+ const control=new V2OperationsControl(cStore,cArchive,schedulerHistory,{controlId:'control',targetNamespace:namespace,historyKey:controlKey,admissionKey});
+ await control.bootstrap();await activate(control,cStore,cArchive);
+ const gate={async assertEpoch(a){return a.kind==='vault-v2-mutation'?control.assertVault(a):control.assertIssuer(a);},async assertReconcile(a){return a.kind==='vault-v2-mutation'?control.assertVaultReconcile(a):control.assertIssuerReconcile(a);}};
+ const historyArchive=bucket(),ledgerArchive=bucket(),ledgerStore=storage(),authority=new V2LedgerAuthority(storage(),historyArchive,gate,namespace,historyKey,publicKey);
+ const ledger=new V2Ledger(ledgerStore,gate,authority,ledgerArchive,namespace,stateKey,privateKey);
+ const vault=await control.beginVault({id:'v',kind:'vault-v2-mutation',capability:'cap:v1:'+'a'.repeat(64)});await ledger.bootstrapEmpty(vault);await control.finishVault(vault);
+ const issuer=await control.beginIssuer({id:'i',kind:'issuer-v2-dispatch',capability:'cap:v1:'+'b'.repeat(64)});
+ return {control,cStore,cArchive,gate,ledger,ledgerStore,ledgerArchive,historyArchive,authority,issuer};
+}
+test('absence fence journals exact action and burns revision before delayed delivery',async()=>{
+ const f=await absenceFixture();const req={admission:f.issuer,jobId:'j',path:'p',version:1,expectedRevision:1,intentDigest:intent('capacity','j','p',1)};
+ const missing={admission:f.issuer,jobId:'j',expectedRevision:1,step:'capacity',intentDigest:req.intentDigest};
+ await f.control.pause();await f.ledger.fenceAbsent(missing);await f.ledger.fenceAbsent(missing);
+ const restarted=new V2Ledger(f.ledgerStore,f.gate,f.authority,f.ledgerArchive,namespace,stateKey,privateKey);
+ await restarted.fenceAbsent(missing); // acknowledgement lost after local commit
+ await assert.rejects(f.ledger.fenceAbsent({...missing,intentDigest:'sha256:'+'0'.repeat(64)}),/not fenced|differs/);
+ await assert.rejects(f.ledger.reserveIssuerCapacity(req),/fenced/);
+ assert.equal((await f.authority.current()).revision,1);
+ await f.control.finishIssuer(f.issuer);await resumeForTestOnly(f.cStore,f.cArchive);
+ const next=await f.control.beginIssuer({id:'new',kind:'issuer-v2-dispatch',capability:'cap:v1:'+'c'.repeat(64)});
+ await assert.rejects(f.ledger.reserveIssuerCapacity({...req,admission:next}),/expected revision differs/);
+ assert.equal(f.ledgerStore.sql.exec('SELECT count(*) AS n FROM ledger_capacity_reservations').one().n,0);
+});
+test('interrupted absence journal resumes exactly without treating provider outcome as known',async()=>{
+ const f=await absenceFixture();const missing={admission:f.issuer,jobId:'j',expectedRevision:1,step:'receipt',intentDigest:intent('receipt','j',tag)};
+ await f.control.pause();const original=f.historyArchive.get;let block=true;
+ f.historyArchive.get=async key=>block && key.endsWith('0000000000000001.json')?null:original(key);
+ await assert.rejects(f.ledger.fenceAbsent(missing),/journal write unavailable/);
+ assert.equal(f.ledgerStore.sql.exec('SELECT action_phase FROM ledger_dirty_admission').one().action_phase,'absence');
+ await assert.rejects(f.ledger.fenceAbsent({...missing,jobId:'other'}),/prior mutation/);
+ block=false;await f.ledger.fenceAbsent(missing);await f.ledger.fenceAbsent(missing);
+ assert.equal(f.ledgerStore.sql.exec('SELECT count(*) AS n FROM ledger_absence_fences').one().n,1);
+ assert.equal((await f.control.status()).outstanding,1);
+});
+test('absence fence cannot overtake an in-flight or already committed issuer step',async()=>{
+ const f=await absenceFixture(),base={admission:f.issuer,jobId:'job',path:'p',version:1,accountId:'a'.repeat(32),serviceTokenId:'b'.repeat(36)};
+ await reserve(f.ledger,base);const attempt=await claimArgs(f.ledger,base);
+ let entered,release;const arrived=new Promise(r=>{entered=r;}),wait=new Promise(r=>{release=r;}),put=f.ledgerArchive.put;
+ f.ledgerArchive.put=async(k,v,o)=>{if(k.endsWith('0000000000000002.json')){entered();await wait;}return put(k,v,o);};
+ const call=f.ledger.claimIssue(attempt);await arrived;await f.control.pause();
+ const missing={admission:f.issuer,jobId:'job',expectedRevision:2,step:'claim',intentDigest:attempt.intentDigest};
+ await assert.rejects(f.ledger.fenceAbsent(missing),/in flight/);
+ release();await assert.rejects(call,/fenced/);
+ await assert.rejects(f.ledger.fenceAbsent(missing),/prior mutation/);
+ await f.ledger.reconcile({admission:f.issuer,expectedRevision:2,step:'claim',intentDigest:attempt.intentDigest});
+ await assert.rejects(f.ledger.fenceAbsent(missing),/not fenced absent/);
+ assert.equal(f.ledgerStore.sql.exec('SELECT count(*) AS n FROM ledger_attempts').one().n,1);
+});
+
+test('a no-op issuer retry is still journaled and cannot be mistaken for absence',async()=>{
+ const f=await absenceFixture(),base={admission:f.issuer,jobId:'job',path:'p',version:1,accountId:'a'.repeat(32),serviceTokenId:'b'.repeat(36)};
+ await reserve(f.ledger,base);await f.ledger.claimIssue(await claimArgs(f.ledger,base));
+ const retry=await claimArgs(f.ledger,base);assert.equal(await f.ledger.claimIssue(retry),false);
+ await f.control.pause();
+ const missing={admission:f.issuer,jobId:'job',expectedRevision:retry.expectedRevision,step:'claim',intentDigest:retry.intentDigest};
+ await assert.rejects(f.ledger.fenceAbsent(missing),/not fenced absent/);
+ await f.ledger.reconcile({admission:f.issuer,expectedRevision:retry.expectedRevision,step:'claim',intentDigest:retry.intentDigest});
+});

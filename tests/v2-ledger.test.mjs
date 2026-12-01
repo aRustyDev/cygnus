@@ -169,7 +169,7 @@ test('near byte ceiling unrelated writes cannot consume escrowed issuer headroom
   for(let i=0;i<900;i++) insFence.run('f'+String(i).padStart(4,'0')+'x'.repeat(500),'j'+String(i).padStart(4,'0')+'y'.repeat(500),1);
   for(let i=0;i<600;i++) insPub.run('o'+String(i).padStart(4,'0')+'x'.repeat(500),'p'+String(i).padStart(4,'0')+'y'.repeat(500),1,'i'+String(i).padStart(4,'0')+'z'.repeat(500),mac);
   f.db.exec('COMMIT');
-  const tables=[['ledger_publications','operation_id'],['ledger_deletions','operation_id'],['ledger_attempts','job_id'],['ledger_quarantines','path'],['ledger_issuance_fences','path,version'],['ledger_capacity_reservations','job_id'],['ledger_operation_intents','admission_id,revision']];
+  const tables=[['ledger_publications','operation_id'],['ledger_deletions','operation_id'],['ledger_attempts','job_id'],['ledger_quarantines','path'],['ledger_issuance_fences','path,version'],['ledger_capacity_reservations','job_id'],['ledger_operation_intents','admission_id,revision'],['ledger_absence_fences','admission_id,revision']];
   const snapshot=()=>JSON.stringify(['cygnus.v2-ledger-state.v1',tables.map(([table,order])=>[table,f.db.prepare(`SELECT * FROM ${table} ORDER BY ${order}`).all()])]);
   let body=snapshot(),i=600;
   while(Buffer.byteLength(body)<1_964_000 && i<990){

@@ -1,0 +1,120 @@
+/** Independently retained authenticated Vault high-water journal. */
+export type VaultAdmission = { id: string; kind: string; epoch: number; capability: string };
+interface Storage { sql: SqlStorage; transactionSync<T>(fn: () => T): T }
+interface Archive { head(key: string): Promise<unknown>; get(key: string): Promise<{ size: number; text(): Promise<string> } | null>; put(key: string, body: string, options: { onlyIf: Headers }): Promise<unknown> }
+interface Control { assertEpoch(input: VaultAdmission): Promise<void> }
+type State = { revision: number; digest: string; stateDigest: string; body: string; pending: { revision: number; stateDigest: string; admission: VaultAdmission } | null };
+const tag = /^hmac-sha256:v2:[0-9a-f]{64}$/;
+const hash = /^sha256:[0-9a-f]{64}$/;
+const enc = new TextEncoder();
+function fail(message: string): never { throw new Error(`v2 vault authority: ${message}`); }
+export class V2VaultAuthority {
+  constructor(private storage: Storage, private archive: Archive, private control: Control, private namespace: string, private key: string) {
+    if (!hash.test(namespace) || !/^[A-Za-z0-9+/]{43}=$/.test(key) || atob(key).length !== 32 || btoa(atob(key)) !== key) fail('invalid configuration');
+    storage.sql.exec('CREATE TABLE IF NOT EXISTS v2_vault_authority (singleton INTEGER PRIMARY KEY CHECK(singleton=1), state TEXT NOT NULL)');
+  }
+  private prefix() { return `v2-vault-history/${this.namespace}/`; }
+  private path(revision: number) { return `${this.prefix()}${String(revision).padStart(16,'0')}.json`; }
+  private state(): State | null {
+    const rows = this.storage.sql.exec<{ state: string }>('SELECT state FROM v2_vault_authority WHERE singleton=1').toArray();
+    if (!rows.length) return null;
+    let s: State;
+    try { s = JSON.parse(rows[0].state) as State; } catch { return fail('invalid state'); }
+    if (rows.length !== 1 || !Number.isSafeInteger(s.revision) || s.revision < 0 || !tag.test(s.digest) || !tag.test(s.stateDigest) || typeof s.body !== 'string' || s.body.length > 8192 || (s.pending !== null && (!s.pending || s.pending.revision !== s.revision + 1 || !tag.test(s.pending.stateDigest)))) fail('invalid state');
+    return s;
+  }
+  private same(s: State): void { if (JSON.stringify(this.state()) !== JSON.stringify(s)) fail('state changed'); }
+  private async sign(fields: unknown[]): Promise<string> {
+    const raw = Uint8Array.from(atob(this.key), c => c.charCodeAt(0));
+    const k = await crypto.subtle.importKey('raw', raw, { name:'HMAC', hash:'SHA-256' }, false, ['sign']);
+    const sig = await crypto.subtle.sign('HMAC', k, enc.encode(JSON.stringify(fields)));
+    return 'hmac-sha256:v2:' + Array.from(new Uint8Array(sig), x => x.toString(16).padStart(2,'0')).join('');
+  }
+  private async exact(key: string, body: string): Promise<boolean> {
+    const object = await this.archive.get(key);
+    if (!object || object.size !== enc.encode(body).byteLength || object.size > 8192) return false;
+    return await object.text() === body;
+  }
+  private async verify(s: State): Promise<void> {
+    let fields: unknown;
+    try { fields = JSON.parse(s.body); } catch { return fail('invalid journal event'); }
+    if (!Array.isArray(fields) || fields.length !== 7 || JSON.stringify(fields) !== s.body || fields[0] !== 'cygnus.v2-vault-history.v1' || fields[1] !== this.namespace || fields[2] !== s.revision || fields[4] !== s.stateDigest || fields[6] !== s.digest || await this.sign(fields.slice(0,6)) !== s.digest || !await this.exact(this.path(s.revision), s.body)) fail('journal differs');
+    this.same(s);
+  }
+  private async stable(s: State): Promise<void> {
+    if (s.pending) fail('pending journal event');
+    await this.verify(s);
+    if (await this.archive.head(this.path(s.revision + 1))) fail('journal rollback');
+    this.same(s);
+  }
+  private async createExact(revision: number, body: string): Promise<void> {
+    try { await this.archive.put(this.path(revision), body, { onlyIf: new Headers({ 'If-None-Match': '*' }) }); } catch { /* Confirm the exact object below. */ }
+    if (!await this.exact(this.path(revision), body)) fail('journal write unavailable or differs');
+  }
+  /** Trusted only when called by the isolated Vault for its verified empty genesis. */
+  async bootstrap(input: { stateDigest: string; admission: VaultAdmission }): Promise<{ revision: number; digest: string; stateDigest: string }> {
+    if (!input || !tag.test(input.stateDigest) || input.admission?.kind !== 'vault-v2-mutation') fail('invalid bootstrap');
+    await this.control.assertEpoch(input.admission);
+    let s = this.state();
+    if (s) {
+      let fields: unknown; try { fields = JSON.parse(s.body); } catch { return fail('invalid genesis'); }
+      if (s.pending || s.revision !== 0 || s.stateDigest !== input.stateDigest || !Array.isArray(fields) || fields.length !== 7 ||
+          JSON.stringify(fields) !== s.body || fields[0] !== 'cygnus.v2-vault-history.v1' || fields[1] !== this.namespace ||
+          fields[2] !== 0 || fields[3] !== null || fields[4] !== input.stateDigest || fields[5] !== input.admission.id ||
+          fields[6] !== s.digest || await this.sign(fields.slice(0,6)) !== s.digest || await this.archive.head(this.path(1))) fail('bootstrap differs');
+      this.same(s);
+      await this.createExact(0, s.body);
+      await this.control.assertEpoch(input.admission);
+      await this.stable(s);
+      return {revision:s.revision,digest:s.digest,stateDigest:s.stateDigest};
+    }
+    if (await this.archive.head(this.path(0)) || await this.archive.head(this.path(1))) fail('journal already exists');
+    const fields = ['cygnus.v2-vault-history.v1', this.namespace, 0, null, input.stateDigest, input.admission.id];
+    const digest = await this.sign(fields), body = JSON.stringify([...fields,digest]);
+    // Bootstrap is fail closed after a lost response: a durable genesis intent
+    // precedes the conditional object write and can only be retried exactly.
+    s = { revision:0,digest,stateDigest:input.stateDigest,body,pending:null };
+    this.storage.transactionSync(() => { if (this.state()) fail('state changed'); this.storage.sql.exec('INSERT INTO v2_vault_authority VALUES (1,?)', JSON.stringify(s)); });
+    await this.createExact(0, body);
+    await this.control.assertEpoch(input.admission);
+    await this.stable(s);
+    return {revision:0,digest,stateDigest:input.stateDigest};
+  }
+  // Verifies the current event and detects an immediate successor; this does
+  // not traverse or authenticate every older object in the retained archive.
+  async current(): Promise<{revision:number;digest:string;stateDigest:string}> {
+    const s=this.state(); if (!s) fail('not bootstrapped'); await this.stable(s);
+    return {revision:s.revision,digest:s.digest,stateDigest:s.stateDigest};
+  }
+  async record(input: { revision:number; previousDigest:string; stateDigest:string; admission:VaultAdmission }): Promise<{revision:number;digest:string;stateDigest:string}> {
+    if (!input || !Number.isSafeInteger(input.revision) || input.revision < 1 || !tag.test(input.previousDigest) || !tag.test(input.stateDigest) || !['vault-v2-mutation','issuer-v2-dispatch'].includes(input.admission?.kind)) fail('invalid record');
+    await this.control.assertEpoch(input.admission);
+    let s=this.state(); if (!s) fail('not bootstrapped');
+    if (!s.pending && s.revision === input.revision) {
+      await this.stable(s);
+      let fields: unknown; try { fields=JSON.parse(s.body); } catch { return fail('invalid journal event'); }
+      if (!Array.isArray(fields) || fields[3] !== input.previousDigest || fields[4] !== input.stateDigest || fields[5] !== input.admission.id) fail('record differs');
+      await this.control.assertEpoch(input.admission);
+      return {revision:s.revision,digest:s.digest,stateDigest:s.stateDigest};
+    }
+    const pending={revision:input.revision,stateDigest:input.stateDigest,admission:input.admission};
+    if (!s.pending) {
+      await this.stable(s);
+      if (input.revision !== s.revision+1 || input.previousDigest !== s.digest) fail('head differs');
+      const before=s;
+      this.storage.transactionSync(() => { this.same(before); this.storage.sql.exec('UPDATE v2_vault_authority SET state=? WHERE singleton=1',JSON.stringify({...before,pending})); });
+      s=this.state()!;
+    } else if (JSON.stringify(s.pending) !== JSON.stringify(pending) || input.previousDigest !== s.digest) fail('pending event differs');
+    await this.verify(s);
+    if (await this.archive.head(this.path(s.revision+2))) fail('journal rollback');
+    const fields=['cygnus.v2-vault-history.v1',this.namespace,input.revision,s.digest,input.stateDigest,input.admission.id];
+    const digest=await this.sign(fields), body=JSON.stringify([...fields,digest]);
+    await this.createExact(input.revision,body);
+    await this.control.assertEpoch(input.admission);
+    if (await this.archive.head(this.path(input.revision+1))) fail('journal rollback');
+    const before=s;
+    const next: State={revision:input.revision,digest,stateDigest:input.stateDigest,body,pending:null};
+    this.storage.transactionSync(() => { this.same(before); this.storage.sql.exec('UPDATE v2_vault_authority SET state=? WHERE singleton=1',JSON.stringify(next)); });
+    return {revision:next.revision,digest:next.digest,stateDigest:next.stateDigest};
+  }
+}
