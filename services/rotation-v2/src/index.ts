@@ -40,6 +40,7 @@ type V2Env = BaseEnv & {
   MIGRATION_ARCHIVE: ArchiveReader;
   RESTORE_HISTORY_ARCHIVE: ArchiveReader;
   RESTORE_OBSERVATION_KEY: string;
+  INDEX_OBSERVATION_KEY: string;
   MIGRATION_SOURCE_EVIDENCE: { observe():Promise<MigrationFence> };
   MIGRATION_SOURCE: string; MIGRATION_TARGET: string; MIGRATION_ID: string; MIGRATION_EPOCH: string; MIGRATION_KEY_ID: string;
   MIGRATION_ANCHOR_ID: string; MIGRATION_ANCHOR_KEY_ID: string; MIGRATION_ANCHOR_PUBLIC_KEY: string;
@@ -179,7 +180,7 @@ function triggerDefinitions(): Record<string, string> {
 // migration code must never touch a legacy or partly initialized namespace.
 async function preflightSchema(storage: DurableObjectStorage): Promise<void> {
   const sql = storage.sql, definitions = triggerDefinitions();
-  const objects = sql.exec<{ name: string; type: string; sql: string }>("SELECT name, type, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name != '__cf_kv'").toArray();
+  const objects = sql.exec<{ name: string; type: string; sql: string }>("SELECT name, type, sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' AND name != '__cf_kv'").toArray();
   const control = objects.find(row => row.name === 'v2_scheduler_control' && row.type === 'table');
   if (!control) {
     if (objects.length || (await storage.list({ limit: 1 })).size || await storage.getAlarm() !== null) throw new Error('conflict: v2 requires a new empty namespace');
@@ -1091,6 +1092,58 @@ export class RotationSchedulerV2 extends RotationScheduler {
     return {id:input.id,objectId,revision:local.head.revision,commitment:digest,total:bytes.length,offset:input.offset,next:end<bytes.length?end:null,data:btoa(String.fromCharCode(...bytes.subarray(input.offset,end))),restoreAuthorized:false};
   }
 
+  /** Discover the retained guard without authorizing any operation. */
+  async observeIndexGuard():Promise<{id:string;objectId:string;operation:string;activationAuthorized:false}> {
+    if(this.#historyPageInFlight || this.#admissionInFlight) throw new Error('conflict: index observation invocation in flight');
+    const state=this.#bootstrapState(),guard=state?.historyGuard;
+    if(!state || state.phase!=='imported' || !guard || !RESTORE_ID.test(guard.id) || !['history-begin','history-next','lookup-begin','lookup-next'].includes(guard.operation)) throw new Error('conflict: index observation guard unavailable');
+    const objectId=this.ctx.id.toString();if(!/^[0-9a-f]{64}$/.test(objectId)) throw new Error('conflict: index observation identity invalid');
+    await this.#checkBootstrap(state,guard.id);
+    if(this.#historyPageInFlight || this.#admissionInFlight || this.ctx.id.toString()!==objectId) throw new Error('conflict: index observation changed');
+    return {id:guard.id,objectId,operation:guard.operation,activationAuthorized:false};
+  }
+
+  /** Operation-bound owner observation; an independent verifier must reconstruct the index. */
+  async observeIndexPage(input:{id:string;offset:number;commitment:string|null}):Promise<{id:string;objectId:string;operation:string;commitment:string;total:number;offset:number;next:number|null;data:string;activationAuthorized:false}> {
+    if(input) input={...input};
+    if(!input || !RESTORE_ID.test(input.id) || !Number.isSafeInteger(input.offset) || input.offset<0 || input.offset%8192!==0 || (input.offset===0 ? input.commitment!==null : typeof input.commitment!=='string' || !DIGEST.test(input.commitment))) throw new Error('invalid index observation request');
+    const env=this.env as V2Env,keys=[env.INDEX_OBSERVATION_KEY,env.MIGRATION_HISTORY_KEY,env.RESTORE_OBSERVATION_KEY];
+    for(const key of keys) {if(typeof key!=='string' || !/^[A-Za-z0-9+/]{43}=$/.test(key) || atob(key).length!==32 || btoa(atob(key))!==key) throw new Error('conflict: index observation key unavailable');}
+    if(new Set(keys).size!==keys.length) throw new Error('conflict: index observation key not separated');
+    if(this.#historyPageInFlight || this.#admissionInFlight) throw new Error('conflict: index observation invocation in flight');
+    const state=this.#bootstrapState(),guard=state?.historyGuard;
+    if(!state || state.phase!=='imported' || !guard || guard.id!==input.id || !['history-begin','history-next','lookup-begin','lookup-next'].includes(guard.operation)) throw new Error('conflict: index observation guard unavailable');
+    const objectId=this.ctx.id.toString();if(!/^[0-9a-f]{64}$/.test(objectId)) throw new Error('conflict: index observation identity invalid');
+    const snapshot=()=>{
+      const sql=this.ctx.storage.sql;
+      const schemaSizes=sql.exec<{count:number;bytes:number}>(`SELECT count(*) count,COALESCE(sum(length(CAST(type AS BLOB))+length(CAST(name AS BLOB))+length(CAST(tbl_name AS BLOB))+COALESCE(length(CAST(sql AS BLOB)),0)),0) bytes FROM (SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 129)`).toArray()[0];
+      if(!schemaSizes || !Number.isSafeInteger(schemaSizes.count) || schemaSizes.count>128 || !Number.isSafeInteger(schemaSizes.bytes) || schemaSizes.bytes>131072) throw new Error('conflict: index observation schema exceeds bound');
+      const schema=sql.exec<{type:string;name:string;tbl_name:string;sql:string|null}>("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name LIMIT 129").toArray();
+      const ddl:Record<string,string>={scheduler_target_import:'CREATE TABLE scheduler_target_import (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL)',scheduler_target_jobs:'CREATE TABLE scheduler_target_jobs (job_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, ordinal INTEGER NOT NULL, identity_tag TEXT NOT NULL, payload_tag TEXT NOT NULL, segment_commitment TEXT NOT NULL, previous_commitment TEXT)',scheduler_target_lookup:'CREATE TABLE scheduler_target_lookup (id INTEGER PRIMARY KEY CHECK (id=1), state TEXT NOT NULL, mac TEXT NOT NULL)'};
+      for(const [name,expected] of Object.entries(ddl)) if(!schema.some(row=>row.type==='table' && row.name===name && row.tbl_name===name && row.sql===expected)) throw new Error('conflict: index observation schema differs');
+      const sizes=sql.exec<{count:number;bytes:number}>(`SELECT count(*) count,COALESCE(sum(length(CAST(job_id AS BLOB))+length(CAST(revision AS BLOB))+length(CAST(ordinal AS BLOB))+length(CAST(identity_tag AS BLOB))+length(CAST(payload_tag AS BLOB))+length(CAST(segment_commitment AS BLOB))+COALESCE(length(CAST(previous_commitment AS BLOB)),0)),0) bytes FROM (SELECT * FROM scheduler_target_jobs LIMIT ${MAX_RESTORE_HISTORICAL_ROWS+1})`).toArray()[0];
+      const importsSize=sql.exec<{bytes:number}>('SELECT length(CAST(state AS BLOB)) bytes FROM scheduler_target_import LIMIT 2').toArray();
+      const lookupSize=sql.exec<{bytes:number}>("SELECT length(CAST(state AS BLOB))+length(CAST(mac AS BLOB)) bytes FROM scheduler_target_lookup LIMIT 2").toArray();
+      if(!sizes || !Number.isSafeInteger(sizes.count) || sizes.count>MAX_RESTORE_HISTORICAL_ROWS || !Number.isSafeInteger(sizes.bytes) || sizes.bytes>MAX_BOOTSTRAP_SNAPSHOT || importsSize.length>1 || lookupSize.length>1 || importsSize.some(x=>!Number.isSafeInteger(x.bytes) || x.bytes>32768) || lookupSize.some(x=>!Number.isSafeInteger(x.bytes) || x.bytes>32896)) throw new Error('conflict: index observation exceeds bound');
+      const imports=sql.exec<{id:number;state:string}>('SELECT id,state FROM scheduler_target_import LIMIT 2').toArray();
+      const lookup=sql.exec<{id:number;state:string;mac:string}>('SELECT id,state,mac FROM scheduler_target_lookup LIMIT 2').toArray();
+      const jobs=sql.exec<{job_id:string;revision:number;ordinal:number;identity_tag:string;payload_tag:string;segment_commitment:string;previous_commitment:string|null}>('SELECT job_id,revision,ordinal,identity_tag,payload_tag,segment_commitment,previous_commitment FROM scheduler_target_jobs ORDER BY job_id LIMIT ?',MAX_RESTORE_HISTORICAL_ROWS+1).toArray();
+      if(imports.length>1 || lookup.length>1 || jobs.length>MAX_RESTORE_HISTORICAL_ROWS || imports.some(x=>x.id!==1 || typeof x.state!=='string' || x.state.length>32768) || lookup.some(x=>x.id!==1 || typeof x.state!=='string' || x.state.length>32768 || typeof x.mac!=='string' || x.mac.length>128)) throw new Error('conflict: index observation exceeds bound');
+      const body=JSON.stringify(['cygnus.scheduler.index-observation.v1',objectId,input.id,state,schema,imports,jobs,lookup]);
+      if(new TextEncoder().encode(body).byteLength>2*1024*1024) throw new Error('conflict: index observation exceeds bound');
+      return body;
+    };
+    await this.#checkBootstrap(state,input.id);
+    const body=snapshot(),bytes=new TextEncoder().encode(body);
+    if(!bytes.length || input.offset>=bytes.length) throw new Error('conflict: index observation offset invalid');
+    const commitment=await dispatchCommitment(env.INDEX_OBSERVATION_KEY,['cygnus.scheduler.index-observation.commitment.v1',body]);
+    if(input.commitment!==null && input.commitment!==commitment) throw new Error('conflict: index observation changed');
+    await this.#checkBootstrap(state,input.id);
+    if(this.#historyPageInFlight || this.#admissionInFlight || snapshot()!==body || this.ctx.id.toString()!==objectId) throw new Error('conflict: index observation changed');
+    const end=Math.min(input.offset+8192,bytes.length);
+    return {id:input.id,objectId,operation:guard.operation,commitment,total:bytes.length,offset:input.offset,next:end<bytes.length?end:null,data:btoa(String.fromCharCode(...bytes.subarray(input.offset,end))),activationAuthorized:false};
+  }
+
   // Identity only: neither an independent state proof nor release authority.
   async observeRestoreIdentity(input: { id: string }): Promise<string> {
     if (!input || !RESTORE_ID.test(input.id)) throw new Error('invalid v2 restore id');
@@ -1156,6 +1209,12 @@ export class SchedulerV2Recovery extends WorkerEntrypoint<V2Env> {
 /** Read-only observation entrypoint for a separately scoped verifier. */
 export class SchedulerV2RestoreSource extends WorkerEntrypoint<V2Env> {
   observePage(input:{id:string;offset:number;commitment:string|null}) { return this.env.SCHEDULER_V2.getByName('rotation-scheduler').observeRestorePage(input); }
+}
+
+/** Read-only, separately bound guarded index observation. */
+export class SchedulerV2IndexObservation extends WorkerEntrypoint<V2Env> {
+  guard() {return this.env.SCHEDULER_V2.getByName('rotation-scheduler').observeIndexGuard();}
+  page(input:{id:string;offset:number;commitment:string|null}) {return this.env.SCHEDULER_V2.getByName('rotation-scheduler').observeIndexPage(input);}
 }
 
 /** Private migration binding; completed import never authorizes activation. */

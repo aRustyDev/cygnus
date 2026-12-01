@@ -16,7 +16,7 @@ const baseUrl = url(base);
 const code = (await load('../services/rotation-v2/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';", 'const WorkerEntrypoint = globalThis.V2TestBase;')
   .replace("'../../rotation/src/index'", `'${baseUrl}'`).replace("'../../shared/scheduler-history-receipt'", `'${receiptUrl}'`)
   .replace("'../../shared/scheduler-history-v2'", `'${codecUrl}'`).replace("'../../shared/scheduler-history-target'", `'${targetUrl}'`);
-const { RotationSchedulerV2, SchedulerV2ReplacementEvidence, SchedulerV2Issue, SchedulerV2RestoreSource } = await import(url(code));
+const { RotationSchedulerV2, SchedulerV2ReplacementEvidence, SchedulerV2Issue, SchedulerV2RestoreSource, SchedulerV2IndexObservation } = await import(url(code));
 const authorityCode=(await load('../services/shared/v2-history-authority.ts')).replaceAll("'./scheduler-history-receipt'",`'${receiptUrl}'`).replaceAll("'./scheduler-history-v2'",`'${codecUrl}'`);
 const {V2HistoryAuthority}=await import(url(authorityCode));
 const { createSchedulerHistorySegment } = await import(codecUrl);
@@ -771,6 +771,47 @@ test('source drift during index archive read durably fences any advanced cursor'
   let init; f.scheduler=new RotationSchedulerV2({storage:f.storage,blockConcurrencyWhile(fn){init=fn();}},f.env); await init;
   await assert.rejects(f.scheduler.bootstrapStatus(),/history page requires reconciliation/);
   f.db.close();
+});
+
+test('guarded index observation pages bind actual rows, operation, owner and keys',async()=>{
+ const f=await importedWithHistory(), observe=f.env.MIGRATION_SOURCE_EVIDENCE.observe,get=f.env.MIGRATION_ARCHIVE.get;
+ f.scheduler.ctx.id={toString(){return 'c'.repeat(64);}};
+ f.env.INDEX_OBSERVATION_KEY=Buffer.alloc(32,22).toString('base64');f.env.RESTORE_OBSERVATION_KEY=Buffer.alloc(32,23).toString('base64');
+ f.env.MIGRATION_ARCHIVE.get=async name=>{const value=await get(name);f.env.MIGRATION_SOURCE_EVIDENCE.observe=async()=>({...await observe(),operationsBookmark:'changed'});return value;};
+ await assert.rejects(f.scheduler.bootstrapHistoryNext(),/source fence changed/);f.env.MIGRATION_SOURCE_EVIDENCE.observe=observe;
+ const guard=JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state).historyGuard;
+ assert.deepEqual(await f.scheduler.observeIndexGuard(),{id:guard.id,objectId:'c'.repeat(64),operation:'history-next',activationAuthorized:false});
+ f.db.exec('CREATE TRIGGER sqliteXevil AFTER DELETE ON scheduler_target_jobs BEGIN SELECT 1; END');
+ const insert=f.db.prepare('INSERT INTO scheduler_target_jobs VALUES (?,?,?,?,?,?,?)');
+ for(let i=0;i<40;i++)insert.run(`job-${String(i).padStart(3,'0')}`,1,i,'a'.repeat(64),'b'.repeat(64),'hmac-sha256:v2:'+'c'.repeat(64),null);
+ let offset=0,commitment=null,first;const chunks=[];
+ do {const page=await f.scheduler.observeIndexPage({id:guard.id,offset,commitment});if(!first)first=page;else assert.equal(page.commitment,first.commitment);chunks.push(Buffer.from(page.data,'base64'));offset=page.next;commitment=page.commitment;} while(offset!==null);
+ const body=Buffer.concat(chunks).toString('utf8'),parsed=JSON.parse(body);assert.equal(parsed[1],'c'.repeat(64));assert.equal(parsed[2],guard.id);assert.equal(parsed[3].historyGuard.operation,'history-next');assert.equal(parsed[6].length,40);assert.ok(parsed[4].some(x=>x.name==='sqliteXevil'));
+ const key=await crypto.subtle.importKey('raw',Buffer.alloc(32,22),{name:'HMAC',hash:'SHA-256'},false,['verify']);
+ assert.equal(await crypto.subtle.verify('HMAC',key,Buffer.from(first.commitment.slice('hmac-sha256:v2:'.length),'hex'),encoder.encode(JSON.stringify(['cygnus.scheduler.index-observation.commitment.v1',body]))),true);
+ await assert.rejects(f.scheduler.observeIndexPage({id:'00000000-0000-4000-8000-000000000000',offset:0,commitment:null}),/guard unavailable/);
+ await assert.rejects(f.scheduler.observeIndexPage({id:guard.id,offset:1,commitment:first.commitment}),/invalid/);
+ for(let i=40;i<513;i++)insert.run(`job-${String(i).padStart(3,'0')}`,1,i,'a'.repeat(64),'b'.repeat(64),'hmac-sha256:v2:'+'c'.repeat(64),null);
+ await assert.rejects(f.scheduler.observeIndexPage({id:guard.id,offset:0,commitment:null}),/exceeds bound/);
+ f.db.prepare('DELETE FROM scheduler_target_jobs WHERE ordinal>=40').run();
+ const saved=f.db.prepare('SELECT state FROM v2_scheduler_bootstrap WHERE id=1').get().state;
+ const changed=JSON.parse(saved),snapshot=JSON.parse(changed.snapshot);snapshot.schedules[0].config=JSON.stringify({...JSON.parse(snapshot.schedules[0].config),intervalSeconds:9999});snapshot.pendingSchedules[0].config=snapshot.schedules[0].config;changed.snapshot=JSON.stringify(snapshot);
+ f.db.prepare('UPDATE v2_scheduler_bootstrap SET state=? WHERE id=1').run(JSON.stringify(changed));
+ await assert.rejects(f.scheduler.observeIndexPage({id:guard.id,offset:8192,commitment:first.commitment}),/observation changed/);
+ f.db.prepare('UPDATE v2_scheduler_bootstrap SET state=? WHERE id=1').run(saved);
+ let observations=0;f.env.MIGRATION_SOURCE_EVIDENCE.observe=async()=>{if(++observations===3)f.db.prepare('DELETE FROM scheduler_target_jobs WHERE job_id=?').run('job-002');return observe();};
+ await assert.rejects(f.scheduler.observeIndexPage({id:guard.id,offset:0,commitment:null}),/observation changed/);
+ f.env.MIGRATION_SOURCE_EVIDENCE.observe=observe;
+ f.db.prepare('DELETE FROM scheduler_target_jobs WHERE job_id=?').run('job-001');
+ await assert.rejects(f.scheduler.observeIndexPage({id:guard.id,offset:8192,commitment:first.commitment}),/observation changed/);
+ f.db.exec('PRAGMA ignore_check_constraints=ON; UPDATE scheduler_target_import SET id=2');
+ await assert.rejects(f.scheduler.observeIndexPage({id:guard.id,offset:0,commitment:null}),/exceeds bound/);
+ f.db.exec('UPDATE scheduler_target_import SET id=1; PRAGMA ignore_check_constraints=OFF');
+ f.db.exec('ALTER TABLE scheduler_target_jobs RENAME TO weakened_jobs; CREATE TABLE scheduler_target_jobs(job_id TEXT,revision INTEGER,ordinal INTEGER,identity_tag TEXT,payload_tag TEXT,segment_commitment TEXT,previous_commitment TEXT)');
+ await assert.rejects(f.scheduler.observeIndexPage({id:guard.id,offset:0,commitment:null}),/schema differs/);
+ f.env.INDEX_OBSERVATION_KEY=f.env.MIGRATION_HISTORY_KEY;await assert.rejects(f.scheduler.observeIndexPage({id:guard.id,offset:0,commitment:null}),/not separated/);
+ const entry=new SchedulerV2IndexObservation({}, {SCHEDULER_V2:{getByName:()=>f.scheduler}});assert.equal(entry.observeIndexPage,undefined);assert.equal(entry.page instanceof Function,true);
+ f.db.close();
 });
 
 test('source drift during lookup archive read fences both status and replay after restart',async()=>{
