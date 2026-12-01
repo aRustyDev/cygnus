@@ -10,7 +10,7 @@ type Role = 'vault'|'issuer'|'vaultRecovery'|'issuerRecovery'|'migration'|'histo
 type Rpc = {role:Role;method:string;input:unknown;mac:string};
 type Keys = {VAULT_RPC_KEY:string;ISSUER_RPC_KEY:string;VAULT_RECOVERY_RPC_KEY:string;ISSUER_RECOVERY_RPC_KEY:string;MIGRATION_RPC_KEY:string;HISTORY_RPC_KEY:string};
 const roleKeys:Record<Role,keyof Keys>={vault:'VAULT_RPC_KEY',issuer:'ISSUER_RPC_KEY',vaultRecovery:'VAULT_RECOVERY_RPC_KEY',issuerRecovery:'ISSUER_RECOVERY_RPC_KEY',migration:'MIGRATION_RPC_KEY',history:'HISTORY_RPC_KEY'};
-const roles:Record<Role,readonly string[]>={vault:['bootstrapEmpty','nextRevision','publicationHighWater','publicationRecord','preparePublication','completePublication','deletionStatus','deletionStatuses','prepareDeletion','completeDeletion','assertNeverIssued','fenceNeverIssued'],issuer:['nextRevision','publicationHighWater','reserveIssuerCapacity','claimIssue','recordReceipt','completeIssue'],vaultRecovery:['reconcileGenesis','reconcile','fenceAbsent','verifyCommittedBatch'],issuerRecovery:['reconcile','fenceAbsent'],migration:['bootstrapMigration','observeMigrationGenesis'],history:['current','assertBootstrapReady','assertMigrationReady','bootstrapMigration','bootstrap','bootstrapReconcile','record','recordReconcile']};
+const roles:Record<Role,readonly string[]>={vault:['bootstrapEmpty','nextRevision','publicationHighWater','publicationRecord','preparePublication','completePublication','deletionStatus','deletionStatuses','prepareDeletion','completeDeletion','assertNeverIssued','fenceNeverIssued'],issuer:['nextRevision','publicationHighWater','reserveIssuerCapacity','claimIssue','assertIssuerClaim','recordReceipt','completeIssue'],vaultRecovery:['reconcileGenesis','reconcile','fenceAbsent','verifyCommittedBatch'],issuerRecovery:['reconcile','fenceAbsent'],migration:['bootstrapMigration','observeMigrationGenesis'],history:['current','assertBootstrapReady','assertMigrationReady','bootstrapMigration','bootstrap','bootstrapReconcile','record','recordReconcile']};
 function validKey(key:string):boolean {try{return /^[A-Za-z0-9+/]{43}=$/.test(key) && atob(key).length===32 && btoa(atob(key))===key;}catch{return false;}}
 function gate(vault:Proof,issuer:Proof):Gate {
   const select=(a:Admission)=>a?.kind==='vault-v2-mutation'?vault:a?.kind==='issuer-v2-dispatch'?issuer:null;
@@ -124,8 +124,13 @@ export class LedgerIssuerV2 extends WorkerEntrypoint<LedgerEnv> {
   publicationHighWater(input:Parameters<V2Ledger['publicationHighWater']>[0]) { return invoke(this.env,'issuer','publicationHighWater',input); }
   reserveIssuerCapacity(input:Parameters<V2Ledger['reserveIssuerCapacity']>[0]) { return invoke(this.env,'issuer','reserveIssuerCapacity',input); }
   claimIssue(input:Parameters<V2Ledger['claimIssue']>[0]) { return invoke(this.env,'issuer','claimIssue',input); }
+  assertIssuerClaim(input:Parameters<V2Ledger['assertIssuerClaim']>[0]) { return invoke(this.env,'issuer','assertIssuerClaim',input); }
   recordReceipt(input:Parameters<V2Ledger['recordReceipt']>[0]) { return invoke(this.env,'issuer','recordReceipt',input); }
   completeIssue(input:Parameters<V2Ledger['completeIssue']>[0]) { return invoke(this.env,'issuer','completeIssue',input); }
+}
+/** Read-only claim proof surface for the private issuer permit service. */
+export class LedgerIssuerClaimV2 extends WorkerEntrypoint<LedgerEnv> {
+  assertIssuerClaim(input:Parameters<V2Ledger['assertIssuerClaim']>[0]) { return invoke(this.env,'issuer','assertIssuerClaim',input); }
 }
 /** Private, capability-checked vaultRecovery ledger surface. */
 export class LedgerVaultRecoveryV2 extends WorkerEntrypoint<LedgerEnv> {

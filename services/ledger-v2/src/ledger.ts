@@ -655,6 +655,21 @@ export class V2Ledger {
       return true;
     },input.expectedRevision,input.jobId,false,action);
   }
+  /** Proof-only: the exact uncompleted attempt and its capacity remain held. */
+  async assertIssuerClaim(input: WithAdmission<Attempt>): Promise<void> {
+    if (!input || input.admission?.kind !== 'issuer-v2-dispatch' || input.admission.id !== `issuer:${input.jobId}` ||
+        !name(input.jobId) || !name(input.path) || !version(input.version) || !/^[0-9a-f]{32}$/i.test(input.accountId) ||
+        !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(input.serviceTokenId)) fail('invalid issuer claim proof');
+    const captured = structuredClone(input);
+    return this.#run(captured.admission,false,()=>{
+      const attempt=this.storage.sql.exec<{path:string;version:number;account_id:string;token_id:string;admission_id:string;receipt:string|null;settled:number}>('SELECT path,version,account_id,token_id,admission_id,receipt,settled FROM ledger_attempts WHERE job_id=?',captured.jobId).toArray();
+      const capacity=this.storage.sql.exec<{path:string;version:number;admission_id:string;attempt_slot:number}>('SELECT path,version,admission_id,attempt_slot FROM ledger_capacity_reservations WHERE job_id=?',captured.jobId).toArray();
+      if (attempt.length!==1 || capacity.length!==1 || attempt[0].path!==captured.path || attempt[0].version!==captured.version ||
+          attempt[0].account_id!==captured.accountId.toLowerCase() || attempt[0].token_id!==captured.serviceTokenId.toLowerCase() ||
+          attempt[0].admission_id!==captured.admission.id || attempt[0].receipt!==null || attempt[0].settled!==0 ||
+          capacity[0].path!==captured.path || capacity[0].version!==captured.version || capacity[0].admission_id!==captured.admission.id || capacity[0].attempt_slot!==0) fail('issuer claim differs');
+    });
+  }
   async recordReceipt(input: WithAdmission<{jobId:string;digest:string;expectedRevision:number;intentDigest:string}>): Promise<void> {
     if (input?.admission?.kind!=='issuer-v2-dispatch' || !name(input.jobId) || !version(input.expectedRevision) || !tag.test(input.digest)) fail('invalid receipt');
     const action=await this.#intent('receipt',input.jobId,[input.digest],input.intentDigest);
