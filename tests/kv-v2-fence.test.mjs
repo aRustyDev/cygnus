@@ -982,3 +982,37 @@ test('replacement Vault reader is pinned to a single path and job',async()=>{
  assert.throws(()=>r.read({path:'other'}),/path differs/);assert.throws(()=>r.getReceipt({path:'target/path',jobId:'other',version:1}),/receipt differs/);
  assert.deepEqual(await r.read({path:'target/path'}),{path:'target/path'});assert.deepEqual(await r.getReceipt({path:'target/path',jobId:'job',version:1}),{path:'target/path',jobId:'job',version:1});assert.equal(reads,2);assert.equal(r.recordIssuerReceipt,undefined);
 });
+
+test('interrupted ordinary write records keyed intent and observes a staged value without publishing or restaging', async () => {
+  const {f,control}=await actualLedgerFixture(true),items=new Map();let creates=0;
+  f.env.ADAPTER={async findStagedVersion({operationId}){return items.has(operationId)?{itemId:operationId}:null;},async findAfterLocalStage({operationId}){return items.has(operationId)?{itemId:operationId}:null;},async stageVersion({operationId,data}){creates++;items.set(operationId,structuredClone(data));throw Error('lost stage response');},async readVersion({itemId}){return {data:items.get(itemId)};}};
+  const api=new KVWorkerV2({}, {VAULT:{getByName:()=>f.vault}});
+  await assert.rejects(api.write({path:'key',cas:0,requestId:'operation',data:{value:'secret'}}),/lost stage response/);
+  const intent=f.db.prepare('SELECT * FROM v2_write_intents').get();assert.equal(intent.operation_id,'operation');assert.equal(intent.cas,0);assert.ok(!JSON.stringify(intent).includes('secret'));
+  await control.pause();const restarted=new VaultV2(f.context,f.env);await Promise.all(f.startups);
+  assert.deepEqual(await restarted.inspectInterruptedWrite(),{outcome:'found',path:'key',operationId:'operation',version:1});
+  assert.equal(creates,1);assert.equal((await control.status()).outstanding,1);assert.equal(f.db.prepare('SELECT dirty FROM v2_vault_head').get().dirty,1);assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM versions').get().n,0);
+});
+
+test('interrupted write observation fails closed for missing, ambiguous or altered stages and changed intent', async () => {
+  for(const mode of ['missing','ambiguous','changed','intent']) {
+    const {f,control}=await actualLedgerFixture(true);let creates=0;
+    f.env.ADAPTER={async findStagedVersion(){if(!creates)return null;if(mode==='missing')return null;if(mode==='ambiguous')throw Error('ambiguous staged operation');return {itemId:'item'};},async findAfterLocalStage(){if(mode==='missing')return null;if(mode==='ambiguous')throw Error('ambiguous staged operation');return {itemId:'item'};},async stageVersion(){creates++;throw Error('lost stage response');},async readVersion(){return {data:{value:mode==='changed'?'wrong':'secret'}};}};
+    const api=new KVWorkerV2({}, {VAULT:{getByName:()=>f.vault}});
+    await assert.rejects(api.write({path:'key',requestId:'operation',data:{value:'secret'}}),/lost stage response/);await control.pause();
+    if(mode==='intent') f.db.prepare("UPDATE v2_write_intents SET cas=12").run();
+    const restarted=new VaultV2(f.context,f.env);await Promise.all(f.startups);
+    if(mode==='missing') assert.equal((await restarted.inspectInterruptedWrite()).outcome,'unconfirmed');
+    else await assert.rejects(restarted.inspectInterruptedWrite(),/ambiguous|staged content differs|write intent differs/,mode);
+    assert.equal(creates,1);assert.equal((await control.status()).outstanding,1);assert.equal(f.db.prepare('SELECT dirty FROM v2_vault_head').get().dirty,1);
+  }
+});
+
+test('observation cannot overtake a delayed stage request', async () => {
+  const {f,control}=await actualLedgerFixture(true);let entered,release,creates=0;
+  const started=new Promise(resolve=>{entered=resolve;}),hold=new Promise(resolve=>{release=resolve;});
+  f.env.ADAPTER={async findStagedVersion(){return null;},async stageVersion(){creates++;entered();await hold;throw Error('lost stage');},async readVersion(){throw Error('unused');}};
+  const api=new KVWorkerV2({}, {VAULT:{getByName:()=>f.vault}}),writing=api.write({path:'key',requestId:'operation',data:{value:'secret'}});
+  await started;await control.pause();await assert.rejects(f.vault.inspectInterruptedWrite(),/admission in flight/);release();await assert.rejects(writing,/lost stage/);
+  assert.equal(creates,1);assert.equal((await control.status()).outstanding,1);
+});

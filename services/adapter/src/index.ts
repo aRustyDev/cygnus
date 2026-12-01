@@ -141,6 +141,12 @@ export default class PasswordAdapter extends WorkerEntrypoint<Env> {
     return this.call("find", input);
   }
 
+  // Orders only against stage calls already received by the current container.
+  // It is observation, never proof of remote request absence or quiescence.
+  findAfterLocalStage(input: { operationId: string }): Promise<{ itemId: string } | null> {
+    return this.call("find-after-local-stage", input);
+  }
+
   readVersion(input: { itemId: string }): Promise<{ data: SecretData }> {
     return this.call("read", input);
   }

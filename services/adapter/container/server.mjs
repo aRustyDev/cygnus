@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import sdk from "@1password/sdk";
 import { readJsonBody } from "./body.mjs";
+import { createStageQueue } from "./stage-queue.mjs";
 
 const vaultId = process.env.OP_VAULT_ID;
 const token = process.env.OP_SERVICE_ACCOUNT_TOKEN;
@@ -65,12 +66,11 @@ async function read(itemId) {
 }
 
 // Serialize creation inside the bridge so simultaneous attempts see the same item.
-let staging = Promise.resolve();
-async function serializedStage(input) {
-  const result = staging.then(() => stage(input));
-  staging = result.then(() => undefined, () => undefined);
-  return result;
-}
+const stageQueue = createStageQueue();
+async function serializedStage(input) { return stageQueue(() => stage(input)); }
+// Local-process ordering only. This cannot prove an in-flight remote create
+// did not outlive a container restart or a request waiting outside the queue.
+async function findAfterLocalStage(input) { return stageQueue(() => find(input.operationId)); }
 
 createServer(async (request, response) => {
   response.setHeader("Cache-Control", "no-store");
@@ -79,7 +79,7 @@ createServer(async (request, response) => {
     return;
   }
   response.setHeader("Content-Type", "application/json");
-  if (request.method !== "POST" || !["/stage", "/find", "/read"].includes(request.url)) {
+  if (request.method !== "POST" || !["/stage", "/find", "/find-after-local-stage", "/read"].includes(request.url)) {
     response.writeHead(404).end(JSON.stringify({ error: "not found" }));
     return;
   }
@@ -88,6 +88,7 @@ createServer(async (request, response) => {
     let result;
     if (request.url === "/stage") result = await serializedStage(input);
     if (request.url === "/find") result = await find(input.operationId);
+    if (request.url === "/find-after-local-stage") result = await findAfterLocalStage(input);
     if (request.url === "/read") result = await read(input.itemId);
     response.writeHead(200).end(JSON.stringify(result));
   } catch {

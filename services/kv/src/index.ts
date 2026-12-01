@@ -11,6 +11,7 @@ type BootstrapSnapshot = { path: string; currentVersion: number; managed: boolea
 type VaultEnv = { INTEGRITY_KEY: string; VAULT: DurableObjectNamespace<Vault>; ADAPTER: Fetcher & {
   stageVersion(input: { operationId: string; path: string; version: number; data: SecretData }): Promise<{ itemId: string }>;
   findStagedVersion(input: { operationId: string }): Promise<{ itemId: string } | null>;
+  findAfterLocalStage?(input: { operationId: string }): Promise<{ itemId: string } | null>;
   readVersion(input: { itemId: string }): Promise<{ data: SecretData }>;
 }; MIGRATION_OPERATIONS?: {
   sourceState(input: { id: string; epoch: number }): Promise<{epoch:number;bookmark:string;end:number;maintenance:true;outstanding:1}>;

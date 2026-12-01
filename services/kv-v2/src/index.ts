@@ -82,6 +82,7 @@ export class VaultV2 extends Vault {
       const v2Schema=[
         'CREATE TABLE v2_vault_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), namespace TEXT NOT NULL)',
         'CREATE TABLE v2_vault_admission (singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL, kind TEXT NOT NULL, capability TEXT NOT NULL, epoch INTEGER, phase TEXT NOT NULL)',
+        'CREATE TABLE v2_write_intents (singleton INTEGER PRIMARY KEY CHECK(singleton=1), admission_id TEXT NOT NULL, path TEXT NOT NULL, operation_id TEXT NOT NULL, cas INTEGER, digest TEXT NOT NULL, previous_revision INTEGER NOT NULL, previous_digest TEXT NOT NULL, tag TEXT NOT NULL)',
         'CREATE TABLE v2_vault_head (singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL, digest TEXT NOT NULL, state_digest TEXT NOT NULL, dirty INTEGER NOT NULL)',
         'CREATE TABLE v2_vault_commit_intents (singleton INTEGER PRIMARY KEY CHECK(singleton=1), admission_id TEXT NOT NULL, previous_revision INTEGER NOT NULL, previous_digest TEXT NOT NULL, state_digest TEXT NOT NULL, intents_commitment TEXT NOT NULL)',
         'CREATE TABLE v2_capacity_reservations (path TEXT PRIMARY KEY, job_id TEXT UNIQUE NOT NULL, version INTEGER NOT NULL, remaining INTEGER NOT NULL)',
@@ -156,6 +157,12 @@ export class VaultV2 extends Vault {
     }
     return 'hmac-sha256:v2:' + chain;
   }
+  async #writeIntentTag(admission:Admission, value:{path:string;operationId:string;cas:number|null;digest:string}, head:{revision:number;digest:string}):Promise<string> {
+    const key=await crypto.subtle.importKey('raw',Uint8Array.from(atob(this.#env().V2_VAULT_STATE_KEY),c=>c.charCodeAt(0)),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+    const payload=JSON.stringify(['cygnus.v2-vault-write-intent.v1',this.#env().V2_VAULT_NAMESPACE,admission.id,admission.kind,admission.epoch,head.revision,head.digest,value.path,value.operationId,value.cas,value.digest]);
+    const sig=await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(payload));
+    return 'hmac-sha256:v2:'+Array.from(new Uint8Array(sig),x=>x.toString(16).padStart(2,'0')).join('');
+  }
   #ledgerIntents(): Array<{admission_id:string;revision:number;step:string;operation_id:string;intent_digest:string;phase:string}> {
     return this.ctx.storage.sql.exec<{admission_id:string;revision:number;step:string;operation_id:string;intent_digest:string;phase:string}>('SELECT admission_id,revision,step,operation_id,intent_digest,phase FROM v2_ledger_intents ORDER BY admission_id,revision').toArray();
   }
@@ -166,7 +173,7 @@ export class VaultV2 extends Vault {
     return 'hmac-sha256:v2:'+Array.from(new Uint8Array(sig),x=>x.toString(16).padStart(2,'0')).join('');
   }
   #empty(): boolean {
-    for (const table of ['paths','versions','pending','audit_outbox','operations','stage_attempts','rotation_receipts','publication_outbox','deletion_outbox','quarantined_paths','v2_capacity_reservations','v2_cancel_intents','v2_ledger_intents','v2_issuer_receipt_intents','v2_issuer_receipt_absences','v2_vault_commit_intents']) {
+    for (const table of ['paths','versions','pending','audit_outbox','operations','stage_attempts','rotation_receipts','publication_outbox','deletion_outbox','quarantined_paths','v2_capacity_reservations','v2_cancel_intents','v2_ledger_intents','v2_issuer_receipt_intents','v2_issuer_receipt_absences','v2_vault_commit_intents','v2_write_intents']) {
       if (this.ctx.storage.sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).toArray().length) return false;
     }
     return true;
@@ -190,11 +197,11 @@ export class VaultV2 extends Vault {
   // cleanup operations remain available when the namespace is at capacity.
   #capacity(kind: string, input?: {path:string;jobId:string;version?:number}): void {
     const growth: Record<string,number>={reserve:2,commit:6,delete:4,processDeletion:3,markManaged:2,quarantine:2,cancelRotation:1,recordRotationReceipt:2,beginStage:1,
-      'v2-write':9,'v2-recover':6,'v2-promote':6,'v2-reserveRotation':11,'v2-cancelRotation':1};
+      'v2-write':10,'v2-recover':6,'v2-promote':6,'v2-reserveRotation':11,'v2-cancelRotation':1};
     const allowedWithoutGrowth=new Set(['ackPublication','cancelUnstarted','ackAudit','rearm']);
     if (!(kind in growth) && !allowedWithoutGrowth.has(kind)) throw new LocalRejection('conflict: unsupported v2 mutation');
     if (!(kind in growth)) return;
-    const tables=['paths','versions','pending','audit_outbox','operations','stage_attempts','rotation_receipts','publication_outbox','deletion_outbox','quarantined_paths','v2_capacity_reservations','v2_cancel_intents','v2_ledger_intents','v2_issuer_receipt_intents','v2_issuer_receipt_absences'];
+    const tables=['paths','versions','pending','audit_outbox','operations','stage_attempts','rotation_receipts','publication_outbox','deletion_outbox','quarantined_paths','v2_capacity_reservations','v2_cancel_intents','v2_ledger_intents','v2_issuer_receipt_intents','v2_issuer_receipt_absences','v2_write_intents'];
     const rows=tables.map(table => this.ctx.storage.sql.exec<{n:number}>(`SELECT COUNT(*) AS n FROM ${table}`).toArray()[0]);
     const total=rows.reduce((sum,row) => sum+row.n,0);
     const reserves=this.ctx.storage.sql.exec<{n:number}>('SELECT COALESCE(SUM(remaining),0) AS n FROM v2_capacity_reservations').toArray()[0]?.n;
@@ -383,11 +390,20 @@ export class VaultV2 extends Vault {
       }
       let previous: {revision:number;digest:string;state_digest:string;dirty:number};
       let cancelIntent: {path:string;jobId:string;version:number;ledgerRevision:number} | null=null;
+      let writeIntent: {path:string;operationId:string;cas:number|null;digest:string;tag:string} | null=null;
       try {
         previous=await this.#assertHistory(() => this.#env().V2_VAULT_ADMISSIONS.assertEpoch(admission));
         this.#preflight(kind,input);
         const capacityInput = input && typeof input==='object' && 'path' in input && ('jobId' in input || 'operationId' in input) ? {path:String(input.path),jobId:String('jobId' in input ? input.jobId : input.operationId)} : undefined;
         this.#capacity(kind,capacityInput);
+        if (kind==='v2-write') {
+          const value=input as {path:string;requestId:string;cas?:number;contentDigest:string};
+          if (!/^hmac-sha256:v2:[0-9a-f]{64}$/.test(value.contentDigest) || !value.requestId) throw new LocalRejection('invalid: write intent');
+          const intent={path:value.path,operationId:value.requestId,cas:value.cas ?? null,digest:value.contentDigest};
+          writeIntent={...intent,tag:await this.#writeIntentTag(admission,intent,previous)};
+          await this.#env().V2_VAULT_ADMISSIONS.assertEpoch(admission);
+          if (JSON.stringify(this.#head())!==JSON.stringify(previous)) fail('write intent changed');
+        }
         if (kind==='v2-cancelRotation') {
           const target=input as {path:string;jobId:string};
           const pending=super.pending({path:target.path});
@@ -410,6 +426,7 @@ export class VaultV2 extends Vault {
       this.ctx.storage.transactionSync(() => {
         if (JSON.stringify(this.#head())!==JSON.stringify(previous)) fail('head changed');
         this.ctx.storage.sql.exec('UPDATE v2_vault_head SET dirty=1 WHERE singleton=1');
+        if (writeIntent) this.ctx.storage.sql.exec('INSERT INTO v2_write_intents VALUES (1,?,?,?,?,?,?,?,?)',admission.id,writeIntent.path,writeIntent.operationId,writeIntent.cas,writeIntent.digest,previous.revision,previous.digest,writeIntent.tag);
         if (cancelIntent) this.ctx.storage.sql.exec('INSERT INTO v2_cancel_intents VALUES (1,?,?,?,?)',cancelIntent.path,cancelIntent.jobId,cancelIntent.version,cancelIntent.ledgerRevision);
       });
       // The persisted dirty marker precedes all state mutations and external
@@ -437,6 +454,7 @@ export class VaultV2 extends Vault {
         if (!head || head.revision!==previous.revision || head.digest!==previous.digest || head.state_digest!==previous.state_digest || head.dirty!==1) fail('head changed');
         this.ctx.storage.sql.exec('UPDATE v2_vault_head SET revision=?,digest=?,state_digest=?,dirty=0 WHERE singleton=1',next.revision,next.digest,stateDigest);
         this.ctx.storage.sql.exec("DELETE FROM v2_ledger_intents WHERE admission_id=? AND phase='acknowledged'",admission.id);
+        this.ctx.storage.sql.exec('DELETE FROM v2_write_intents WHERE singleton=1 AND admission_id=?',admission.id);
         this.ctx.storage.sql.exec('DELETE FROM v2_vault_commit_intents WHERE singleton=1 AND admission_id=?',admission.id);
         this.ctx.storage.sql.exec("UPDATE v2_vault_admission SET phase='finishing' WHERE singleton=1");
       });
@@ -535,11 +553,49 @@ export class VaultV2 extends Vault {
         if (JSON.stringify(this.#head())!==JSON.stringify(head) || JSON.stringify(this.#local())!==JSON.stringify(local) || JSON.stringify(this.ctx.storage.sql.exec('SELECT admission_id,previous_revision,previous_digest,state_digest,intents_commitment FROM v2_vault_commit_intents').toArray())!==JSON.stringify(rows) || JSON.stringify(this.#ledgerIntents())!==JSON.stringify(intents)) fail('completed mutation changed');
         this.ctx.storage.sql.exec('UPDATE v2_vault_head SET revision=?,digest=?,state_digest=?,dirty=0 WHERE singleton=1',revision,next.digest,row.state_digest);
         this.ctx.storage.sql.exec('DELETE FROM v2_ledger_intents WHERE admission_id=?',admission.id);
+        this.ctx.storage.sql.exec('DELETE FROM v2_write_intents WHERE singleton=1 AND admission_id=?',admission.id);
         this.ctx.storage.sql.exec('DELETE FROM v2_vault_commit_intents WHERE singleton=1 AND admission_id=?',admission.id);
         this.ctx.storage.sql.exec("UPDATE v2_vault_admission SET phase='finishing' WHERE singleton=1");
       });
       await this.#finish(admission);
       return {revision};
+    } finally { this.#inFlight=false; }
+  }
+
+  /** Read-only staging evidence. An observed item does not prove that a
+   * delayed bridge create is quiescent and therefore does not authorize
+   * publication or release. Missing and ambiguous results remain fenced. */
+  async inspectInterruptedWrite():Promise<{outcome:'found'|'unconfirmed';path:string;operationId:string;version:number}> {
+    if (this.#inFlight || this.#issuerInFlight) fail('admission in flight');
+    this.#inFlight=true;
+    try {
+      const local=this.#local(),head=this.#head();
+      const rows=this.ctx.storage.sql.exec<{admission_id:string;path:string;operation_id:string;cas:number|null;digest:string;previous_revision:number;previous_digest:string;tag:string}>('SELECT admission_id,path,operation_id,cas,digest,previous_revision,previous_digest,tag FROM v2_write_intents').toArray();
+      const row=rows[0];
+      if (!local || local.phase!=='active' || !local.epoch || !head?.dirty || rows.length!==1 || row.admission_id!==local.id || row.previous_revision!==head.revision || row.previous_digest!==head.digest || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(row.digest)) fail('write intent unavailable');
+      const admission:Admission={id:local.id,kind:local.kind,epoch:local.epoch,capability:local.capability};
+      if (row.tag!==await this.#writeIntentTag(admission,{path:row.path,operationId:row.operation_id,cas:row.cas,digest:row.digest},head)) fail('write intent differs');
+      const pending=super.pending({path:row.path});
+      const current=this.ctx.storage.sql.exec<{current_version:number;managed:number}>('SELECT current_version,managed FROM paths WHERE path=?',row.path).toArray()[0];
+      if (!pending || pending.operation_id!==row.operation_id || pending.kind!=='write' || pending.digest!==row.digest || current?.managed || pending.version!==(current?.current_version ?? 0)+1 || (row.cas!==null && row.cas!==(current?.current_version ?? 0))) fail('write reservation differs');
+      const proof=this.#env().V2_VAULT_RECONCILE_PROOF;
+      const check=async()=>{
+        await proof.assertReconcile(admission);
+        const remote=await this.#env().V2_VAULT_HISTORY.current();
+        if (!remote || remote.revision!==head.revision || remote.digest!==head.digest || remote.stateDigest!==head.state_digest || JSON.stringify(this.#head())!==JSON.stringify(head) || JSON.stringify(this.#local())!==JSON.stringify(local) || JSON.stringify(super.pending({path:row.path}))!==JSON.stringify(pending) || JSON.stringify(this.ctx.storage.sql.exec('SELECT admission_id,path,operation_id,cas,digest,previous_revision,previous_digest,tag FROM v2_write_intents').toArray())!==JSON.stringify(rows)) fail('write evidence changed');
+      };
+      await check();
+      const find=this.env.ADAPTER.findAfterLocalStage?.bind(this.env.ADAPTER);
+      if (!find) fail('ordered staging observation unavailable');
+      const staged=await find({operationId:row.operation_id});
+      if (!staged) { await check();return {outcome:'unconfirmed',path:row.path,operationId:row.operation_id,version:pending.version}; }
+      if (typeof staged.itemId!=='string' || !staged.itemId || staged.itemId.length>512) fail('staged item ID exceeds metadata capacity');
+      const actual=await this.env.ADAPTER.readVersion({itemId:staged.itemId});
+      if (!await verifySecret(this.env.INTEGRITY_KEY,row.path,actual.data,row.digest,0,row.operation_id)) fail('staged content differs');
+      const again=await find({operationId:row.operation_id});
+      if (!again || again.itemId!==staged.itemId) fail('staged item changed');
+      await check();
+      return {outcome:'found',path:row.path,operationId:row.operation_id,version:pending.version};
     } finally { this.#inFlight=false; }
   }
 
@@ -617,8 +673,9 @@ export class VaultV2 extends Vault {
   }
 
   async writeValue(input: {path:string;data:Record<string,unknown>;cas?:number;requestId?:string}) {
+    const operationId=input.requestId ?? crypto.randomUUID();
+    const contentDigest=await signSecret(this.env.INTEGRITY_KEY,input.path,input.data,0,operationId);
     return this.guardMutation('v2-write', async () => {
-      const operationId=input.requestId ?? crypto.randomUUID();
       // This check is inside the exclusive admission and precedes all provider
       // side effects, so a CAS rejection can be safely journaled and released.
       const completedBefore=super.completed({operationId});
@@ -628,7 +685,6 @@ export class VaultV2 extends Vault {
         if (current?.managed) throw new LocalRejection('forbidden: managed credential');
         if (input.cas!==undefined && (!Number.isSafeInteger(input.cas) || input.cas<0 || input.cas!==(current?.current_version ?? 0))) throw new LocalRejection('conflict: check-and-set failed');
       }
-      const contentDigest=await signSecret(this.env.INTEGRITY_KEY,input.path,input.data,0,operationId);
       const completed=super.completed({operationId});
       if (completed) {
         if (completed.path!==input.path) throw new LocalRejection('conflict: operation ID reused');
@@ -657,7 +713,7 @@ export class VaultV2 extends Vault {
       const digest=await signSecret(this.env.INTEGRITY_KEY,input.path,actual.data,reservation.version,staged.itemId);
       const row=await this.commitAdmitted({path:input.path,operationId,itemId:staged.itemId,digest,pendingDigest:contentDigest});
       return {created_time:row.created_at,deletion_time:row.deleted_at ?? '',destroyed:false,version:row.version};
-    }, input);
+    }, {...input,requestId:operationId,contentDigest});
   }
   async recoverValue(input: {path:string}) {
     return this.guardMutation('v2-recover', async () => {
@@ -909,6 +965,7 @@ export class AuditKVV2 extends WorkerEntrypoint<ProofEnv> {
 /** Bind only to the maintenance recovery coordinator. */
 export class VaultLedgerRecovery extends WorkerEntrypoint<ProofEnv> {
   reconcileLedgerIntent() { return this.env.VAULT.getByName('default').reconcileV2LedgerIntent(); }
+  inspectInterruptedWrite() { return this.env.VAULT.getByName('default').inspectInterruptedWrite(); }
   reconcileCompletedMutation() { return this.env.VAULT.getByName('default').reconcileCompletedV2Mutation(); }
   reconcileIssuerReceipt(input: {admission:Admission;path:string;jobId:string;version:number;digest:string}) { return this.env.VAULT.getByName('default').reconcileV2IssuerReceipt(input); }
   fenceAbsentIssuerReceipt(input: {admission:Admission;path:string;jobId:string;version:number;digest:string}) { return this.env.VAULT.getByName('default').fenceAbsentIssuerReceipt(input); }
