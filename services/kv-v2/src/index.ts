@@ -19,7 +19,7 @@ type LegacyLedger = ConstructorParameters<typeof Vault>[1]['OPERATIONS'];
 type MutationKind = 'preparePublication'|'completePublication'|'prepareDeletion'|'completeDeletion';
 type LedgerFn<K extends keyof LegacyLedger> = LegacyLedger[K] extends (input: infer I) => infer R ? (input: I & {admission: Admission} & (K extends MutationKind ? {expectedRevision:number;intentDigest:string} : object)) => R : never;
 type V2Ledger = { [K in Exclude<keyof LegacyLedger,'begin'|'finish'|'status'>]: LedgerFn<K> } & { assertNeverIssued(input: {admission:Admission;path:string;jobId:string;version:number}): Promise<void>; nextRevision(input: {admission:Admission}): Promise<number>; verifyCommittedBatch(input: {admission:Admission;intents:Array<{revision:number;step:string;intentDigest:string}>}): Promise<void>; fenceNeverIssued(input: {admission:Admission;path:string;jobId:string;version:number;expectedRevision:number;intentDigest:string}): Promise<void>; reconcile(input: {admission:Admission;expectedRevision:number;step:string;intentDigest:string}): Promise<void>; fenceAbsent(input: {admission:Admission;expectedRevision:number;step:string;intentDigest:string;jobId:string}): Promise<void> };
-type ExtraEnv = { V2_VAULT_RECEIPT_SIGNING_KEY: string; V2_ISSUER_RECONCILE_PROOF: {assertReconcile(input:Admission):Promise<void>}; V2_VAULT_RECONCILE_PROOF: {assertReconcile(input:Admission):Promise<void>}; V2_LEDGER: V2Ledger; V2_LEDGER_RECOVERY: Pick<V2Ledger,'reconcile'|'fenceAbsent'|'verifyCommittedBatch'>; V2_VAULT_NAMESPACE: string; V2_VAULT_STATE_KEY: string; V2_VAULT_ADMISSIONS: VaultAdmissions; V2_ISSUER_PROOF: { assertEpoch(input: Admission): Promise<void> };
+type ExtraEnv = { V2_VAULT_RECEIPT_SIGNING_KEY: string; V2_ISSUER_RECONCILE_PROOF: {assertReconcile(input:Admission):Promise<void>}; V2_VAULT_RECONCILE_PROOF: {assertReconcile(input:Admission):Promise<void>}; V2_LEDGER: V2Ledger; V2_ISSUER_LEDGER: Pick<V2Ledger,'publicationHighWater'>; V2_STAGE:{stage(input:{admission:Admission;operationId:string;path:string;version:number;data:Record<string,unknown>}):Promise<{itemId:string}>}; V2_STAGE_RECEIPT:{assertIssuerReceipt(input:{admission:Admission;operationId:string;path:string;version:number;itemId:string;data:Record<string,unknown>}):Promise<void>}; V2_LEDGER_RECOVERY: Pick<V2Ledger,'reconcile'|'fenceAbsent'|'verifyCommittedBatch'>; V2_VAULT_NAMESPACE: string; V2_VAULT_STATE_KEY: string; V2_VAULT_ADMISSIONS: VaultAdmissions; V2_ISSUER_PROOF: { assertEpoch(input: Admission): Promise<void> };
   V2_MIGRATION_PROOF?:BoundMigrationProof; V2_VAULT_MIGRATION_ARCHIVE?:R2Bucket;
   V2_VAULT_HISTORY: {
     assertEmptyReady(input:{proof:string}):Promise<void>;
@@ -749,7 +749,7 @@ export class VaultV2 extends Vault {
 
   /** Private bridge proof for the currently executing ordinary write only.
    * This authorizes no retry and says nothing about earlier provider calls. */
-  async assertStage(input:{admission:Admission;operationId:string;path:string;version:number}):Promise<void> {
+  async assertStage(input:{admission:Admission;operationId:string;path:string;version:number;data:Record<string,unknown>}):Promise<void> {
     if (!input || input.admission?.kind!==KIND || typeof input.operationId!=='string' || !/^[A-Za-z0-9-]{1,128}$/.test(input.operationId) || typeof input.path!=='string' || !input.path || input.path.length>512 || !Number.isSafeInteger(input.version) || input.version<1) fail('invalid stage proof');
     const active=this.#activeAdmission, local=this.#local(),head=this.#head();
     if (!this.#inFlight || !active || JSON.stringify(active)!==JSON.stringify(input.admission) || !local || local.phase!=='active' || local.id!==active.id || local.epoch!==active.epoch || local.capability!==active.capability || !head?.dirty) fail('stage admission unavailable');
@@ -758,7 +758,7 @@ export class VaultV2 extends Vault {
     if (rows.length!==1 || row.admission_id!==active.id || row.path!==input.path || row.operation_id!==input.operationId || row.previous_revision!==head.revision || row.previous_digest!==head.digest || !pending || pending.path!==input.path || pending.operation_id!==input.operationId || pending.version!==input.version || pending.kind!=='write' || pending.digest!==row.digest || this.ctx.storage.sql.exec('SELECT operation_id FROM stage_attempts WHERE operation_id=?',input.operationId).toArray().length!==1) fail('stage reservation differs');
     const assert=()=>this.#env().V2_VAULT_ADMISSIONS.assertEpoch(input.admission);
     await assert();
-    if (row.tag!==await this.#writeIntentTag(active,{path:row.path,operationId:row.operation_id,cas:row.cas,digest:row.digest},head)) fail('stage intent differs');
+    if (row.tag!==await this.#writeIntentTag(active,{path:row.path,operationId:row.operation_id,cas:row.cas,digest:row.digest},head) || !input.data || typeof input.data!=='object' || Array.isArray(input.data) || !await verifySecret(this.env.INTEGRITY_KEY,input.path,input.data,row.digest,0,input.operationId)) fail('stage intent differs');
     const remote=await this.#env().V2_VAULT_HISTORY.current();await assert();
     if (!this.#inFlight || JSON.stringify(this.#activeAdmission)!==JSON.stringify(active) || JSON.stringify(this.#local())!==JSON.stringify(local) || JSON.stringify(this.#head())!==JSON.stringify(head) || JSON.stringify(super.pending({path:input.path}))!==JSON.stringify(pending) || JSON.stringify(this.ctx.storage.sql.exec('SELECT admission_id,path,operation_id,cas,digest,previous_revision,previous_digest,tag FROM v2_write_intents').toArray())!==JSON.stringify(rows) || !remote || remote.revision!==head.revision || remote.digest!==head.digest || remote.stateDigest!==head.state_digest) fail('stage proof changed');
   }
@@ -786,7 +786,7 @@ export class VaultV2 extends Vault {
     // Reserve space for the issuer receipt before a one-shot provider call.
     this.#capacity('recordRotationReceipt',{path:input.path,jobId:input.operationId,version:input.version});
     const before = check();
-    const highWater = await this.#env().V2_LEDGER.publicationHighWater({ path: input.path, admission: input.admission });
+    const highWater = await this.#env().V2_ISSUER_LEDGER.publicationHighWater({ path: input.path, admission: input.admission });
     if (!Number.isSafeInteger(highWater) || highWater < 0 || highWater >= input.version) fail('publication high-water differs');
     await this.#assertHistory(() => this.#env().V2_ISSUER_PROOF.assertEpoch(input.admission));
     await this.#env().V2_ISSUER_PROOF.assertEpoch(input.admission);
@@ -800,8 +800,21 @@ export class VaultV2 extends Vault {
     finally { this.#issuerInFlight=false; }
   }
 
+  /** Stage only the issuer payload bound to the committed receipt. */
+  async assertIssuerStage(input:{admission:Admission;operationId:string;path:string;version:number;data:Record<string,unknown>}):Promise<void> {
+    if(this.#issuerInFlight) fail('issuer proof in flight');this.#issuerInFlight=true;
+    try {
+      await this.#assertIssuerReservation(input);
+      const receipt=super.rotationReceipt({path:input.path,jobId:input.operationId,version:input.version});
+      if(!receipt || !input.data || typeof input.data!=='object' || Array.isArray(input.data) || !await verifySecret(this.env.INTEGRITY_KEY,input.path,input.data,receipt,input.version,`rotation-receipt:${input.operationId}`)) fail('issuer stage receipt differs');
+      await this.#assertHistory(()=>this.#env().V2_ISSUER_PROOF.assertEpoch(input.admission));
+      if(receipt!==super.rotationReceipt({path:input.path,jobId:input.operationId,version:input.version})) fail('issuer receipt changed');
+      await this.#env().V2_ISSUER_PROOF.assertEpoch(input.admission);
+    } finally {this.#issuerInFlight=false;}
+  }
+
   override async reserve(input: Parameters<Vault['reserve']>[0]): Promise<Awaited<ReturnType<Vault['reserve']>>> {
-    if (input.kind!=='rotation') return super.reserve(input);
+    if (input.kind!=='rotation') return fail('legacy raw write reservation disabled');
     return this.guardMutation('v2-reserveRotation', async () => {
       const row=await this.reserveAdmitted(input);
       if (super.completed({operationId:input.operationId})) return row;
@@ -811,6 +824,12 @@ export class VaultV2 extends Vault {
       return row;
     },input);
   }
+  // Public raw v1 staging RPCs cannot bypass the v2 fenced write path.
+  // writeValue/promoteManaged invoke the protected admitted helpers internally.
+  override async commit(_input:Parameters<Vault['commit']>[0]):Promise<Awaited<ReturnType<Vault['commit']>>> { return fail('legacy raw commit disabled'); }
+  override async beginStage(_input:Parameters<Vault['beginStage']>[0]):Promise<boolean> { return fail('legacy raw staging disabled'); }
+  override async cancelUnstarted(_input:Parameters<Vault['cancelUnstarted']>[0]):Promise<boolean> { return fail('legacy raw staging disabled'); }
+
   override async cancelRotation(input: {path:string;jobId:string}): Promise<void> {
     return this.guardMutation('v2-cancelRotation', async () => {
       const pending=super.pending({path:input.path});
@@ -864,13 +883,12 @@ export class VaultV2 extends Vault {
         if (!await this.cancelUnstartedAdmitted({path:input.path,operationId:previous.operation_id})) fail('pending write requires recovery');
       }
       const reservation=await this.reserveAdmitted({path:input.path,operationId,digest:contentDigest,kind:'write',cas:input.cas});
-      let staged=await this.env.ADAPTER.findStagedVersion({operationId});
-      if (!staged) {
-        if (!await this.beginStageAdmitted({path:input.path,operationId})) fail('staged item not yet confirmed');
-        // A lost response leaves both the v2 admission and dirty marker held;
-        // the provider request is never automatically repeated.
-        staged=await this.env.ADAPTER.stageVersion({operationId,path:input.path,version:reservation.version,data:input.data});
-      }
+      if (!await this.beginStageAdmitted({path:input.path,operationId})) fail('staged item not yet confirmed');
+      const admission=this.#activeAdmission;
+      if (!admission) fail('stage admission unavailable');
+      // Every create goes through the one-use fence; never infer safety from
+      // an eventually consistent provider lookup or repeat an uncertain call.
+      const staged=await this.#env().V2_STAGE.stage({admission,operationId,path:input.path,version:reservation.version,data:input.data});
       if (typeof staged.itemId!=='string' || !staged.itemId || staged.itemId.length>512) fail('staged item ID exceeds metadata capacity');
       const actual=await this.env.ADAPTER.readVersion({itemId:staged.itemId});
       if (!await verifySecret(this.env.INTEGRITY_KEY,input.path,actual.data,contentDigest,0,operationId)) fail('staged content differs');
@@ -879,19 +897,9 @@ export class VaultV2 extends Vault {
       return {created_time:row.created_at,deletion_time:row.deleted_at ?? '',destroyed:false,version:row.version};
     }, {...input,requestId:operationId,contentDigest});
   }
-  async recoverValue(input: {path:string}) {
-    return this.guardMutation('v2-recover', async () => {
-      const pending=super.pending(input);
-      if (!pending || pending.kind!=='write' || !pending.digest) fail('pending write not found');
-      const staged=await this.env.ADAPTER.findStagedVersion({operationId:pending.operation_id});
-      if (!staged) fail('staged item not confirmed');
-      if (typeof staged.itemId!=='string' || !staged.itemId || staged.itemId.length>512) fail('staged item ID exceeds ledger capacity');
-      const actual=await this.env.ADAPTER.readVersion({itemId:staged.itemId});
-      if (!await verifySecret(this.env.INTEGRITY_KEY,input.path,actual.data,pending.digest,0,pending.operation_id)) fail('pending content differs');
-      const digest=await signSecret(this.env.INTEGRITY_KEY,input.path,actual.data,pending.version,staged.itemId);
-      return this.commitAdmitted({path:input.path,operationId:pending.operation_id,itemId:staged.itemId,digest,pendingDigest:pending.digest});
-    }, input);
-  }
+  // An eventually consistent provider lookup cannot prove a fenced stage.
+  // Recovery remains disabled until a separate proof-driven protocol exists.
+  async recoverValue(_input: {path:string}):Promise<never> { return fail('legacy staged recovery disabled'); }
   async promoteManaged(input: {path:string;jobId:string;itemId:string;digest:string}) {
     return this.guardMutation('v2-promote', async () => {
       const actual=await this.env.ADAPTER.readVersion({itemId:input.itemId});
@@ -900,6 +908,8 @@ export class VaultV2 extends Vault {
       if (!version || !await verifySecret(this.env.INTEGRITY_KEY,input.path,actual.data,input.digest,version,input.itemId)) throw new LocalRejection('integrity: staged rotation content differs');
       const receipt=super.rotationReceipt({path:input.path,jobId:input.jobId,version});
       if (!receipt || !await verifySecret(this.env.INTEGRITY_KEY,input.path,actual.data,receipt,version,`rotation-receipt:${input.jobId}`)) throw new LocalRejection('integrity: rotation receipt missing or differs');
+      const admission=this.#activeAdmission;if(!admission) fail('stage receipt admission unavailable');
+      await this.#env().V2_STAGE_RECEIPT.assertIssuerReceipt({admission,operationId:input.jobId,path:input.path,version,itemId:input.itemId,data:actual.data});
       const row=await this.commitAdmitted({path:input.path,operationId:input.jobId,itemId:input.itemId,digest:input.digest,rotationReceipt:receipt});
       this.ctx.storage.sql.exec('DELETE FROM v2_capacity_reservations WHERE path=? AND job_id=?',input.path,input.jobId);
       return row;
@@ -1133,7 +1143,11 @@ export class VaultMigrationTargetV2 extends WorkerEntrypoint<ProofEnv> {
 }
 /** Bind only to the private adapter's ordinary stage gate. */
 export class OrdinaryStageProof extends WorkerEntrypoint<ProofEnv> {
-  assertStage(input:{admission:Admission;operationId:string;path:string;version:number}) { return this.env.VAULT.getByName('default').assertStage(input); }
+  assertStage(input:{admission:Admission;operationId:string;path:string;version:number;data:Record<string,unknown>}) { return this.env.VAULT.getByName('default').assertStage(input); }
+}
+/** Bind only to the issuer adapter's stage gate. */
+export class IssuerStageProof extends WorkerEntrypoint<ProofEnv> {
+  assertStage(input:{admission:Admission;operationId:string;path:string;version:number;data:Record<string,unknown>}) { return this.env.VAULT.getByName('default').assertIssuerStage(input); }
 }
 /** Bind only to the issuer Scheduler proof path, never to clients. */
 export class IssuerReservationProof extends WorkerEntrypoint<ProofEnv> {

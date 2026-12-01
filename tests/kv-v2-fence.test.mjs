@@ -32,6 +32,13 @@ const recoveryKeys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-2
 const recoveryPrivate=Buffer.from(await crypto.subtle.exportKey('pkcs8',recoveryKeys.privateKey)).toString('base64');
 const recoveryPublic=Buffer.from(await crypto.subtle.exportKey('spki',recoveryKeys.publicKey)).toString('base64');
 
+// Fixture-only access exercises the inherited admitted primitives; none of
+// these methods exists on the deployed VaultV2 RPC surface.
+class VaultFixture extends VaultV2 {
+ fixtureReserve(input){return this.guardMutation('reserve',()=>this.reserveAdmitted(input),input);}
+ fixtureCommit(input){return this.guardMutation('commit',()=>this.commitAdmitted(input),input);}
+ fixtureBeginStage(input){return this.guardMutation('beginStage',()=>this.beginStageAdmitted(input),input);}
+}
 async function fixture(legacyState = false, realHistory = false, options = {}) {
   const db = new DatabaseSync(':memory:');
   if (legacyState) db.exec("CREATE TABLE paths (path TEXT PRIMARY KEY, current_version INTEGER NOT NULL DEFAULT 0, managed INTEGER NOT NULL DEFAULT 0); INSERT INTO paths VALUES ('legacy',1,0);");
@@ -60,7 +67,9 @@ async function fixture(legacyState = false, realHistory = false, options = {}) {
   v2Ledger.assertNeverIssued=async ({admission})=>{await gate.assertEpoch(admission);};
   v2Ledger.nextRevision=async ({admission})=>{await gate.assertEpoch(admission);return ledgerRevision+1;};
   v2Ledger.fenceNeverIssued=async ({admission})=>{await gate.assertEpoch(admission);ledgerRevision++;};
-  const env = { V2_VAULT_RECEIPT_SIGNING_KEY:recoveryPrivate, V2_LEDGER:v2Ledger, V2_LEDGER_RECOVERY:v2Ledger, INTEGRITY_KEY:Buffer.alloc(32,7).toString('base64'), ADAPTER:{ async readVersion() { throw Error('unconfigured adapter'); } }, V2_VAULT_STATE_KEY: Buffer.alloc(32,3).toString('base64'), V2_VAULT_NAMESPACE: 'sha256:' + '1'.repeat(64), OPERATIONS: legacy, RECOVERY_OPERATIONS: {}, V2_VAULT_ADMISSIONS: gate, V2_ISSUER_PROOF: { assertEpoch: gate.assertEpoch.bind(gate) }, V2_VAULT_HISTORY: { head:null, async assertEmptyReady() {}, async assertRecoveryReady() {}, async bootstrap({stateDigest}) { return this.head={revision:0,digest:'hmac-sha256:v2:'+'1'.repeat(64),stateDigest}; }, async current() { return this.head; }, async record({revision,stateDigest}) { return this.head={revision,digest:'hmac-sha256:v2:'+(revision%10).toString().repeat(64),stateDigest}; } } };
+  const env = { V2_VAULT_RECEIPT_SIGNING_KEY:recoveryPrivate, V2_LEDGER:v2Ledger, V2_ISSUER_LEDGER:v2Ledger, V2_LEDGER_RECOVERY:v2Ledger, INTEGRITY_KEY:Buffer.alloc(32,7).toString('base64'), ADAPTER:{ async readVersion() { throw Error('unconfigured adapter'); } }, V2_VAULT_STATE_KEY: Buffer.alloc(32,3).toString('base64'), V2_VAULT_NAMESPACE: 'sha256:' + '1'.repeat(64), OPERATIONS: legacy, RECOVERY_OPERATIONS: {}, V2_VAULT_ADMISSIONS: gate, V2_ISSUER_PROOF: { assertEpoch: gate.assertEpoch.bind(gate) }, V2_VAULT_HISTORY: { head:null, async assertEmptyReady() {}, async assertRecoveryReady() {}, async bootstrap({stateDigest}) { return this.head={revision:0,digest:'hmac-sha256:v2:'+'1'.repeat(64),stateDigest}; }, async current() { return this.head; }, async record({revision,stateDigest}) { return this.head={revision,digest:'hmac-sha256:v2:'+(revision%10).toString().repeat(64),stateDigest}; } } };
+  env.V2_STAGE={stage: input=>env.ADAPTER.stageVersion(input)};
+  env.V2_STAGE_RECEIPT={async assertIssuerReceipt(input){await gate.assertEpoch(input.admission);}};
   let historyArchive;
   if (realHistory) {
     const journalDb = new DatabaseSync(':memory:'), journal=new Map();
@@ -69,7 +78,7 @@ async function fixture(legacyState = false, realHistory = false, options = {}) {
     historyArchive={archive,journal,journalDb};
     env.V2_VAULT_HISTORY = new V2VaultAuthority(journalStorage,archive,{assertEpoch:gate.assertEpoch.bind(gate)},env.V2_VAULT_NAMESPACE,Buffer.alloc(32,8).toString('base64'),recoveryPublic);
   }
-  const vault = new VaultV2(context, env);
+  const vault = new VaultFixture(context, env);
   try { await Promise.all(startups); } catch (e) { options.onFailure?.(db); throw e; }
   return { vault, db, gate, legacy, env, startups, context, historyArchive, issuer: async (jobId='job') => gate.begin({ id: `issuer:${jobId}`,  kind: 'issuer-v2-dispatch', capability: 'cap:v1:' + 'a'.repeat(64) }), pause() { paused = true; }, state: () => current };
 }
@@ -103,7 +112,7 @@ test('unknown mutation outcome stays admitted and cannot be blindly released', a
   const f=await fixture();
   await f.vault.bootstrapEmpty();
   f.legacy.publicationHighWater = async () => { throw Error('lost remote outcome'); };
-  await assert.rejects(f.vault.reserve({ path:'key', operationId:'op', kind:'write', digest:'x' }), /lost remote outcome/);
+  await assert.rejects(f.vault.fixtureReserve({ path:'key', operationId:'op', kind:'write', digest:'x' }), /lost remote outcome/);
   assert.equal(f.state().kind, 'vault-v2-mutation');
   await assert.rejects(f.vault.reconcileV2Admission(), /independent reconciliation/);
   await assert.rejects(f.issuer(), /unavailable/);
@@ -153,9 +162,9 @@ test('a restored stale Vault reservation cannot pass independent history proof',
 test('real history authority and Vault fence capture publication without nested admissions', async () => {
   const f=await fixture(false,true);
   await f.vault.bootstrapEmpty();
-  await f.vault.reserve({path:'key',operationId:'write',kind:'write',digest:'pending'});
-  await f.vault.beginStage({path:'key',operationId:'write'});
-  await f.vault.commit({path:'key',operationId:'write',itemId:'item',digest:'tag',pendingDigest:'pending'});
+  await f.vault.fixtureReserve({path:'key',operationId:'write',kind:'write',digest:'pending'});
+  await f.vault.fixtureBeginStage({path:'key',operationId:'write'});
+  await f.vault.fixtureCommit({path:'key',operationId:'write',itemId:'item',digest:'tag',pendingDigest:'pending'});
   const row=f.db.prepare("SELECT * FROM versions WHERE path='key'").get();
   assert.equal(row.version,1);
   assert.throws(() => f.vault.get({path:'key'}),/legacy reads disabled/);
@@ -169,8 +178,8 @@ test('real history authority and Vault fence capture publication without nested 
 test('fenced read holds admission through adapter and never returns bytes after history changes', async () => {
   const f=await fixture(false,true); await f.vault.bootstrapEmpty();
   const data={token:'sensitive-value'}, tag=await signSecret(f.env.INTEGRITY_KEY,'key',data,1,'item');
-  await f.vault.reserve({path:'key',operationId:'write',kind:'write',digest:'pending'});
-  await f.vault.commit({path:'key',operationId:'write',itemId:'item',digest:tag,pendingDigest:'pending'});
+  await f.vault.fixtureReserve({path:'key',operationId:'write',kind:'write',digest:'pending'});
+  await f.vault.fixtureCommit({path:'key',operationId:'write',itemId:'item',digest:tag,pendingDigest:'pending'});
   let entered,release; const waiting=new Promise(r=>release=r), started=new Promise(r=>entered=r);
   f.env.ADAPTER.readVersion=async()=>{entered();await waiting;return {data};};
   const api=new KVReadV2({}, {VAULT:{getByName:()=>f.vault}});
@@ -188,8 +197,8 @@ test('fenced read holds admission through adapter and never returns bytes after 
 test('fenced reads return verified values and list only after history confirmation', async () => {
   const f=await fixture(false,true); await f.vault.bootstrapEmpty();
   const data={token:'secret'}, tag=await signSecret(f.env.INTEGRITY_KEY,'folder/key',data,1,'item');
-  await f.vault.reserve({path:'folder/key',operationId:'write',kind:'write',digest:'pending'});
-  await f.vault.commit({path:'folder/key',operationId:'write',itemId:'item',digest:tag,pendingDigest:'pending'});
+  await f.vault.fixtureReserve({path:'folder/key',operationId:'write',kind:'write',digest:'pending'});
+  await f.vault.fixtureCommit({path:'folder/key',operationId:'write',itemId:'item',digest:tag,pendingDigest:'pending'});
   f.env.ADAPTER.readVersion=async()=>({data});
   const api=new KVReadV2({}, {VAULT:{getByName:()=>f.vault}});
   assert.deepEqual((await api.read({path:'folder/key'})).data,data);
@@ -312,7 +321,7 @@ test('routine rejected requests do not dirty the head or strand admission', asyn
   await expectClean(() => rotation.cancelRotation({path:'managed',jobId:'wrong'}));
   await expectClean(() => rotation.promoteRotation({path:'managed',jobId:'job',itemId:'item',digest:'wrong'}));
   await expectClean(() => api.recover({path:'unrelated'}));
-  await expectClean(() => f.vault.beginStage({path:'managed',operationId:'wrong'}));
+  await expectClean(() => f.vault.fixtureBeginStage({path:'managed',operationId:'wrong'}));
   await expectClean(() => api.write({path:'x'.repeat(513),data:{value:'x'},requestId:'length'}));
   await expectClean(() => f.vault.bootstrapEmpty());
 });
@@ -355,7 +364,7 @@ test('concurrent create-only writes choose one winner under the exclusive admiss
 test('remote conflict-shaped failures are not treated as safe local preflight rejections', async () => {
   const f=await fixture(false,true); await f.vault.bootstrapEmpty();
   f.legacy.publicationHighWater=async()=>{throw Error('conflict: check-and-set failed');};
-  await assert.rejects(f.vault.reserve({path:'p',operationId:'op',digest:'tag',kind:'write'}),/check-and-set/);
+  await assert.rejects(f.vault.fixtureReserve({path:'p',operationId:'op',digest:'tag',kind:'write'}),/check-and-set/);
   assert.equal(f.state().kind,'vault-v2-mutation');
   assert.equal(f.db.prepare('SELECT dirty FROM v2_vault_head').get().dirty,1);
   await assert.rejects(f.vault.reconcileV2Admission(),/independent reconciliation/);
@@ -411,7 +420,7 @@ test('real Ops tombstones an in-flight losing Vault begin before issuer receipt 
   let entered,release;const started=new Promise(r=>entered=r),held=new Promise(r=>release=r);
   f.env.V2_VAULT_ADMISSIONS={async begin(input){entered();await held;return control.beginVault(input);},assertEpoch:control.assertVault.bind(control),finish:control.finishVault.bind(control),reconcile:control.reconcileVault.bind(control),cancel:control.cancelVault.bind(control),cancelUnderRestore:control.cancelVaultUnderRestore.bind(control)};
   f.env.V2_ISSUER_PROOF={assertEpoch:control.assertIssuer.bind(control)};
-  const ledger={};for(const name of ['publicationHighWater','publicationRecord','preparePublication','completePublication','deletionStatus','deletionStatuses','prepareDeletion','completeDeletion']) ledger[name]=async ({admission,...input})=>{await (admission.kind==='issuer-v2-dispatch'?control.assertIssuer(admission):control.assertVault(admission));return f.legacy[name](input);};ledger.assertNeverIssued=async ({admission})=>control.assertVault(admission);ledger.nextRevision=async ({admission})=>{await control.assertVault(admission);return 1;};ledger.fenceNeverIssued=async ({admission})=>control.assertVault(admission);f.env.V2_LEDGER=ledger;f.env.V2_LEDGER_RECOVERY=ledger;
+  const ledger={};for(const name of ['publicationHighWater','publicationRecord','preparePublication','completePublication','deletionStatus','deletionStatuses','prepareDeletion','completeDeletion']) ledger[name]=async ({admission,...input})=>{await (admission.kind==='issuer-v2-dispatch'?control.assertIssuer(admission):control.assertVault(admission));return f.legacy[name](input);};ledger.assertNeverIssued=async ({admission})=>control.assertVault(admission);ledger.nextRevision=async ({admission})=>{await control.assertVault(admission);return 1;};ledger.fenceNeverIssued=async ({admission})=>control.assertVault(admission);f.env.V2_LEDGER=ledger;f.env.V2_ISSUER_LEDGER=ledger;f.env.V2_LEDGER_RECOVERY=ledger;
   const loser=f.vault.delete({path:'ordinary',requestId:'loser'});await started;
   const receipt='hmac-sha256:v2:'+'b'.repeat(64);
   await receipts.recordIssuerReceipt({admission,path:'managed',jobId:'job',version:1,digest:receipt});
@@ -516,7 +525,7 @@ async function actualLedgerFixture(realVaultHistory=false,skipVaultBootstrap=fal
   const ledgerHistory={assertBootstrapReady:authority.assertBootstrapReady.bind(authority),current:authority.current.bind(authority),bootstrap:authority.bootstrap.bind(authority),bootstrapReconcile:authority.bootstrapReconcile.bind(authority),recordReconcile:authority.recordReconcile.bind(authority),async record(input){const result=await authority.record(input);if(loseAck==='any'||loseAck===input.revision){loseAck=null;throw Error('lost ledger acknowledgement');}return result;}};
   const ledger=new V2Ledger(ledgerStore,gate,ledgerHistory,ledgerArchive,namespace,Buffer.alloc(32,1).toString('base64'),privateKey);
   const setup=await control.beginVault({id:'ledger-bootstrap',kind:'vault-v2-mutation',capability:'cap:v1:'+'c'.repeat(64)});await ledger.bootstrapEmpty(setup);await control.finishVault(setup);
-  f.env.V2_VAULT_ADMISSIONS=admissionApi;f.env.V2_VAULT_RECONCILE_PROOF={assertReconcile:control.assertVaultReconcile.bind(control)};f.env.V2_ISSUER_PROOF=issuerProof;f.env.V2_ISSUER_RECONCILE_PROOF={assertReconcile:control.assertIssuerReconcile.bind(control)};f.env.V2_LEDGER=ledger;f.env.V2_LEDGER_RECOVERY=ledger;
+  f.env.V2_VAULT_ADMISSIONS=admissionApi;f.env.V2_STAGE_RECEIPT={assertIssuerReceipt:input=>control.assertVault(input.admission)};f.env.V2_VAULT_RECONCILE_PROOF={assertReconcile:control.assertVaultReconcile.bind(control)};f.env.V2_ISSUER_PROOF=issuerProof;f.env.V2_ISSUER_RECONCILE_PROOF={assertReconcile:control.assertIssuerReconcile.bind(control)};f.env.V2_LEDGER=ledger;f.env.V2_ISSUER_LEDGER=ledger;f.env.V2_LEDGER_RECOVERY=ledger;
   let loseVaultAck=null, vaultArchive;
   if (realVaultHistory) {
     const pair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
@@ -576,7 +585,7 @@ test('real ledger accepts 512-character path and item ID and 128-character adapt
     assert.deepEqual(ledgerStore.db.prepare('SELECT * FROM ledger_head').get(),ledgerBefore);
     assert.equal((await control.status()).outstanding,0);
   }
-  await assert.rejects(f.vault.commit({path,operationId:'other',itemId:'i'.repeat(513),digest:'tag'}),/metadata capacity/);
+  await assert.rejects(f.vault.fixtureCommit({path,operationId:'other',itemId:'i'.repeat(513),digest:'tag'}),/metadata capacity/);
   assert.equal(stages,1);
   assert.deepEqual(f.db.prepare('SELECT * FROM v2_vault_head').get(),before);
 });
@@ -1108,8 +1117,9 @@ test('ordinary stage proof binds active admission, path, operation and version a
  const {f,control}=await actualLedgerFixture(true),items=new Map();let started,release;
  const ready=new Promise(resolve=>started=resolve),hold=new Promise(resolve=>release=resolve);
  f.env.ADAPTER={async findStagedVersion({operationId}){return items.has(operationId)?{itemId:operationId}:null;},async stageVersion({operationId,path,version,data}){
-   const row=f.db.prepare('SELECT id,kind,epoch,capability FROM v2_vault_admission').get(),admission={...row},input={admission,operationId,path,version};
+   const row=f.db.prepare('SELECT id,kind,epoch,capability FROM v2_vault_admission').get(),admission={...row},input={admission,operationId,path,version,data};
    await f.vault.assertStage(input);
+   await assert.rejects(f.vault.assertStage({...input,data:{value:'altered'}}),/intent differs/);
    await assert.rejects(f.vault.assertStage({...input,path:'other'}),/reservation differs/);
    await assert.rejects(f.vault.assertStage({...input,version:version+1}),/reservation differs/);
    await assert.rejects(f.vault.assertStage({...input,operationId:'other'}),/reservation differs/);

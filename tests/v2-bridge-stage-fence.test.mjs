@@ -94,3 +94,27 @@ test('completed retry rechecks reservation after item read and never returns sta
  const read=f.provider.readStaged;f.provider.readStaged=async(...args)=>{const item=await read(...args);f.invalidateScope();return item;};
  await assert.rejects(bridge.stage(input),/reconciliation/);assert.equal(f.calls,1);
 });
+
+test('promotion proof requires the exact acknowledged issuer item and authenticated archive',async()=>{
+ const f=fixture(),issuer={id:'issuer:job-1',kind:'issuer-v2-dispatch',epoch:1,capability:'cap:v1:'+'b'.repeat(64)};
+ const gate={async assertEpoch(a){if(JSON.stringify(a)!==JSON.stringify(issuer)&&JSON.stringify(a)!==JSON.stringify(admission))throw Error('fenced');},async assertStage(scope){if((JSON.stringify(scope.admission)!==JSON.stringify(issuer)&&JSON.stringify(scope.admission)!==JSON.stringify(admission))||scope.path!==input.path||scope.operationId!==input.operationId||scope.version!==input.version||JSON.stringify(scope.data)!==JSON.stringify(input.data))throw Error('invalid stage');}};
+ const bridge=new StageFence(f.storage,f.archive,gate,f.provider,'sha256:'+'1'.repeat(64),Buffer.alloc(32,21).toString('base64'));
+ await bridge.stage({...input,admission:issuer});
+ await assert.rejects(bridge.stage({...input,admission}),/reconciliation/);assert.equal(f.calls,1);
+ const proof={admission,operationId:input.operationId,path:input.path,version:input.version,itemId:'immutable-item-id',data:input.data};
+ await bridge.assertIssuerReceipt(proof);
+ for(const bad of [{...proof,itemId:'other'},{...proof,path:'other'},{...proof,version:2},{...proof,operationId:'other'},{...proof,data:{password:'changed'}},{...proof,admission:issuer}]) await assert.rejects(bridge.assertIssuerReceipt(bad),/reconciliation/);
+ const read=f.provider.readStaged;f.provider.readStaged=async item=>({...await read(item),version:2});
+ await assert.rejects(bridge.assertIssuerReceipt(proof),/reconciliation/);f.provider.readStaged=read;
+ const receiptKey=[...f.objects.keys()].find(key=>key.endsWith('/receipt.json'));assert.ok(receiptKey);f.objects.delete(receiptKey);
+ await assert.rejects(bridge.assertIssuerReceipt(proof),/reconciliation/);assert.equal(f.calls,1);
+});
+
+test('issuer stage rejects unsupported IDs before provider dispatch',async()=>{
+ const f=fixture(),bridge=f.make();
+ for(const operationId of ['a'.repeat(122),undefined,null,{toString(){return 'valid';}}]) {
+  const issuer={id:`issuer:${operationId}`,kind:'issuer-v2-dispatch',epoch:1,capability:'cap:v1:'+'b'.repeat(64)};
+  await assert.rejects(bridge.stage({...input,operationId,admission:issuer}),/reconciliation/);
+ }
+ assert.equal(f.calls,0);assert.equal(f.objects.size,0);
+});

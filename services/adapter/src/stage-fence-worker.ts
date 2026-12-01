@@ -2,12 +2,12 @@ import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
 import { StageFence, type BridgeAdmission, type StageInput } from './stage-fence';
 import type { PasswordBridge } from './index';
 
-type Scope={admission:BridgeAdmission;operationId:string;path:string;version:number};
+type Scope=StageInput;
 type Env={
   STAGE_FENCE:DurableObjectNamespace<StageFenceState>; BRIDGE:DurableObjectNamespace<PasswordBridge>; ARCHIVE:R2Bucket;
-  BRIDGE_NAMESPACE:string; BRIDGE_STATE_KEY:string;
+  BRIDGE_NAMESPACE:string; BRIDGE_STATE_KEY:string; STAGE_ENABLED:string; VAULT_INTEGRITY_KEY_FINGERPRINT:string; ISSUER_INTEGRITY_KEY_FINGERPRINT:string; VAULT_STATE_KEY_FINGERPRINT:string;
   VAULT_CONTROL:{assertEpoch(input:BridgeAdmission):Promise<void>}; ISSUER_CONTROL:{assertEpoch(input:BridgeAdmission):Promise<void>};
-  RESERVATION_PROOF:{assertStage(input:Scope):Promise<void>};
+  VAULT_STAGE_PROOF:{assertStage(input:Scope):Promise<void>}; ISSUER_STAGE_PROOF:{assertStage(input:Scope):Promise<void>};
 };
 const identitySchema='CREATE TABLE v2_bridge_identity (id INTEGER PRIMARY KEY CHECK(id=1), namespace TEXT NOT NULL)';
 const intentSchema='CREATE TABLE v2_bridge_stage_intents (operation_key TEXT PRIMARY KEY, commitment TEXT NOT NULL, admission_verifier TEXT NOT NULL, phase TEXT NOT NULL, item_id TEXT, receipt TEXT)';
@@ -23,6 +23,12 @@ export class StageFenceState extends DurableObject<Env> {
     super(ctx,env);
     ctx.blockConcurrencyWhile(async()=>{
       if(typeof env.BRIDGE_STATE_KEY!=='string' || !/^[A-Za-z0-9+/]{43}=$/.test(env.BRIDGE_STATE_KEY) || atob(env.BRIDGE_STATE_KEY).length!==32 || btoa(atob(env.BRIDGE_STATE_KEY))!==env.BRIDGE_STATE_KEY || await identity(ctx.id.toString())!==env.BRIDGE_NAMESPACE || (await ctx.storage.list({limit:1})).size || await ctx.storage.getAlarm()!==null) throw Error('bridge namespace unavailable');
+      if(env.STAGE_ENABLED==='true') {
+        const fingerprints=[env.VAULT_INTEGRITY_KEY_FINGERPRINT,env.ISSUER_INTEGRITY_KEY_FINGERPRINT,env.VAULT_STATE_KEY_FINGERPRINT];
+        const hash=await crypto.subtle.digest('SHA-256',Uint8Array.from(atob(env.BRIDGE_STATE_KEY),x=>x.charCodeAt(0)));
+        const own='sha256:'+Array.from(new Uint8Array(hash),x=>x.toString(16).padStart(2,'0')).join('');
+        if(fingerprints.some(value=>typeof value!=='string'||!/^sha256:[0-9a-f]{64}$/.test(value)||value===own))throw Error('bridge HMAC key separation unavailable');
+      }
       const sql=ctx.storage.sql,objects=()=>sql.exec<{name:string;type:string;sql:string}>("SELECT name,type,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' AND name NOT IN ('_cf_METADATA','_cf_KV') ORDER BY name").toArray();
       const before=objects();
       if(!before.length) ctx.storage.transactionSync(()=>{if(objects().length)throw Error('bridge namespace changed');sql.exec(identitySchema);sql.exec(intentSchema);sql.exec('INSERT INTO v2_bridge_identity VALUES(1,?)',env.BRIDGE_NAMESPACE);});
@@ -31,13 +37,25 @@ export class StageFenceState extends DurableObject<Env> {
         const response=await env.BRIDGE.getByName('vault').fetch('http://container/'+method,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data)});
         if(!response.ok)throw Error('bridge provider unavailable');return response.json<T>();
       };
-      const gate={assertEpoch:(a:BridgeAdmission)=>a.kind==='vault-v2-mutation'?env.VAULT_CONTROL.assertEpoch(a):a.kind==='issuer-v2-dispatch'?env.ISSUER_CONTROL.assertEpoch(a):Promise.reject(Error('invalid admission')),assertStage:(scope:Scope)=>env.RESERVATION_PROOF.assertStage(scope)};
+      const gate={assertEpoch:(a:BridgeAdmission)=>a.kind==='vault-v2-mutation'?env.VAULT_CONTROL.assertEpoch(a):a.kind==='issuer-v2-dispatch'?env.ISSUER_CONTROL.assertEpoch(a):Promise.reject(Error('invalid admission')),assertStage:(scope:Scope)=>scope.admission.kind==='vault-v2-mutation'?env.VAULT_STAGE_PROOF.assertStage(scope):scope.admission.kind==='issuer-v2-dispatch'?env.ISSUER_STAGE_PROOF.assertStage(scope):Promise.reject(Error('invalid stage owner'))};
       this.#fence=new StageFence(ctx.storage,env.ARCHIVE,gate,{stage:input=>call('stage',input),readStaged:input=>call('read-staged',input)},env.BRIDGE_NAMESPACE,env.BRIDGE_STATE_KEY);
     });
   }
-  stage(input:StageInput){return this.#fence.stage(input);}
+  stage(input:StageInput){if(this.env.STAGE_ENABLED!=='true')throw Error('stage fence disabled');return this.#fence.stage(input);}
+  assertIssuerReceipt(input:Parameters<StageFence['assertIssuerReceipt']>[0]){if(this.env.STAGE_ENABLED!=='true')throw Error('stage fence disabled');return this.#fence.assertIssuerReceipt(input);}
 }
 /** Bind only to the trusted Vault and issuer; never expose as a public Worker. */
-export class StageFenceWriter extends WorkerEntrypoint<Env>{
-  stage(input:StageInput){return this.env.STAGE_FENCE.getByName('vault').stage(input);}
+export class VaultStageWriter extends WorkerEntrypoint<Env>{
+  stage(input:StageInput){if(this.env.STAGE_ENABLED!=='true'||input?.admission?.kind!=='vault-v2-mutation')throw Error('stage fence disabled or wrong owner');return this.env.STAGE_FENCE.getByName('vault').stage(input);}
 }
+export class IssuerStageWriter extends WorkerEntrypoint<Env>{
+  stage(input:StageInput){if(this.env.STAGE_ENABLED!=='true'||input?.admission?.kind!=='issuer-v2-dispatch'||input.admission.id!==`issuer:${input.operationId}`)throw Error('stage fence disabled or wrong owner');return this.env.STAGE_FENCE.getByName('vault').stage(input);}
+}
+export class IssuerStageReceipt extends WorkerEntrypoint<Env>{
+  assertIssuerReceipt(input:Parameters<StageFence['assertIssuerReceipt']>[0]){if(this.env.STAGE_ENABLED!=='true'||input?.admission?.kind!=='vault-v2-mutation')throw Error('stage fence disabled or wrong owner');return this.env.STAGE_FENCE.getByName('vault').assertIssuerReceipt(input);}
+}
+/** Private bootstrap helper; does not authorize staging or activation. */
+export class StageFenceIdentity extends WorkerEntrypoint<Env>{
+  targetIdentity(){return identity(this.env.STAGE_FENCE.idFromName('vault').toString());}
+}
+export default {fetch():Response{return new Response('Not Found',{status:404});}};

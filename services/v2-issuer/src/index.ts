@@ -4,7 +4,6 @@ import { issuerLedgerIntentDigest } from '../../shared/v2-issuer-ledger-intent';
 
 interface Adapter {
   ensureReady(): Promise<void>;
-  stageVersion(input: { operationId: string; path: string; version: number; data: Record<string, string> }): Promise<{ itemId: string }>;
   readVersion(input: { itemId: string }): Promise<{ data: Record<string, unknown> }>;
 }
 type LedgerStep = 'capacity' | 'claim' | 'receipt' | 'complete';
@@ -12,6 +11,7 @@ type IssuerAdmission = { id: string; kind: 'issuer-v2-dispatch'; epoch: number; 
 interface Env {
   V2_ISSUER_PROOF: { assertEpoch(input: IssuerAdmission): Promise<void> };
   ISSUER_ENABLED: string;
+  V2_STAGE:{stage(input:{admission:IssuerAdmission;operationId:string;path:string;version:number;data:Record<string,string>}):Promise<{itemId:string}>};
   RECEIPT_INTENTS: { prepare(input:{admission:IssuerAdmission;path:string;jobId:string;version:number;digest:string}):Promise<void>; acknowledge(input:{admission:IssuerAdmission;path:string;jobId:string;version:number;digest:string}):Promise<void> };
   LEDGER_INTENTS: { prepare(input: { jobId: string; admission: IssuerAdmission; step: LedgerStep; revision: number; intentDigest: string }): Promise<void>; acknowledge(input: { jobId: string; admission: IssuerAdmission; step: LedgerStep; revision: number; intentDigest: string }): Promise<void> };
   V2_LEDGER: {
@@ -86,7 +86,7 @@ export class V2Issuer extends WorkerEntrypoint<Env> {
 
   async issue(request: { issuance: Issuance; admission: IssuerAdmission }): Promise<{ itemId: string; digest: string }> {
     if (this.env.ISSUER_ENABLED !== 'true') throw new Error('conflict: v2 issuer disabled');
-    if (!request || !request.issuance || !request.admission || request.admission.kind !== 'issuer-v2-dispatch' || request.admission.id !== `issuer:${request.issuance.jobId}`) throw new Error('invalid issuer admission');
+    if (!request || !request.issuance || typeof request.issuance.jobId !== 'string' || !/^[A-Za-z0-9-]{1,121}$/.test(request.issuance.jobId) || !request.admission || request.admission.kind !== 'issuer-v2-dispatch' || request.admission.id !== `issuer:${request.issuance.jobId}`) throw new Error('invalid issuer admission');
     const { issuance: input, admission: issuerAdmission } = request;
     await this.env.V2_ISSUER_PROOF.assertEpoch(issuerAdmission);
     if (!/^[0-9a-f]{32}$/i.test(input.accountId) || !/^[0-9a-f-]{36}$/i.test(input.serviceTokenId) ||
@@ -163,7 +163,7 @@ export class V2Issuer extends WorkerEntrypoint<Env> {
     await this.env.RECEIPTS.recordIssuerReceipt(receiptIntent);
     await this.env.RECEIPT_INTENTS.acknowledge(receiptIntent);
     await this.#ledgerMutation(issuerAdmission, input.jobId, 'receipt', [digest], (expectedRevision, intentDigest) => this.env.V2_LEDGER.recordReceipt({ admission: issuerAdmission, jobId: input.jobId, digest, expectedRevision, intentDigest }));
-    const staged = await this.env.ADAPTER.stageVersion({ operationId: input.jobId, path: input.path, version: input.version, data });
+    const staged = await this.env.V2_STAGE.stage({ admission:issuerAdmission, operationId: input.jobId, path: input.path, version: input.version, data });
     await this.#ledgerMutation(issuerAdmission, input.jobId, 'complete', [], (expectedRevision, intentDigest) => this.env.V2_LEDGER.completeIssue({ admission: issuerAdmission, jobId: input.jobId, expectedRevision, intentDigest }));
     return { itemId: staged.itemId, digest: await signSecret(this.env.INTEGRITY_KEY, input.path, data, input.version, staged.itemId) };
   }

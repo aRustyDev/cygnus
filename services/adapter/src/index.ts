@@ -151,3 +151,12 @@ export default class PasswordAdapter extends WorkerEntrypoint<Env> {
     return this.call("read", input);
   }
 }
+
+/** Read-only v2 binding: no public create or mutation RPCs. */
+export class PasswordReadAdapter extends WorkerEntrypoint<Env> {
+  #adapter() { return new PasswordAdapter(this.ctx, this.env); }
+  ensureReady() { return this.#adapter().ensureReady(); }
+  findStagedVersion(input: {operationId:string}) { return this.#adapter().findStagedVersion(input); }
+  findAfterLocalStage(input: {operationId:string}) { return this.#adapter().findAfterLocalStage(input); }
+  readVersion(input: {itemId:string}) { return this.#adapter().readVersion(input); }
+}

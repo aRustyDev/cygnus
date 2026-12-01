@@ -20,7 +20,8 @@ function fixture() {
     LEDGER_INTENTS: { async prepare(i) { assert.deepEqual(i.admission, held); events.push('prepare:'+i.step); }, async acknowledge(i) { assert.deepEqual(i.admission, held); events.push('ack:'+i.step); if (i.step === failAck) throw Error('intent ack unknown'); } },
     V2_LEDGER: { async nextRevision() { return ++revision; }, async reserveIssuerCapacity({ admission, expectedRevision }) { assert.equal(expectedRevision,revision); assert.deepEqual(admission, held); events.push('capacity'); }, async publicationHighWater({ admission }) { assert.deepEqual(admission, held); return 0; }, async claimIssue({ admission, expectedRevision }) { assert.equal(expectedRevision,revision); assert.deepEqual(admission, held); events.push('claim'); if (failClaim) throw Error('claim outcome unknown'); return true; }, async recordReceipt({ admission, expectedRevision }) { assert.equal(expectedRevision,revision); assert.deepEqual(admission, held); events.push('archive'); if (failArchive) throw Error('archive outcome unknown'); }, async completeIssue({ admission, expectedRevision }) { assert.equal(expectedRevision,revision); assert.deepEqual(admission, held); events.push('settled'); } },
     RECEIPTS: { async recordIssuerReceipt(r) { events.push('receipt'); assert.deepEqual(r.admission, held); assert.equal(r.jobId, jobId); assert.equal(r.path, input.path); assert.equal(r.version, input.version); assert.match(r.digest, /^hmac-sha256:v2:/); if (failReceipt) throw Error('receipt unknown'); } },
-    ADAPTER: { async ensureReady() {}, async stageVersion() { events.push('stage'); return { itemId: 'item' }; } },
+    ADAPTER: { async ensureReady() {} },
+    V2_STAGE: { async stage(value) { assert.deepEqual(value,{admission:held,operationId:jobId,path:input.path,version:input.version,data:{client_id:'id',client_secret:'secret'}}); events.push('stage'); return { itemId: 'item' }; } },
   };
   return { issuer: new V2Issuer({}, env), events, failReceipt: () => { failReceipt = true; }, rejectProof: () => { rejectProof = true; }, failArchive: () => { failArchive = true; }, failClaim: () => { failClaim = true; }, failAck: step => { failAck = step; }, env };
 }
@@ -48,6 +49,12 @@ test('wrong or fenced capability prevents the provider call', async () => {
     f.rejectProof(); await assert.rejects(f.issuer.issue({ issuance: input, admission: held }), /admission fenced/);
     assert.ok(!f.events.includes('provider'));
   } finally { globalThis.fetch = original; }
+});
+
+test('unsupported issuer job IDs are rejected before the provider is contacted', async () => {
+  const f=fixture(),original=globalThis.fetch; let contacted=false;globalThis.fetch=async()=>{contacted=true;throw Error('unexpected provider call');};
+  try { for(const invalid of ['a'.repeat(122),'bad_id','',undefined,null,{toString(){return 'valid';}}]) await assert.rejects(f.issuer.issue({issuance:{...input,jobId:invalid},admission:{...held,id:`issuer:${invalid}`}}),/invalid issuer admission/); assert.equal(contacted,false);assert.deepEqual(f.events,[]); }
+  finally {globalThis.fetch=original;}
 });
 
 test('ambiguous independent issuer claim prevents any provider call', async () => {

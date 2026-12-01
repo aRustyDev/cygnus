@@ -19,7 +19,7 @@ test('real workerd Vault v2 restarts after ordinary reservation and commit witho
     .replace("import { Vault, VAULT_SCHEMA } from '../../kv/src/index';",'')
     .replace("import { signSecret, verifySecret } from '../../shared/integrity';",'')
     .replace('export default class KVWorkerV2','class KVWorkerV2').replaceAll('fail(','failV2(');
-  const script=`import {DurableObject,WorkerEntrypoint} from 'cloudflare:workers';\n${base}\n${v2}\nexport class TestVault extends VaultV2 { inspectAlarm(){return this.ctx.storage.getAlarm();} createReserved(input){return this.ctx.storage.sql.exec("CREATE TABLE " + input.name + " (id INTEGER)").toArray();} } export default {fetch(){return new Response('ok')}};`;
+  const script=`import {DurableObject,WorkerEntrypoint} from 'cloudflare:workers';\n${base}\n${v2}\nexport class TestVault extends VaultV2 { inspectAlarm(){return this.ctx.storage.getAlarm();} fixtureReserve(x){return this.guardMutation('reserve',()=>this.reserveAdmitted(x),x)} fixtureCommit(x){return this.guardMutation('commit',()=>this.commitAdmitted(x),x)} createReserved(input){return this.ctx.storage.sql.exec("CREATE TABLE " + input.name + " (id INTEGER)").toArray();} } export default {fetch(){return new Response('ok')}};`;
   const mock=`import {WorkerEntrypoint,DurableObject} from 'cloudflare:workers';
     export class Admissions extends WorkerEntrypoint {begin(i){return {...i,epoch:1};} assertEpoch(){} assertReconcile(){} finish(){} }
     export class HistoryState extends DurableObject { async bootstrap({stateDigest}){const head={revision:0,digest:'hmac-sha256:v2:'+'1'.repeat(64),stateDigest};await this.ctx.storage.put('head',head);if(await this.ctx.storage.get('failGenesis')){await this.ctx.storage.delete('failGenesis');throw Error('lost genesis response');}return head;} setGenesisFail(){return this.ctx.storage.put('failGenesis',true);} async bootstrapReconcile({stateDigest}){const head=await this.ctx.storage.get('head');if(head?.revision!==0 || head.stateDigest!==stateDigest)throw Error('genesis differs');return head;} current(){return this.ctx.storage.get('head');} async record({revision,stateDigest}){const head={revision,digest:'hmac-sha256:v2:'+'2'.repeat(64),stateDigest};await this.ctx.storage.put('head',head);if(await this.ctx.storage.get('fail')){await this.ctx.storage.delete('fail');throw Error('lost history response');}return head;} async recordReconcile({revision,stateDigest}){const head=await this.ctx.storage.get('head');if(head.revision!==revision || head.stateDigest!==stateDigest)throw Error('head differs');return head;} setFail(){return this.ctx.storage.put('fail',true);} }
@@ -44,9 +44,13 @@ test('real workerd Vault v2 restarts after ordinary reservation and commit witho
     assert.equal((await call('bootstrapEmpty')).ok,false);
     await mf.setOptions(options);worker=await mf.getWorker('client');
     const recoveredGenesis=await call('reconcileEmptyGenesis');assert.equal(recoveredGenesis.ok,true,JSON.stringify(recoveredGenesis));
-    const reserved=await call('reserve',{path:'key',kind:'write',operationId:'operation',digest:'pending'});
+    assert.equal((await call('reserve',{path:'raw',kind:'write',operationId:'raw',digest:'pending'})).ok,false);
+    assert.equal((await call('commit',{path:'raw',operationId:'raw',itemId:'item',digest:'tag'})).ok,false);
+    assert.equal((await call('beginStage',{path:'raw',operationId:'raw'})).ok,false);
+    assert.equal((await call('cancelUnstarted',{path:'raw',operationId:'raw'})).ok,false);
+    const reserved=await call('fixtureReserve',{path:'key',kind:'write',operationId:'operation',digest:'pending'});
     assert.equal(reserved.ok,true,JSON.stringify(reserved));
-    assert.equal((await call('commit',{path:'key',operationId:'operation',itemId:'item',digest:'tag',pendingDigest:'pending'})).ok,true);
+    assert.equal((await call('fixtureCommit',{path:'key',operationId:'operation',itemId:'item',digest:'tag',pendingDigest:'pending'})).ok,true);
     assert.deepEqual(await call('inspectAlarm'),{ok:true,value:null});
     await mf.setOptions(options);
     worker=await mf.getWorker('client');

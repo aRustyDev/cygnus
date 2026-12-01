@@ -4,16 +4,19 @@ export default defineConfig({ worker: {
   name: 'cygnus-v2-vault-unconfigured', entrypoint: './src/index.ts', compatibilityDate: '2026-11-30', workersDev: false, previewUrls: false,
   exports: {
     VaultV2: exports.durableObject({ storage: 'sqlite' }), VaultIdentityV2: exports.worker(), VaultMigrationTargetV2: exports.worker(),
-    IssuerReservationProof: exports.worker(), OrdinaryStageProof: exports.worker(), KVReadV2: exports.worker(), RotationKVV2: exports.worker(), IssuerKVV2: exports.worker(),
+    IssuerReservationProof: exports.worker(), OrdinaryStageProof: exports.worker(), IssuerStageProof: exports.worker(), KVReadV2: exports.worker(), RotationKVV2: exports.worker(), IssuerKVV2: exports.worker(),
     AuditKVV2: exports.worker(), VaultLedgerRecovery: exports.worker(), ReplacementVaultReader: exports.worker(),
   },
   env: {
     VAULT: bindings.durableObject({ worker: 'cygnus-v2-vault-unconfigured', exportName: 'VaultV2' }),
-    ADAPTER: bindings.worker({ worker: 'cygnus-v2-adapter-unconfigured' }),
+    ADAPTER: bindings.worker({ worker: 'cygnus-v2-read-adapter-unconfigured', exportName: 'PasswordReadAdapter' }),
+    V2_STAGE: bindings.worker({ worker: 'cygnus-v2-stage-unconfigured', exportName: 'VaultStageWriter' }),
+    V2_STAGE_RECEIPT: bindings.worker({ worker: 'cygnus-v2-stage-unconfigured', exportName: 'IssuerStageReceipt' }),
     OPERATIONS: bindings.worker({ worker: 'cygnus-v2-legacy-operations-unconfigured' }),
     RECOVERY_OPERATIONS: bindings.worker({ worker: 'cygnus-v2-recovery-operations-unconfigured' }),
     // Placeholder binding; v2 remains disabled pending end-to-end proof.
     V2_LEDGER: bindings.worker({ worker: 'cygnus-v2-ledger-unconfigured', exportName: 'LedgerVaultV2' }),
+    V2_ISSUER_LEDGER: bindings.worker({ worker: 'cygnus-v2-ledger-unconfigured', exportName: 'LedgerIssuerV2' }),
     V2_LEDGER_RECOVERY: bindings.worker({ worker: 'cygnus-v2-ledger-unconfigured', exportName: 'LedgerVaultRecoveryV2' }),
     V2_VAULT_HISTORY: bindings.worker({ worker: 'cygnus-v2-vault-history-unconfigured', exportName: 'VaultHistoryWriter' }),
     V2_VAULT_ADMISSIONS: bindings.worker({ worker: 'cygnus-v2-control-unconfigured', exportName: 'V2VaultAdmissions' }),
