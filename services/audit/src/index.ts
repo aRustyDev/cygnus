@@ -20,6 +20,7 @@ interface Env {
   // Opt-in is an operator attestation, not proof of the R2 bucket policy.
   AUDIT_ARCHIVE_INDEFINITE_LOCK_CONFIRMED?: string;
   AUDIT_LOCAL_RETENTION_DAYS?: string;
+  SCHEDULER_AUDIT_KEY?: string;
 }
 
 const DAY_MS = 86_400_000;
@@ -204,6 +205,7 @@ export class AuditJournal extends DurableObject<Env> {
 
 export default class Audit extends WorkerEntrypoint<Env> {
   async record(input: RequestAudit): Promise<void> {
+    if ('schedulerAuditV2' in input || 'intent' in input || 'keyId' in input || 'auth' in input) throw new Error('scheduler audit requires scoped delivery');
     const event = {
       type: "request",
       requestId: input.requestId,
@@ -220,6 +222,23 @@ export default class Audit extends WorkerEntrypoint<Env> {
       id: `request:${event.requestId}:${event.phase}`,
       payload: JSON.stringify(event),
     });
+  }
+
+  /** Separate v2 scheduler-event namespace; legacy request events stay unchanged. */
+  async recordScheduler(input: {requestId:string;path:string;phase:string;jobId?:string;intent:string;keyId:string;auth:string;schedulerAuditV2:true}):Promise<void> {
+    const keys=Object.keys(input ?? {}).sort().join(',');
+    if (!input || !['auth,intent,keyId,path,phase,requestId,schedulerAuditV2','auth,intent,jobId,keyId,path,phase,requestId,schedulerAuditV2'].includes(keys) || input.schedulerAuditV2!==true || typeof input.requestId!=='string' || !input.requestId || typeof input.path!=='string' || !input.path || typeof input.phase!=='string' || !input.phase || (input.jobId!==undefined && (typeof input.jobId!=='string' || !input.jobId)) || typeof input.intent!=='string' || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(input.intent) || typeof input.keyId!=='string' || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(input.keyId) || typeof input.auth!=='string' || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(input.auth)) throw new Error('invalid scheduler audit event');
+    const raw=this.env.SCHEDULER_AUDIT_KEY;
+    if (typeof raw!=='string' || !/^[A-Za-z0-9+/]{43}=$/.test(raw) || atob(raw).length!==32 || btoa(atob(raw))!==raw) throw new Error('scheduler audit key unavailable');
+    const key=await crypto.subtle.importKey('raw',Uint8Array.from(atob(raw),c=>c.charCodeAt(0)),{name:'HMAC',hash:'SHA-256'},false,['sign','verify']);
+    const provided=Uint8Array.from(input.keyId.slice('hmac-sha256:v2:'.length).match(/../g)!,x=>parseInt(x,16));
+    if(!await crypto.subtle.verify('HMAC',key,provided,new TextEncoder().encode('cygnus.scheduler-audit.key-id.v1'))) throw new Error('scheduler audit key differs');
+    const auth=Uint8Array.from(input.auth.slice('hmac-sha256:v2:'.length).match(/../g)!,x=>parseInt(x,16));
+    if(!await crypto.subtle.verify('HMAC',key,auth,new TextEncoder().encode(JSON.stringify(['cygnus.scheduler-audit.envelope.v1',input.requestId,input.path,input.phase,input.jobId ?? null,input.intent,input.keyId])))) throw new Error('scheduler audit authentication failed');
+    const bytes=await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(JSON.stringify(['cygnus.scheduler-audit.event.v1',input.requestId,input.path,input.phase,input.jobId ?? null,input.intent,input.keyId])));
+    const event={type:'request',requestId:input.requestId,path:input.path,phase:input.phase,...(input.jobId===undefined?{}:{jobId:input.jobId}),mutationDigest:input.intent,keyId:input.keyId};
+    const id='scheduler:v2:'+Array.from(new Uint8Array(bytes),x=>x.toString(16).padStart(2,'0')).join('');
+    await this.env.JOURNAL.getByName('journal').append({id,payload:JSON.stringify(event)});
   }
 
   async drain(): Promise<void> {

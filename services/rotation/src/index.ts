@@ -78,7 +78,8 @@ interface Env {
   SOURCE_MANIFEST: { recoveryManifest(input: { id: string }): Promise<SourceManifest> };
   EVIDENCE_OPERATIONS: { recordReplacementEvidence(input: { id: string; epoch: number; evidence: { manifestId: string; replacementJobId: string; version: number; sourceEpoch: number; schedulerBookmark: string; schedulerRevision: number; vaultBookmark: string; checkedAt: string; acknowledged: Consumer[] } }): Promise<void> };
   VAULT_RECOVERY: { currentBookmark(): Promise<string>; verifyActive(input: { path: string }): Promise<{ version: number; itemId: string; digest: string }>; retirementTargetClear(input: { path: string }): Promise<boolean> };
-  AUDIT: { record(input: Record<string, unknown>): Promise<void> };
+  AUDIT: { record(input: Record<string, unknown>): Promise<void>; recordScheduler(input: Record<string, unknown>): Promise<void> };
+  SCHEDULER_AUDIT_KEY?: string;
   ALLOWED_PROBE_HOSTS: string;
   SCHEDULER_HISTORY_MAX_JOBS?: string;
   SCHEDULER_HISTORY_MAX_BYTES?: string;
@@ -130,9 +131,16 @@ const schedulerRejections = new WeakSet<object>();
 function rejected(message: string): Error { const error = new Error(message); schedulerRejections.add(error); return error; }
 export function isSchedulerRejection(error: unknown): boolean { return typeof error === 'object' && error !== null && schedulerRejections.has(error); }
 
+async function deliverSchedulerAudit(audit:Env['AUDIT'],event:Record<string,unknown>):Promise<void> {
+  if (event.schedulerAuditV2 === true) await audit.recordScheduler(event);
+  else await audit.record(event); // Pre-upgrade outbox events retain their original journal IDs.
+}
+
 export class RotationScheduler extends DurableObject<Env> {
+  #v2Schema: boolean;
   constructor(ctx: DurableObjectState, env: Env, deferSchema = false) {
     super(ctx, env);
+    this.#v2Schema = deferSchema;
     if (deferSchema) return;
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS schedules (path TEXT PRIMARY KEY, config TEXT NOT NULL, next_due INTEGER NOT NULL)`);
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS pending_schedules (path TEXT PRIMARY KEY, config TEXT NOT NULL)`);
@@ -151,8 +159,11 @@ export class RotationScheduler extends DurableObject<Env> {
   async currentBookmark(): Promise<string> { return this.ctx.storage.getCurrentBookmark(); }
 
   async reapplyQuarantine(input: { path: string; jobId: string; requestId: string; admissionId: string; epoch: number }): Promise<void> {
+    input={...input};
     const { schedulerRevision } = await this.env.RECOVERY_OPERATIONS.authorizeQuarantineReapply({ id: input.admissionId, target: 'scheduler', path: input.path, jobId: input.jobId, epoch: input.epoch });
+    const before=this.#snapshot(),history=JSON.stringify(this.ctx.storage.sql.exec('SELECT * FROM history_revision').toArray()),intent=await this.#auditIntent(['reapplyQuarantine',input,schedulerRevision,before,history],{requestId:input.requestId,path:input.path,phase:'rotation-quarantine-reapplied',jobId:input.jobId});
     this.ctx.storage.transactionSync(() => {
+      if(this.#snapshot()!==before || JSON.stringify(this.ctx.storage.sql.exec('SELECT * FROM history_revision').toArray())!==history) throw new Error('conflict: scheduler changed');
       const sql = this.ctx.storage.sql;
       const schedules = sql.exec('SELECT path FROM schedules WHERE path = ? UNION SELECT path FROM pending_schedules WHERE path = ?', input.path, input.path).toArray();
       const jobs = sql.exec<{ id: string; job: string }>("SELECT id, job FROM jobs WHERE path = ? AND state NOT IN ('complete', 'superseded')", input.path).toArray();
@@ -165,7 +176,7 @@ export class RotationScheduler extends DurableObject<Env> {
       sql.exec('DELETE FROM pending_schedules WHERE path = ?', input.path);
       if (jobs.length || schedules.length) {
         sql.exec('UPDATE history_revision SET base_revision = CASE WHEN rebased = 0 AND revision < ? THEN ? ELSE base_revision END, rebased = CASE WHEN revision < ? THEN 1 ELSE rebased END, revision = MAX(revision, ?) WHERE id = 1', schedulerRevision, schedulerRevision, schedulerRevision, schedulerRevision);
-        this.audit(input.requestId, input.path, 'rotation-quarantine-reapplied', input.jobId);
+        this.audit(input.requestId, input.path, 'rotation-quarantine-reapplied', input.jobId,true,intent);
       }
     });
   }
@@ -216,9 +227,46 @@ export class RotationScheduler extends DurableObject<Env> {
     }
   };
 
-  protected audit = (requestId: string, path: string, phase: string, jobId?: string, historyChanged = true): void => {
-    const event = { requestId, path, phase, ...(jobId ? { jobId } : {}) };
-    this.ctx.storage.sql.exec('INSERT OR IGNORE INTO audit_outbox(id, event) VALUES(?, ?)', `${requestId}:${phase}`, JSON.stringify(event));
+  async #auditIntent(value: unknown, envelope:{requestId:string;path:string;phase:string;jobId?:string}): Promise<{intent:string;keyId:string;auth:string} | undefined> {
+    if (this.#v2Schema) return undefined;
+    const encoded = JSON.stringify(value);
+    if (typeof encoded !== 'string') throw new Error('invalid scheduler audit intent');
+    // Canonicalize object keys; array ordering is part of the request.
+    const canonical = (input: unknown): unknown => Array.isArray(input) ? input.map(canonical) : input && typeof input === 'object'
+      ? Object.fromEntries(Object.entries(input).sort(([a],[b]) => a < b ? -1 : a > b ? 1 : 0).map(([k,v]) => [k,canonical(v)])) : input;
+    const raw=this.env.SCHEDULER_AUDIT_KEY;
+    if (typeof raw !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(raw) || atob(raw).length !== 32 || btoa(atob(raw)) !== raw) throw rejected('conflict: scheduler audit key unavailable');
+    const key=await crypto.subtle.importKey('raw',Uint8Array.from(atob(raw),c=>c.charCodeAt(0)),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+    const mac=await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(JSON.stringify(['cygnus.scheduler-audit.intent.v1',canonical(JSON.parse(encoded))])));
+    const keyId=await crypto.subtle.sign('HMAC',key,new TextEncoder().encode('cygnus.scheduler-audit.key-id.v1'));
+    const tag=(data:ArrayBuffer)=>'hmac-sha256:v2:'+Array.from(new Uint8Array(data),x=>x.toString(16).padStart(2,'0')).join('');
+    const intent=tag(mac),id=tag(keyId);
+    const auth=await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(JSON.stringify(['cygnus.scheduler-audit.envelope.v1',envelope.requestId,envelope.path,envelope.phase,envelope.jobId ?? null,intent,id])));
+    return {intent,keyId:id,auth:tag(auth)};
+  }
+
+  #pathAuditState(path:string):string {
+    if(this.#v2Schema) return '';
+    const sql=this.ctx.storage.sql;
+    // The unique active-job index bounds this query independently of retained
+    // historical jobs. Completed/superseded jobs touched explicitly by ID are
+    // separately committed by their caller.
+    const active=sql.exec("SELECT id,path,state,job FROM jobs WHERE path=? AND state NOT IN ('complete','superseded') ORDER BY id LIMIT 2",path).toArray();
+    if(active.length>1) throw new Error('conflict: duplicate active scheduler jobs');
+    return JSON.stringify({schedule:sql.exec('SELECT path,config,next_due FROM schedules WHERE path=?',path).toArray(),
+      pending:sql.exec('SELECT path,config FROM pending_schedules WHERE path=?',path).toArray(),
+      jobs:active,
+      history:sql.exec('SELECT revision,rebased,base_revision FROM history_revision WHERE id=1').toArray(),
+      adoption:sql.exec('SELECT path,version,job_id,deadline,consumers,acknowledgements FROM adoption WHERE path=?',path).toArray()});
+  }
+
+  protected audit = (requestId: string, path: string, phase: string, jobId?: string, historyChanged = true, proof?: {intent:string;keyId:string;auth:string}): void => {
+    if (!proof || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(proof.intent) || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(proof.keyId) || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(proof.auth)) throw new Error('scheduler audit intent unavailable');
+    const event = { requestId, path, phase, ...(jobId ? { jobId } : {}), intent:proof.intent, keyId:proof.keyId, auth:proof.auth, schedulerAuditV2: true };
+    const payload=JSON.stringify(event),id=`scheduler:v2:${JSON.stringify([requestId,path,phase,jobId ?? null,proof.intent,proof.keyId])}`;
+    const existing=this.ctx.storage.sql.exec<{event:string}>('SELECT event FROM audit_outbox WHERE id=?',id).toArray()[0];
+    if (existing && existing.event!==payload) throw rejected('conflict: scheduler audit event ID collision');
+    if (!existing) this.ctx.storage.sql.exec('INSERT INTO audit_outbox(id, event) VALUES(?, ?)',id,payload);
     if (!historyChanged) return;
     const sql = this.ctx.storage.sql;
     const revision = sql.exec<{ revision: number }>('UPDATE history_revision SET revision = revision + 1 WHERE id = 1 RETURNING revision').toArray()[0].revision;
@@ -311,16 +359,18 @@ export class RotationScheduler extends DurableObject<Env> {
   }
 
   async resolveHistoryRebase(input: { id: string; epoch: number; requestId: string }): Promise<{ resolved: boolean; reason?: string }> {
+    input={...input};
     const sql = this.ctx.storage.sql;
     const before = sql.exec<{ revision: number; rebased: number; base_revision: number }>('SELECT revision, rebased, base_revision FROM history_revision WHERE id = 1').toArray()[0];
     if (!before.rebased || !before.base_revision || this.historyState().pending) return { resolved: false, reason: 'scheduler rebase or history backlog requires reconciliation' };
     const snapshot = this.#snapshot();
     if (!await this.env.RECOVERY_OPERATIONS.verifySchedulerRebase({ id: input.id, epoch: input.epoch, baseRevision: before.base_revision, snapshot })) return { resolved: false, reason: 'scheduler differs from the independently archived baseline' };
+    const intent=await this.#auditIntent(['resolveHistoryRebase',input,before,snapshot],{requestId:input.requestId,path:'scheduler',phase:'scheduler-rebase-reconciled'});
     return this.ctx.storage.transactionSync(() => {
       const current = sql.exec<{ revision: number; rebased: number; base_revision: number }>('SELECT revision, rebased, base_revision FROM history_revision WHERE id = 1').toArray()[0];
       if (current.revision !== before.revision || current.rebased !== 1 || current.base_revision !== before.base_revision || this.#snapshot() !== snapshot || this.historyState().pending) return { resolved: false, reason: 'scheduler changed during reconciliation' };
       sql.exec('UPDATE history_revision SET rebased = 0, base_revision = 0 WHERE id = 1');
-      this.audit(input.requestId, 'scheduler', 'scheduler-rebase-reconciled');
+      this.audit(input.requestId, 'scheduler', 'scheduler-rebase-reconciled',undefined,true,intent);
       return { resolved: true };
     });
   }
@@ -366,7 +416,7 @@ export class RotationScheduler extends DurableObject<Env> {
     const events = await this.auditEvents();
     for (const entry of events) {
       try {
-        await this.env.AUDIT.record(JSON.parse(entry.event) as Record<string, unknown>);
+        await deliverSchedulerAudit(this.env.AUDIT,JSON.parse(entry.event) as Record<string, unknown>);
         await this.ackAudit([entry.id]);
       } catch {
         console.error(JSON.stringify({ event: 'rotation_audit_drain_failed' }));
@@ -382,9 +432,12 @@ export class RotationScheduler extends DurableObject<Env> {
   }
 
   async #configureAdmitted(config: Configuration, requestId: string = crypto.randomUUID()): Promise<void> {
+    config=JSON.parse(JSON.stringify(config)) as Configuration;
+    const previous=this.#pathAuditState(config.path),nextDue=this.#v2Schema?0:Date.now()+config.intervalSeconds*1000,intent=await this.#auditIntent(['configure',config,nextDue,previous],{requestId,path:config.path,phase:'rotation-configure-pending'});
     await this.scheduleAudit(1000);
     this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
+      if(this.#pathAuditState(config.path)!==previous) throw rejected('conflict: scheduler changed');
       if (sql.exec("SELECT id FROM jobs WHERE path = ? AND state NOT IN ('complete', 'superseded')", config.path).toArray().length)
         throw rejected('conflict: rotation job is active');
       const existing = sql.exec<{ config: string }>('SELECT config FROM schedules WHERE path = ?', config.path).toArray()[0];
@@ -397,12 +450,15 @@ export class RotationScheduler extends DurableObject<Env> {
         AND lower(json_extract(config, '$.accountId')) = lower(?)
         AND lower(json_extract(config, '$.serviceTokenId')) = lower(?)`, config.path, config.accountId, config.serviceTokenId).toArray();
       if (duplicate.length) throw rejected('conflict: service token already has a rotation schedule');
+      const current=sql.exec<{config:string;next_due:number}>('SELECT config,next_due FROM schedules WHERE path=?',config.path).toArray()[0];
+      const pending=sql.exec<{config:string}>('SELECT config FROM pending_schedules WHERE path=?',config.path).toArray()[0];
+      if(!this.#v2Schema && current?.config===JSON.stringify(config) && current.next_due===nextDue && pending?.config===current.config) return;
       sql.exec(`INSERT INTO schedules(path, config, next_due) VALUES(?, ?, ?)
         ON CONFLICT(path) DO UPDATE SET config=excluded.config, next_due=excluded.next_due`,
-      config.path, JSON.stringify(config), Date.now() + config.intervalSeconds * 1000);
+      config.path, JSON.stringify(config), this.#v2Schema?Date.now()+config.intervalSeconds*1000:nextDue);
       sql.exec(`INSERT INTO pending_schedules(path, config) VALUES(?, ?)
         ON CONFLICT(path) DO UPDATE SET config=excluded.config`, config.path, JSON.stringify(config));
-      this.audit(requestId, config.path, 'rotation-configure-pending');
+      this.audit(requestId, config.path, 'rotation-configure-pending',undefined,true,intent);
     });
   }
 
@@ -411,15 +467,18 @@ export class RotationScheduler extends DurableObject<Env> {
   }
 
   async #activateAdmitted(config: Configuration, requestId: string = crypto.randomUUID()): Promise<void> {
+    config=JSON.parse(JSON.stringify(config)) as Configuration;
+    const previous=this.#pathAuditState(config.path),intent=await this.#auditIntent(['activate',config,previous],{requestId,path:config.path,phase:'rotation-configured'});
     await this.scheduleAudit(1000);
     this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
+      if(this.#pathAuditState(config.path)!==previous) throw rejected('conflict: scheduler changed');
       const row = sql.exec<{ config: string }>('SELECT config FROM schedules WHERE path = ?', config.path).toArray()[0];
       if (!row || row.config !== JSON.stringify(config)) throw rejected('conflict: rotation configuration changed');
       const pending = sql.exec<{ config: string }>('SELECT config FROM pending_schedules WHERE path = ?', config.path).toArray()[0];
       if (pending && pending.config !== row.config) throw rejected('conflict: rotation configuration changed');
       sql.exec('DELETE FROM pending_schedules WHERE path = ?', config.path);
-      this.audit(requestId, config.path, 'rotation-configured');
+      this.audit(requestId, config.path, 'rotation-configured',undefined,true,intent);
     });
   }
 
@@ -444,8 +503,11 @@ export class RotationScheduler extends DurableObject<Env> {
   }
 
   async #acknowledgeAdmitted(input: { path: string; version: number; role: string; subject: string; requestId: string }): Promise<Adoption> {
+    input={...input};
+    const previous=this.#pathAuditState(input.path),jobId=this.#adoptionValue(input.path)?.jobId,intent=await this.#auditIntent(['acknowledge',input.path,input.version,input.role,input.subject,previous],{requestId:input.requestId,path:input.path,phase:'rotation-consumer-acknowledged',jobId});
     await this.scheduleAudit(1000);
     return this.ctx.storage.transactionSync(() => {
+      if(this.#pathAuditState(input.path)!==previous) throw rejected('conflict: scheduler changed');
       const adoption = this.#adoptionValue(input.path);
       if (!adoption || adoption.version !== input.version) throw rejected('conflict: version is not the published rotation');
       const matches = (c: Consumer) => c.role === input.role && c.subject === input.subject;
@@ -453,7 +515,7 @@ export class RotationScheduler extends DurableObject<Env> {
       if (!adoption.acknowledgements.some(matches)) {
         adoption.acknowledgements.push({ role: input.role, subject: input.subject });
         this.ctx.storage.sql.exec('UPDATE adoption SET acknowledgements = ? WHERE path = ? AND version = ?', JSON.stringify(adoption.acknowledgements), input.path, input.version);
-        this.audit(input.requestId, input.path, 'rotation-consumer-acknowledged', adoption.jobId);
+        this.audit(input.requestId, input.path, 'rotation-consumer-acknowledged', adoption.jobId,true,intent);
       }
       return adoption;
     });
@@ -464,9 +526,13 @@ export class RotationScheduler extends DurableObject<Env> {
   }
 
   async #disableAdmitted(path: string, expected: { accountId: string; serviceTokenId: string } | undefined = undefined, requestId: string = crypto.randomUUID()): Promise<void> {
+    if(expected) expected={...expected};
+    const previous=this.#pathAuditState(path);
+    const intent=await this.#auditIntent(['disable',path,expected ?? null,previous],{requestId,path,phase:'rotation-disabled'});
     await this.scheduleAudit(1000);
     this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
+      if(this.#pathAuditState(path)!==previous) throw rejected('conflict: scheduler changed');
       const active = sql.exec<{ id: string }>(
         "SELECT id FROM jobs WHERE path = ? AND state NOT IN ('complete', 'superseded') LIMIT 1", path,
       ).toArray()[0];
@@ -477,7 +543,7 @@ export class RotationScheduler extends DurableObject<Env> {
       if (expected && (!row || !sameTarget(JSON.parse(row.config) as Configuration, expected))) throw rejected('conflict: rotation target changed');
       sql.exec('DELETE FROM schedules WHERE path = ?', path);
       sql.exec('DELETE FROM pending_schedules WHERE path = ?', path);
-      this.audit(requestId, path, 'rotation-disabled');
+      this.audit(requestId, path, 'rotation-disabled',undefined,true,intent);
     });
   }
 
@@ -505,8 +571,13 @@ export class RotationScheduler extends DurableObject<Env> {
   }
 
   async #startAdmitted(path: string, expected: { accountId: string; serviceTokenId: string } | undefined, requestId: string, reportBlocked: boolean): Promise<StartResult> {
+    if(expected) expected={...expected};
+    const previous=this.#pathAuditState(path),activeBefore=this.ctx.storage.sql.exec<{job:string}>("SELECT job FROM jobs WHERE path=? AND state NOT IN ('complete','superseded') LIMIT 1",path).toArray()[0];
+    const createdAt=Date.now(),newJobId=crypto.randomUUID(),auditJobId=activeBefore?(JSON.parse(activeBefore.job) as Job).jobId:newJobId;
+    const intent=await this.#auditIntent(['start',path,expected ?? null,reportBlocked,previous,activeBefore?null:createdAt],{requestId,path,phase:'rotation-started',jobId:auditJobId});
     await this.scheduleAudit(1000);
     return this.ctx.storage.transactionSync(() => {
+    if(this.#pathAuditState(path)!==previous) throw rejected('conflict: scheduler changed');
     const blocked = (reason: StartBlocked, message: string): StartResult => {
       if (reportBlocked) return { blocked: reason };
       throw new Error(message);
@@ -524,7 +595,7 @@ export class RotationScheduler extends DurableObject<Env> {
       if (expected && !sameTarget(job, expected)) return blocked('target_changed', 'conflict: rotation target changed');
       // Rediscovery is an auditable request but does not change the logical
       // scheduler state, so it must not produce another full history copy.
-      this.audit(requestId, path, 'rotation-started', job.jobId, false);
+      this.audit(requestId, path, 'rotation-started', job.jobId, false,intent);
       return { job };
     }
     const row = this.ctx.storage.sql.exec<{ config: string }>('SELECT config FROM schedules WHERE path = ?', path).toArray()[0];
@@ -559,8 +630,7 @@ export class RotationScheduler extends DurableObject<Env> {
       return blocked('history_config_invalid', 'conflict: invalid scheduler history limits');
     }
     const count = this.ctx.storage.sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM (SELECT 1 FROM jobs LIMIT ?)', limit).toArray()[0].count;
-    const createdAt = Date.now();
-    const job: Job = { ...config, jobId: crypto.randomUUID(), state: 'reserved', createdAt,
+    const job: Job = { ...config, jobId: newJobId, state: 'reserved', createdAt,
       previousExpiresAt: 0 };
     const encoder = new TextEncoder();
     // Reserve room for the job, its possible adoption roster/acks, and the
@@ -578,7 +648,7 @@ export class RotationScheduler extends DurableObject<Env> {
       console.warn(JSON.stringify({ event: 'rotation_scheduler_history_capacity_warning', path }));
     }
     this.ctx.storage.sql.exec('INSERT INTO jobs(id, path, state, job) VALUES(?, ?, ?, ?)', job.jobId, path, job.state, JSON.stringify(job));
-    this.audit(requestId, path, 'rotation-started', job.jobId);
+    this.audit(requestId, path, 'rotation-started', job.jobId,true,intent);
     return { job };
     });
   }
@@ -590,18 +660,25 @@ export class RotationScheduler extends DurableObject<Env> {
 
   async quarantine(jobId: string, requestId: string): Promise<Job> {
     return this.admitMutation('scheduler-quarantine', async () => {
+      const before=this.ctx.storage.sql.exec<{job:string}>('SELECT job FROM jobs WHERE id=?',jobId).toArray()[0]?.job ?? null;
+      const path=before ? (JSON.parse(before) as Job).path : '';
+      const pathState=this.#pathAuditState(path);
+      const schedule=this.ctx.storage.sql.exec<{config:string}>('SELECT config FROM schedules WHERE path=?',path).toArray()[0]?.config ?? null;
+      const pending=this.ctx.storage.sql.exec<{config:string}>('SELECT config FROM pending_schedules WHERE path=?',path).toArray()[0]?.config ?? null;
+      const intent=await this.#auditIntent(['quarantine',jobId,before,schedule,pending,pathState],{requestId,path,phase:'rotation-quarantined',jobId});
       await this.scheduleAudit(1000);
       return this.ctx.storage.transactionSync(() => {
         const sql = this.ctx.storage.sql;
         const row = sql.exec<{ job: string }>('SELECT job FROM jobs WHERE id = ?', jobId).toArray()[0];
         if (!row) throw new Error('job not found');
+        if(row.job!==before || this.#pathAuditState(path)!==pathState || (sql.exec<{config:string}>('SELECT config FROM schedules WHERE path=?',path).toArray()[0]?.config ?? null)!==schedule || (sql.exec<{config:string}>('SELECT config FROM pending_schedules WHERE path=?',path).toArray()[0]?.config ?? null)!==pending) throw new Error('conflict: scheduler changed');
         const job = JSON.parse(row.job) as Job;
         if (job.state !== 'quarantining' && job.state !== 'superseded') throw new Error('conflict: quarantine has not started');
         job.state = 'superseded';
         sql.exec('UPDATE jobs SET state = ?, job = ? WHERE id = ?', job.state, JSON.stringify(job), jobId);
         sql.exec('DELETE FROM schedules WHERE path = ?', job.path);
         sql.exec('DELETE FROM pending_schedules WHERE path = ?', job.path);
-        this.audit(requestId, job.path, 'rotation-quarantined', jobId);
+        this.audit(requestId, job.path, 'rotation-quarantined', jobId,true,intent);
         return job;
       });
     });
@@ -609,17 +686,21 @@ export class RotationScheduler extends DurableObject<Env> {
 
   async beginQuarantine(jobId: string, requestId: string): Promise<Job> {
     return this.admitMutation('scheduler-beginQuarantine', async () => {
+      const before=this.ctx.storage.sql.exec<{job:string}>('SELECT job FROM jobs WHERE id=?',jobId).toArray()[0]?.job ?? null;
+      const path=before ? (JSON.parse(before) as Job).path : '',pathState=this.#pathAuditState(path);
+      const intent=await this.#auditIntent(['beginQuarantine',jobId,before,pathState],{requestId,path,phase:'rotation-quarantining',jobId});
       await this.scheduleAudit(1000);
       return this.ctx.storage.transactionSync(() => {
         const sql = this.ctx.storage.sql;
         const row = sql.exec<{ job: string }>('SELECT job FROM jobs WHERE id = ?', jobId).toArray()[0];
         if (!row) throw new Error('job not found');
+        if(row.job!==before || this.#pathAuditState(path)!==pathState) throw new Error('conflict: scheduler changed');
         const job = JSON.parse(row.job) as Job;
         if (job.state === 'complete') throw new Error('conflict: completed rotation cannot be quarantined');
         if (job.state !== 'superseded') {
           job.state = 'quarantining';
           sql.exec('UPDATE jobs SET state = ?, job = ? WHERE id = ?', job.state, JSON.stringify(job), jobId);
-          this.audit(requestId, job.path, 'rotation-quarantining', jobId);
+          this.audit(requestId, job.path, 'rotation-quarantining', jobId,true,intent);
         }
         return job;
       });
@@ -631,12 +712,17 @@ export class RotationScheduler extends DurableObject<Env> {
   }
 
   async #enrollLegacyAdmitted(input: { jobId: string; consumers: Consumer[]; requestId: string }): Promise<Job> {
+    input=JSON.parse(JSON.stringify(input)) as typeof input;
     if (!validConsumers(input.consumers)) throw new Error('invalid consumers');
+    const before=this.ctx.storage.sql.exec<{job:string}>('SELECT job FROM jobs WHERE id=?',input.jobId).toArray()[0]?.job ?? null;
+    const path=before ? (JSON.parse(before) as Job).path : '',pathState=this.#pathAuditState(path);
+    const intent=await this.#auditIntent(['enrollLegacy',input.jobId,input.consumers,before,pathState],{requestId:input.requestId,path,phase:'rotation-consumers-enrolled',jobId:input.jobId});
     await this.scheduleAudit(1000);
     return this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
       const row = sql.exec<{ job: string }>('SELECT job FROM jobs WHERE id = ?', input.jobId).toArray()[0];
       if (!row) throw new Error('job not found');
+      if(row.job!==before || this.#pathAuditState(path)!==pathState) throw new Error('conflict: scheduler changed');
       const job = JSON.parse(row.job) as Job;
       if (job.state === 'complete' || job.state === 'superseded' || validConsumers(job.consumers)) throw new Error('conflict: job does not require enrollment');
       const schedule = sql.exec<{ config: string }>('SELECT config FROM schedules WHERE path = ?', job.path).toArray()[0];
@@ -647,7 +733,7 @@ export class RotationScheduler extends DurableObject<Env> {
       config.consumers = input.consumers;
       sql.exec('UPDATE jobs SET job = ? WHERE id = ?', JSON.stringify(job), job.jobId);
       sql.exec('UPDATE schedules SET config = ? WHERE path = ?', JSON.stringify(config), job.path);
-      this.audit(input.requestId, job.path, 'rotation-consumers-enrolled', job.jobId);
+      this.audit(input.requestId, job.path, 'rotation-consumers-enrolled', job.jobId,true,intent);
       return job;
     });
   }
@@ -657,9 +743,13 @@ export class RotationScheduler extends DurableObject<Env> {
   }
 
   async #claimIssuerAdmitted(jobId: string): Promise<Job | null> {
+    const before=this.ctx.storage.sql.exec<{job:string}>('SELECT job FROM jobs WHERE id=?',jobId).toArray()[0]?.job ?? null;
+    const path=before ? (JSON.parse(before) as Job).path : '',pathState=this.#pathAuditState(path);
+    const claimedAt=Date.now(),intent=await this.#auditIntent(['claimIssuer',jobId,claimedAt,before,pathState],{requestId:jobId,path,phase:'rotation-issuing',jobId});
     await this.scheduleAudit(1000);
     return this.ctx.storage.transactionSync(() => {
     const row = this.ctx.storage.sql.exec<{ job: string }>('SELECT job FROM jobs WHERE id = ?', jobId).toArray()[0];
+    if((row?.job ?? null)!==before || this.#pathAuditState(path)!==pathState) throw new Error('conflict: scheduler changed');
     const job = row ? JSON.parse(row.job) as Job : null;
     if (!job || job.state !== 'reserved') return null;
     if (!validConsumers(job.consumers)) throw new Error('conflict: job requires consumer enrollment');
@@ -667,9 +757,9 @@ export class RotationScheduler extends DurableObject<Env> {
     if (others.some(({ job: value }) => sameTarget(job, JSON.parse(value) as Job)))
       throw new Error('conflict: service token has another active rotation');
     job.state = 'issuing';
-    job.previousExpiresAt = Date.now() + job.graceSeconds * 1000;
+    job.previousExpiresAt = claimedAt + job.graceSeconds * 1000;
     this.ctx.storage.sql.exec('UPDATE jobs SET state = ?, job = ? WHERE id = ?', job.state, JSON.stringify(job), jobId);
-    this.audit(jobId, job.path, 'rotation-issuing', jobId);
+    this.audit(jobId, job.path, 'rotation-issuing', jobId,true,intent);
     return job;
     });
   }
@@ -684,16 +774,18 @@ export class RotationScheduler extends DurableObject<Env> {
     const job = row ? JSON.parse(row.job) as Job : null;
     if (!job || job.state === 'complete' || job.state === 'superseded' || job.state === 'quarantining') return;
     if (state === 'complete' && (!Number.isSafeInteger(version) || !version || !Array.isArray(job.consumers) || !job.consumers.length)) throw new Error('conflict: published version or consumers missing');
+    const pathState=this.#pathAuditState(job.path),completedAt=state==='complete' && !this.#v2Schema?Date.now():null,intent=await this.#auditIntent(['setState',jobId,state,version ?? null,row!.job,completedAt,pathState],{requestId,path:job.path,phase:`rotation-${state}`,jobId});
     job.state = state;
     this.ctx.storage.transactionSync(() => {
+      if(this.ctx.storage.sql.exec<{job:string}>('SELECT job FROM jobs WHERE id=?',jobId).toArray()[0]?.job!==row!.job || this.#pathAuditState(job.path)!==pathState) throw new Error('conflict: scheduler changed');
       this.ctx.storage.sql.exec('UPDATE jobs SET state = ?, job = ? WHERE id = ?', state, JSON.stringify(job), jobId);
       if (state === 'complete') {
-        this.ctx.storage.sql.exec('UPDATE schedules SET next_due = ? WHERE path = ?', Date.now() + job.intervalSeconds * 1000, job.path);
+        this.ctx.storage.sql.exec('UPDATE schedules SET next_due = ? WHERE path = ?', (this.#v2Schema?Date.now():completedAt!) + job.intervalSeconds * 1000, job.path);
         this.ctx.storage.sql.exec(`INSERT INTO adoption(path, version, job_id, deadline, consumers, acknowledgements) VALUES (?, ?, ?, ?, ?, ?)
           ON CONFLICT(path) DO UPDATE SET version=excluded.version, job_id=excluded.job_id, deadline=excluded.deadline, consumers=excluded.consumers, acknowledgements=excluded.acknowledgements`,
           job.path, version!, job.jobId, job.previousExpiresAt - job.refreshSeconds * 1000, JSON.stringify(job.consumers), '[]');
       }
-      this.audit(requestId, job.path, `rotation-${state}`, jobId);
+      this.audit(requestId, job.path, `rotation-${state}`, jobId,true,intent);
     });
   }
 }
@@ -1143,7 +1235,7 @@ export default class RotationWorker extends WorkerEntrypoint<Env> {
     let uncertain = false;
     for (const entry of events) {
       try {
-        await this.env.AUDIT.record(JSON.parse(entry.event) as Record<string, unknown>);
+        await deliverSchedulerAudit(this.env.AUDIT,JSON.parse(entry.event) as Record<string, unknown>);
         await scheduler(this.env).ackAudit([entry.id]);
       } catch {
         uncertain = true;

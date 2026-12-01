@@ -62,6 +62,7 @@ function fixture() {
   let failVerify = false;
   const auditEvents = new Map();
   const env = {
+    SCHEDULER_AUDIT_KEY:Buffer.alloc(32,55).toString('base64'),
     OPERATIONS: { async begin({ id }) { return { id, epoch: 1 }; }, async assertEpoch() {}, async finish() {}, async recordSchedulerHistory() {} },
     ALLOWED_PROBE_HOSTS: 'probe.example.com',
     SCHEDULER: { getByName: () => sched },
@@ -79,7 +80,7 @@ function fixture() {
       async issue() { issueCount++; item = { itemId: 'item' }; return item; },
       async verify() { if (failVerify) throw Error('probe unavailable'); return { digest: 'digest' }; },
     },
-    AUDIT: { async record(event) {
+    AUDIT: { async recordScheduler(event) { return this.record(event); }, async record(event) {
       const key = `${event.requestId}:${event.phase}`;
       if (auditEvents.has(key)) assert.deepEqual(auditEvents.get(key), event);
       auditEvents.set(key, event);
@@ -103,6 +104,89 @@ test('scheduler cutover inspection includes undrained audit records', () => {
   assert.equal(f.sched.bridgeCutoverState().auditPending, 0);
   f.db.prepare('INSERT INTO audit_outbox(id, event) VALUES (?, ?)').run('event','{}');
   assert.equal(f.sched.bridgeCutoverState().auditPending, 1);
+});
+
+test('reused request IDs retain different paths, configurations and effective due times',async()=>{
+ const f=fixture(),original=Date.now;
+ try {
+  let now=1_800_000_000_000;Date.now=()=>now;
+  await f.sched.configure(f.config,'same-request');
+  const first=(await f.sched.auditEvents()).find(row=>JSON.parse(row.event).phase==='rotation-configure-pending');
+  await f.sched.configure({...f.config},'same-request');
+  assert.equal((await f.sched.auditEvents()).length,1);
+  now+=100;
+  await f.sched.configure({...f.config,intervalSeconds:f.config.intervalSeconds+100},'same-request');
+  const events=await f.sched.auditEvents();assert.equal(events.length,2);
+  const payloads=events.map(row=>JSON.parse(row.event));assert.notEqual(payloads[0].intent,payloads[1].intent);
+  assert.equal(JSON.stringify(payloads).includes(f.config.probeUrl),false);
+  await f.sched.ackAudit(events.map(row=>row.id));assert.deepEqual(await f.sched.auditEvents(),[]);
+  // Simulate a Scheduler restore to the earlier configuration; the same request
+  // can be recorded again, and an Audit journal deduplicates its exact identity.
+  f.db.exec('DELETE FROM schedules; DELETE FROM pending_schedules; UPDATE history_revision SET revision=0,rebased=0,base_revision=0; DELETE FROM history_outbox');
+  now-=100;await f.sched.configure(f.config,'same-request');
+  const retry=(await f.sched.auditEvents())[0];assert.equal(retry.id,first.id);assert.equal(retry.event,first.event);
+  await f.sched.configure({...f.config,path:'access/other',serviceTokenId:'c'.repeat(36)},'same-request');
+  assert.equal((await f.sched.auditEvents()).length,2);
+ } finally {Date.now=original;f.db.close();}
+});
+
+test('changed prior Scheduler state changes a reused request event; concurrent changes roll back',async()=>{
+ const f=fixture(),original=Date.now;
+ try {
+  Date.now=()=>1_800_000_000_000;
+  await f.sched.configure(f.config,'first');await f.sched.activate(f.config,'activate');
+  const row=f.db.prepare('SELECT config,next_due FROM schedules WHERE path=?').get(f.config.path);
+  await f.sched.disable(f.config.path,undefined,'disable-reused');
+  const initial=(await f.sched.auditEvents()).find(x=>JSON.parse(x.event).phase==='rotation-disabled');
+  f.db.prepare('INSERT INTO schedules VALUES (?,?,?)').run(f.config.path,row.config,row.next_due+1);
+  await f.sched.disable(f.config.path,undefined,'disable-reused');
+  const disables=(await f.sched.auditEvents()).filter(x=>JSON.parse(x.event).phase==='rotation-disabled');
+  assert.equal(disables.length,2);assert.notEqual(disables[1].id,initial.id);
+  f.db.prepare('INSERT INTO schedules VALUES (?,?,?)').run(f.config.path,row.config,row.next_due);
+  f.sched.ctx.storage.alarmTime=null;
+  const originalAlarm=f.sched.ctx.storage.setAlarm;
+  f.sched.ctx.storage.setAlarm=async value=>{f.db.prepare('UPDATE schedules SET next_due=next_due+1 WHERE path=?').run(f.config.path);await originalAlarm.call(f.sched.ctx.storage,value);};
+  await assert.rejects(f.sched.disable(f.config.path,undefined,'concurrent'),/scheduler changed/);
+  assert.ok(f.db.prepare('SELECT path FROM schedules WHERE path=?').get(f.config.path));
+ } finally {Date.now=original;f.db.close();}
+});
+
+test('new scheduler events remain queued when an old or mismatched Audit Worker rejects them',async()=>{
+ const f=fixture();
+ try {
+  await f.sched.configure(f.config,'request');
+  delete f.env.AUDIT.recordScheduler;
+  assert.equal(await f.worker.drainAudit(),true);
+  assert.equal((await f.sched.auditEvents()).length,1);
+  f.env.AUDIT.recordScheduler=async()=>{throw Error('scheduler audit key differs');};
+  assert.equal(await f.worker.drainAudit(),true);
+  assert.equal((await f.sched.auditEvents()).length,1);
+ } finally {f.db.close();}
+});
+
+test('missing Scheduler audit key rejects before mutation and releases the admission',async()=>{
+ const f=fixture();let began=0,finished=0;
+ try {
+  f.env.SCHEDULER_AUDIT_KEY=undefined;
+  f.env.OPERATIONS.begin=async({id})=>{began++;return {id,epoch:1};};
+  f.env.OPERATIONS.finish=async()=>{finished++;};
+  await assert.rejects(f.sched.configure(f.config,'request'),/scheduler audit key unavailable/);
+  assert.equal(began,1);assert.equal(finished,1);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM schedules').get().n,0);
+  assert.equal((await f.sched.auditEvents()).length,0);
+ } finally {f.db.close();}
+});
+
+test('a legacy outbox ID collision never silently suppresses a new scheduler event',async()=>{
+ const f=fixture();
+ try {
+  const old={requestId:'same',path:f.config.path,phase:'rotation-configure-pending'};
+  f.db.prepare('INSERT INTO audit_outbox VALUES (?,?)').run('same:rotation-configure-pending',JSON.stringify(old));
+  await f.sched.configure(f.config,'same');
+  const events=await f.sched.auditEvents();assert.equal(events.length,2);
+  assert.equal(JSON.parse(events[0].event).schedulerAuditV2,undefined);
+  assert.equal(JSON.parse(events[1].event).schedulerAuditV2,true);
+ } finally {f.db.close();}
 });
 
 test('private scheduler capacity metrics measure history without exposing or changing state', async () => {

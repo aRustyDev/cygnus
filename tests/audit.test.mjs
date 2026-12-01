@@ -8,7 +8,7 @@ globalThis.AuditBase = class { constructor(ctx, env) { this.ctx = ctx; this.env 
 const source = (await readFile(new URL('../services/audit/src/index.ts', import.meta.url), 'utf8'))
   .replace('import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";', 'const DurableObject = globalThis.AuditBase, WorkerEntrypoint = globalThis.AuditBase;');
 const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-const { AuditJournal, AuditOperator, AuditMetrics } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+const { AuditJournal, AuditOperator, AuditMetrics, default: Audit } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 
 function fixture() {
   const db = new DatabaseSync(':memory:');
@@ -56,6 +56,60 @@ function fixture() {
   const journal = new AuditJournal({ storage, blockConcurrencyWhile(fn) { return fn(); } }, env);
   return { journal, env, db, objects, storage, admissions, setFailure(value) { fail = value; }, setMaintenance(value) { maintenance = value; }, get acknowledgements() { return acknowledgements; }, get starts() { return starts; } };
 }
+
+test('scheduler audit identities preserve distinct mutations and deduplicate exact retries after export',async()=>{
+ const f=fixture();f.env.SCHEDULER_AUDIT_KEY=Buffer.alloc(32,55).toString('base64');f.env.JOURNAL={getByName:()=>f.journal};
+ const k=await crypto.subtle.importKey('raw',Buffer.alloc(32,55),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+ const keyId='hmac-sha256:v2:'+Buffer.from(await crypto.subtle.sign('HMAC',k,new TextEncoder().encode('cygnus.scheduler-audit.key-id.v1'))).toString('hex');
+ const seal=async value=>({...value,auth:'hmac-sha256:v2:'+Buffer.from(await crypto.subtle.sign('HMAC',k,new TextEncoder().encode(JSON.stringify(['cygnus.scheduler-audit.envelope.v1',value.requestId,value.path,value.phase,value.jobId ?? null,value.intent,value.keyId])))).toString('hex')});
+ const audit=new Audit({},f.env),base=await seal({requestId:'reused',path:'app/a',phase:'rotation-configured',intent:'hmac-sha256:v2:'+'1'.repeat(64),keyId,schedulerAuditV2:true});
+ await audit.record({requestId:base.requestId,path:base.path,phase:base.phase});
+ await audit.recordScheduler(base);await audit.recordScheduler({...base});
+ await audit.recordScheduler(await seal({...base,path:'app/b'}));
+ await audit.recordScheduler(await seal({...base,intent:'hmac-sha256:v2:'+'2'.repeat(64)}));
+ assert.equal(f.db.prepare('SELECT COUNT(*) n FROM events').get().n,4);
+ assert.equal(f.objects.size,4);
+ assert.ok([...f.objects.keys()].some(key=>key.includes('request%3Areused%3Arotation-configured')));
+ assert.equal([...f.objects.keys()].filter(key=>key.includes('scheduler%3Av2%3A')).length,3);
+ const before=f.db.prepare('SELECT COUNT(*) n FROM events').get().n;
+ await assert.rejects(audit.recordScheduler({...base,schedulerAuditV2:false}),/invalid scheduler/);
+ for(const forged of [{...base,path:'forged'}, {...base,intent:'hmac-sha256:v2:'+'f'.repeat(64)}, {...base,requestId:'forged'}, {...base,jobId:'other'}]) await assert.rejects(audit.recordScheduler(forged),/authentication failed/);
+ await assert.rejects(audit.record(base),/requires scoped delivery/);
+ f.env.SCHEDULER_AUDIT_KEY=Buffer.alloc(32,56).toString('base64');await assert.rejects(audit.recordScheduler(base),/key differs/);
+ f.env.SCHEDULER_AUDIT_KEY='invalid';await assert.rejects(audit.recordScheduler(base),/key unavailable/);
+ assert.equal(f.db.prepare('SELECT COUNT(*) n FROM events').get().n,before);
+ f.db.close();
+});
+
+test('real Scheduler and Audit journal preserve changed configuration and replay after a Scheduler restore',async()=>{
+ const schedulerSource=(await readFile(new URL('../services/rotation/src/index.ts',import.meta.url),'utf8')).replace(
+  "import { DurableObject, WorkerEntrypoint, WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';",
+  'const DurableObject = globalThis.AuditBase, WorkerEntrypoint = globalThis.AuditBase, WorkflowEntrypoint = globalThis.AuditBase;');
+ const schedulerJs=ts.transpileModule(schedulerSource,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;
+ const {RotationScheduler}=await import(`data:text/javascript;base64,${Buffer.from(schedulerJs).toString('base64')}`);
+ const f=fixture();f.env.SCHEDULER_AUDIT_KEY=Buffer.alloc(32,55).toString('base64');f.env.JOURNAL={getByName:()=>f.journal};
+ const audit=new Audit({},f.env),db=new DatabaseSync(':memory:'),ops={async begin({id}){return {id,epoch:1}},async finish(){},async recordSchedulerHistory(){}};
+ const storage={async getAlarm(){return this.alarm??null},async setAlarm(x){this.alarm=x},sql:{exec(q,...p){const stmt=db.prepare(q),rows=stmt.columns().length?stmt.all(...p):(stmt.run(...p),[]);return {toArray:()=>rows};}},transactionSync(fn){db.exec('BEGIN');try{const x=fn();db.exec('COMMIT');return x}catch(e){db.exec('ROLLBACK');throw e}}};
+ const scheduler=new RotationScheduler({storage},{OPERATIONS:ops,AUDIT:audit,SCHEDULER_AUDIT_KEY:f.env.SCHEDULER_AUDIT_KEY});
+ const config={path:'app/test',accountId:'a'.repeat(32),serviceTokenId:'b'.repeat(36),probeUrl:'https://probe.example/private',intervalSeconds:8000,graceSeconds:4000,refreshSeconds:600,consumers:[{role:'reader',subject:'workload'}]},now=Date.now;
+ try {
+  Date.now=()=>1_800_000_000_000;
+  await scheduler.configure(config,'same');await scheduler.configure({...config,intervalSeconds:9000},'same');
+  assert.equal((await scheduler.auditEvents()).length,2);
+  await scheduler.alarm();assert.equal((await scheduler.auditEvents()).length,0);assert.equal(f.db.prepare('SELECT COUNT(*) n FROM events').get().n,2);
+  for(const body of f.objects.values()) assert.equal(body.includes(config.probeUrl),false);
+  // Restore the Scheduler's pre-write rows, retaining the independent Audit journal.
+  db.exec('DELETE FROM schedules; DELETE FROM pending_schedules; UPDATE history_revision SET revision=0,rebased=0,base_revision=0; DELETE FROM history_outbox');
+  await scheduler.configure(config,'same');await scheduler.alarm();
+  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM events').get().n,2);assert.equal(f.objects.size,2);
+  await scheduler.activate(config,'activate');
+  const job=await scheduler.start(config.path,undefined,'start');
+  await scheduler.setState(job.jobId,'complete','complete',1);
+  await scheduler.acknowledge({path:config.path,version:1,role:'reader',subject:'workload',requestId:'ack'});
+  await scheduler.alarm();assert.equal((await scheduler.auditEvents()).length,0);
+  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM events').get().n,6);
+ } finally {Date.now=now;db.close();f.db.close();}
+});
 
 test('retention metrics are bounded, preserve evidence and identify the oldest unexported event', () => {
   const f = fixture();
