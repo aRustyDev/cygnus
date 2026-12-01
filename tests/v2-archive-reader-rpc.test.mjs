@@ -22,9 +22,12 @@ test('Scheduler archive bindings expose bounded scoped read-only RPCs in workerd
   await(await mf.getR2Bucket('HISTORY_ARCHIVE','reader')).put(history+'0000000000000001.json','x'.repeat(512*1024+4097));
   assert.equal((await call('H','get',history+'0000000000000001.json')).status,409);
   assert.deepEqual((await call('M','list',{prefix:root,limit:2})).body.value,{objects:[{key:root+'1.json'}],truncated:false});
+  assert.deepEqual((await call('M','batch',{keys:[root+'1.json']})).body.value,{objects:[{key:root+'1.json',size:7,body:'segment'}],inventory:{objects:[{key:root+'1.json'}],truncated:false}});
+  for(const keys of [[],[root+'1.json',root+'1.json'],[history+'0000000000000000.json'],[root+'9.json']])assert.equal((await call('M','batch',{keys})).status,409);
   const payload='x'.repeat(8*1024*1024);
   await(await mf.getR2Bucket('MIGRATION_ARCHIVE','reader')).put(root+'2.json',payload);
   const large=await call('M','get',root+'2.json');assert.equal(large.status,200);assert.equal(large.body.value.size,payload.length);assert.equal(large.body.value.body,payload);
+  assert.equal((await call('M','batch',{keys:[root+'2.json']})).status,409);
   await(await mf.getR2Bucket('MIGRATION_ARCHIVE','reader')).put(root+'3.json',payload+'x');
   assert.equal((await call('M','get',root+'3.json')).status,409);
   for(const [binding,method,input] of [['M','put',root+'1.json'],['H','delete',history+'0000000000000000.json'],['M','get',history+'0000000000000000.json'],['H','get',history+'../1.json'],['M','list',{prefix:'scheduler-history-v2/',limit:2}],['H','list',{prefix:history,limit:42}]]) assert.equal((await call(binding,method,input)).status,409);

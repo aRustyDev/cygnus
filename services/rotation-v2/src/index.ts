@@ -18,9 +18,11 @@ function readOnlyArchive(reader:ArchiveReader) {
 type V2Env = BaseEnv & {
   V2_CLAIM_ENABLED: string;
   V2_ISSUE_ENABLED: string;
+  V2_SUCCESSOR_OBSERVATION_ENABLED:string;
   V2_ISSUER_DISPATCH: { issue(input:Issuance):Promise<{itemId:string;digest:string}> };
   REPLACEMENT_EVIDENCE_JOB_ID: string;
   V2_ISSUER_PROOF: { assertEpoch(input: SchedulerAdmission): Promise<void> };
+  SUCCESSOR_HISTORY: {verify(input:{admission:SchedulerAdmission;local:unknown}):Promise<{revision:number;digest:string;anchorId:string;historyVerified:true;successorAuthorized:false}>};
   ISSUER_RESERVATION_PROOF: { assertReservation(input: { admission: SchedulerAdmission; path: string; operationId: string; version: number }): Promise<void> };
   V2_OPERATIONS: {
     runningEpoch():Promise<{epoch:number}>;
@@ -801,6 +803,33 @@ export class RotationSchedulerV2 extends RotationScheduler {
     });
   }
 
+  /** History-backed adoption observation under the next issuer's held admission.
+   * It never reserves a target, proves remote drain or authorizes a successor. */
+  async observeSuccessor(input:{admission:SchedulerAdmission;issuance:Issuance;previousJobId:string;previousVersion:number}):Promise<{revision:number;digest:string;previousJobId:string;previousVersion:number;consumerCount:number;historyVerified:true;quiescenceProven:false;successorAuthorized:false}> {
+    const x=structuredClone(input),a=x?.admission,next=x?.issuance,env=this.env as V2Env;
+    if(env.V2_SUCCESSOR_OBSERVATION_ENABLED!=='true')throw new Error('conflict: successor observation disabled');
+    if(!a || a.kind!=='issuer-v2-dispatch' || !next || !ISSUER_JOB_ID.test(next.jobId) || a.id!==`issuer:${next.jobId}` || !ISSUER_JOB_ID.test(x.previousJobId) || x.previousJobId===next.jobId || !Number.isSafeInteger(x.previousVersion) || x.previousVersion<1 || !Number.isSafeInteger(next.version) || next.version!==x.previousVersion+1 || typeof next.path!=='string' || !next.path || typeof next.accountId!=='string' || !/^[0-9a-f]{32}$/i.test(next.accountId) || typeof next.serviceTokenId!=='string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(next.serviceTokenId))throw new Error('invalid successor observation');
+    this.#requireReady();if(this.#admissionInFlight || this.#historyPageInFlight)throw new Error('conflict: Scheduler invocation in flight');
+    const auxiliary=async()=>{if((await this.ctx.storage.list({limit:1})).size || await this.ctx.storage.getAlarm()!==null)throw new Error('conflict: Scheduler auxiliary state requires reconciliation');};
+    await env.V2_ISSUER_PROOF.assertEpoch(a);await auxiliary();await preflightSchema(this.ctx.storage);
+    const local={...this.#readRestoreLocal(false),auxiliary:{userKvEmpty:true,alarmAbsent:true}},before=JSON.stringify(local);
+    const proof=await env.SUCCESSOR_HISTORY.verify({admission:a,local});
+    if(!proof || proof.historyVerified!==true || proof.successorAuthorized!==false || proof.revision!==local.head.revision || proof.digest!==local.head.acknowledged_digest)throw new Error('conflict: successor history differs');
+    const snapshot=parseSnapshot(local.snapshot),previous=snapshot.jobs.filter(row=>row.id===x.previousJobId),upcoming=snapshot.jobs.filter(row=>row.id===next.jobId),adoptions=(snapshot.adoption as Array<{path:string;job_id:string;version:number;consumers:string;acknowledgements:string}>).filter(row=>row.path===next.path);
+    if(previous.length!==1 || upcoming.length!==1 || adoptions.length!==1 || previous[0].state!=='complete' || previous[0].path!==next.path || upcoming[0].state!=='issuing' || upcoming[0].path!==next.path)throw new Error('conflict: successor jobs differ');
+    let old:Record<string,unknown>,current:Record<string,unknown>,consumers:unknown,acknowledgements:unknown;
+    try{old=JSON.parse(previous[0].job);current=JSON.parse(upcoming[0].job);consumers=JSON.parse(adoptions[0].consumers);acknowledgements=JSON.parse(adoptions[0].acknowledgements);}catch{throw new Error('conflict: successor adoption invalid');}
+    const sameTarget=(j:Record<string,unknown>)=>j.path===next.path && typeof j.accountId==='string' && j.accountId.toLowerCase()===next.accountId.toLowerCase() && typeof j.serviceTokenId==='string' && j.serviceTokenId.toLowerCase()===next.serviceTokenId.toLowerCase();
+    const fields=['jobId','path','accountId','serviceTokenId','probeUrl','previousExpiresAt','refreshSeconds'] as const;
+    if(!old || !current || old.jobId!==x.previousJobId || old.state!=='complete' || current.state!=='issuing' || current.issuerEpoch!==a.epoch || !sameTarget(old) || !sameTarget(current) || fields.some(field=>current[field]!==next[field]) || adoptions[0].job_id!==x.previousJobId || adoptions[0].version!==x.previousVersion)throw new Error('conflict: successor target differs');
+    const roster=(value:unknown):string[]=>{if(!Array.isArray(value) || !value.length || value.length>100)throw new Error('conflict: successor consumers invalid');const result=value.map(row=>{if(!row || typeof row!=='object' || Object.keys(row).sort().join(',')!=='role,subject' || typeof row.role!=='string' || !row.role || row.role.length>512 || typeof row.subject!=='string' || !row.subject || row.subject.length>512)throw new Error('conflict: successor consumers invalid');return JSON.stringify([row.role,row.subject]);});if(new Set(result).size!==result.length)throw new Error('conflict: successor consumers invalid');return result.sort();};
+    const expected=roster(old.consumers),registered=roster(consumers),acked=roster(acknowledgements);
+    if(JSON.stringify(expected)!==JSON.stringify(registered) || JSON.stringify(registered)!==JSON.stringify(acked))throw new Error('conflict: successor adoption incomplete');
+    await auxiliary();await preflightSchema(this.ctx.storage);await env.V2_ISSUER_PROOF.assertEpoch(a);
+    if(this.#admissionInFlight || this.#historyPageInFlight || JSON.stringify({...this.#readRestoreLocal(false),auxiliary:{userKvEmpty:true,alarmAbsent:true}})!==before)throw new Error('conflict: successor observation changed');
+    return {revision:proof.revision,digest:proof.digest,previousJobId:x.previousJobId,previousVersion:x.previousVersion,consumerCount:expected.length,historyVerified:true,quiescenceProven:false,successorAuthorized:false};
+  }
+
   protected override audit = (requestId: string, path: string, phase: string, jobId?: string, historyChanged = true): void => {
     const sql = this.ctx.storage.sql;
     // This assertion examines business changes before adding audit rows.
@@ -1251,6 +1280,10 @@ export class RotationSchedulerV2 extends RotationScheduler {
 export class SchedulerV2IssuerProof extends WorkerEntrypoint<V2Env> {
   assertHead(admission: SchedulerAdmission) { return this.env.SCHEDULER_V2.getByName('rotation-scheduler').assertIssuerHead(admission); }
   assertIssuance(input: { admission: SchedulerAdmission; issuance: Issuance }) { return this.env.SCHEDULER_V2.getByName('rotation-scheduler').assertIssuance(input); }
+}
+/** Read-only, history-verified adoption evidence under a held issuer admission. */
+export class SchedulerV2SuccessorObservation extends WorkerEntrypoint<V2Env> {
+  observe(input:Parameters<RotationSchedulerV2['observeSuccessor']>[0]) {return this.env.SCHEDULER_V2.getByName('rotation-scheduler').observeSuccessor(input);}
 }
 
 /** Bind only to the v2 dispatch coordinator; the legacy claim stays disabled. */

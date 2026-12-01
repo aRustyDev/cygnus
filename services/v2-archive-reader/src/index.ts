@@ -24,13 +24,23 @@ async function list(env:Env,kind:'migration'|'history',input:{prefix:string;limi
   if(result.truncated && (typeof result.cursor!=='string' || !result.cursor || result.cursor.length>2048)) throw new Error('archive inventory cursor invalid');
   return {objects:result.objects.map(x=>({key:x.key})),truncated:result.truncated,...(result.truncated?{cursor:result.cursor}: {})};
 }
+/** Bounded read-only batch; callers must independently authenticate contents. */
+async function batch(env:Env,kind:'migration'|'history',input:{keys:string[]}):Promise<{objects:Array<{key:string;size:number;body:string}>;inventory:ArchivePage}> {
+  if(!input || !Array.isArray(input.keys) || input.keys.length<1 || input.keys.length>40 || new Set(input.keys).size!==input.keys.length)throw new Error('archive batch invalid');
+  const keys=structuredClone(input.keys),inventory=await list(env,kind,{prefix:prefix(env,kind),limit:keys.length+1});
+  let bytes=0;const objects:Array<{key:string;size:number;body:string}>=[],root=prefix(env,kind),bucket=kind==='migration'?env.MIGRATION_ARCHIVE:env.HISTORY_ARCHIVE;
+  for(const key of keys){const suffix=typeof key==='string'&&key.startsWith(root)?key.slice(root.length):'';if(!(kind==='migration'?/^[1-9][0-9]{0,15}\.json$/.test(suffix):/^[0-9]{16}\.json$/.test(suffix)))throw new Error('archive batch outside scope');const value=await bucket.get(key);if(!value || !Number.isSafeInteger(value.size) || value.size<1 || (bytes+=value.size)>4*1024*1024 || (kind==='history'&&value.size>512*1024+4096))throw new Error('archive batch unavailable or exceeds bound');const body=await value.text();if(encoder.encode(body).length!==value.size)throw new Error('archive batch object differs');objects.push({key,size:value.size,body});}
+  return {objects,inventory};
+}
 /** Read-only private RPC entrypoints. No R2 binding is returned to the caller. */
 export class MigrationArchiveReader extends WorkerEntrypoint<Env> {
   get(key:string) {return read(this.env,'migration',key);}
   list(input:{prefix:string;limit:number;cursor?:string}) {return list(this.env,'migration',input);}
+  batch(input:{keys:string[]}) {return batch(this.env,'migration',input);}
 }
 export class AuthorityArchiveReader extends WorkerEntrypoint<Env> {
   get(key:string) {return read(this.env,'history',key);}
   list(input:{prefix:string;limit:number;cursor?:string}) {return list(this.env,'history',input);}
+  batch(input:{keys:string[]}) {return batch(this.env,'history',input);}
 }
 export default {fetch():Response {return new Response('Not Found',{status:404});}};

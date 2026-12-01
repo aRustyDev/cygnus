@@ -22,6 +22,8 @@ const { RotationSchedulerV2, SchedulerV2ReplacementEvidence, SchedulerV2Issue, S
 const { RotationSchedulerV2:ClosedRotationSchedulerV2, SchedulerV2Bootstrap:ClosedBootstrap } = await import(url(rawCode));
 const restoreValidationCode=(await load('../services/shared/scheduler-restore-validation.ts')).replace("'./scheduler-history-receipt'",`'${receiptUrl}'`).replace("'./scheduler-history-v2'",`'${codecUrl}'`).replace("'./scheduler-history-target'",`'${targetUrl}'`);
 const {verifyRestoreHistory}=await import(url(restoreValidationCode));
+const successorHistoryCode=(await load('../services/v2-successor-history/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.V2TestBase;').replace("import {WorkerEntrypoint} from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.V2TestBase;').replace("'../../shared/scheduler-restore-validation'",`'${url(restoreValidationCode)}'`);
+const {SuccessorHistoryProof}=await import(url(successorHistoryCode));
 const readOnlyAdapter=reader=>({async get(key){const item=await reader.get(key);return item?{size:item.size,text:async()=>item.body}:null;},list:input=>reader.list(input)});
 const restoreValidationUrl=url(restoreValidationCode);
 const verifierCode=(await load('../services/v2-restore-verifier/src/index.ts')).replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';",'const DurableObject = globalThis.V2TestBase, WorkerEntrypoint = globalThis.V2TestBase;').replace("'../../shared/scheduler-restore-validation'",`'${restoreValidationUrl}'`).replace("'../../shared/scheduler-history-receipt'",`'${receiptUrl}'`);
@@ -484,7 +486,7 @@ test('lost undo acknowledgement still aborts and restore verification rejects a 
   f.db.close();
 });
 
-async function bootstrapFixture(extraRevisions=0,twoJobs=false,extraPadding=0,jobPadding=0) {
+async function bootstrapFixture(extraRevisions=0,twoJobs=false,extraPadding=0,jobPadding=0,lastSnapshot=null) {
   const f = await sqlFixture();
   const schedules = Array.from({ length: 20 }, (_, i) => {
     const item = { ...config, path: `access/item-${String(i).padStart(2, '0')}`, serviceTokenId: i.toString(16).padStart(36, '0'), ...(i===0 && extraPadding ? {padding:'\\'.repeat(extraPadding)} : {}) };
@@ -493,7 +495,7 @@ async function bootstrapFixture(extraRevisions=0,twoJobs=false,extraPadding=0,jo
   const historical = { id: 'job-old', path: 'access/old', state: 'complete', job: JSON.stringify({ ...config, path: 'access/old', jobId: 'job-old', state: 'complete', createdAt: 1, previousExpiresAt: 1, ...(jobPadding?{padding:'\\'.repeat(jobPadding)}:{}) }) };
   const initialJobs=typeof twoJobs==='number'?Array.from({length:twoJobs},(_,i)=>{const id=`job-${String(i).padStart(3,'0')}`;return {...historical,id,job:JSON.stringify({...JSON.parse(historical.job),jobId:id})};}):twoJobs?[historical,{...historical,id:'job-old-two',job:JSON.stringify({...JSON.parse(historical.job),jobId:'job-old-two'})}]:[historical];
   const snapshots = [JSON.stringify({ schedules: [], pendingSchedules: [], jobs: initialJobs, adoption: [] }),
-    JSON.stringify({ schedules, pendingSchedules: [{ path: schedules[0].path, config: schedules[0].config }], jobs: [], adoption: [] })];
+    lastSnapshot ?? JSON.stringify({ schedules, pendingSchedules: [{ path: schedules[0].path, config: schedules[0].config }], jobs: [], adoption: [] })];
   for(let i=0;i<extraRevisions;i++) snapshots.push(snapshots[1]);
   const objects = new Map(); let previous = null;
   for (let i = 0; i < snapshots.length; i++) {
@@ -511,11 +513,11 @@ async function bootstrapFixture(extraRevisions=0,twoJobs=false,extraPadding=0,jo
   return { ...f, evidence, objects, snapshots };
 }
 
-async function readyFixture(withHistory=false,extraRevisions=0,twoJobs=false) {
-  const f = await bootstrapFixture(extraRevisions,twoJobs);
+async function readyFixture(withHistory=false,extraRevisions=0,twoJobs=false,lastSnapshot=null) {
+  const f = await bootstrapFixture(extraRevisions,twoJobs,0,0,lastSnapshot);
   await f.scheduler.bootstrapBegin(f.evidence);
   for(let i=0;i<2+extraRevisions;i++) await f.scheduler.bootstrapVerifyNext();
-  await f.scheduler.bootstrapImportBatch(); await f.scheduler.bootstrapImportBatch();
+  await f.scheduler.bootstrapImportBatch(); if(!lastSnapshot) await f.scheduler.bootstrapImportBatch();
   if(withHistory) {
     await f.scheduler.bootstrapHistoryBegin();
     for(let n=0;n<20 && (await f.scheduler.bootstrapHistoryStatus()).phase!=='indexed';n++) await f.scheduler.bootstrapHistoryNext();
@@ -1400,5 +1402,69 @@ test('workerd independent index witness preserves one target lock',async()=>{
   const locked=await call('WITNESS','lock',{});assert.equal(locked.status,200,JSON.stringify(locked.body));assert.equal(locked.body.value.id,first.id);assert.equal(locked.body.value.activationAuthorized,false);
   assert.equal((await call('WITNESS','confirm',{})).status,200);assert.equal((await call('WITNESS','lock',{})).status,200);await call('SOURCE','set',other);assert.equal((await call('WITNESS','lock',{})).status,409);
   for(const method of ['release','apply','clear'])assert.equal((await call('WITNESS',method,{})).status,409);
+ }finally{if(mf)await mf.dispose();f.db.close();}
+});
+
+async function heldIssuerFixture(id){
+ const {V2OperationsControl}=await import(url(await load('../services/shared/v2-operations-control.ts'))),db=new DatabaseSync(':memory:'),objects=new Map(),historyKey=Buffer.alloc(32,61).toString('base64'),namespace='sha256:'+'e'.repeat(64);
+ const storage={sql:{exec(q,...v){const stmt=db.prepare(q),rows=stmt.columns().length?stmt.all(...v):(stmt.run(...v),[]);return {toArray:()=>rows};}},transactionSync(fn){db.exec('BEGIN');try{const v=fn();db.exec('COMMIT');return v;}catch(e){db.exec('ROLLBACK');throw e;}}};
+ const archive={async get(k){const body=objects.get(k);return body===undefined?null:{size:Buffer.byteLength(body),text:async()=>body};},async head(k){return objects.has(k)?{}:null;},async put(k,v){if(objects.has(k))return null;objects.set(k,v);return {};},async list({prefix,limit}){const keys=[...objects.keys()].filter(k=>k.startsWith(prefix)).sort();return {objects:keys.slice(0,limit).map(key=>({key})),truncated:keys.length>limit};}};
+ const control=new V2OperationsControl(storage,archive,{async current(){return {revision:1,digest:'hmac-sha256:v2:'+'d'.repeat(64),anchorId:'anchor',restoreAuthorized:false};}},{controlId:'successor-test',targetNamespace:namespace,historyKey,admissionKey:Buffer.alloc(32,62).toString('base64')});
+ await control.bootstrap();const before=JSON.parse(db.prepare('SELECT state FROM v2_control WHERE id=1').get().state),fields=['cygnus.v2-operations.control-event.v2','successor-test',namespace,1,before.head,'test-activation',{},[2,false,0,0,null,before.admissionSet]],k=await crypto.subtle.importKey('raw',Buffer.from(historyKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']),digest='hmac-sha256:v2:'+Buffer.from(await crypto.subtle.sign('HMAC',k,new TextEncoder().encode(JSON.stringify(fields)))).toString('hex'),body=JSON.stringify([...fields,digest]);
+ objects.set('v2-control/successor-test/0000000000000001.json',body);db.prepare('UPDATE v2_control SET state=? WHERE id=1').run(JSON.stringify({...before,seq:1,epoch:2,maintenance:false,head:digest,lastBody:body}));
+ const admission=await control.beginIssuer({id:`issuer:${id}`,kind:'issuer-v2-dispatch',capability:'cap:v1:'+'1'.repeat(64),expectedEpoch:2});return {control,admission,db};
+}
+
+test('held issuer successor observation authenticates exact roster and rejects forged acknowledgements',async()=>{
+ const prior='11111111-1111-4111-8111-111111111111',nextId='22222222-2222-4222-8222-222222222222',cfg={...config,serviceTokenId:'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'};
+ const prev={...cfg,jobId:prior,state:'complete',createdAt:1,previousExpiresAt:100000},upcoming={...cfg,jobId:nextId,state:'issuing',issuerEpoch:2,createdAt:2,previousExpiresAt:200000};
+ const row=j=>({id:j.jobId,path:j.path,state:j.state,job:JSON.stringify(j)}),adoption={path:cfg.path,version:1,job_id:prior,deadline:1000,consumers:JSON.stringify(cfg.consumers),acknowledgements:JSON.stringify(cfg.consumers)};
+ const snapshot=JSON.stringify({schedules:[{path:cfg.path,config:JSON.stringify(cfg),next_due:1000}],pendingSchedules:[],jobs:[row(prev),row(upcoming)],adoption:[adoption]});
+ const f=await readyFixture(true,0,false,snapshot),held=await heldIssuerFixture(nextId),admission=held.admission,issuance={jobId:nextId,path:cfg.path,version:2,accountId:cfg.accountId,serviceTokenId:cfg.serviceTokenId,probeUrl:cfg.probeUrl,previousExpiresAt:upcoming.previousExpiresAt,refreshSeconds:cfg.refreshSeconds};
+ const batch=reader=>({async batch({keys}){const objects=[];for(const key of keys){const item=await reader.get(key);if(!item)throw Error('missing');objects.push({key,...item});}const root=keys[0].slice(0,keys[0].lastIndexOf('/')+1),inventory=await reader.list({prefix:root,limit:keys.length+1});return {objects,inventory};}});
+ const env={...f.env,SUCCESSOR_HISTORY_ENABLED:'true',ISSUER_PROOF:{assertEpoch:a=>held.control.assertIssuer(a)},MIGRATION_ARCHIVE:batch(f.env.MIGRATION_ARCHIVE),HISTORY_ARCHIVE:batch(f.env.RESTORE_HISTORY_ARCHIVE)};
+ f.env.V2_SUCCESSOR_OBSERVATION_ENABLED='true';f.env.V2_ISSUER_PROOF=env.ISSUER_PROOF;const history=new SuccessorHistoryProof({},env);f.env.SUCCESSOR_HISTORY={verify:x=>history.verify(x)};
+ try {
+  await assert.rejects(held.control.beginScheduler({id:'other',kind:'scheduler-acknowledge',capability:'cap:v1:'+'2'.repeat(64),expectedEpoch:2}),/admission unavailable/);const input={admission,issuance,previousJobId:prior,previousVersion:1},result=await f.scheduler.observeSuccessor(input);assert.equal(result.consumerCount,1);assert.equal(result.historyVerified,true);assert.equal(result.successorAuthorized,false);assert.equal(result.quiescenceProven,false);
+  f.db.exec('UPDATE v2_scheduler_control SET ready=0');f.db.prepare('UPDATE adoption SET acknowledgements=? WHERE path=?').run('[]',cfg.path);f.db.exec('UPDATE v2_scheduler_control SET ready=1');
+  await assert.rejects(f.scheduler.observeSuccessor(input),/rows differ/);
+  f.db.exec('UPDATE v2_scheduler_control SET ready=0');f.db.prepare('UPDATE adoption SET acknowledgements=? WHERE path=?').run(JSON.stringify(cfg.consumers),cfg.path);f.db.exec('UPDATE v2_scheduler_control SET ready=1');
+  let signal,release;const entered=new Promise(r=>signal=r),waiting=new Promise(r=>release=r),verify=f.env.SUCCESSOR_HISTORY.verify;f.env.SUCCESSOR_HISTORY.verify=async x=>{const result=await verify(x);signal();await waiting;return result;};
+  const pending=f.scheduler.observeSuccessor(input);await entered;f.db.exec('UPDATE v2_scheduler_control SET ready=0');f.db.prepare('UPDATE adoption SET acknowledgements=? WHERE path=?').run('[]',cfg.path);f.db.exec('UPDATE v2_scheduler_control SET ready=1');release();await assert.rejects(pending,/observation changed/);
+  f.db.exec('UPDATE v2_scheduler_control SET ready=0');f.db.prepare('UPDATE adoption SET acknowledgements=? WHERE path=?').run(JSON.stringify(cfg.consumers),cfg.path);f.db.exec('UPDATE v2_scheduler_control SET ready=1');f.env.SUCCESSOR_HISTORY.verify=verify;
+  const first=env.HISTORY_ARCHIVE.batch;let reads=0;env.HISTORY_ARCHIVE.batch=async x=>{const result=await first(x);if(++reads===2)result.objects[0].body+=' ';return result;};await assert.rejects(f.scheduler.observeSuccessor(input),/successor history unavailable/);
+ }finally{f.db.close();held.db.close();}
+ const incomplete=JSON.parse(snapshot);incomplete.adoption[0].acknowledgements='[]';const g=await readyFixture(true,0,false,JSON.stringify(incomplete)),held2=await heldIssuerFixture(nextId);
+ try{
+  const env2={...g.env,SUCCESSOR_HISTORY_ENABLED:'true',ISSUER_PROOF:{assertEpoch:a=>held2.control.assertIssuer(a)},MIGRATION_ARCHIVE:batch(g.env.MIGRATION_ARCHIVE),HISTORY_ARCHIVE:batch(g.env.RESTORE_HISTORY_ARCHIVE)},proof2=new SuccessorHistoryProof({},env2);g.env.V2_SUCCESSOR_OBSERVATION_ENABLED='true';g.env.V2_ISSUER_PROOF=env2.ISSUER_PROOF;g.env.SUCCESSOR_HISTORY={verify:x=>proof2.verify(x)};
+  const input={admission,issuance,previousJobId:prior,previousVersion:1};await assert.rejects(g.scheduler.observeSuccessor(input),/consumers invalid|adoption incomplete/);
+  g.db.exec('UPDATE v2_scheduler_control SET ready=0');g.db.prepare('UPDATE adoption SET acknowledgements=? WHERE path=?').run(JSON.stringify(cfg.consumers),cfg.path);g.db.exec('UPDATE v2_scheduler_control SET ready=1');
+  await assert.rejects(g.scheduler.observeSuccessor(input),/rows differ/);
+  for(const bad of [[cfg.consumers[0],cfg.consumers[0]],[{role:'reader',subject:'other'}]]){g.db.exec('UPDATE v2_scheduler_control SET ready=0');g.db.prepare('UPDATE adoption SET acknowledgements=? WHERE path=?').run(JSON.stringify(bad),cfg.path);g.db.exec('UPDATE v2_scheduler_control SET ready=1');await assert.rejects(g.scheduler.observeSuccessor(input),/bootstrap (?:roster|adoption)|rows differ/);}
+  g.db.exec('UPDATE v2_scheduler_control SET ready=0');g.db.prepare('UPDATE adoption SET acknowledgements=? WHERE path=?').run('[]',cfg.path);g.db.exec('UPDATE v2_scheduler_control SET ready=1');let entered,release;const started=new Promise(r=>entered=r),waiting=new Promise(r=>release=r);g.env.SUCCESSOR_HISTORY.verify=async x=>{entered();await waiting;return proof2.verify(x);};const pending=g.scheduler.observeSuccessor(input);await started;await held2.control.pause();release();await assert.rejects(pending,/fenced/);assert.equal((await held2.control.status()).outstanding,1);
+ }finally{g.db.close();held2.db.close();}
+});
+
+test('workerd successor history proof uses bounded archive RPCs and rejects altered retained history',async()=>{
+ const {Miniflare,convertV4MiniflareOptions}=await import('miniflare'),f=await restoreHistoryFixture();let mf;
+ try{
+  f.scheduler.ctx.id={toString(){return 'c'.repeat(64);}};f.env.RESTORE_OBSERVATION_KEY=key;
+  const pages=[];let offset=0,commitment=null;do{const p=await f.scheduler.observeRestorePage({id:f.id,offset,commitment});pages.push(Buffer.from(p.data,'base64'));offset=p.next;commitment=p.commitment;}while(offset!==null);
+  const local=JSON.parse(Buffer.concat(pages).toString())[3],high=await f.env.DELTA_AUTHORITY.current();
+  const file=async p=>({type:'ESModule',path:p.replace(/\.ts$/,'.js'),contents:(await load('../'+p)).replace(/(from ['"])(\.{1,2}\/[^'"]+)(['"])/g,'$1$2.js$3')});
+  const modules=await Promise.all(['services/v2-successor-history/src/index.ts','services/shared/scheduler-restore-validation.ts','services/shared/scheduler-history-receipt.ts','services/shared/scheduler-history-v2.ts','services/shared/scheduler-history-target.ts'].map(file));
+  const reader=await load('../services/v2-archive-reader/src/index.ts'),fixture=`import{WorkerEntrypoint}from'cloudflare:workers';let ops=0,heads=0;export class Ops extends WorkerEntrypoint{assertEpoch(a){ops++;if(a.kind!=='issuer-v2-dispatch'||a.epoch!==1)throw Error('fenced')}counts(){return {ops,heads}}}export class Head extends WorkerEntrypoint{current(){heads++;return ${JSON.stringify(high)}}}export default{fetch(){return new Response(null,{status:404})}}`;
+  const client=`export default{async fetch(req,env){const x=await req.json();try{return Response.json({value:(await env[x.binding][x.method](x.input))??null})}catch(e){return Response.json({error:String(e)},{status:409})}}}`;
+  mf=new Miniflare(convertV4MiniflareOptions({workers:[
+   {name:'fixture',compatibilityDate:'2026-11-30',modules:true,script:fixture},
+   {name:'reader',compatibilityDate:'2026-11-30',modules:true,script:reader,bindings:{TARGET_NAMESPACE:baseId.targetNamespace,MIGRATION_ID:baseId.migrationId},r2Buckets:{MIGRATION_ARCHIVE:'migration',HISTORY_ARCHIVE:'history'}},
+   {name:'proof',compatibilityDate:'2026-11-30',modules,bindings:{SUCCESSOR_HISTORY_ENABLED:'true',MIGRATION_SOURCE:f.env.MIGRATION_SOURCE,MIGRATION_TARGET:f.env.MIGRATION_TARGET,MIGRATION_ID:f.env.MIGRATION_ID,MIGRATION_EPOCH:f.env.MIGRATION_EPOCH,MIGRATION_KEY_ID:f.env.MIGRATION_KEY_ID,MIGRATION_ANCHOR_ID:f.env.MIGRATION_ANCHOR_ID,MIGRATION_ANCHOR_KEY_ID:f.env.MIGRATION_ANCHOR_KEY_ID,MIGRATION_ANCHOR_PUBLIC_KEY:f.env.MIGRATION_ANCHOR_PUBLIC_KEY,MIGRATION_RECEIPT_KEY_ID:f.env.MIGRATION_RECEIPT_KEY_ID,MIGRATION_RECEIPT_PUBLIC_KEY:f.env.MIGRATION_RECEIPT_PUBLIC_KEY,MIGRATION_HISTORY_KEY:key},serviceBindings:{ISSUER_PROOF:{name:'fixture',entrypoint:'Ops'},DELTA_AUTHORITY:{name:'fixture',entrypoint:'Head'},MIGRATION_ARCHIVE:{name:'reader',entrypoint:'MigrationArchiveReader'},HISTORY_ARCHIVE:{name:'reader',entrypoint:'AuthorityArchiveReader'}}},
+   {name:'client',compatibilityDate:'2026-11-30',modules:true,script:client,serviceBindings:{PROOF:{name:'proof',entrypoint:'SuccessorHistoryProof'},COUNT:{name:'fixture',entrypoint:'Ops'}}}
+  ]}));
+  const migration=await mf.getR2Bucket('MIGRATION_ARCHIVE','reader'),history=await mf.getR2Bucket('HISTORY_ARCHIVE','reader');for(const [k,v] of f.objects)await migration.put(k,v);for(const [k,v] of f.history)await history.put(k,v);
+  const call=async(binding,method,input)=>{const res=await(await mf.getWorker('client')).fetch('http://test',{method:'POST',body:JSON.stringify({binding,method,input})});return {status:res.status,body:await res.json()};};
+  const id='22222222-2222-4222-8222-222222222222',admission={id:`issuer:${id}`,kind:'issuer-v2-dispatch',epoch:1,capability:'cap:v1:'+'1'.repeat(64)},result=await call('PROOF','verify',{admission,local});assert.equal(result.status,200,JSON.stringify(result.body));assert.equal(result.body.value.historyVerified,true);assert.equal(result.body.value.successorAuthorized,false);
+  const counts=(await call('COUNT','counts',{})).body.value;assert.deepEqual(counts,{ops:6,heads:2});
+  await history.put(f.prefix+'0000000000000000.json','{}');assert.equal((await call('PROOF','verify',{admission,local})).status,409);
  }finally{if(mf)await mf.dispose();f.db.close();}
 });
