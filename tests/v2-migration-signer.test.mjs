@@ -422,6 +422,29 @@ for(const emptyHistory of [false,true]) test(`workerd retired import composes re
   progress=await rpc('SCHEDULER','next',{lease});assert.equal(progress.ok,true,progress.error);assert.equal(progress.result.phase,'prepared');
   progress=await rpc('SCHEDULER','commit',{lease});assert.equal(progress.ok,true,progress.error);assert.equal(progress.result.phase,'complete');
   const statusImport=await rpc('SCHEDULER','status',{lease});assert.equal(statusImport.ok,true,statusImport.error);assert.equal(statusImport.result.jobs,3);assert.equal(statusImport.result.capturedSnapshotImported,true);assert.equal(statusImport.result.activationAuthorized,false);
+  // Matching columns are insufficient: a restored table may omit CHECK(id=1)
+  // and contain a hidden second singleton row. The import must reject it.
+  await schedulerStorage.exec('DROP TABLE history_revision');
+  await schedulerStorage.exec('CREATE TABLE history_revision (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, rebased INTEGER NOT NULL DEFAULT 0, base_revision INTEGER NOT NULL DEFAULT 0)');
+  await schedulerStorage.exec('INSERT INTO history_revision VALUES (1,0,0,0),(2,999,1,0)');
+  assert.equal((await rpc('SCHEDULER','status',{lease})).ok,false);
+  await schedulerStorage.exec('DROP TABLE history_revision');
+  await schedulerStorage.exec('CREATE TABLE history_revision (id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL, rebased INTEGER NOT NULL DEFAULT 0, base_revision INTEGER NOT NULL DEFAULT 0)');
+  await schedulerStorage.exec('INSERT INTO history_revision VALUES (1,0,0,0)');
+  assert.equal((await rpc('SCHEDULER','status',{lease})).ok,true);
+  // AUTOINCREMENT state remains after deleted rows and must not be hidden.
+  await schedulerStorage.exec("DELETE FROM sqlite_sequence WHERE name='v2_scheduler_dirty'");
+  await schedulerStorage.exec("INSERT INTO sqlite_sequence (name,seq) VALUES ('v2_scheduler_dirty',9223372036854775807)");
+  assert.equal((await rpc('SCHEDULER','status',{lease})).ok,false);
+  await schedulerStorage.exec("DELETE FROM sqlite_sequence WHERE name='v2_scheduler_dirty'");
+  assert.equal((await rpc('SCHEDULER','status',{lease})).ok,true);
+  // A same-name trigger with a different body is also not the expected schema.
+  await schedulerStorage.exec('DROP TRIGGER v2_jobs_insert');
+  await schedulerStorage.exec('CREATE TRIGGER v2_jobs_insert AFTER INSERT ON jobs BEGIN SELECT 1; END');
+  assert.equal((await rpc('SCHEDULER','status',{lease})).ok,false);
+  await schedulerStorage.exec('DROP TRIGGER v2_jobs_insert');
+  await schedulerStorage.exec("CREATE TRIGGER v2_jobs_insert AFTER INSERT ON jobs WHEN (SELECT ready FROM v2_scheduler_control WHERE id = 1) = 1 BEGIN INSERT INTO v2_scheduler_dirty (table_name, op, item_key, row_json) VALUES ('jobs', 'upsert', NEW.id, json_object('id', NEW.id, 'path', NEW.path, 'state', NEW.state, 'job', NEW.job)); END");
+  assert.equal((await rpc('SCHEDULER','status',{lease})).ok,true);
   const captured={schedules:[...(await schedulerStorage.exec('SELECT path,config,next_due FROM schedules ORDER BY path'))].map(x=>({...x})),pendingSchedules:[...(await schedulerStorage.exec('SELECT path,config FROM pending_schedules ORDER BY path'))].map(x=>({...x})),jobs:[...(await schedulerStorage.exec('SELECT id,path,state,job FROM jobs ORDER BY id'))].map(x=>({...x})),adoption:[...(await schedulerStorage.exec('SELECT path,version,job_id,deadline,consumers,acknowledgements FROM adoption ORDER BY path'))].map(x=>({...x}))};assert.equal(JSON.stringify(captured),snaps[1]);
   await schedulerStorage.exec("UPDATE schedules SET next_due=43");assert.equal((await rpc('SCHEDULER','status',{lease})).ok,false);await schedulerStorage.exec("UPDATE schedules SET next_due=42");
   const oldJob=await rpc('SCHEDULER','historicalJob',{lease,jobId:'job2'});assert.equal(oldJob.ok,true,oldJob.error);assert.equal(oldJob.result.job.state,'needs_recovery');

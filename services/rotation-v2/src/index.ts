@@ -1665,11 +1665,34 @@ export class RetiredSchedulerImport {
  private freshBase(imported:boolean,snapshot:string|null=null):void {
   const sql=this.storage.sql;
   const allowed=['schedules','pending_schedules','jobs','adoption','audit_outbox','audit_identities','history_revision','history_outbox','v2_scheduler_control','v2_scheduler_dirty','v2_scheduler_outbox','v2_scheduler_bootstrap','v2_scheduler_admission','v2_scheduler_dispatch','one_active_job',...Object.keys(triggerDefinitions()),...(imported?['v2_retired_import','v2_retired_jobs']:[])].sort();
-  const actual=sql.exec<{name:string}>("SELECT name FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' AND name NOT IN ('__cf_kv','__miniflare_do_name') ORDER BY name").toArray().map(x=>x.name).sort();if(!equal(actual,allowed))fail();
-  const control=sql.exec<{ready:number;acknowledged_revision:number;acknowledged_digest:string|null}>("SELECT ready,acknowledged_revision,acknowledged_digest FROM v2_scheduler_control WHERE id=1").toArray();
-  const revision=sql.exec<{revision:number;rebased:number;base_revision:number}>("SELECT revision,rebased,base_revision FROM history_revision WHERE id=1").toArray();
-  if(control.length!==1||control[0].ready!==0||control[0].acknowledged_revision!==0||control[0].acknowledged_digest!==null||revision.length!==1||revision[0].revision!==0||revision[0].rebased!==0||revision[0].base_revision!==0)fail();
+  const objects=sql.exec<{name:string;type:string;sql:string}>("SELECT name,type,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' AND name NOT IN ('__cf_kv','__miniflare_do_name') ORDER BY name").toArray(),actual=objects.map(x=>x.name).sort();if(!equal(actual,allowed))fail();
+  const ddl:Record<string,string>={
+   schedules:'CREATE TABLE schedules (path TEXT PRIMARY KEY, config TEXT NOT NULL, next_due INTEGER NOT NULL)',
+   pending_schedules:'CREATE TABLE pending_schedules (path TEXT PRIMARY KEY, config TEXT NOT NULL)',
+   jobs:'CREATE TABLE jobs (id TEXT PRIMARY KEY, path TEXT NOT NULL, state TEXT NOT NULL, job TEXT NOT NULL)',
+   audit_outbox:'CREATE TABLE audit_outbox (id TEXT PRIMARY KEY, event TEXT NOT NULL)',
+   audit_identities:'CREATE TABLE audit_identities (id TEXT PRIMARY KEY, event TEXT NOT NULL)',
+   adoption:'CREATE TABLE adoption (path TEXT PRIMARY KEY, version INTEGER NOT NULL, job_id TEXT NOT NULL, deadline INTEGER NOT NULL, consumers TEXT NOT NULL, acknowledgements TEXT NOT NULL)',
+   history_revision:'CREATE TABLE history_revision (id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL, rebased INTEGER NOT NULL DEFAULT 0, base_revision INTEGER NOT NULL DEFAULT 0)',
+   history_outbox:'CREATE TABLE history_outbox (revision INTEGER PRIMARY KEY, snapshot TEXT NOT NULL)',
+   v2_scheduler_control:'CREATE TABLE v2_scheduler_control (id INTEGER PRIMARY KEY CHECK (id = 1), ready INTEGER NOT NULL, acknowledged_revision INTEGER NOT NULL, acknowledged_digest TEXT'+(imported?', provisional_format INTEGER NOT NULL DEFAULT 1 CHECK (provisional_format=1)':'')+')',
+   v2_scheduler_dirty:'CREATE TABLE v2_scheduler_dirty (seq INTEGER PRIMARY KEY AUTOINCREMENT, table_name TEXT NOT NULL, op TEXT NOT NULL, item_key TEXT NOT NULL, row_json TEXT)',
+   v2_scheduler_outbox:'CREATE TABLE v2_scheduler_outbox (revision INTEGER PRIMARY KEY, delta TEXT NOT NULL)',
+   v2_scheduler_bootstrap:'CREATE TABLE v2_scheduler_bootstrap (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL)',
+   v2_scheduler_admission:'CREATE TABLE v2_scheduler_admission (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), id TEXT NOT NULL, kind TEXT NOT NULL, capability TEXT NOT NULL, epoch INTEGER, phase TEXT NOT NULL)',
+   v2_scheduler_dispatch:'CREATE TABLE v2_scheduler_dispatch (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), admission_id TEXT NOT NULL, epoch INTEGER NOT NULL, revision INTEGER NOT NULL, previous_digest TEXT NOT NULL, delta TEXT NOT NULL, commitment TEXT NOT NULL)',
+   one_active_job:"CREATE UNIQUE INDEX one_active_job ON jobs(path) WHERE state NOT IN ('complete', 'superseded')",
+   ...(imported?{v2_retired_import:'CREATE TABLE v2_retired_import (id INTEGER PRIMARY KEY CHECK(id=1),state TEXT NOT NULL,pending TEXT)',v2_retired_jobs:'CREATE TABLE v2_retired_jobs (id TEXT PRIMARY KEY,path TEXT NOT NULL,state TEXT NOT NULL,job TEXT NOT NULL,identity TEXT NOT NULL)'}:{}),
+   ...triggerDefinitions()};
+  for(const object of objects){const expectedType=object.name==='one_active_job'?'index':object.name.startsWith('v2_')&&object.name.endsWith('_insert')||object.name.startsWith('v2_')&&object.name.endsWith('_update')||object.name.startsWith('v2_')&&object.name.endsWith('_delete')?'trigger':'table';if(object.type!==expectedType||object.sql!==ddl[object.name])fail();}
+  const control=sql.exec<{id:number;ready:number;acknowledged_revision:number;acknowledged_digest:string|null}>("SELECT id,ready,acknowledged_revision,acknowledged_digest FROM v2_scheduler_control").toArray();
+  const revision=sql.exec<{id:number;revision:number;rebased:number;base_revision:number}>("SELECT id,revision,rebased,base_revision FROM history_revision").toArray();
+  if(control.length!==1||control[0].id!==1||control[0].ready!==0||control[0].acknowledged_revision!==0||control[0].acknowledged_digest!==null||revision.length!==1||revision[0].id!==1||revision[0].revision!==0||revision[0].rebased!==0||revision[0].base_revision!==0)fail();
   for(const table of ['history_outbox','audit_outbox','audit_identities','v2_scheduler_dirty','v2_scheduler_outbox','v2_scheduler_admission','v2_scheduler_dispatch'])if(sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).toArray().length)fail();
+  // SQLite can create a zero sequence when a disabled trigger is evaluated.
+  // Any advanced or additional application/platform sequence is not fresh.
+  const sequence=sql.exec<{name:string;seq:number}>('SELECT name,seq FROM sqlite_sequence LIMIT 2').toArray();
+  if(sequence.length>1||(sequence.length===1&&(sequence[0].name!=='v2_scheduler_dirty'||sequence[0].seq!==0)))fail();
   if(snapshot===null){for(const table of ['jobs','schedules','pending_schedules','adoption'])if(sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).toArray().length)fail();}
   else {
    if(!imported||typeof snapshot!=='string')fail();bootstrapRows(snapshot);
