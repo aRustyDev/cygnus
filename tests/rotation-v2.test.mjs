@@ -493,10 +493,10 @@ test('lost undo acknowledgement still aborts and restore verification rejects a 
 async function bootstrapFixture(extraRevisions=0,twoJobs=false,extraPadding=0,jobPadding=0,lastSnapshot=null) {
   const f = await sqlFixture();
   const schedules = Array.from({ length: 20 }, (_, i) => {
-    const item = { ...config, path: `access/item-${String(i).padStart(2, '0')}`, serviceTokenId: i.toString(16).padStart(36, '0'), ...(i===0 && extraPadding ? {padding:'\\'.repeat(extraPadding)} : {}) };
+    const item = { ...config, path: `access/item-${String(i).padStart(2, '0')}`, serviceTokenId: i.toString(16).padStart(36, '0'), ...(i===0 && extraPadding ? {probeUrl:'\\'.repeat(extraPadding)} : {}) };
     return { path: item.path, config: JSON.stringify(item), next_due: 1000 + i };
   });
-  const historical = { id: 'job-old', path: 'access/old', state: 'complete', job: JSON.stringify({ ...config, path: 'access/old', jobId: 'job-old', state: 'complete', createdAt: 1, previousExpiresAt: 1, ...(jobPadding?{padding:'\\'.repeat(jobPadding)}:{}) }) };
+  const historical = { id: 'job-old', path: 'access/old', state: 'complete', job: JSON.stringify({ ...config, path: 'access/old', jobId: 'job-old', state: 'complete', createdAt: 1, previousExpiresAt: 1, ...(jobPadding?{probeUrl:'\\'.repeat(jobPadding)}:{}) }) };
   const initialJobs=typeof twoJobs==='number'?Array.from({length:twoJobs},(_,i)=>{const id=`job-${String(i).padStart(3,'0')}`;return {...historical,id,job:JSON.stringify({...JSON.parse(historical.job),jobId:id})};}):twoJobs?[historical,{...historical,id:'job-old-two',job:JSON.stringify({...JSON.parse(historical.job),jobId:'job-old-two'})}]:[historical];
   const snapshots = [JSON.stringify({ schedules: [], pendingSchedules: [], jobs: initialJobs, adoption: [] }),
     lastSnapshot ?? JSON.stringify({ schedules, pendingSchedules: [{ path: schedules[0].path, config: schedules[0].config }], jobs: [], adoption: [] })];

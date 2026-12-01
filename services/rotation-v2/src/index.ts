@@ -4,7 +4,7 @@ import type { Issuance } from '../../issuer/src/index';
 import { verifyMigrationEvidence, type ExpectedMigrationEvidence, type VerifiedMigrationEvidence } from '../../shared/scheduler-history-receipt';
 import { verifyReplayReceipt, type ReplayCapture } from '../../shared/v2-replay-receipt';
 import { verifySchedulerHistorySegment, validateSchedulerDelta } from '../../shared/scheduler-history-v2';
-import { parseSnapshot, SchedulerHistoryTarget } from '../../shared/scheduler-history-target';
+import { parseSnapshot, validateImportedFields, SchedulerHistoryTarget } from '../../shared/scheduler-history-target';
 import type { MigrationFence } from '../../shared/scheduler-history-migration';
 import type { SignedMigrationBundle } from '../../ledger-v2/src/migration-signer';
 import { verifyIndexPostProof } from '../../shared/scheduler-index-proof';
@@ -126,6 +126,7 @@ function genesisFields(evidence: VerifiedMigrationEvidence, anchor: string, rece
 
 function bootstrapRows(serialized: string): Array<{ table: string; values: (string | number)[] }> {
   const snapshot = parseSnapshot(serialized);
+  validateImportedFields(snapshot);
   const rows: Array<{ table: string; values: (string | number)[] }> = [];
   const path = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 512 && /^[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/.test(value);
   const safe = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
@@ -1747,7 +1748,7 @@ export class RetiredSchedulerImport {
   if(!pending){if(x.state.revision>=x.state.binding.end||await this.read(x.state.seq+1))fail();
    const next=await this.source.readNext({exportId:x.state.exportId,cursor:x.state.cursor});
    if(!next||next.provisional!==true||next.quiescenceVerified!==false||next.currentSourceVerified!==false||next.restoreAuthorized!==false||next.activationAuthorized!==false||next.record.revision!==x.state.revision+1||next.record.archive!==JSON.stringify({revision:next.record.revision,snapshot:next.record.snapshot}))fail();
-   const snap=parseSnapshot(next.record.snapshot),merged=new Map(rows.map(r=>[r.id,r]));
+   const snap=parseSnapshot(next.record.snapshot);validateImportedFields(snap);const merged=new Map(rows.map(r=>[r.id,r]));
    for(const job of snap.jobs){const details=JSON.parse(job.job) as {accountId:string;serviceTokenId:string};const identity=await this.mac(['cygnus.retired-scheduler-import.job.v1',job.id,job.path,details.accountId.toLowerCase(),details.serviceTokenId.toLowerCase()]);const old=merged.get(job.id);if(old&&old.identity!==identity)fail();merged.set(job.id,{...job,identity});}
    const newRows=[...merged.values()].sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);if(newRows.length>10000||bytes(JSON.stringify(newRows))>512*1024)fail();
    if(next.record.revision===x.state.binding.end)bootstrapRows(next.record.snapshot);

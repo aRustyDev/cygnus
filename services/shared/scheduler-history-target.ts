@@ -72,6 +72,39 @@ export function parseSnapshot(value: string): Snapshot {
   return snapshot;
 }
 
+// Reject unexpected persisted fields before any migration copies or indexes
+// them. Missing legacy fields are tolerated for explicit recovery workflows;
+// this boundary does not detect sensitive values inside known string fields.
+export function validateImportedFields(snapshot: Snapshot): void {
+  const configFields = new Set(['path', 'accountId', 'serviceTokenId', 'probeUrl', 'intervalSeconds', 'graceSeconds', 'refreshSeconds', 'consumers']);
+  const jobFields = new Set([...configFields, 'jobId', 'state', 'createdAt', 'previousExpiresAt', 'issuerEpoch']);
+  const strings = new Set(['path', 'accountId', 'serviceTokenId', 'probeUrl', 'jobId', 'state']);
+  const numbers = new Set(['intervalSeconds', 'graceSeconds', 'refreshSeconds', 'createdAt', 'previousExpiresAt', 'issuerEpoch']);
+  const consumer = (c: unknown) => object(c) && Object.keys(c).sort().join(',') === 'role,subject' && typeof c.role === 'string' && typeof c.subject === 'string';
+  const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
+  const fields = (value: unknown, allowed: Set<string>) => {
+    if (!object(value) || Object.keys(value).some(key => !allowed.has(key))) fail('legacy fields require reconciliation');
+    if (Object.entries(value).some(([key, entry]) => (strings.has(key) && typeof entry !== 'string') || (numbers.has(key) && typeof entry !== 'number'))) fail('legacy fields require reconciliation');
+    if ('consumers' in value && (!Array.isArray(value.consumers) || value.consumers.some(c => !consumer(c)))) fail('legacy fields require reconciliation');
+  };
+  const json = (value: unknown): unknown => {
+    if (typeof value !== 'string') return fail('legacy fields require reconciliation');
+    try { return JSON.parse(value); } catch { return fail('legacy fields require reconciliation'); }
+  };
+  for (const row of [...snapshot.schedules, ...snapshot.pendingSchedules]) {
+    if (!object(row)) fail('legacy fields require reconciliation');
+    fields(json(row.config), configFields);
+  }
+  for (const row of snapshot.jobs) fields(json(row.job), jobFields);
+  for (const row of snapshot.adoption) {
+    if (!object(row)) fail('legacy fields require reconciliation');
+    for (const key of ['consumers', 'acknowledgements']) {
+      const roster = json(row[key]);
+      if (!Array.isArray(roster) || roster.some(c => !consumer(c))) fail('legacy fields require reconciliation');
+    }
+  }
+}
+
 async function signingKey(secret: string): Promise<CryptoKey> {
   if (typeof secret !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(secret)) fail('invalid key');
   let decoded: string;
@@ -135,7 +168,9 @@ export class SchedulerHistoryTarget {
     if (byteLength(serialized) !== object.size) fail('archive size differs');
     const verified = await verifySchedulerHistorySegment(serialized, this.identity(state), this.config.key);
     if (verified.records.length !== 1 || verified.records[0].revision !== state.revision) fail('archive revision differs');
-    return { commitment: verified.commitment, snapshot: parseSnapshot(verified.records[0].snapshot) };
+    const snapshot = parseSnapshot(verified.records[0].snapshot);
+    validateImportedFields(snapshot);
+    return { commitment: verified.commitment, snapshot };
   }
   private cas(before: State, after: State, check?:()=>void, precheck?:()=>void): void {
     this.storage.transactionSync(() => {

@@ -22,7 +22,7 @@ interface Job extends Configuration {
 }
 type SchedulerCapacity = { jobsLowerBound: number; scanCapped: boolean; estimatedSnapshotBytes: number; maxJobs: number; maxSnapshotBytes: number };
 type StartBlocked = 'configuration_pending' | 'target_changed' | 'schedule_missing' | 'schedule_not_due' | 'legacy_enrollment' |
-  'waiting_for_adoption' | 'duplicate_target' | 'target_busy' | 'history_capacity' | 'history_config_invalid';
+  'configuration_requires_reconciliation' | 'waiting_for_adoption' | 'duplicate_target' | 'target_busy' | 'history_capacity' | 'history_config_invalid';
 type StartResult = { job: Job } | { blocked: StartBlocked };
 interface KV {
   markManaged(input: { path: string; requestId?: string }): Promise<void>;
@@ -110,10 +110,38 @@ function validConsumers(consumers: Consumer[]): boolean {
     new Set(consumers.map(c => JSON.stringify([c.role, c.subject]))).size === consumers.length;
 }
 
+// Only these fields may cross the configuration persistence boundary. Legacy
+// records are preserved for operator reconciliation rather than rewritten.
+function strictConsumers(consumers: Consumer[]): boolean {
+  return validConsumers(consumers) && consumers.every(c =>
+    typeof c === 'object' && !Array.isArray(c) && Object.keys(c).sort().join(',') === 'role,subject');
+}
+
+function strictConfigShape(config: Configuration): boolean {
+  return !!config && typeof config === 'object' && !Array.isArray(config) &&
+    Object.keys(config).sort().join(',') === 'accountId,consumers,graceSeconds,intervalSeconds,path,probeUrl,refreshSeconds,serviceTokenId' &&
+    [config.path, config.accountId, config.serviceTokenId, config.probeUrl].every(value => typeof value === 'string') &&
+    [config.intervalSeconds, config.graceSeconds, config.refreshSeconds].every(Number.isSafeInteger) && strictConsumers(config.consumers);
+}
+
+// Preserve unexpected fields while permitting enrollment of pre-consumer schedules.
+function reconfigurableOldConfig(old: Configuration, next: Configuration): boolean {
+  if (!old || typeof old !== 'object' || Array.isArray(old)) return false;
+  const noRoster = !Object.hasOwn(old, 'consumers') || (Array.isArray(old.consumers) && old.consumers.length === 0);
+  return strictConfigShape(old) || (noRoster && strictConfigShape({ ...old, consumers: next.consumers }));
+}
+
+function snapshotConfig(config: Configuration): Configuration {
+  let snapshot: Configuration;
+  try { snapshot = structuredClone(config); } catch { throw new Error('invalid rotation configuration'); }
+  if (!strictConfigShape(snapshot)) throw new Error('invalid rotation configuration');
+  return snapshot;
+}
+
 function validConfig(config: Configuration, allowedHosts: string): boolean {
   try {
     const url = new URL(config.probeUrl);
-    return Boolean(config.path) && /^[0-9a-f]{32}$/i.test(config.accountId) &&
+    return strictConfigShape(config) && typeof config.path === 'string' && Boolean(config.path) && /^[0-9a-f]{32}$/i.test(config.accountId) &&
       /^[0-9a-f-]{36}$/i.test(config.serviceTokenId) && url.protocol === 'https:' &&
       !url.username && !url.password && !url.port &&
       allowedHosts.split(',').map((host) => host.trim().toLowerCase()).includes(url.hostname.toLowerCase()) &&
@@ -439,7 +467,8 @@ export class RotationScheduler extends DurableObject<Env> {
   }
 
   async configure(config: Configuration, requestId: string = crypto.randomUUID()): Promise<void> {
-    return this.admitMutation('scheduler-configure', () => this.#configureAdmitted(config, requestId));
+    const snapshot = snapshotConfig(config);
+    return this.admitMutation('scheduler-configure', () => this.#configureAdmitted(snapshot, requestId));
   }
 
   async #configureAdmitted(config: Configuration, requestId: string = crypto.randomUUID()): Promise<void> {
@@ -454,6 +483,7 @@ export class RotationScheduler extends DurableObject<Env> {
       const existing = sql.exec<{ config: string }>('SELECT config FROM schedules WHERE path = ?', config.path).toArray()[0];
       if (existing) {
         const old = JSON.parse(existing.config) as Configuration;
+        if (!reconfigurableOldConfig(old, config)) throw rejected('conflict: legacy configuration requires reconciliation');
         if (old.accountId.toLowerCase() !== config.accountId.toLowerCase() || old.serviceTokenId.toLowerCase() !== config.serviceTokenId.toLowerCase())
           throw rejected('conflict: disable the schedule before changing its service token');
       }
@@ -463,6 +493,8 @@ export class RotationScheduler extends DurableObject<Env> {
       if (duplicate.length) throw rejected('conflict: service token already has a rotation schedule');
       const current=sql.exec<{config:string;next_due:number}>('SELECT config,next_due FROM schedules WHERE path=?',config.path).toArray()[0];
       const pending=sql.exec<{config:string}>('SELECT config FROM pending_schedules WHERE path=?',config.path).toArray()[0];
+      if (pending && !reconfigurableOldConfig(JSON.parse(pending.config) as Configuration, config))
+        throw rejected('conflict: legacy pending configuration requires reconciliation');
       if(!this.#v2Schema && current?.config===JSON.stringify(config) && current.next_due===nextDue && pending?.config===current.config) return;
       sql.exec(`INSERT INTO schedules(path, config, next_due) VALUES(?, ?, ?)
         ON CONFLICT(path) DO UPDATE SET config=excluded.config, next_due=excluded.next_due`,
@@ -474,7 +506,8 @@ export class RotationScheduler extends DurableObject<Env> {
   }
 
   async activate(config: Configuration, requestId: string = crypto.randomUUID()): Promise<void> {
-    return this.admitMutation('scheduler-activate', () => this.#activateAdmitted(config, requestId));
+    const snapshot = snapshotConfig(config);
+    return this.admitMutation('scheduler-activate', () => this.#activateAdmitted(snapshot, requestId));
   }
 
   async #activateAdmitted(config: Configuration, requestId: string = crypto.randomUUID()): Promise<void> {
@@ -613,6 +646,7 @@ export class RotationScheduler extends DurableObject<Env> {
     if (!row) return blocked('schedule_missing', 'rotation schedule not found');
     const config = JSON.parse(row.config) as Configuration;
     if (!Array.isArray(config.consumers) || config.consumers.length === 0) return blocked('legacy_enrollment', 'conflict: legacy schedule requires consumer enrollment');
+    if (!strictConfigShape(config)) return blocked('configuration_requires_reconciliation', 'conflict: legacy configuration requires reconciliation');
     const adoption = this.#adoptionValue(path);
     if (adoption && adoption.acknowledgements.length !== adoption.consumers.length) {
       return blocked('waiting_for_adoption', 'conflict: waiting for consumer acknowledgements');
@@ -719,7 +753,10 @@ export class RotationScheduler extends DurableObject<Env> {
   }
 
   async enrollLegacy(input: { jobId: string; consumers: Consumer[]; requestId: string }): Promise<Job> {
-    return this.admitMutation('scheduler-enrollLegacy', () => this.#enrollLegacyAdmitted(input));
+    let snapshot: typeof input;
+    try { snapshot = structuredClone(input); } catch { throw new Error('invalid consumers'); }
+    if (!snapshot || !strictConsumers(snapshot.consumers)) throw new Error('invalid consumers');
+    return this.admitMutation('scheduler-enrollLegacy', () => this.#enrollLegacyAdmitted(snapshot));
   }
 
   async #enrollLegacyAdmitted(input: { jobId: string; consumers: Consumer[]; requestId: string }): Promise<Job> {
@@ -740,8 +777,21 @@ export class RotationScheduler extends DurableObject<Env> {
       if (!schedule) throw new Error('conflict: rotation schedule missing');
       const config = JSON.parse(schedule.config) as Configuration;
       if (!sameTarget(config, job)) throw rejected('conflict: rotation target changed');
-      job.consumers = input.consumers;
-      config.consumers = input.consumers;
+      // Legacy enrollment must not erase unrecognized fields from either row.
+      const jobFields = new Set(['path', 'accountId', 'serviceTokenId', 'probeUrl', 'intervalSeconds', 'graceSeconds', 'refreshSeconds', 'consumers', 'jobId', 'state', 'createdAt', 'previousExpiresAt', 'issuerEpoch']);
+      const missingOrEmpty = (value: unknown) => value === undefined || (Array.isArray(value) && value.length === 0);
+      const identity = (consumer: Consumer) => JSON.stringify([consumer.role, consumer.subject]);
+      const sameRoster = (a: Consumer[], b: Consumer[]) => {
+        const left = a.map(identity).sort(), right = b.map(identity).sort();
+        return left.length === right.length && left.every((value, index) => value === right[index]);
+      };
+      if (Object.keys(job).some(key => !jobFields.has(key)) || !missingOrEmpty(job.consumers) ||
+          !reconfigurableOldConfig(config, { ...config, consumers: input.consumers }) ||
+          (!missingOrEmpty(config.consumers) && !sameRoster(config.consumers, input.consumers)))
+        throw rejected('conflict: legacy configuration requires reconciliation');
+      const consumers = missingOrEmpty(config.consumers) ? input.consumers : config.consumers;
+      job.consumers = consumers;
+      config.consumers = consumers;
       sql.exec('UPDATE jobs SET job = ? WHERE id = ?', JSON.stringify(job), job.jobId);
       sql.exec('UPDATE schedules SET config = ? WHERE path = ?', JSON.stringify(config), job.path);
       this.audit(input.requestId, job.path, 'rotation-consumers-enrolled', job.jobId,true,intent);
@@ -1021,6 +1071,7 @@ export class RotationWorkflow extends WorkflowEntrypoint<Env, { jobId: string }>
 
 export default class RotationWorker extends WorkerEntrypoint<Env> {
   async configure(config: Configuration, requestId: string = crypto.randomUUID()): Promise<void> {
+    config = snapshotConfig(config);
     if (!validConfig(config, this.env.ALLOWED_PROBE_HOSTS)) throw new Error('invalid rotation configuration');
     await scheduler(this.env).configure(config, requestId);
     await this.env.KV.markManaged({ path: config.path, requestId });

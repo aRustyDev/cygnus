@@ -12,7 +12,7 @@ const receipt = ts.transpileModule(await readFile(new URL('../services/shared/sc
 const receiptUrl = `data:text/javascript;base64,${Buffer.from(receipt).toString('base64')}`;
 const target = ts.transpileModule(await readFile(new URL('../services/shared/scheduler-history-target.ts', import.meta.url), 'utf8'), options).outputText
   .replace("'./scheduler-history-v2'", `'${codecUrl}'`).replace("'./scheduler-history-receipt'", `'${receiptUrl}'`);
-const { SchedulerHistoryTarget } = await import(`data:text/javascript;base64,${Buffer.from(target).toString('base64')}`);
+const { SchedulerHistoryTarget, parseSnapshot, validateImportedFields } = await import(`data:text/javascript;base64,${Buffer.from(target).toString('base64')}`);
 
 const key = Buffer.alloc(32, 71).toString('base64');
 const base = { sourceNamespace: 'sha256:' + 'a'.repeat(64), targetNamespace: 'sha256:' + 'b'.repeat(64), migrationId: 'migration-one', keyId: 'key-one', epoch: 3 };
@@ -32,9 +32,25 @@ async function proof(end, finalCommitment, pair, receiptPair, proofAnchorId = an
   return { anchor: JSON.stringify([...anchorFields, signature]), receipt: JSON.stringify([...receiptFields, await signReceipt(receiptFields)]), signReceipt };
 }
 function job(id, state = 'complete', path = 'alpha', extra = 0) {
-  return { id, path, state, job: JSON.stringify({ jobId: id, path, state, accountId: 'account-one', serviceTokenId: 'token-one', extra }) };
+  return { id, path, state, job: JSON.stringify({ jobId: id, path, state, accountId: 'account-one', serviceTokenId: 'token-one', refreshSeconds: extra }) };
 }
 function snapshot(jobs) { return JSON.stringify({ schedules: [], pendingSchedules: [], jobs, adoption: [] }); }
+
+test('migration field boundary rejects legacy extras without modifying source data', () => {
+  const config = { path: 'alpha', consumers: [{ role: 'reader', subject: 'workload' }] };
+  const good = { schedules: [{ path: 'alpha', config: JSON.stringify(config), next_due: 0 }], pendingSchedules: [], jobs: [job('job-a')], adoption: [] };
+  validateImportedFields(parseSnapshot(JSON.stringify(good)));
+  const variants = [
+    { ...good, schedules: [{ ...good.schedules[0], config: JSON.stringify({ ...config, secret: 'legacy' }) }] },
+    { ...good, schedules: [{ ...good.schedules[0], config: JSON.stringify({ ...config, consumers: [{ ...config.consumers[0], token: 'legacy' }] }) }] },
+    { ...good, jobs: [{ ...good.jobs[0], job: JSON.stringify({ ...JSON.parse(good.jobs[0].job), secret: 'legacy' }) }] },
+  ];
+  for (const value of variants) {
+    const source = JSON.stringify(value);
+    assert.throws(() => validateImportedFields(parseSnapshot(source)), /legacy fields require reconciliation/);
+    assert.equal(JSON.stringify(value), source);
+  }
+});
 
 async function fixture(snapshots) {
   const objects = new Map(); let previous = null;
@@ -65,6 +81,19 @@ async function importAll(f) {
     while ((await f.instance.status()).phase === 'indexing') await f.instance.indexBatch(revision);
   }
 }
+
+test('history import rejects unexpected legacy job fields before indexing', async () => {
+  const row = job('job-a');
+  row.job = JSON.stringify({ ...JSON.parse(row.job), secret: 'legacy' });
+  const f = await fixture([snapshot([row])]);
+  try {
+    const source = [...f.objects.values()][0];
+    await f.instance.begin();
+    await assert.rejects(f.instance.importRevision(1), /legacy fields require reconciliation/);
+    assert.equal(f.db.prepare('SELECT count(*) AS n FROM scheduler_target_jobs').get().n, 0);
+    assert.equal([...f.objects.values()][0], source);
+  } finally { f.db.close(); }
+});
 
 test('import verifies the chain and indexes jobs missing from later snapshots', async () => {
   const f = await fixture([snapshot([job('job-a', 'reserved'), job('job-b')]), snapshot([job('job-a', 'issuing')]), snapshot([job('job-a', 'complete')])]);

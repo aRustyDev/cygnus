@@ -99,6 +99,59 @@ function fixture() {
     setFailVerify(value) { failVerify = value; }, setItem(value) { item = value; }, get issueCount() { return issueCount; } };
 }
 
+test('rotation configuration rejects unknown top-level and consumer fields before persistence', async () => {
+  const f = fixture();
+  try {
+    const badInputs = [
+      { ...f.config, accessSecret: 'must-not-persist' },
+      { ...f.config, consumers: [{ ...f.config.consumers[0], credential: 'must-not-persist' }] },
+    ];
+    for (const input of badInputs) {
+      await assert.rejects(f.worker.configure(input), /invalid rotation configuration/);
+      await assert.rejects(f.sched.configure(input), /invalid rotation configuration/);
+      await assert.rejects(f.sched.activate(input), /invalid rotation configuration/);
+    }
+    await assert.rejects(f.sched.enrollLegacy({ jobId: 'legacy', consumers: badInputs[1].consumers, requestId: 'r' }), /invalid consumers/);
+    for (const table of ['schedules', 'pending_schedules', 'jobs', 'history_outbox', 'audit_outbox'])
+      assert.equal(f.db.prepare(`SELECT count(*) AS count FROM ${table}`).get().count, 0);
+    await f.worker.configure(f.config);
+    const job = await f.sched.start(f.config.path);
+    assert.deepEqual(job.consumers, f.config.consumers);
+    assert.deepEqual(Object.keys(job).filter(k => k in f.config).sort(), Object.keys(f.config).sort());
+  } finally { f.db.close(); }
+});
+
+test('scheduler snapshots configuration before asynchronous admission', async () => {
+  const f = fixture();
+  try {
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const original = f.sched.admitMutation.bind(f.sched);
+    f.sched.admitMutation = async (kind, operation) => { await gate; return original(kind, operation); };
+    const input = structuredClone(f.config);
+    const pending = f.sched.configure(input);
+    input.consumers[0].credential = 'must-not-persist';
+    input.extra = 'must-not-persist';
+    release();
+    await pending;
+    const saved = f.db.prepare('SELECT config FROM schedules WHERE path=?').get(f.config.path).config;
+    assert.deepEqual(JSON.parse(saved), f.config);
+  } finally { f.db.close(); }
+});
+
+test('legacy unexpected configuration is preserved but cannot start a new job', async () => {
+  const f = fixture();
+  try {
+    await f.worker.configure(f.config);
+    const legacy = { ...f.config, unexpected: 'legacy-data' };
+    f.db.prepare('UPDATE schedules SET config=?, next_due=0 WHERE path=?').run(JSON.stringify(legacy), f.config.path);
+    const result = await f.sched.startDue(f.config.path);
+    assert.equal(result.blocked, 'configuration_requires_reconciliation');
+    assert.equal(f.db.prepare('SELECT config FROM schedules WHERE path=?').get(f.config.path).config, JSON.stringify(legacy));
+    assert.equal(f.db.prepare('SELECT count(*) AS count FROM jobs').get().count, 0);
+  } finally { f.db.close(); }
+});
+
 test('batched migration Scheduler observation rejects bookmark drift',async()=>{
   const f=fixture();let bookmark='one';f.sched.currentBookmark=async()=>bookmark;
   const observed=await f.sched.migrationCutoverObservation();assert.equal(observed.bookmark,'one');assert.equal(observed.state.auditPending,0);
@@ -1445,6 +1498,73 @@ test('every registered consumer must acknowledge the published version before th
   await assert.rejects(f.worker.start({ path: config.path }), /waiting for consumer/);
   await f.worker.acknowledge({ ...ack, subject: 'second', requestId: 'two' });
   assert.equal((await f.worker.start({ path: config.path })).state, 'reserved');
+});
+
+test('pre-consumer schedules can be reconfigured without an active job', async () => {
+  for (const emptyRoster of [false, true]) {
+    const f = fixture();
+    try {
+      await f.worker.configure(f.config);
+      const legacy = { ...f.config };
+      if (emptyRoster) legacy.consumers = []; else delete legacy.consumers;
+      f.db.prepare('UPDATE schedules SET config = ? WHERE path = ?').run(JSON.stringify(legacy), legacy.path);
+      await assert.rejects(f.worker.start({ path: legacy.path }), /consumer enrollment/);
+      await f.worker.configure(f.config);
+      assert.deepEqual((await f.worker.getSchedule({ path: legacy.path })).config, f.config);
+      assert.deepEqual((await f.worker.start({ path: legacy.path })).consumers, f.config.consumers);
+    } finally { f.db.close(); }
+  }
+});
+
+test('unknown fields in an existing or pending configuration are not overwritten', async () => {
+  for (const table of ['schedules', 'pending_schedules']) {
+    const f = fixture();
+    try {
+      await f.worker.configure(f.config);
+      const legacy = { ...f.config, secret: 'must-be-reconciled' }; delete legacy.consumers;
+      const original = JSON.stringify(legacy);
+      if (table === 'schedules') f.db.prepare('UPDATE schedules SET config=? WHERE path=?').run(original, legacy.path);
+      else f.db.prepare('INSERT INTO pending_schedules(path,config) VALUES (?,?)').run(legacy.path, original);
+      await assert.rejects(f.worker.configure(f.config), /requires reconciliation/);
+      assert.equal(f.db.prepare(`SELECT config FROM ${table} WHERE path=?`).get(legacy.path).config, original);
+    } finally { f.db.close(); }
+  }
+});
+
+test('legacy enrollment preserves unexpected job and schedule roster fields', async () => {
+  for (const invalid of ['job-field', 'job-roster', 'schedule-roster']) {
+    const f = fixture();
+    try {
+      await f.worker.configure(f.config);
+      const job = await f.worker.start({ path: f.config.path });
+      const legacyJob = { ...job }; delete legacyJob.consumers;
+      const legacyConfig = { ...f.config }; delete legacyConfig.consumers;
+      if (invalid === 'job-field') legacyJob.secret = 'preserve';
+      if (invalid === 'job-roster') legacyJob.consumers = [{ role: 'reader', secret: 'preserve' }];
+      if (invalid === 'schedule-roster') legacyConfig.consumers = [{ ...f.config.consumers[0], secret: 'preserve' }];
+      const originalJob = JSON.stringify(legacyJob), originalConfig = JSON.stringify(legacyConfig);
+      f.db.prepare('UPDATE jobs SET job=? WHERE id=?').run(originalJob, job.jobId);
+      f.db.prepare('UPDATE schedules SET config=? WHERE path=?').run(originalConfig, f.config.path);
+      await assert.rejects(f.worker.enrollLegacy({ jobId: job.jobId, consumers: f.config.consumers, requestId: 'enroll' }), /reconciliation/);
+      assert.equal(f.db.prepare('SELECT job FROM jobs WHERE id=?').get(job.jobId).job, originalJob);
+      assert.equal(f.db.prepare('SELECT config FROM schedules WHERE path=?').get(f.config.path).config, originalConfig);
+    } finally { f.db.close(); }
+  }
+});
+
+test('legacy enrollment matches equivalent consumer identities and preserves the existing roster', async () => {
+  const f = fixture();
+  try {
+    f.config.consumers.push({ role: 'other', subject: 'second' });
+    await f.worker.configure(f.config);
+    const job = await f.worker.start({ path: f.config.path });
+    const legacyJob = { ...job }; delete legacyJob.consumers;
+    f.db.prepare('UPDATE jobs SET job=? WHERE id=?').run(JSON.stringify(legacyJob), job.jobId);
+    const supplied = [...f.config.consumers].reverse().map(({ role, subject }) => ({ subject, role }));
+    const enrolled = await f.worker.enrollLegacy({ jobId: job.jobId, consumers: supplied, requestId: 'enroll' });
+    assert.deepEqual(enrolled.consumers, f.config.consumers);
+    assert.deepEqual((await f.worker.getSchedule({ path: f.config.path })).config.consumers, f.config.consumers);
+  } finally { f.db.close(); }
 });
 
 test('legacy schedules cannot issue before consumers are enrolled', async () => {
