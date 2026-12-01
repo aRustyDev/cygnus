@@ -6,7 +6,7 @@ export default defineConfig({ worker: {
     ControlState: exports.durableObject({ storage: 'sqlite' }),
     V2SchedulerAdmissions: exports.worker(), V2SchedulerProof: exports.worker(),
     V2IssuerAdmissions: exports.worker(), V2IssuerProof: exports.worker(),
-    V2VaultAdmissions: exports.worker(), V2VaultProof: exports.worker(),
+    V2VaultAdmissions: exports.worker(), V2VaultProof: exports.worker(), V2IdentityAdmissions: exports.worker(), V2IdentityProof: exports.worker(),
     V2OperationsRestore: exports.worker(), V2RestoreObservation: exports.worker(),
     V2OperationsBootstrap: exports.worker(), V2MigrationGate: exports.worker(), V2LegacyAdmissionImport: exports.worker(),
   },

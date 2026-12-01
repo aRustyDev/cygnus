@@ -1,0 +1,5 @@
+import {bindings,defineConfig,exports} from 'cf/config';
+// Fresh namespaces and independently controlled secrets are mandatory.
+export default defineConfig({worker:{name:'cygnus-identity-reset-backend-unconfigured',entrypoint:'./src/index.ts',compatibilityDate:'2026-11-30',workersDev:false,previewUrls:false,
+ exports:{TokenRecord:exports.durableObject({storage:'sqlite'})},
+ env:{TOKENS:bindings.durableObject({worker:'cygnus-identity-reset-backend-unconfigured',exportName:'TokenRecord'}),OPERATIONS:bindings.worker({worker:'cygnus-identity-reset-operations-unconfigured'}),AUDIT:bindings.worker({worker:'cygnus-identity-reset-audit-unconfigured'}),IDENTITY_PROOF:bindings.worker({worker:'cygnus-v2-control-unconfigured',exportName:'V2IdentityProof'}),RESET_CLAIMS:bindings.r2({name:'cygnus-identity-reset-claims-unconfigured'}),JWT_ROLES:bindings.text('{}'),OPERATOR_ROLES:bindings.text('{}'),RESET_ENABLED:bindings.text('false'),RESET_TOKEN_KEY:bindings.secret(),RESET_ISSUE_KEY:bindings.secret(),RESET_ACCESS_KEY:bindings.secret(),RESET_CLAIM_KEY:bindings.secret(),RESET_DENIAL_KEY:bindings.secret()}}});

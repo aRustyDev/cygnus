@@ -21,13 +21,15 @@ const ident = (value: unknown): value is string => typeof value === 'string' && 
 const OWNER = 'scheduler-v2';
 const ISSUER_OWNER = 'issuer-v2';
 const VAULT_OWNER = 'vault-v2';
+const IDENTITY_OWNER = 'identity-reset-v2';
+const IDENTITY_KINDS = new Set(['identity-reset-login','identity-reset-lookup','identity-reset-revoke']);
 const LEGACY_DONE = 'legacy-v1-completed', LEGACY_UNRESOLVED = 'legacy-v1-unresolved';
 const VAULT_KIND = 'vault-v2-mutation';
 const ISSUER_KIND = 'issuer-v2-dispatch';
 const SCHEDULER_KINDS = new Set(['scheduler-configure', 'scheduler-activate', 'scheduler-acknowledge', 'scheduler-disable', 'scheduler-start', 'scheduler-quarantine',
   'scheduler-v2-read', 'scheduler-beginQuarantine', 'scheduler-enrollLegacy', 'scheduler-claimIssuer', 'scheduler-setState', 'scheduler-ackAudit', 'scheduler-ensureAuditDrain', 'scheduler-v2-history-drain', 'scheduler-v2-audit-drain']);
 const ownerKindValid = (owner: string | undefined, kind: string | undefined): boolean =>
-  (owner === OWNER && !!kind && SCHEDULER_KINDS.has(kind)) || (owner === ISSUER_OWNER && kind === ISSUER_KIND) || (owner === VAULT_OWNER && kind === VAULT_KIND);
+  (owner === OWNER && !!kind && SCHEDULER_KINDS.has(kind)) || (owner === ISSUER_OWNER && kind === ISSUER_KIND) || (owner === VAULT_OWNER && kind === VAULT_KIND) || (owner===IDENTITY_OWNER && !!kind && IDENTITY_KINDS.has(kind));
 const capabilityPattern = /^cap:v1:[0-9a-f]{64}$/;
 
 function decodeKey(secret: string): Uint8Array<ArrayBuffer> {
@@ -114,7 +116,7 @@ export class V2OperationsControl {
     return admissions;
   }
   private outstanding(): number {
-    if (this.storage.sql.exec('SELECT id FROM v2_control_admissions WHERE completed NOT IN (0,1,2) OR typeof(completed) != \'integer\' OR typeof(epoch) != \'integer\' OR epoch < 1 OR owner NOT IN (?, ?, ?, ?, ?) OR typeof(verifier) != \'text\' LIMIT 1', OWNER, ISSUER_OWNER, VAULT_OWNER, LEGACY_DONE, LEGACY_UNRESOLVED).toArray().length) fail('invalid admissions');
+    if (this.storage.sql.exec('SELECT id FROM v2_control_admissions WHERE completed NOT IN (0,1,2) OR typeof(completed) != \'integer\' OR typeof(epoch) != \'integer\' OR epoch < 1 OR owner NOT IN (?, ?, ?, ?, ?, ?) OR typeof(verifier) != \'text\' LIMIT 1', OWNER, ISSUER_OWNER, VAULT_OWNER, IDENTITY_OWNER, LEGACY_DONE, LEGACY_UNRESOLVED).toArray().length) fail('invalid admissions');
     const rows = this.storage.sql.exec('SELECT COUNT(*) AS n FROM v2_control_admissions WHERE completed=0').toArray() as Array<{ n: number }>;
     if (rows.length !== 1 || !Number.isSafeInteger(rows[0].n) || rows[0].n < 0) fail('invalid admissions');
     return rows[0].n;
@@ -438,6 +440,11 @@ export class V2OperationsControl {
   beginVault(input: { id: string; kind: string; capability: string; expectedEpoch:number }): Promise<SchedulerAdmission> { return this.begin(VAULT_OWNER, input); }
   assertVault(input: SchedulerAdmission): Promise<void> { return this.assert(VAULT_OWNER, input); }
   finishVault(input: SchedulerAdmission): Promise<void> { return this.finish(VAULT_OWNER, input); }
+  beginIdentity(input: { id:string;kind:string;capability:string;expectedEpoch:number }): Promise<SchedulerAdmission> { return this.begin(IDENTITY_OWNER,input); }
+  assertIdentity(input:SchedulerAdmission):Promise<void> {return this.assert(IDENTITY_OWNER,input);}
+  finishIdentity(input:SchedulerAdmission):Promise<void> {return this.finish(IDENTITY_OWNER,input);}
+  lookupIdentity(input:{id:string;kind:string;capability:string}) {return this.lookup(IDENTITY_OWNER,input);}
+  reconcileIdentity(input:{id:string;kind:string;capability:string}) {return this.reconcile(IDENTITY_OWNER,input);}
   beginIssuer(input: { id: string; kind: string; capability: string; expectedEpoch:number }): Promise<SchedulerAdmission> { return this.begin(ISSUER_OWNER, input); }
   assertIssuer(input: SchedulerAdmission): Promise<void> { return this.assert(ISSUER_OWNER, input); }
   finishIssuer(input: SchedulerAdmission): Promise<void> { return this.finish(ISSUER_OWNER, input); }

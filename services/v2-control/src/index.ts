@@ -40,6 +40,11 @@ export class ControlState extends DurableObject<Env> {
   cancelSchedulerUnderRestore(input: {id:string;kind:string;capability:string;restoreId:string;restoreEpoch:number}) { return this.#control.cancelSchedulerUnderRestore(input); }
   cancelIssuerUnderRestore(input: {id:string;kind:string;capability:string;restoreId:string;restoreEpoch:number}) { return this.#control.cancelIssuerUnderRestore(input); }
   beginVault(input: { id: string; kind: string; capability: string; expectedEpoch:number }) { return this.#control.beginVault(input); }
+  beginIdentity(input: {id:string;kind:string;capability:string;expectedEpoch:number}) {return this.#control.beginIdentity(input);}
+  assertIdentity(input:SchedulerAdmission) {return this.#control.assertIdentity(input);}
+  finishIdentity(input:SchedulerAdmission) {return this.#control.finishIdentity(input);}
+  lookupIdentity(input:{id:string;kind:string;capability:string}) {return this.#control.lookupIdentity(input);}
+  reconcileIdentity(input:{id:string;kind:string;capability:string}) {return this.#control.reconcileIdentity(input);}
   assertVault(input: SchedulerAdmission) { return this.#control.assertVault(input); }
   assertVaultReconcile(input: SchedulerAdmission) { return this.#control.assertVaultReconcile(input); }
   finishVault(input: SchedulerAdmission) { return this.#control.finishVault(input); }
@@ -116,6 +121,20 @@ export class V2VaultAdmissions extends WorkerEntrypoint<Env> {
 export class V2VaultProof extends WorkerEntrypoint<Env> {
   assertEpoch(input: SchedulerAdmission) { return this.env.CONTROL.getByName('control').assertVault(input); }
   assertReconcile(input: SchedulerAdmission) { return this.env.CONTROL.getByName('control').assertVaultReconcile(input); }
+}
+/** Dedicated identity admission; it cannot mutate or release a restore lease. */
+export class V2IdentityAdmissions extends WorkerEntrypoint<Env> {
+  #state(){return this.env.CONTROL.getByName('control');}
+  runningEpoch(){return this.#state().runningEpoch();}
+  begin(input:{id:string;kind:string;capability:string;expectedEpoch:number}){return this.#state().beginIdentity(input);}
+  assertEpoch(input:SchedulerAdmission){return this.#state().assertIdentity(input);}
+  finish(input:SchedulerAdmission){return this.#state().finishIdentity(input);}
+  lookup(input:{id:string;kind:string;capability:string}){return this.#state().lookupIdentity(input);}
+  reconcile(input:{id:string;kind:string;capability:string}){return this.#state().reconcileIdentity(input);}
+}
+/** Proof-only check for the private identity backend and token objects. */
+export class V2IdentityProof extends WorkerEntrypoint<Env> {
+ assertEpoch(input:SchedulerAdmission){return this.env.CONTROL.getByName('control').assertIdentity(input);}
 }
 /** Private, separately scoped migration gate. No restore or release methods. */
 export class V2MigrationGate extends WorkerEntrypoint<Env> {
