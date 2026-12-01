@@ -2,7 +2,10 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import ts from 'typescript';
-const source=await readFile(new URL('../services/ledger-v2/src/reconcile-source.ts',import.meta.url),'utf8');
+const schemaSource=await readFile(new URL('../services/shared/migration-inventory-schema.ts',import.meta.url),'utf8');
+const schemaJs=ts.transpileModule(schemaSource,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;
+const schemaUrl=`data:text/javascript;base64,${Buffer.from(schemaJs).toString('base64')}`;
+const source=(await readFile(new URL('../services/ledger-v2/src/reconcile-source.ts',import.meta.url),'utf8')).replace("'../../shared/migration-inventory-schema'",JSON.stringify(schemaUrl));
 const js=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;
 const {reconcileLegacySource,planLegacyLedgerImport}=await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 const domain=(name,t)=>JSON.stringify([name,Object.entries(t)]);
@@ -10,15 +13,15 @@ const digest='hmac-sha256:v2:'+'a'.repeat(64);
 const pub={operation_id:'op',path:'p',version:1,item_id:'item',digest};
 const proof={operationId:'op',path:'p',version:1,itemId:'item',digest};
 function fixture(){
-  const operations={vault_publications:[{...pub,completed:1}],vault_deletions:[],issuer_attempts:[],quarantined_targets:[],bootstrap_sessions:[],admissions:[],retirement:[],retirement_admissions:[],restore_previews:[],recovery_manifests:[],bridge_cutovers:[]};
+  const operations={vault_publications:[{...pub,completed:1}],vault_deletions:[],issuer_attempts:[],quarantined_targets:[],bootstrap_sessions:[],admissions:[],retirement:[],retirement_admissions:[],bridge_cutovers:[],restore_previews:[],recovery_manifests:[]};
   const vault={paths:[{path:'p',current_version:1,managed:0}],versions:[{path:'p',version:1,item_id:'item',digest,created_at:'t',deleted_at:null}],pending:[],audit_outbox:[],operations:[{operation_id:'op',path:'p',version:1,digest}],stage_attempts:[],rotation_receipts:[],publication_outbox:[],deletion_outbox:[],quarantined_paths:[]};
   const archive=[['publications/op/prepared.json',JSON.stringify({...proof,phase:'prepared'})],['publications/op/completed.json',JSON.stringify({...proof,phase:'completed'})]];
   return {operations,vault,archive,encode(){return {operationsSnapshot:domain('cygnus.v1-ledger-inventory.v1',operations),operationsArchive:JSON.stringify(['cygnus.v1-ledger-archive.v1',archive]),vaultSnapshot:domain('cygnus.v2-vault-state.v1',vault)};}};
 }
-test('direct publications, receipt-only archives and unknown outcomes reconcile without secret bytes',()=>{
+test('direct publications, receipt-only archives and unknown outcomes reconcile as metadata',()=>{
   const f=fixture();
   f.operations.admissions.push({id:'admission',epoch:4,kind:'issuer',completed:1});
-  f.operations.issuer_attempts.push({job_id:'job',path:'p',version:2,account_id:'a',token_id:'t',admission_id:'admission',settled:0});
+  f.operations.issuer_attempts.push({job_id:'job',path:'p',account_id:'a',token_id:'t',admission_id:'admission',created_at:'2026-01-01',settled:0,version:2});
   f.vault.rotation_receipts.push({operation_id:'job',path:'p',version:2,digest});
   f.archive.push(['issuance/job/attempt.json',JSON.stringify({jobId:'job',path:'p',version:2,accountId:'a',serviceTokenId:'t',admissionId:'admission',epoch:4})],['issuance/job/receipt.json',JSON.stringify({jobId:'job',digest})]);
   assert.equal(reconcileLegacySource(f.encode()).unresolvedAttempts,1);
@@ -30,13 +33,13 @@ test('direct publications, receipt-only archives and unknown outcomes reconcile 
 test('unsupported local records and malformed receipt fail closed before planning',()=>{
   for(const table of ['retirement','retirement_admissions','restore_previews','recovery_manifests','bridge_cutovers']) {
     const f=fixture();f.operations[table].push({id:'not-imported'});
-    assert.throws(()=>planLegacyLedgerImport(f.encode()),/unsupported nonempty/);
+    assert.throws(()=>planLegacyLedgerImport(f.encode()),/unsupported nonempty|schema differs/);
   }
   for(const table of ['publication_outbox','deletion_outbox','audit_outbox']) {
     const f=fixture();f.vault[table].push({id:'not-imported'});
-    assert.throws(()=>planLegacyLedgerImport(f.encode()),/unsupported nonempty/);
+    assert.throws(()=>planLegacyLedgerImport(f.encode()),/unsupported nonempty|schema differs/);
   }
-  const f=fixture();f.operations.admissions.push({id:'a',epoch:1});f.operations.issuer_attempts.push({job_id:'j',path:'p',version:2,account_id:'a',token_id:'t',admission_id:'a',settled:0});
+  const f=fixture();f.operations.admissions.push({id:'a',epoch:1,kind:'issuer',completed:1});f.operations.issuer_attempts.push({job_id:'j',path:'p',account_id:'a',token_id:'t',admission_id:'a',created_at:'2026-01-01',settled:0,version:2});
   f.vault.rotation_receipts.push({operation_id:'j',path:'p',version:2,digest:'not-keyed'});
   f.archive.push(['issuance/j/attempt.json',JSON.stringify({jobId:'j',path:'p',version:2,accountId:'a',serviceTokenId:'t',admissionId:'a',epoch:1})]);
   assert.throws(()=>planLegacyLedgerImport(f.encode()),/valid issuer attempt/);
@@ -59,4 +62,8 @@ test('pending rotations fail closed until v2 capacity reservations can be recons
   const f=fixture();f.vault.paths.push({path:'managed',current_version:0,managed:1});
   f.vault.pending.push({path:'managed',version:1,operation_id:'pending',digest:null,kind:'rotation',created_at:'2026-01-01'});
   assert.throws(()=>planLegacyLedgerImport(f.encode()),/unsupported pending rotation capacity/);
+});
+test('signed inventory parser rejects unexpected fields instead of retaining their contents',()=>{
+  const f=fixture();f.vault.versions[0].extra_secret='never-include-this';
+  assert.throws(()=>planLegacyLedgerImport(f.encode()),error=>/schema differs/.test(String(error)) && !String(error).includes('never-include-this'));
 });

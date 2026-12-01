@@ -1,4 +1,4 @@
-/** Isolated, independently journaled publication/issuer metadata. No secret values. */
+/** Isolated publication/issuer metadata; user-controlled text remains sensitive. */
 export type Admission = { id: string; kind: string; epoch: number; capability: string };
 type Publication = { operationId: string; path: string; version: number; itemId: string; digest: string };
 type Deletion = { operationId: string; path: string; version: number; deletedAt: string };
@@ -57,7 +57,7 @@ export class V2Ledger {
     ];
   }
   async #initialize(): Promise<void> {
-    const existing=()=>this.storage.sql.exec<{type:string;name:string;sql:string}>("SELECT type,name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").toArray();
+    const existing=()=>this.storage.sql.exec<{type:string;name:string;sql:string}>("SELECT type,name,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' AND NOT (type='table' AND name='_cf_KV') ORDER BY type,name").toArray();
     // Validate the private key before creating any metadata in a new namespace.
     await this.#proofKey();
     if (await this.storage.getAlarm() !== null || (await this.storage.list({limit:1})).size !== 0) fail('namespace contains preexisting KV or alarm');

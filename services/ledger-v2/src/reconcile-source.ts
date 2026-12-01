@@ -1,3 +1,5 @@
+import { operationsMigrationSchema, validateMigrationRows, vaultMigrationSchema } from '../../shared/migration-inventory-schema';
+
 /**
  * Conservative v1 archive reconciliation. This does not authorize import.
  * Unknown or incomplete legacy cases fail closed for operator reconciliation.
@@ -11,6 +13,7 @@ function parseTables(body: string, domain: string): Tables {
   if (typeof body !== 'string' || new TextEncoder().encode(body).byteLength>2_000_000) fail('invalid inventory');
   let x: unknown; try {x=JSON.parse(body);} catch {return fail('invalid inventory');}
   if (!Array.isArray(x) || x.length!==2 || x[0]!==domain || !Array.isArray(x[1]) || JSON.stringify(x)!==body) fail('invalid inventory');
+  validateMigrationRows(x[1],domain==='cygnus.v1-ledger-inventory.v1' ? operationsMigrationSchema : vaultMigrationSchema);
   const result: Tables=new Map();
   for (const entry of x[1]) {
     if (!Array.isArray(entry) || entry.length!==2 || !text(entry[0]) || !Array.isArray(entry[1]) || entry[1].length>1000 || result.has(entry[0]) || entry[1].some((r:unknown)=>!r || typeof r!=='object' || Array.isArray(r))) fail('invalid table');
@@ -49,6 +52,9 @@ export function reconcileLegacySource(input:{operationsSnapshot:string;operation
   if (!input) fail('invalid source');
   const ops=parseTables(input.operationsSnapshot,'cygnus.v1-ledger-inventory.v1');
   const vault=parseTables(input.vaultSnapshot,'cygnus.v2-vault-state.v1');
+  const expectedOps=['vault_publications','vault_deletions','issuer_attempts','quarantined_targets','bootstrap_sessions','admissions','retirement','retirement_admissions','bridge_cutovers','restore_previews','recovery_manifests'];
+  const expectedVault=['paths','versions','pending','audit_outbox','operations','stage_attempts','rotation_receipts','publication_outbox','deletion_outbox','quarantined_paths'];
+  if (JSON.stringify([...ops.keys()])!==JSON.stringify(expectedOps) || JSON.stringify([...vault.keys()])!==JSON.stringify(expectedVault)) fail('inventory schema differs');
   for (const table of ['retirement','retirement_admissions','restore_previews','recovery_manifests','bridge_cutovers']) {
     if (rows(ops,table).length) fail(`unsupported nonempty ${table}`);
   }
@@ -80,6 +86,7 @@ export function reconcileLegacySource(input:{operationsSnapshot:string;operation
   for (const p of paths.values()) {
     if (!Number.isSafeInteger(p.current_version) || (p.current_version as number)<0 || ![0,1].includes(p.managed as number)) fail('invalid path');
     if (p.current_version!==0 && !versionKeys.has(JSON.stringify([p.path,p.current_version]))) fail('current version missing');
+    if (versions.filter(v=>v.path===p.path).length!==p.current_version) fail('version history has gaps');
   }
   for (const o of operations.values()) if (!versionKeys.has(JSON.stringify([o.path,o.version]))) fail('orphan vault operation');
   const pending=unique(rows(vault,'pending'),'path');
@@ -107,7 +114,7 @@ export function reconcileLegacySource(input:{operationsSnapshot:string;operation
     for (const v of s.versions) {if(!v || typeof v!=='object' || Array.isArray(v)) fail('invalid bootstrap version');bootstrapVersions.push({path:s.path,version:v as Row});}
   }
   for (const p of publications.values()) {
-    if (!text(p.operation_id) || !text(p.path) || !integer(p.version) || !text(p.item_id) || !text(p.digest) || ![0,1].includes(p.completed as number)) fail('invalid publication');
+    if (!text(p.operation_id) || !text(p.path) || !integer(p.version) || !text(p.item_id) || !text(p.digest) || p.completed!==1) fail('invalid or incomplete publication');
     const proof={operationId:p.operation_id,path:p.path,version:p.version,itemId:p.item_id,digest:p.digest};
     const prepared=consume(archive,`publications/${encodeURIComponent(p.operation_id)}/prepared.json`,{...proof,phase:'prepared'},false);
     if (prepared) { if (p.completed===1) consume(archive,`publications/${encodeURIComponent(p.operation_id)}/completed.json`,{...proof,phase:'completed'}); }
@@ -118,7 +125,7 @@ export function reconcileLegacySource(input:{operationsSnapshot:string;operation
     if (!operation || operation.path!==p.path || operation.version!==p.version || operation.digest!==p.digest) fail('publication absent from vault');
   }
   for (const d of rows(ops,'vault_deletions')) {
-    if (!text(d.operation_id) || !text(d.path) || !integer(d.version) || !text(d.deleted_at) || ![0,1].includes(d.completed as number)) fail('invalid deletion');
+    if (!text(d.operation_id) || !text(d.path) || !integer(d.version) || !text(d.deleted_at) || d.completed!==1) fail('invalid or incomplete deletion');
     const proof={operationId:d.operation_id,path:d.path,version:d.version,deletedAt:d.deleted_at};
     const prepared=consume(archive,`deletions/${encodeURIComponent(d.operation_id)}/prepared.json`,{...proof,phase:'prepared'},false);
     if (prepared) { if(d.completed===1) consume(archive,`deletions/${encodeURIComponent(d.operation_id)}/completed.json`,{...proof,phase:'completed'}); }

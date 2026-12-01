@@ -16,7 +16,7 @@ globalThis.OperationsIntegrationBase = class { constructor(ctx, env) { this.ctx 
 const opsSource = (await readFile(new URL('../services/operations/src/index.ts', import.meta.url), 'utf8')).replace(
   "import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.OperationsIntegrationBase, WorkerEntrypoint = globalThis.OperationsIntegrationBase;',
 );
-const opsJs = ts.transpileModule(opsSource, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
+const opsJs = ts.transpileModule(opsSource.replace("'../../shared/migration-inventory-schema'", JSON.stringify(new URL('../services/shared/migration-inventory-schema.ts', import.meta.url).href)), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
 const { OperationsState } = await import(`data:text/javascript;base64,${Buffer.from(opsJs).toString('base64')}`);
 
 function integrationOperations() {

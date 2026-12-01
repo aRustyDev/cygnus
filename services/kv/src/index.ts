@@ -1,4 +1,5 @@
 import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
+import { captureMigrationRows, vaultMigrationSchema } from '../../shared/migration-inventory-schema';
 import { signSecret, verifySecret } from '../../shared/integrity';
 
 type SecretData = Record<string, unknown>;
@@ -259,12 +260,7 @@ export class Vault extends DurableObject<VaultEnv> {
     if (source.bookmark !== input.operationsBookmark) fail('conflict: operations migration bookmark changed');
     const bookmark = await this.currentBookmark();
     const capture = () => {
-      const tables = [['paths','path'],['versions','path,version'],['pending','path'],['audit_outbox','id'],['operations','operation_id'],['stage_attempts','operation_id'],['rotation_receipts','operation_id'],['publication_outbox','operation_id'],['deletion_outbox','operation_id'],['quarantined_paths','path']];
-      const data = tables.map(([table, order]) => {
-        const rows = this.ctx.storage.sql.exec(`SELECT * FROM ${table} ORDER BY ${order} LIMIT 1001`).toArray();
-        if (rows.length > 1000) fail('conflict: migration inventory exceeds bound');
-        return [table, rows];
-      });
+      const data = captureMigrationRows(this.ctx.storage.sql,vaultMigrationSchema);
       const snapshot = JSON.stringify(['cygnus.v2-vault-state.v1', data]);
       if (new TextEncoder().encode(snapshot).byteLength > 2_000_000) fail('conflict: migration inventory exceeds bound');
       return snapshot;
@@ -686,6 +682,12 @@ export class AuditKV extends WorkerEntrypoint<VaultEnv> {
 /** Bind only to the migration coordinator, never the public gateway. */
 export class VaultMigrationSource extends WorkerEntrypoint<VaultEnv> {
   #vault() { return this.env.VAULT.getByName('default'); }
+  async sourceIdentity() {
+    const objectId=this.env.VAULT.idFromName('default').toString();
+    if (!/^[0-9a-f]{64}$/.test(objectId)) fail('invalid vault source identity');
+    const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(['cygnus.v1-migration-source.v1','vault',objectId])));
+    return 'sha256:'+Array.from(new Uint8Array(digest),x=>x.toString(16).padStart(2,'0')).join('');
+  }
   async capture(input: {id:string;epoch:number;operationsBookmark:string}): Promise<{bookmark:string;snapshot:string}> {
     const before = await this.#vault().migrationSnapshot(input);
     const parsed = JSON.parse(before.snapshot) as [string, Array<[string, Array<Record<string, unknown>>]>];

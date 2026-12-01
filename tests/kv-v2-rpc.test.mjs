@@ -9,6 +9,7 @@ test('real workerd RPC cannot call the v2 Vault mutation guard or private method
   const base = transpile(await readFile(new URL('../services/kv/src/index.ts', import.meta.url), 'utf8'))
     .replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", '')
     .replace("import { signSecret, verifySecret } from '../../shared/integrity';", 'async function signSecret(){throw Error("unused");} async function verifySecret(){throw Error("unused");}')
+    .replace("import { captureMigrationRows, vaultMigrationSchema } from '../../shared/migration-inventory-schema';", 'function captureMigrationRows(){throw Error("unused");} const vaultMigrationSchema=[];')
     .replace('export default class KvWorker', 'class KvWorker')
     .replaceAll('export class ', 'class ').replace('export const VAULT_SCHEMA', 'const VAULT_SCHEMA');
   const v2 = transpile(await readFile(new URL('../services/kv-v2/src/index.ts', import.meta.url), 'utf8'))

@@ -16,6 +16,7 @@ const integrity = ts.transpileModule(await readFile(new URL('../services/shared/
 const integrityUrl = `data:text/javascript;base64,${Buffer.from(integrity).toString('base64')}`;
 const source = (await readFile(new URL('../services/kv/src/index.ts', import.meta.url), 'utf8'))
   .replace("'../../shared/integrity'", JSON.stringify(integrityUrl))
+  .replace("'../../shared/migration-inventory-schema'", JSON.stringify(new URL('../services/shared/migration-inventory-schema.ts', import.meta.url).href))
   .replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.TestDurableObject; const WorkerEntrypoint = globalThis.TestWorkerEntrypoint;');
 const js = ts.transpileModule(source, options).outputText;
 const { Vault, default: KV } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
@@ -25,7 +26,7 @@ publicJwk.kid = 'test-key';
 globalThis.identityJose = {...jose,createRemoteJWKSet:()=>jose.createLocalJWKSet({keys:[publicJwk]})};
 async function loadWorker(file, sourceTransform) {
   const source = await readFile(new URL(file, import.meta.url), 'utf8');
-  const js = ts.transpileModule(sourceTransform(source), options).outputText;
+  const js = ts.transpileModule(sourceTransform(source).replace("'../../shared/migration-inventory-schema'", JSON.stringify(new URL('../services/shared/migration-inventory-schema.ts', import.meta.url).href)), options).outputText;
   return import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 }
 const {TokenRecord, default: Identity} = await loadWorker('../services/identity/src/index.ts', source => source

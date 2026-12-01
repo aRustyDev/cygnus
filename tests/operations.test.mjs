@@ -6,7 +6,7 @@ import ts from 'typescript';
 
 globalThis.OperationsBase = class { constructor(ctx, env) { this.ctx = ctx; this.env = env; } };
 const source = (await readFile(new URL('../services/operations/src/index.ts', import.meta.url), 'utf8'))
-  .replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.OperationsBase, WorkerEntrypoint = globalThis.OperationsBase;');
+  .replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.OperationsBase, WorkerEntrypoint = globalThis.OperationsBase;').replace("'../../shared/migration-inventory-schema'", JSON.stringify(new URL('../services/shared/migration-inventory-schema.ts', import.meta.url).href));
 const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
 const { OperationsState, OperationsRecovery, OperationsAdmin, OperationsMetrics, default: Operations } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 
@@ -1269,4 +1269,13 @@ test('ledger migration inventory is bounded and requires an unchanged exclusive 
   await assert.rejects(state.vaultLedgerMigrationSnapshot({...args,bookmark:'wrong'}),/bookmark changed/);
   state.beginSchedulerHistoryRecovery({id:'other'});
   await assert.rejects(state.vaultLedgerMigrationSnapshot(args),/fence changed/);
+});
+
+test('Operations migration capture rejects an extra plaintext column before producing an inventory',async()=>{
+  const state=fixture();state.ctx.storage.getCurrentBookmark=async()=> 'ops-bookmark';
+  state.ctx.storage.sql.exec("INSERT INTO vault_publications VALUES ('op','path',1,'item','tag',1)");
+  state.ctx.storage.sql.exec('ALTER TABLE vault_publications ADD COLUMN exposed_secret TEXT');
+  state.ctx.storage.sql.exec('UPDATE vault_publications SET exposed_secret=?','private-should-not-escape');
+  state.pause();const admission=state.beginSchedulerHistoryRecovery({id:'migration'});
+  await assert.rejects(state.vaultLedgerMigrationSnapshot({...admission,bookmark:'ops-bookmark'}),error=>/schema differs/.test(String(error)) && !String(error).includes('private-should-not-escape'));
 });

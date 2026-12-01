@@ -1,5 +1,10 @@
 /**
- * Metadata-only migration anchor format. This module supplies no RPC or
+ * Legacy symmetric commitment helper, not independent migration evidence.
+ * A verifier holding this HMAC key can also sign arbitrary source claims.
+ * The independent signer prototype is migration-signer.ts; neither helper
+ * authorizes target genesis or activation.
+ *
+ * Migration metadata can include sensitive operator-entered text. This module supplies no RPC or
  * permission to import. A separately deployed signer must itself capture and
  * reconcile source state while holding the v1 maintenance fence. Its key must
  * be distinct from source, target, ledger, and secret-integrity keys.

@@ -1,4 +1,5 @@
 import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
+import { captureMigrationRows, operationsMigrationSchema } from '../../shared/migration-inventory-schema';
 
 type Admission = { id: string; epoch: number; kind: string };
 type Issue = { jobId: string; path: string; version: number; accountId: string; serviceTokenId: string; epoch: number; admissionId: string };
@@ -720,7 +721,8 @@ export class OperationsState extends DurableObject<Env> {
   }
 
   /**
-   * Metadata-only source inventory. This observes a frozen v1 ledger; it is
+   * Source metadata inventory. Operator-controlled text may contain secrets.
+   * This observes a frozen v1 ledger; it is
    * not an authorization to activate v2 or a proof of archive completeness.
    * The target must also reconcile the independent archive and Vault items.
    */
@@ -728,19 +730,8 @@ export class OperationsState extends DurableObject<Env> {
     if (!input || typeof input.bookmark !== 'string' || !input.bookmark || input.bookmark.length > 1024) throw new Error('invalid ledger migration bookmark');
     const state = await this.schedulerMigrationState(input);
     if (state.bookmark !== input.bookmark) throw new Error('conflict: ledger migration bookmark changed');
-    const tables = [
-      ['vault_publications', 'operation_id'], ['vault_deletions', 'operation_id'],
-      ['issuer_attempts', 'job_id'], ['quarantined_targets', 'path'],
-      ['bootstrap_sessions', 'id'], ['admissions', 'id'], ['retirement', 'id'],
-      ['retirement_admissions', 'id'], ['bridge_cutovers', 'id'],
-      ['restore_previews', 'id'], ['recovery_manifests', 'id'],
-    ];
     const capture = () => {
-      const data = tables.map(([table, order]) => {
-        const rows = this.ctx.storage.sql.exec(`SELECT * FROM ${table} ORDER BY ${order} LIMIT 1001`).toArray();
-        if (rows.length > 1000) throw new Error('conflict: ledger migration inventory exceeds bound');
-        return [table, rows];
-      });
+      const data = captureMigrationRows(this.ctx.storage.sql,operationsMigrationSchema);
       const snapshot = JSON.stringify(['cygnus.v1-ledger-inventory.v1', data]);
       if (new TextEncoder().encode(snapshot).byteLength > 2_000_000) throw new Error('conflict: ledger migration inventory exceeds bound');
       return snapshot;
@@ -1522,6 +1513,12 @@ export class OperationsMetrics extends WorkerEntrypoint<Env> {
 
 /** Private read-only history source for a fenced migration coordinator. */
 export class OperationsMigration extends WorkerEntrypoint<Env> {
+  async sourceIdentity() {
+    const objectId=this.env.OPERATIONS.idFromName('control').toString();
+    if (!/^[0-9a-f]{64}$/.test(objectId)) throw new Error('invalid operations source identity');
+    const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(['cygnus.v1-migration-source.v1','operations',objectId])));
+    return 'sha256:'+Array.from(new Uint8Array(digest),x=>x.toString(16).padStart(2,'0')).join('');
+  }
   sourceState(input: { id: string; epoch: number }) { return this.env.OPERATIONS.getByName('control').schedulerMigrationState(input); }
   historyPage(input: SchedulerMigrationPage) { return this.env.OPERATIONS.getByName('control').schedulerMigrationPage(input); }
   vaultLedgerSnapshot(input: { id: string; epoch: number; bookmark: string }) { return this.env.OPERATIONS.getByName('control').vaultLedgerMigrationSnapshot(input); }

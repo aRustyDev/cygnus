@@ -14,7 +14,7 @@ globalThis.TestWorkerEntrypoint = class {
 const integritySource = await readFile(new URL('../services/shared/integrity.ts', import.meta.url), 'utf8');
 const integrityJs = ts.transpileModule(integritySource, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
 const integrityUrl = `data:text/javascript;base64,${Buffer.from(integrityJs).toString('base64')}`;
-const source = (await readFile(new URL('../services/kv/src/index.ts', import.meta.url), 'utf8')).replace("'../../shared/integrity'", JSON.stringify(integrityUrl));
+const source = (await readFile(new URL('../services/kv/src/index.ts', import.meta.url), 'utf8')).replace("'../../shared/integrity'", JSON.stringify(integrityUrl)).replace("'../../shared/migration-inventory-schema'", JSON.stringify(new URL('../services/shared/migration-inventory-schema.ts', import.meta.url).href));
 const js = ts.transpileModule(source.replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.TestDurableObject; const WorkerEntrypoint = globalThis.TestWorkerEntrypoint;'), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
 const { Vault, default: KV, RotationKV, IssuerKV, AuditKV, VaultRecovery, VaultMigrationSource } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 const issuerSource = (await readFile(new URL('../services/issuer/src/index.ts', import.meta.url), 'utf8')).replace("'../../shared/integrity'", JSON.stringify(integrityUrl));
@@ -310,7 +310,7 @@ test('recovery inventory pages metadata and detects altered active item contents
   assert.throws(() => recovery.paths({ limit: 101 }), /invalid recovery page/);
 });
 
-test('bootstrap capture authenticates every historical and deleted item without returning secret bytes', async () => {
+test('bootstrap capture authenticates every historical and deleted item without returning credential payloads', async () => {
   const f = fixture();
   f.operations.authorizeBootstrap = async () => {};
   await f.worker.write({ path: 'key', data: { secret: 'first-value' }, requestId: 'write-1' });
@@ -687,4 +687,13 @@ test('migration capture checks committed receipt against item and leaves absent 
   await source.capture(request);
   f.items.set('pending-job',{value:'changed'});
   await assert.rejects(source.capture(request),/staged item mismatch/);
+});
+
+test('Vault migration capture rejects an extra plaintext column before producing an inventory',async()=>{
+  const f=fixture();await f.worker.write({path:'schema-test',data:{value:'credential'},requestId:'operation'});
+  f.vault.env.MIGRATION_OPERATIONS={async sourceState(){return {epoch:2,bookmark:'ops-bookmark',end:1,maintenance:true,outstanding:1};}};
+  const source=new VaultMigrationSource({}, {VAULT:{getByName:()=>f.vault},ADAPTER:f.adapter,INTEGRITY_KEY:f.INTEGRITY_KEY});
+  f.db.exec('ALTER TABLE versions ADD COLUMN exposed_secret TEXT');
+  f.db.prepare('UPDATE versions SET exposed_secret=?').run('private-should-not-escape');
+  await assert.rejects(source.capture({id:'lease',epoch:2,operationsBookmark:'ops-bookmark'}),error=>/schema differs/.test(String(error)) && !String(error).includes('private-should-not-escape'));
 });
