@@ -13,14 +13,18 @@ export class ControlState extends DurableObject<Env> {
       { controlId: env.CONTROL_ID, targetNamespace: env.TARGET_NAMESPACE, historyKey: env.HISTORY_KEY, admissionKey: env.ADMISSION_KEY });
   }
   bootstrap() { return this.#control.bootstrap(); }
-  beginScheduler(input: { id: string; kind: string; capability: string }) { return this.#control.beginScheduler(input); }
+  runningEpoch() { return this.#control.runningEpoch(); }
+  fencedAbsentScheduler(input:{id:string;kind:string;capability:string;expectedEpoch:number}) { return this.#control.fencedAbsentScheduler(input); }
+  fencedAbsentVault(input:{id:string;kind:string;capability:string;expectedEpoch:number}) { return this.#control.fencedAbsentVault(input); }
+  fencedAbsentIssuer(input:{id:string;kind:string;capability:string;expectedEpoch:number}) { return this.#control.fencedAbsentIssuer(input); }
+  beginScheduler(input: { id: string; kind: string; capability: string; expectedEpoch:number }) { return this.#control.beginScheduler(input); }
   finishScheduler(input: SchedulerAdmission) { return this.#control.finishScheduler(input); }
   assertScheduler(input: SchedulerAdmission) { return this.#control.assertScheduler(input); }
   assertHistory(input: SchedulerAdmission) { return this.#control.assertHistory(input); }
   assertAuditRead(input: SchedulerAdmission) { return this.#control.assertAuditRead(input); }
   assertAuditDelivery(input: SchedulerAdmission) { return this.#control.assertAuditDelivery(input); }
   assertHistoryReconcile(input: SchedulerAdmission) { return this.#control.assertSchedulerReconcile(input); }
-  beginIssuer(input: { id: string; kind: string; capability: string }) { return this.#control.beginIssuer(input); }
+  beginIssuer(input: { id: string; kind: string; capability: string; expectedEpoch:number }) { return this.#control.beginIssuer(input); }
   assertIssuer(input: SchedulerAdmission) { return this.#control.assertIssuer(input); }
   assertIssuerReconcile(input: SchedulerAdmission) { return this.#control.assertIssuerReconcile(input); }
   finishIssuer(input: SchedulerAdmission) { return this.#control.finishIssuer(input); }
@@ -30,7 +34,7 @@ export class ControlState extends DurableObject<Env> {
   cancelIssuer(input: {id:string;kind:string;capability:string}) { return this.#control.cancelIssuer(input); }
   cancelSchedulerUnderRestore(input: {id:string;kind:string;capability:string;restoreId:string;restoreEpoch:number}) { return this.#control.cancelSchedulerUnderRestore(input); }
   cancelIssuerUnderRestore(input: {id:string;kind:string;capability:string;restoreId:string;restoreEpoch:number}) { return this.#control.cancelIssuerUnderRestore(input); }
-  beginVault(input: { id: string; kind: string; capability: string }) { return this.#control.beginVault(input); }
+  beginVault(input: { id: string; kind: string; capability: string; expectedEpoch:number }) { return this.#control.beginVault(input); }
   assertVault(input: SchedulerAdmission) { return this.#control.assertVault(input); }
   assertVaultReconcile(input: SchedulerAdmission) { return this.#control.assertVaultReconcile(input); }
   finishVault(input: SchedulerAdmission) { return this.#control.finishVault(input); }
@@ -53,7 +57,9 @@ export class ControlState extends DurableObject<Env> {
 /** Private admission capability; no restore lease access. */
 export class V2SchedulerAdmissions extends WorkerEntrypoint<Env> {
   #state() { return this.env.CONTROL.getByName('control'); }
-  begin(input: { id: string; kind: string; capability: string }) { return this.#state().beginScheduler(input); }
+  runningEpoch() { return this.#state().runningEpoch(); }
+  fencedAbsent(input: {id:string;kind:string;capability:string;expectedEpoch:number}) { return this.#state().fencedAbsentScheduler(input); }
+  begin(input: { id: string; kind: string; capability: string; expectedEpoch:number }) { return this.#state().beginScheduler(input); }
   lookup(input: {id:string;kind:string;capability:string}) { return this.#state().lookupScheduler(input); }
   reconcile(input: {id:string;kind:string;capability:string;restoreId?:string;restoreEpoch?:number}) { return this.#state().reconcileScheduler(input); }
   cancel(input: {id:string;kind:string;capability:string}) { return this.#state().cancelScheduler(input); }
@@ -71,7 +77,9 @@ export class V2SchedulerProof extends WorkerEntrypoint<Env> {
 /** Private issuer-owned admission; globally exclusive with Scheduler operations. */
 export class V2IssuerAdmissions extends WorkerEntrypoint<Env> {
   #state() { return this.env.CONTROL.getByName('control'); }
-  begin(input: { id: string; kind: string; capability: string }) { return this.#state().beginIssuer(input); }
+  runningEpoch() { return this.#state().runningEpoch(); }
+  fencedAbsent(input: {id:string;kind:string;capability:string;expectedEpoch:number}) { return this.#state().fencedAbsentIssuer(input); }
+  begin(input: { id: string; kind: string; capability: string; expectedEpoch:number }) { return this.#state().beginIssuer(input); }
   lookup(input: {id:string;kind:string;capability:string}) { return this.#state().lookupIssuer(input); }
   reconcile(input: {id:string;kind:string;capability:string;restoreId?:string;restoreEpoch?:number}) { return this.#state().reconcileIssuer(input); }
   cancel(input: {id:string;kind:string;capability:string}) { return this.#state().cancelIssuer(input); }
@@ -87,7 +95,9 @@ export class V2IssuerProof extends WorkerEntrypoint<Env> {
 /** Vault mutations own their own globally exclusive Operations admission. */
 export class V2VaultAdmissions extends WorkerEntrypoint<Env> {
   #state() { return this.env.CONTROL.getByName('control'); }
-  begin(input: { id: string; kind: string; capability: string }) { return this.#state().beginVault(input); }
+  runningEpoch() { return this.#state().runningEpoch(); }
+  fencedAbsent(input: {id:string;kind:string;capability:string;expectedEpoch:number}) { return this.#state().fencedAbsentVault(input); }
+  begin(input: { id: string; kind: string; capability: string; expectedEpoch:number }) { return this.#state().beginVault(input); }
   assertEpoch(input: SchedulerAdmission) { return this.#state().assertVault(input); }
   finish(input: SchedulerAdmission) { return this.#state().finishVault(input); }
   lookup(input: {id:string;kind:string;capability:string}) { return this.#state().lookupVault(input); }

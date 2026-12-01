@@ -58,7 +58,7 @@ async function sqlFixture() {
   const storage = { sql: { exec(query, ...bindings) { const statement = db.prepare(query); const rows = statement.columns().length ? statement.all(...bindings) : (statement.run(...bindings), []); return { toArray: () => rows }; } },
     transactionSync(fn) { db.exec('BEGIN'); try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; } },
     async list() { return new Map(); }, async getAlarm() { return null; }, async setAlarm() {}, async sync() {}, async getCurrentBookmark() { return 'z'; }, async onNextSessionRestoreBookmark() { return 'undo'; } };
-  const calls = [], admissions = new Map(), env = { V2_OPERATIONS: { async begin({ id, kind, capability }) { assert.match(capability, /^cap:v1:[0-9a-f]{64}$/); calls.push(['begin', id]); const value={id,kind,epoch:1,capability}; admissions.set(id,{...value,state:'active'}); return value; }, async assertEpoch(input) { assert.match(input.capability, /^cap:v1:[0-9a-f]{64}$/); calls.push(['assert', input.id]); }, async finish(input) { assert.match(input.capability, /^cap:v1:[0-9a-f]{64}$/); calls.push(['finish', input.id]); admissions.get(input.id).state='completed'; }, async reconcile(input) { const row=admissions.get(input.id); if (!row) return {state:'absent'}; assert.equal(input.capability,row.capability); return {state:row.state,epoch:row.epoch}; } },
+  const calls = [], admissions = new Map(), env = { V2_OPERATIONS: { async runningEpoch(){return {epoch:1};},async fencedAbsent(){throw Error('not paused');}, async begin({ id, kind, capability }) { assert.match(capability, /^cap:v1:[0-9a-f]{64}$/); calls.push(['begin', id]); const value={id,kind,epoch:1,capability}; admissions.set(id,{...value,state:'active'}); return value; }, async assertEpoch(input) { assert.match(input.capability, /^cap:v1:[0-9a-f]{64}$/); calls.push(['assert', input.id]); }, async finish(input) { assert.match(input.capability, /^cap:v1:[0-9a-f]{64}$/); calls.push(['finish', input.id]); admissions.get(input.id).state='completed'; }, async reconcile(input) { const row=admissions.get(input.id); if (!row) return {state:'absent'}; assert.equal(input.capability,row.capability); return {state:row.state,epoch:row.epoch}; } },
     DELTA_AUTHORITY: { async recordSchedulerDelta(input) { calls.push(['record', input]); return { revision: input.revision, digest: 'hmac-sha256:v2:' + 'd'.repeat(64) }; } }, RESTORE_CONTROL: {} };
   Object.assign(env,{INDEX_OBSERVATION_KEY:Buffer.alloc(32,22).toString('base64'),RESTORE_OBSERVATION_KEY:Buffer.alloc(32,23).toString('base64')});
   let init; const ctx = { storage, id:{toString(){return 'c'.repeat(64);}}, blockConcurrencyWhile(fn) { init = fn(); }, abort(reason) { throw new Error(reason); } };
@@ -350,11 +350,12 @@ test('a changed admission response fails closed without finishing the unknown cl
 test('uncertain admission begin and finish retain the same capability for reconciliation', async () => {
   for (const stage of ['begin-before', 'begin', 'finish']) {
     const f = await readyFixture(); let pending, first, lost = false, operations = 0, done = false, recoveryReady = false;
+    f.env.V2_OPERATIONS.runningEpoch=async()=>({epoch:7});
     f.env.V2_OPERATIONS.begin = async input => {
       if (!first) first = input; else assert.deepEqual(input, first);
       if (stage === 'begin-before' && !lost) { lost = true; throw new Error('lost begin acknowledgement'); }
-      if (!pending) pending = {...input, epoch: 7};
-      else assert.deepEqual(input, {id:pending.id, kind:pending.kind, capability:pending.capability});
+      if (!pending) pending = {id:input.id,kind:input.kind,capability:input.capability,epoch:7};
+      else assert.deepEqual(input, {id:pending.id, kind:pending.kind, capability:pending.capability,expectedEpoch:7});
       if (stage === 'begin' && !lost) { lost = true; throw new Error('lost begin acknowledgement'); }
       return pending;
     };
@@ -364,8 +365,8 @@ test('uncertain admission begin and finish retain the same capability for reconc
       if (stage === 'finish' && !lost) { lost = true; done = true; throw new Error('lost finish acknowledgement'); }
       done = true;
     };
-    f.env.V2_OPERATIONS.reconcile = async input => { if (!recoveryReady) throw new Error('control unavailable'); assert.deepEqual(input, first); return pending ? {state:done?'completed':'active',epoch:7} : {state:'absent'}; };
-    f.env.V2_OPERATIONS.cancel = async input => { assert.deepEqual(input,first); return {state:'cancelled',epoch:8}; };
+    f.env.V2_OPERATIONS.reconcile = async input => { if (!recoveryReady) throw new Error('control unavailable'); assert.deepEqual(input, {id:first.id,kind:first.kind,capability:first.capability}); return pending ? {state:done?'completed':'active',epoch:7} : {state:'absent'}; };
+    f.env.V2_OPERATIONS.cancel = async input => { assert.deepEqual(input,{id:first.id,kind:first.kind,capability:first.capability}); return {state:'cancelled',epoch:8}; };
     await assert.rejects(f.scheduler.configure(config, 'uncertain'), /lost .* acknowledgement/);
     const intent = f.db.prepare('SELECT id,kind,capability,phase FROM v2_scheduler_admission').get();
     assert.equal(intent.id,first.id); assert.equal(intent.capability,first.capability);

@@ -6,12 +6,12 @@ type Result = { itemId: string; digest: string };
 type LedgerStep = 'capacity' | 'claim' | 'receipt' | 'complete';
 type LedgerIntent = { step: LedgerStep; revision: number; intentDigest: string; state: 'pending' | 'acknowledged' | 'reconciled' | 'fencing_absent' | 'absent' };
 type ReceiptIntent = {path:string;version:number;digest:string;state:'pending'|'acknowledged'|'reconciled'|'absent'};
-type State = { target:{path:string;version:number}; receiptIntent?:ReceiptIntent; ledgerIntent?: LedgerIntent; id: string; capability: string; epoch: number | null; phase: 'beginning' | 'admitted' | 'dispatching' | 'result' | 'finished' | 'cancelled' | 'draining' | 'drained' | 'cancelling'; result?: Result };
+type State = { target:{path:string;version:number}; receiptIntent?:ReceiptIntent; ledgerIntent?: LedgerIntent; id: string; capability: string; expectedEpoch?:number; epoch: number | null; phase: 'epoch-fenced' | 'beginning' | 'admitted' | 'dispatching' | 'result' | 'finished' | 'cancelled' | 'draining' | 'drained' | 'cancelling'; result?: Result };
 interface Env {
   DISPATCH: DurableObjectNamespace<Dispatch>;
   DISPATCH_ENABLED: string;
   OPERATIONS_RESTORE: { pause(): Promise<{ epoch: number; maintenance: boolean; outstanding: number }>; status(): Promise<{ epoch: number; maintenance: boolean; outstanding: number; restoreLease: unknown | null }> };
-  ADMISSIONS: { begin(input: { id: string; kind: 'issuer-v2-dispatch'; capability: string }): Promise<Admission>; assertEpoch(input: Admission): Promise<void>; finish(input: Admission): Promise<void>; reconcile(input: { id: string; kind: 'issuer-v2-dispatch'; capability: string }): Promise<{ state: 'absent' } | { state: 'active' | 'completed' | 'cancelled'; epoch: number }>; cancel(input: { id: string; kind: 'issuer-v2-dispatch'; capability: string }): Promise<{ state: 'cancelled'; epoch: number }>; lookup(input: { id: string; kind: 'issuer-v2-dispatch'; capability: string }): Promise<{ state: 'absent' } | { state: 'active' | 'completed' | 'cancelled'; epoch: number }>; cancelUnderRestore(input: { id: string; kind: 'issuer-v2-dispatch'; capability: string; restoreId: string; restoreEpoch: number }): Promise<{ state: 'cancelled'; epoch: number }> };
+  ADMISSIONS: { runningEpoch():Promise<{epoch:number}>; fencedAbsent(input:{id:string;kind:'issuer-v2-dispatch';capability:string;expectedEpoch:number}):Promise<{state:'fenced_absent';epoch:number}>; begin(input: { id: string; kind: 'issuer-v2-dispatch'; capability: string; expectedEpoch:number }): Promise<Admission>; assertEpoch(input: Admission): Promise<void>; finish(input: Admission): Promise<void>; reconcile(input: { id: string; kind: 'issuer-v2-dispatch'; capability: string }): Promise<{ state: 'absent' } | { state: 'active' | 'completed' | 'cancelled'; epoch: number }>; cancel(input: { id: string; kind: 'issuer-v2-dispatch'; capability: string }): Promise<{ state: 'cancelled'; epoch: number }>; lookup(input: { id: string; kind: 'issuer-v2-dispatch'; capability: string }): Promise<{ state: 'absent' } | { state: 'active' | 'completed' | 'cancelled'; epoch: number }>; cancelUnderRestore(input: { id: string; kind: 'issuer-v2-dispatch'; capability: string; restoreId: string; restoreEpoch: number }): Promise<{ state: 'cancelled'; epoch: number }> };
   ISSUER_LEDGER: { reconcile(input: { admission: Admission; expectedRevision: number; step: LedgerStep; intentDigest: string }): Promise<void>; fenceAbsent(input: { admission: Admission; expectedRevision: number; step: LedgerStep; intentDigest: string; jobId: string }): Promise<void> };
   VAULT_RECEIPT_RECOVERY: {reconcileIssuerReceipt(input:{admission:Admission;path:string;jobId:string;version:number;digest:string}):Promise<{revision:number}>; fenceAbsentIssuerReceipt(input:{admission:Admission;path:string;jobId:string;version:number;digest:string}):Promise<{revision:number}>; inspectIssuerReceiptRecovery(input:{admission:Admission;path:string;jobId:string;version:number;digest:string}):Promise<{outcome:'committed'|'absent';revision:number}>};
   SCHEDULER_PROOF: { assertIssuance(input: { admission: Admission; issuance: Issuance }): Promise<void> };
@@ -36,11 +36,13 @@ export class Dispatch extends DurableObject<Env> {
     try {
       const id = `issuer:${input.jobId}`;
       if (await this.ctx.storage.get<State>('state')) throw new Error('conflict: issuer dispatch already recorded');
+      const observed=await this.env.ADMISSIONS.runningEpoch();
+      if(!observed||!Number.isSafeInteger(observed.epoch)||observed.epoch<1) throw new Error('conflict: issuer running epoch unavailable');
       const random = crypto.getRandomValues(new Uint8Array(32));
-      const state: State = { target:{path:input.path,version:input.version}, id, capability: `cap:v1:${Array.from(random, x => x.toString(16).padStart(2, '0')).join('')}`, epoch: null, phase: 'beginning' };
+      const state: State = { target:{path:input.path,version:input.version}, id, capability: `cap:v1:${Array.from(random, x => x.toString(16).padStart(2, '0')).join('')}`, epoch: null, expectedEpoch:observed.epoch, phase: 'beginning' };
       await this.ctx.storage.put('state', state);
-      const held = await this.env.ADMISSIONS.begin({ id, kind: 'issuer-v2-dispatch', capability: state.capability });
-      if (!held || held.id !== id || held.kind !== 'issuer-v2-dispatch' || held.capability !== state.capability || !Number.isSafeInteger(held.epoch) || held.epoch < 1) throw new Error('conflict: issuer admission differs');
+      const held = await this.env.ADMISSIONS.begin({ id, kind: 'issuer-v2-dispatch', capability: state.capability, expectedEpoch:observed.epoch });
+      if (!held || held.id !== id || held.kind !== 'issuer-v2-dispatch' || held.capability !== state.capability || !Number.isSafeInteger(held.epoch) || held.epoch !== observed.epoch) throw new Error('conflict: issuer admission differs');
       state.epoch = held.epoch; state.phase = 'admitted'; await this.ctx.storage.put('state', state);
       await this.env.ADMISSIONS.assertEpoch(held);
       await this.env.SCHEDULER_PROOF.assertIssuance({ admission: held, issuance: input });
@@ -182,7 +184,7 @@ export class Dispatch extends DurableObject<Env> {
     this.#busy = true;
     try {
       const state = await this.ctx.storage.get<State>('state');
-      if (!state || state.id !== `issuer:${input.jobId}` || !['beginning', 'admitted', 'draining', 'cancelling', 'drained', 'cancelled'].includes(state.phase)) throw new Error('conflict: issuer outcome requires recovery');
+      if (!state || state.id !== `issuer:${input.jobId}` || !['epoch-fenced', 'beginning', 'admitted', 'draining', 'cancelling', 'drained', 'cancelled'].includes(state.phase)) throw new Error('conflict: issuer outcome requires recovery');
       const request = { id: state.id, kind: 'issuer-v2-dispatch' as const, capability: state.capability };
       // A pending exact begin can prevent pause; reconcile only that same
       // capability-bound journal action, then pause before any drain.
@@ -191,6 +193,7 @@ export class Dispatch extends DurableObject<Env> {
       const status = await this.env.OPERATIONS_RESTORE.status();
       if (!status.maintenance || status.restoreLease) throw new Error('conflict: issuer maintenance unavailable');
       const observed = await this.env.ADMISSIONS.reconcile(request);
+      if(state.phase==='epoch-fenced') {if(observed.state!=='absent' || !Number.isSafeInteger(state.expectedEpoch)) throw new Error('conflict: issuer epoch evidence unavailable');const proof=await this.env.ADMISSIONS.fencedAbsent({...request,expectedEpoch:state.expectedEpoch!});if(proof.state!=='fenced_absent'||proof.epoch<=state.expectedEpoch!) throw new Error('conflict: issuer epoch evidence invalid');return {drained:true};}
       if (state.phase === 'drained' || state.phase === 'cancelled') {
         if ((state.phase === 'drained' && (observed.state !== 'completed' || observed.epoch !== state.epoch)) || (state.phase === 'cancelled' && (observed.state !== 'cancelled' || observed.epoch !== state.epoch))) throw new Error('conflict: issuer reconciliation differs');
         return { drained: true };
@@ -206,6 +209,7 @@ export class Dispatch extends DurableObject<Env> {
         state.phase = 'drained'; await this.ctx.storage.put('state', state); return { drained: true };
       }
       if ((observed.state === 'absent' || observed.state === 'cancelled') && ['beginning', 'cancelling'].includes(state.phase)) {
+        if(observed.state==='absent' && Number.isSafeInteger(state.expectedEpoch)) {try {const proof=await this.env.ADMISSIONS.fencedAbsent({...request,expectedEpoch:state.expectedEpoch!});if(proof.state!=='fenced_absent'||proof.epoch<=state.expectedEpoch!) throw new Error('invalid epoch proof');state.phase='epoch-fenced';await this.ctx.storage.put('state',state);return {drained:true};}catch{/* exact cancellation remains the legacy fallback */}}
         state.phase = 'cancelling'; await this.ctx.storage.put('state', state);
         const cancelled = await this.env.ADMISSIONS.cancel(request);
         if (!cancelled || cancelled.state !== 'cancelled' || !Number.isSafeInteger(cancelled.epoch) || cancelled.epoch < 1 || (observed.state === 'cancelled' && observed.epoch !== cancelled.epoch)) throw new Error('conflict: issuer cancellation differs');
@@ -222,10 +226,12 @@ export class Dispatch extends DurableObject<Env> {
     this.#busy = true;
     try {
       const state = await this.ctx.storage.get<State>('state');
-      if (!state || state.id !== `issuer:${input.jobId}` || !['beginning', 'cancelled'].includes(state.phase)) throw new Error('conflict: issuer outcome requires recovery');
+      if (!state || state.id !== `issuer:${input.jobId}` || !['epoch-fenced', 'beginning', 'cancelled'].includes(state.phase)) throw new Error('conflict: issuer outcome requires recovery');
       const request = { id: state.id, kind: 'issuer-v2-dispatch' as const, capability: state.capability };
       const observed = await this.env.ADMISSIONS.lookup(request);
       if (observed.state !== 'absent' && observed.state !== 'cancelled') throw new Error('conflict: issuer admission requires reconciliation');
+      if(observed.state==='absent' && Number.isSafeInteger(state.expectedEpoch)) {try {const proof=await this.env.ADMISSIONS.fencedAbsent({...request,expectedEpoch:state.expectedEpoch!});if(proof.state!=='fenced_absent'||proof.epoch<=state.expectedEpoch!)throw new Error('invalid epoch proof');state.phase='epoch-fenced';await this.ctx.storage.put('state',state);return {cancelled:true};}catch{/* exact cancellation remains the legacy fallback */}}
+      if(state.phase==='epoch-fenced') throw new Error('conflict: issuer epoch evidence unavailable');
       const cancelled = await this.env.ADMISSIONS.cancelUnderRestore({ ...request, restoreId: input.restoreId, restoreEpoch: input.restoreEpoch });
       if (!cancelled || cancelled.state !== 'cancelled' || !Number.isSafeInteger(cancelled.epoch) || cancelled.epoch < 1 || (observed.state === 'cancelled' && observed.epoch !== cancelled.epoch)) throw new Error('conflict: issuer cancellation differs');
       state.epoch = cancelled.epoch; state.phase = 'cancelled'; await this.ctx.storage.put('state', state);

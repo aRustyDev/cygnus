@@ -52,7 +52,7 @@ export default {fetch(){return new Response(null,{status:404})}};`;
  ]};
  const options=convertV4MiniflareOptions(spec);
  const mf=new Miniflare(options);
- const call=async(binding,method,input)=>{const res=await (await mf.getWorker('client')).fetch('http://localhost/',{method:'POST',body:JSON.stringify({binding,method,input})});return {status:res.status,body:await res.json()};};
+ const call=async(binding,method,input)=>{const res=await (await mf.getWorker('client')).fetch('http://localhost/',{method:'POST',body:JSON.stringify({binding,method,input:method==='begin' && ['ADMISSIONS','ISSUER','VAULT','IA','VA'].includes(binding) ? {...input,expectedEpoch:input?.expectedEpoch??2} : input})});return {status:res.status,body:await res.json()};};
  const action=async(step,id,fields)=>'sha256:'+Buffer.from(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(['cygnus.v2-issuer-ledger-intent.v1',step,id,...fields])))).toString('hex');
  try{
   assert.equal((await call('ADMIN','bootstrap',{})).status,200);

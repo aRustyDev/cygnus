@@ -17,7 +17,7 @@ function fixture() {
     DISPATCH_ENABLED: 'true',
     OPERATIONS_RESTORE: { async pause() { maintenance = true; return { maintenance:true, epoch:2, outstanding:1 }; }, async status() { return { maintenance, epoch:2, outstanding:1, restoreLease:null }; } },
     ISSUER_LEDGER: { async reconcile({admission,expectedRevision}) { assert.deepEqual(admission,held); assert.equal(expectedRevision,1); ledgerReconciles++; } },
-    ADMISSIONS: { async begin(a) { if (tombstone) throw Error('cancelled'); if (failBegin) throw Error('begin response unknown'); if (held) throw Error('duplicate'); held = { ...a, epoch: 1 }; return held; },
+    ADMISSIONS: { async runningEpoch(){return {epoch:1};},async fencedAbsent(){throw Error('legacy fixture uses tombstones');}, async begin(a) { if (tombstone) throw Error('cancelled'); if (failBegin) throw Error('begin response unknown'); if (held) throw Error('duplicate'); held = { id:a.id,kind:a.kind,capability:a.capability,epoch:1 }; return held; },
       async reconcile(a) { return this.lookup(a); },
       async lookup(a) { if (held) return { state: 'active', epoch: held.epoch }; if (tombstone) { if (tombstone.capability !== a.capability) throw Error('false capability'); return { state: 'cancelled', epoch: 2 }; } return { state: 'absent' }; },
       async cancelUnderRestore(a) { if (a.restoreId !== restoreId || a.restoreEpoch !== 2 || held) throw Error('lease unavailable'); if (tombstone && tombstone.capability !== a.capability) throw Error('false capability'); tombstone = a; if (lostCancel) throw Error('cancel response unknown'); return { state: 'cancelled', epoch: 2 }; },

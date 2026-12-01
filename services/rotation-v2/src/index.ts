@@ -23,7 +23,9 @@ type V2Env = BaseEnv & {
   V2_ISSUER_PROOF: { assertEpoch(input: SchedulerAdmission): Promise<void> };
   ISSUER_RESERVATION_PROOF: { assertReservation(input: { admission: SchedulerAdmission; path: string; operationId: string; version: number }): Promise<void> };
   V2_OPERATIONS: {
-    begin(input: { id: string; kind: string; capability: string }): Promise<SchedulerAdmission>;
+    runningEpoch():Promise<{epoch:number}>;
+    fencedAbsent(input:{id:string;kind:string;capability:string;expectedEpoch:number}):Promise<{state:'fenced_absent';epoch:number}>;
+    begin(input: { id: string; kind: string; capability: string; expectedEpoch:number }): Promise<SchedulerAdmission>;
     assertEpoch(input: SchedulerAdmission): Promise<void>;
     finish(input: SchedulerAdmission): Promise<void>;
     reconcile(input: { id: string; kind: string; capability: string; restoreId?: string; restoreEpoch?: number }): Promise<{ state: 'absent' } | { state: 'active' | 'completed' | 'cancelled'; epoch: number }>;
@@ -538,12 +540,15 @@ export class RotationSchedulerV2 extends RotationScheduler {
 
   async #beginAdmission(id: string, kind: string): Promise<SchedulerAdmission> {
     const capability = createAdmissionCapability(), sql = this.ctx.storage.sql;
+    const observed=await (this.env as V2Env).V2_OPERATIONS.runningEpoch();
+    if(!observed||!Number.isSafeInteger(observed.epoch)||observed.epoch<1) throw new Error('conflict: v2 running epoch unavailable');
+    const expectedEpoch=observed.epoch;
     this.ctx.storage.transactionSync(() => {
       if (sql.exec('SELECT singleton FROM v2_scheduler_admission').toArray().length) throw new Error('conflict: v2 scheduler admission requires reconciliation');
-      sql.exec("INSERT INTO v2_scheduler_admission VALUES (1, ?, ?, ?, NULL, 'beginning')", id, kind, capability);
+      sql.exec("INSERT INTO v2_scheduler_admission VALUES (1, ?, ?, ?, ?, 'beginning')", id, kind, capability, expectedEpoch);
     });
     let admission: SchedulerAdmission;
-    try { admission = await (this.env as V2Env).V2_OPERATIONS.begin({ id, kind, capability }); }
+    try { admission = await (this.env as V2Env).V2_OPERATIONS.begin({ id, kind, capability, expectedEpoch }); }
     catch (cause) {
       // Never infer rejection from the error. Only a capability-authenticated
       // control outcome or immutable cancellation may clear this intent.
@@ -551,7 +556,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
       throw cause;
     }
     if (!admission || admission.id !== id || admission.kind !== kind || admission.capability !== capability ||
-        !Number.isSafeInteger(admission.epoch) || admission.epoch < 1) throw new Error('conflict: v2 scheduler admission differs');
+        !Number.isSafeInteger(admission.epoch) || admission.epoch !== expectedEpoch) throw new Error('conflict: v2 scheduler admission differs');
     sql.exec("UPDATE v2_scheduler_admission SET epoch = ?, phase = 'active' WHERE singleton = 1 AND id = ? AND capability = ? AND phase = 'beginning'", admission.epoch, id, capability);
     return admission;
   }
@@ -586,7 +591,10 @@ export class RotationSchedulerV2 extends RotationScheduler {
       const status = await operations.reconcile({ ...identity, ...(restore ?? {}) });
       if (!status || !['absent','active','completed','cancelled'].includes(status.state)) throw new Error('conflict: v2 scheduler admission status invalid');
       if (status.state === 'absent') {
-        if (row.phase !== 'beginning' || row.epoch !== null) throw new Error('conflict: v2 scheduler admission disappeared');
+        if (row.phase !== 'beginning') throw new Error('conflict: v2 scheduler admission disappeared');
+        if(Number.isSafeInteger(row.epoch) && row.epoch! > 0) {
+          try {const proof=await operations.fencedAbsent({...identity,expectedEpoch:row.epoch!});if(proof.state!=='fenced_absent'||proof.epoch<=row.epoch!) throw new Error('invalid epoch proof');sql.exec('DELETE FROM v2_scheduler_admission WHERE singleton = 1 AND id = ? AND capability = ?',row.id,row.capability);return;} catch { /* a running or unresolved epoch cannot prove absence */ }
+        }
         // A lookup of absence does not fence a delayed begin. Cancellation is
         // is safe only when Operations commits an immutable tombstone.
         const cancelled = restore ? await operations.cancelUnderRestore({ ...identity, ...restore }) : await operations.cancel(identity);

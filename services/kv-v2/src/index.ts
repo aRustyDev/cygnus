@@ -8,7 +8,9 @@ import { reconcileLegacySource, validateTargetIdentifiers } from '../../ledger-v
 type Admission = { id: string; kind: string; epoch: number; capability: string };
 type Identity = Omit<Admission, 'epoch'>;
 type VaultAdmissions = {
-  begin(input: Identity): Promise<Admission>;
+  runningEpoch():Promise<{epoch:number}>;
+  fencedAbsent(input:Identity & {expectedEpoch:number}):Promise<{state:'fenced_absent';epoch:number}>;
+  begin(input: Identity & {expectedEpoch:number}): Promise<Admission>;
   assertEpoch(input: Admission): Promise<void>;
   finish(input: Admission): Promise<void>;
   reconcile(input: Identity & { restoreId?: string; restoreEpoch?: number }): Promise<{ state: 'absent' | 'active' | 'completed' | 'cancelled'; epoch?: number }>;
@@ -419,7 +421,7 @@ export class VaultV2 extends Vault {
     const r = rows[0];
     if (rows.length !== 1 || !r.id || r.kind !== KIND || !/^cap:v1:[0-9a-f]{64}$/.test(r.capability) ||
         !['beginning','active','finishing'].includes(r.phase) ||
-        (r.phase === 'beginning' ? r.epoch !== null : !Number.isSafeInteger(r.epoch) || r.epoch! < 1)) fail('admission invalid');
+        (r.epoch !== null && (!Number.isSafeInteger(r.epoch) || r.epoch < 1)) || (r.phase !== 'beginning' && r.epoch === null)) fail('admission invalid');
     return r;
   }
   #delete(input: Identity): void {
@@ -437,11 +439,12 @@ export class VaultV2 extends Vault {
   async #settleBeginning(): Promise<void> {
     if (this.#settling) return this.#settling;
     const row=this.#local();
-    if (!row || row.phase!=='beginning' || row.epoch!==null) fail('beginning admission unavailable');
+    if (!row || row.phase!=='beginning') fail('beginning admission unavailable');
     const identity={id:row.id,kind:row.kind,capability:row.capability};
     const task=(async () => {
-      const cancelled=await this.#env().V2_VAULT_ADMISSIONS.cancel(identity);
-      if (!cancelled || cancelled.state!=='cancelled' || !Number.isSafeInteger(cancelled.epoch) || cancelled.epoch<1) fail('cancellation unavailable');
+      let fenced=false;
+      if(row.epoch!==null) {try {const proof=await this.#env().V2_VAULT_ADMISSIONS.fencedAbsent({...identity,expectedEpoch:row.epoch});if(proof.state!=='fenced_absent'||proof.epoch<=row.epoch) fail('epoch proof invalid');fenced=true;}catch{/* retry cancellation or preserve the uncertain intent */}}
+      if(!fenced) {const cancelled=await this.#env().V2_VAULT_ADMISSIONS.cancel(identity);if (!cancelled || cancelled.state!=='cancelled' || !Number.isSafeInteger(cancelled.epoch) || cancelled.epoch<1) fail('cancellation unavailable');}
       this.#delete(identity);
       if (this.#beginning?.id===identity.id) {
         if (this.#flightToken===this.#beginning.token) { this.#flightToken=null; this.#inFlight=false; }
@@ -457,13 +460,15 @@ export class VaultV2 extends Vault {
     const token={}; this.#flightToken=token;
     try {
       const identity = { id: crypto.randomUUID(), kind: KIND, capability: capability() };
-      this.ctx.storage.sql.exec("INSERT INTO v2_vault_admission VALUES (1,?,?,?,NULL,'beginning')", identity.id, identity.kind, identity.capability);
+      const observed=await this.#env().V2_VAULT_ADMISSIONS.runningEpoch();
+      if(!observed||!Number.isSafeInteger(observed.epoch)||observed.epoch<1) fail('running epoch unavailable');const expectedEpoch=observed.epoch;
+      this.ctx.storage.sql.exec("INSERT INTO v2_vault_admission VALUES (1,?,?,?,?,'beginning')", identity.id, identity.kind, identity.capability,expectedEpoch);
       this.#beginning={id:identity.id,token};
       let admission: Admission;
-      try { admission = await this.#env().V2_VAULT_ADMISSIONS.begin(identity); }
+      try { admission = await this.#env().V2_VAULT_ADMISSIONS.begin({...identity,expectedEpoch}); }
       catch (error) { try { await this.#settleBeginning(); } catch { /* Keep uncertain intent fenced. */ } throw error; }
       if (this.#beginning?.id===identity.id) this.#beginning=null;
-      if (!admission || admission.id !== identity.id || admission.kind !== KIND || admission.capability !== identity.capability || !Number.isSafeInteger(admission.epoch) || admission.epoch < 1) fail('admission differs');
+      if (!admission || admission.id !== identity.id || admission.kind !== KIND || admission.capability !== identity.capability || !Number.isSafeInteger(admission.epoch) || admission.epoch !== expectedEpoch) fail('admission differs');
       this.ctx.storage.sql.exec("UPDATE v2_vault_admission SET epoch=?,phase='active' WHERE singleton=1", admission.epoch);
       this.#activeAdmission=admission;
       await this.#env().V2_VAULT_ADMISSIONS.assertEpoch(admission);
@@ -624,6 +629,7 @@ export class VaultV2 extends Vault {
       const status = await gate.reconcile({ ...identity, ...restore });
       if (status.state === 'absent') {
         if (row.phase !== 'beginning') fail('admission disappeared');
+        if(row.epoch!==null) {try {const proof=await gate.fencedAbsent({...identity,expectedEpoch:row.epoch});if(proof.state!=='fenced_absent'||proof.epoch<=row.epoch)fail('epoch proof invalid');this.#delete(identity);return;}catch{/* unresolved unless exact cancellation succeeds */}}
         const cancelled = restore ? await gate.cancelUnderRestore({ ...identity, ...restore }) : await gate.cancel(identity);
         if (cancelled?.state !== 'cancelled') fail('cancellation unavailable');
         this.#delete(identity);

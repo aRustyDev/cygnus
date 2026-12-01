@@ -18,7 +18,9 @@ const signerCode = ts.transpileModule(await readFile(new URL('../services/shared
   .replace("'./scheduler-history-receipt'", `'${receiptUrl}'`).replace("'./scheduler-history-v2'", `'${codecUrl}'`);
 const { SchedulerCompletionSigner } = await import(`data:text/javascript;base64,${Buffer.from(signerCode).toString('base64')}`);
 const controlCode = ts.transpileModule(await readFile(new URL('../services/shared/v2-operations-control.ts', import.meta.url), 'utf8'), options).outputText;
-const { V2OperationsControl } = await import(`data:text/javascript;base64,${Buffer.from(controlCode).toString('base64')}`);
+const { V2OperationsControl: NativeControl } = await import(`data:text/javascript;base64,${Buffer.from(controlCode).toString('base64')}`);
+// Synthetic fixture defaults; production requires an explicit persisted epoch.
+class V2OperationsControl extends NativeControl { beginScheduler(x){return super.beginScheduler({...x,expectedEpoch:x.expectedEpoch??2});} beginVault(x){return super.beginVault({...x,expectedEpoch:x.expectedEpoch??2});} beginIssuer(x){return super.beginIssuer({...x,expectedEpoch:x.expectedEpoch??2});} }
 
 const enc = new TextEncoder(), hex = b => Buffer.from(b).toString('hex'), historyKey = Buffer.alloc(32, 11).toString('base64');
 const testAdmission = { id: 'admission', epoch: 4, kind: 'scheduler-v2-history-drain', capability: 'cap:v1:' + 'a'.repeat(64) };

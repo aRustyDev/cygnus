@@ -274,8 +274,8 @@ export class V2OperationsControl {
     const state = this.read(); if (!state) fail('not bootstrapped'); await this.stable(state);
     return { epoch: state.epoch, maintenance: state.maintenance, outstanding: this.outstanding(), restoreLease: state.lease?.kind === 'migration' ? null : state.lease };
   }
-  private async begin(owner: string, input: { id: string; kind: string; capability: string }): Promise<SchedulerAdmission> {
-    if (!input || !ident(input.id) || !ownerKindValid(owner, input.kind) || typeof input.capability !== 'string' || !capabilityPattern.test(input.capability)) fail('invalid admission');
+  private async begin(owner: string, input: { id: string; kind: string; capability: string; expectedEpoch:number }): Promise<SchedulerAdmission> {
+    if (!input || !ident(input.id) || !ownerKindValid(owner, input.kind) || typeof input.capability !== 'string' || !capabilityPattern.test(input.capability) || !Number.isSafeInteger(input.expectedEpoch) || input.expectedEpoch < 1) fail('invalid admission');
     const prior = this.read(); if (!prior) fail('admission unavailable');
     const existing = this.storage.sql.exec('SELECT epoch, kind, owner, verifier, completed FROM v2_control_admissions WHERE id=?', input.id).toArray()[0] as { epoch: number; kind: string; owner: string; verifier: string; completed: number } | undefined;
     if (existing) {
@@ -286,18 +286,33 @@ export class V2OperationsControl {
       // whose begin acknowledgement was lost. Recovery is proof-only: no new
       // admission is made and assert remains fenced until the original drains.
       const recoverableEpoch = prior.maintenance ? existing.epoch + 1 === prior.epoch : existing.epoch === prior.epoch;
-      if (prior.lease || existing.completed !== 0 || !recoverableEpoch || existing.kind !== input.kind || existing.owner !== owner) fail('admission unavailable');
+      if (prior.lease || existing.completed !== 0 || existing.epoch!==input.expectedEpoch || !recoverableEpoch || existing.kind !== input.kind || existing.owner !== owner) fail('admission unavailable');
       const admission = { id: input.id, kind: input.kind, epoch: existing.epoch, capability: input.capability };
       if (!await this.validCapability(owner, admission, existing.verifier)) fail('admission unavailable');
       this.sameRows(prior,admissions); return admission;
     }
-    if (prior.maintenance || prior.lease) fail('admission unavailable');
+    if (prior.maintenance || prior.lease || prior.epoch!==input.expectedEpoch) fail('admission unavailable');
     const admission = { id: input.id, kind: input.kind, epoch: prior.epoch, capability: input.capability };
     const verifier = await this.verifier(owner, admission);
     const state = await this.advance({ kind: 'begin', id: input.id, admissionKind: input.kind, owner, admissionEpoch: prior.epoch, verifier });
     if (state.epoch !== admission.epoch) fail('admission epoch changed');
     return admission;
   }
+  /** Proof before any begin dispatch. The caller must persist this exact epoch with its intent. */
+  async runningEpoch():Promise<{epoch:number}> {
+    const state=this.read();if(!state) fail('not bootstrapped'); const rows=await this.stable(state);
+    if(state.maintenance||state.lease) fail('admission fenced');this.sameRows(state,rows);return {epoch:state.epoch};
+  }
+  /** No tombstone is needed once the authenticated epoch has advanced past an epoch-bound request. */
+  private async fencedAbsent(owner:string,input:{id:string;kind:string;capability:string;expectedEpoch:number}):Promise<{state:'fenced_absent';epoch:number}> {
+    if(!input || !ident(input.id)||!ownerKindValid(owner,input.kind)||typeof input.capability!=='string'||!capabilityPattern.test(input.capability)||!Number.isSafeInteger(input.expectedEpoch)||input.expectedEpoch<1) fail('invalid admission');
+    const state=this.read();if(!state) fail('not bootstrapped');const rows=await this.stable(state);
+    if(!state.maintenance || state.epoch<=input.expectedEpoch || this.admitted(rows,input.id)) fail('epoch absence unavailable');
+    this.sameRows(state,rows);return {state:'fenced_absent',epoch:state.epoch};
+  }
+  fencedAbsentScheduler(input:{id:string;kind:string;capability:string;expectedEpoch:number}) {return this.fencedAbsent(OWNER,input);}
+  fencedAbsentVault(input:{id:string;kind:string;capability:string;expectedEpoch:number}) {return this.fencedAbsent(VAULT_OWNER,input);}
+  fencedAbsentIssuer(input:{id:string;kind:string;capability:string;expectedEpoch:number}) {return this.fencedAbsent(ISSUER_OWNER,input);}
   private async assert(owner: string, input: SchedulerAdmission): Promise<void> {
     if (!this.validInput(owner, input)) fail('invalid admission');
     // Help only an already persisted running cancellation. This preserves the
@@ -401,13 +416,13 @@ export class V2OperationsControl {
   cancelIssuerUnderRestore(input: {id:string;kind:string;capability:string;restoreId:string;restoreEpoch:number}) { return this.cancel(ISSUER_OWNER, input, {id:input.restoreId,epoch:input.restoreEpoch}); }
   lookupIssuer(input: {id:string;kind:string;capability:string}) { return this.lookup(ISSUER_OWNER, input); }
   cancelIssuer(input: {id:string;kind:string;capability:string}) { return this.cancel(ISSUER_OWNER, input); }
-  beginScheduler(input: { id: string; kind: string; capability: string }): Promise<SchedulerAdmission> { return this.begin(OWNER, input); }
+  beginScheduler(input: { id: string; kind: string; capability: string; expectedEpoch:number }): Promise<SchedulerAdmission> { return this.begin(OWNER, input); }
   assertScheduler(input: SchedulerAdmission): Promise<void> { return this.assert(OWNER, input); }
   finishScheduler(input: SchedulerAdmission): Promise<void> { return this.finish(OWNER, input); }
-  beginVault(input: { id: string; kind: string; capability: string }): Promise<SchedulerAdmission> { return this.begin(VAULT_OWNER, input); }
+  beginVault(input: { id: string; kind: string; capability: string; expectedEpoch:number }): Promise<SchedulerAdmission> { return this.begin(VAULT_OWNER, input); }
   assertVault(input: SchedulerAdmission): Promise<void> { return this.assert(VAULT_OWNER, input); }
   finishVault(input: SchedulerAdmission): Promise<void> { return this.finish(VAULT_OWNER, input); }
-  beginIssuer(input: { id: string; kind: string; capability: string }): Promise<SchedulerAdmission> { return this.begin(ISSUER_OWNER, input); }
+  beginIssuer(input: { id: string; kind: string; capability: string; expectedEpoch:number }): Promise<SchedulerAdmission> { return this.begin(ISSUER_OWNER, input); }
   assertIssuer(input: SchedulerAdmission): Promise<void> { return this.assert(ISSUER_OWNER, input); }
   finishIssuer(input: SchedulerAdmission): Promise<void> { return this.finish(ISSUER_OWNER, input); }
   async assertHistory(input: SchedulerAdmission): Promise<void> {

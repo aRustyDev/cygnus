@@ -33,7 +33,7 @@ test('real Scheduler calls scoped Operations over Workers RPC', async () => {
       serviceBindings:{ V2_OPERATIONS:{name:'control',entrypoint:'V2SchedulerAdmissions'}, DELTA_AUTHORITY:{name:'history',entrypoint:'History'} }},
     {name:'client',modules:true,script:client,compatibilityDate:'2026-11-30',serviceBindings:{ADMIN:{name:'control',entrypoint:'V2OperationsBootstrap'},ADMISSIONS:{name:'control',entrypoint:'V2SchedulerAdmissions'},ISSUER:{name:'control',entrypoint:'V2IssuerAdmissions'},PROOF:{name:'control',entrypoint:'V2SchedulerProof'},RESTORE:{name:'control',entrypoint:'V2OperationsRestore'}}}
   ]}));
-  const call = async (binding,method,input) => {const worker=await mf.getWorker('client'); const res=await worker.fetch('http://localhost/',{method:'POST',body:JSON.stringify({binding,method,input})}); return {status:res.status,body:await res.json()};};
+  const call = async (binding,method,input) => {const worker=await mf.getWorker('client'); const res=await worker.fetch('http://localhost/',{method:'POST',body:JSON.stringify({binding,method,input:method==='begin' && ['ADMISSIONS','ISSUER','VAULT','IA','VA'].includes(binding) ? {...input,expectedEpoch:input?.expectedEpoch??2} : input})}); return {status:res.status,body:await res.json()};};
   try {
     assert.equal((await call('ADMIN','bootstrap',{})).status,200);
     const cap='cap:v1:'+'a'.repeat(64), other='cap:v1:'+'b'.repeat(64);

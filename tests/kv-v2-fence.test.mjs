@@ -21,7 +21,9 @@ const { signSecret } = await import(integrity);
 const authoritySource=await readFile(new URL('../services/shared/v2-vault-authority.ts', import.meta.url),'utf8');
 const { V2VaultAuthority }=await import(toUrl(authoritySource));
 const controlSource=await readFile(new URL('../services/shared/v2-operations-control.ts', import.meta.url),'utf8');
-const { V2OperationsControl }=await import(toUrl(controlSource));
+const { V2OperationsControl: NativeControl }=await import(toUrl(controlSource));
+// Synthetic fixture defaults; production requires an explicit persisted epoch.
+class V2OperationsControl extends NativeControl { beginScheduler(x){return super.beginScheduler({...x,expectedEpoch:x.expectedEpoch??2});} beginVault(x){return super.beginVault({...x,expectedEpoch:x.expectedEpoch??2});} beginIssuer(x){return super.beginIssuer({...x,expectedEpoch:x.expectedEpoch??2});} }
 const ledgerSource=await readFile(new URL('../services/ledger-v2/src/ledger.ts',import.meta.url),'utf8');
 const { V2Ledger }=await import(toUrl(ledgerSource));
 const ledgerAuthoritySource=await readFile(new URL('../services/ledger-v2/src/history-authority.ts',import.meta.url),'utf8');
@@ -52,6 +54,7 @@ async function fixture(legacyState = false, realHistory = false, options = {}) {
   };
   const equal = (a, b) => a && b && a.id === b.id && a.capability === b.capability && a.kind === b.kind && a.epoch === b.epoch;
   const gate = {
+    async runningEpoch(){return {epoch:1};},async fencedAbsent(){throw Error('not paused');},
     async begin(input) { if (paused || current) throw Error('unavailable'); current = { ...input, epoch: 1 }; records.set(input.id, { state: 'active', ...current }); return current; },
     async assertEpoch(input) { if (paused || !equal(input, current)) throw Error('fenced'); },
     async finish(input) { if (!equal(input, current)) throw Error('fenced'); records.get(input.id).state = 'completed'; current = null; },
@@ -418,7 +421,7 @@ test('real Ops tombstones an in-flight losing Vault begin before issuer receipt 
   storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',JSON.stringify({...before,seq:1,epoch:2,maintenance:false,head:digest,lastBody:body}));
   const admission=await control.beginIssuer({id:'issuer:job',kind:'issuer-v2-dispatch',capability:'cap:v1:'+'a'.repeat(64)});
   let entered,release;const started=new Promise(r=>entered=r),held=new Promise(r=>release=r);
-  f.env.V2_VAULT_ADMISSIONS={async begin(input){entered();await held;return control.beginVault(input);},assertEpoch:control.assertVault.bind(control),finish:control.finishVault.bind(control),reconcile:control.reconcileVault.bind(control),cancel:control.cancelVault.bind(control),cancelUnderRestore:control.cancelVaultUnderRestore.bind(control)};
+  f.env.V2_VAULT_ADMISSIONS={runningEpoch:control.runningEpoch.bind(control),fencedAbsent:control.fencedAbsentVault.bind(control),async begin(input){entered();await held;return control.beginVault(input);},assertEpoch:control.assertVault.bind(control),finish:control.finishVault.bind(control),reconcile:control.reconcileVault.bind(control),cancel:control.cancelVault.bind(control),cancelUnderRestore:control.cancelVaultUnderRestore.bind(control)};
   f.env.V2_ISSUER_PROOF={assertEpoch:control.assertIssuer.bind(control)};
   const ledger={};for(const name of ['publicationHighWater','publicationRecord','preparePublication','completePublication','deletionStatus','deletionStatuses','prepareDeletion','completeDeletion']) ledger[name]=async ({admission,...input})=>{await (admission.kind==='issuer-v2-dispatch'?control.assertIssuer(admission):control.assertVault(admission));return f.legacy[name](input);};ledger.assertNeverIssued=async ({admission})=>control.assertVault(admission);ledger.nextRevision=async ({admission})=>{await control.assertVault(admission);return 1;};ledger.fenceNeverIssued=async ({admission})=>control.assertVault(admission);f.env.V2_LEDGER=ledger;f.env.V2_ISSUER_LEDGER=ledger;f.env.V2_LEDGER_RECOVERY=ledger;
   const loser=f.vault.delete({path:'ordinary',requestId:'loser'});await started;
@@ -516,7 +519,7 @@ async function actualLedgerFixture(realVaultHistory=false,skipVaultBootstrap=fal
   const digest='hmac-sha256:v2:'+Buffer.from(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(JSON.stringify(fields)))).toString('hex');
   const body=JSON.stringify([...fields,digest]);controlArchive.objects.set('v2-control/integrated-control/0000000000000001.json',body);
   controlStore.sql.exec('UPDATE v2_control SET state=? WHERE id=1',JSON.stringify({...before,seq:1,epoch:2,maintenance:false,head:digest,lastBody:body}));
-  const admissionApi={begin:control.beginVault.bind(control),assertEpoch:control.assertVault.bind(control),finish:control.finishVault.bind(control),reconcile:control.reconcileVault.bind(control),cancel:control.cancelVault.bind(control),cancelUnderRestore:control.cancelVaultUnderRestore.bind(control)};
+  const admissionApi={runningEpoch:control.runningEpoch.bind(control),fencedAbsent:control.fencedAbsentVault.bind(control),begin:control.beginVault.bind(control),assertEpoch:control.assertVault.bind(control),finish:control.finishVault.bind(control),reconcile:control.reconcileVault.bind(control),cancel:control.cancelVault.bind(control),cancelUnderRestore:control.cancelVaultUnderRestore.bind(control)};
   const issuerProof={assertEpoch:control.assertIssuer.bind(control)};
   const ledgerStore=storageFactory(),ledgerArchive=archiveFactory(),authorityStore=storageFactory(),authorityArchive=archiveFactory();let loseAck=null;
   const signing=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']),privateKey=Buffer.from(await crypto.subtle.exportKey('pkcs8',signing.privateKey)).toString('base64'),publicKey=Buffer.from(await crypto.subtle.exportKey('spki',signing.publicKey)).toString('base64');
@@ -856,7 +859,7 @@ test('actual dispatch, Vault, authorities and Operations reconcile a lost receip
   let state,providerCalls=0,delayedReceipt,durableDigest;
   const storage={async get(){return structuredClone(state);},async put(_key,value){state=structuredClone(value);}};
   const env={DISPATCH_ENABLED:'true',OPERATIONS_RESTORE:{pause:control.pause.bind(control),status:control.status.bind(control)},
-    ADMISSIONS:{begin:control.beginIssuer.bind(control),assertEpoch:control.assertIssuer.bind(control),finish:control.finishIssuer.bind(control),reconcile:control.reconcileIssuer.bind(control),cancel:control.cancelIssuer.bind(control),lookup:control.lookupIssuer.bind(control),cancelUnderRestore:control.cancelIssuerUnderRestore.bind(control)},
+    ADMISSIONS:{runningEpoch:control.runningEpoch.bind(control),fencedAbsent:control.fencedAbsentIssuer.bind(control),begin:control.beginIssuer.bind(control),assertEpoch:control.assertIssuer.bind(control),finish:control.finishIssuer.bind(control),reconcile:control.reconcileIssuer.bind(control),cancel:control.cancelIssuer.bind(control),lookup:control.lookupIssuer.bind(control),cancelUnderRestore:control.cancelIssuerUnderRestore.bind(control)},
     SCHEDULER_PROOF:{async assertIssuance({admission,issuance:i}){await f.vault.assertIssuerReservation({admission,path:i.path,operationId:i.jobId,version:i.version});}},
     VAULT_RECEIPT_RECOVERY:{reconcileIssuerReceipt:i=>f.vault.reconcileV2IssuerReceipt(i),fenceAbsentIssuerReceipt:i=>f.vault.fenceAbsentIssuerReceipt(i),inspectIssuerReceiptRecovery:i=>f.vault.inspectIssuerReceiptRecovery(i)},
   };

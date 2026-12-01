@@ -68,7 +68,9 @@ async function fixture(){
 }
 
 const controlUrl=url(compile(await loadText('../services/shared/v2-operations-control.ts')));
-const {V2OperationsControl}=await import(controlUrl);
+const {V2OperationsControl: NativeControl}=await import(controlUrl);
+// Synthetic fixture defaults; production requires an explicit persisted epoch.
+class V2OperationsControl extends NativeControl { beginScheduler(x){return super.beginScheduler({...x,expectedEpoch:x.expectedEpoch??2});} beginVault(x){return super.beginVault({...x,expectedEpoch:x.expectedEpoch??2});} beginIssuer(x){return super.beginIssuer({...x,expectedEpoch:x.expectedEpoch??2});} }
 const leaseSource=(await loadText('../services/v2-migration-lease/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.MigrationDOBase;').replace("'../../ledger-v2/src/migration-signer'",`'${url(signerJs)}'`).replace("'../../shared/v2-migration-rpc'",`'${migrationRpcUrl}'`);
 const {V2MigrationAdmin,V2MigrationProof,V2MigrationImportProof}=await import(url(compile(leaseSource)));
 const targetUrl=url(compile(await loadText('../services/shared/v2-migration-target.ts')));

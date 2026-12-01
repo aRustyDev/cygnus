@@ -60,7 +60,9 @@ test('staged metadata requires matching title, unique typed fields and concealed
 test('real Operations pause preserves the held admission across a delayed bridge request',async()=>{
  const controlSource=await readFile(new URL('../services/shared/v2-operations-control.ts',import.meta.url),'utf8');
  const controlJs=ts.transpileModule(controlSource,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;
- const {V2OperationsControl}=await import(`data:text/javascript;base64,${Buffer.from(controlJs).toString('base64')}`);
+ const {V2OperationsControl: NativeControl}=await import(`data:text/javascript;base64,${Buffer.from(controlJs).toString('base64')}`);
+// Synthetic fixture defaults; production requires an explicit persisted epoch.
+class V2OperationsControl extends NativeControl { beginScheduler(x){return super.beginScheduler({...x,expectedEpoch:x.expectedEpoch??2});} beginVault(x){return super.beginVault({...x,expectedEpoch:x.expectedEpoch??2});} beginIssuer(x){return super.beginIssuer({...x,expectedEpoch:x.expectedEpoch??2});} }
  const c=fixture(),namespace='sha256:'+'1'.repeat(64),historyKey=Buffer.alloc(32,31).toString('base64'),admissionKey=Buffer.alloc(32,32).toString('base64');
  c.archive.head=async key=>c.objects.has(key)?{}:null;
  c.archive.list=async({prefix,limit})=>{const keys=[...c.objects.keys()].filter(key=>key.startsWith(prefix)).sort();return {objects:keys.slice(0,limit).map(key=>({key})),truncated:keys.length>limit};};

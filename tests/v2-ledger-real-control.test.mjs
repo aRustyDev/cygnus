@@ -6,7 +6,9 @@ import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import ts from 'typescript';
 async function load(path){const source=await readFile(new URL(path,import.meta.url),'utf8');const js=ts.transpileModule(migrationImports(source),{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;return import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);}
-const {V2OperationsControl}=await load('../services/shared/v2-operations-control.ts');
+const {V2OperationsControl: NativeControl}=await load('../services/shared/v2-operations-control.ts');
+// Synthetic fixture defaults; production requires an explicit persisted epoch.
+class V2OperationsControl extends NativeControl { beginScheduler(x){return super.beginScheduler({...x,expectedEpoch:x.expectedEpoch??2});} beginVault(x){return super.beginVault({...x,expectedEpoch:x.expectedEpoch??2});} beginIssuer(x){return super.beginIssuer({...x,expectedEpoch:x.expectedEpoch??2});} }
 const {V2LedgerAuthority}=await load('../services/ledger-v2/src/history-authority.ts');
 const {V2Ledger}=await load('../services/ledger-v2/src/ledger.ts');
 const pair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
@@ -205,7 +207,7 @@ test('absence fence journals exact action and burns revision before delayed deli
  await assert.rejects(f.ledger.reserveIssuerCapacity(req),/fenced/);
  assert.equal((await f.authority.current()).revision,1);
  await f.control.finishIssuer(f.issuer);await resumeForTestOnly(f.cStore,f.cArchive);
- const next=await f.control.beginIssuer({id:'new',kind:'issuer-v2-dispatch',capability:'cap:v1:'+'c'.repeat(64)});
+ const next=await f.control.beginIssuer({id:'new',kind:'issuer-v2-dispatch',capability:'cap:v1:'+'c'.repeat(64),expectedEpoch:4});
  await assert.rejects(f.ledger.reserveIssuerCapacity({...req,admission:next}),/expected revision differs/);
  assert.equal(f.ledgerStore.sql.exec('SELECT count(*) AS n FROM ledger_capacity_reservations').one().n,0);
 });

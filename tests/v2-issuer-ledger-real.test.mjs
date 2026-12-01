@@ -5,7 +5,9 @@ import {DatabaseSync} from 'node:sqlite';
 import {readFile} from 'node:fs/promises';
 import ts from 'typescript';
 async function load(path){const source=await readFile(new URL(path,import.meta.url),'utf8');const js=ts.transpileModule(migrationImports(source),{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;return import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);}
-const {V2OperationsControl}=await load('../services/shared/v2-operations-control.ts');
+const {V2OperationsControl: NativeControl}=await load('../services/shared/v2-operations-control.ts');
+// Synthetic fixture defaults; production requires an explicit persisted epoch.
+class V2OperationsControl extends NativeControl { beginScheduler(x){return super.beginScheduler({...x,expectedEpoch:x.expectedEpoch??2});} beginVault(x){return super.beginVault({...x,expectedEpoch:x.expectedEpoch??2});} beginIssuer(x){return super.beginIssuer({...x,expectedEpoch:x.expectedEpoch??2});} }
 const {V2LedgerAuthority}=await load('../services/ledger-v2/src/history-authority.ts');
 const {V2Ledger}=await load('../services/ledger-v2/src/ledger.ts');
 const pair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
@@ -39,7 +41,7 @@ for(const lost of ['committed','archive'])test(`real ledger and Operations recon
  const vault=await control.beginVault({id:'bootstrap',kind:'vault-v2-mutation',capability:'cap:v1:'+'b'.repeat(64)});await ledger.bootstrapEmpty(vault);await control.finishVault(vault);
  let value; const ds={async get(){return structuredClone(value);},async put(_k,v){value=structuredClone(v);}};
  let calls=0;
- const env={DISPATCH_ENABLED:'true',OPERATIONS_RESTORE:control,ADMISSIONS:{begin:x=>control.beginIssuer(x),assertEpoch:x=>control.assertIssuer(x),finish:x=>control.finishIssuer(x),reconcile:x=>control.reconcileIssuer(x)},
+ const env={DISPATCH_ENABLED:'true',OPERATIONS_RESTORE:control,ADMISSIONS:{runningEpoch:()=>control.runningEpoch(),fencedAbsent:x=>control.fencedAbsentIssuer(x),begin:x=>control.beginIssuer(x),assertEpoch:x=>control.assertIssuer(x),finish:x=>control.finishIssuer(x),reconcile:x=>control.reconcileIssuer(x)},
   SCHEDULER_PROOF:{async assertIssuance(){}},ISSUER_LEDGER:{async reconcile(x){await ledger.reconcile(x);},async fenceAbsent(x){await ledger.fenceAbsent(x);}},
   GUARDED_ISSUER:{async issue({issuance,admission}){calls++;const expectedRevision=await ledger.nextRevision({admission});const intentDigest=await issuerLedgerIntentDigest('capacity',issuance.jobId,[issuance.path,issuance.version]);const callback=new Dispatch({storage:ds},env);await callback.prepareLedgerIntent({admission,step:'capacity',revision:expectedRevision,intentDigest});
     if(lost==='archive'){const put=lArchive.put;let first=true;lArchive.put=async(...a)=>{if(first){first=false;throw Error('archive unavailable');}return put(...a);};}
@@ -70,7 +72,7 @@ test('real issuer and ledger execute capacity, claim, receipt and completion wit
  const lStore=storage(),lArchive=bucket(),ledger=new V2Ledger(lStore,gate,authority,lArchive,namespace,stateKey,privateKey);
  const vault=await control.beginVault({id:'bootstrap',kind:'vault-v2-mutation',capability:'cap:v1:'+'b'.repeat(64)});await ledger.bootstrapEmpty(vault);await control.finishVault(vault);
  let value,posts=0,stages=0;const ds={async get(){return structuredClone(value);},async put(_k,v){value=structuredClone(v);}};
- const env={DISPATCH_ENABLED:'true',OPERATIONS_RESTORE:control,ADMISSIONS:{begin:x=>control.beginIssuer(x),assertEpoch:x=>control.assertIssuer(x),finish:x=>control.finishIssuer(x),reconcile:x=>control.reconcileIssuer(x)},SCHEDULER_PROOF:{async assertIssuance(){}},ISSUER_LEDGER:{async reconcile(x){return ledger.reconcile(x);}}};
+ const env={DISPATCH_ENABLED:'true',OPERATIONS_RESTORE:control,ADMISSIONS:{runningEpoch:()=>control.runningEpoch(),fencedAbsent:x=>control.fencedAbsentIssuer(x),begin:x=>control.beginIssuer(x),assertEpoch:x=>control.assertIssuer(x),finish:x=>control.finishIssuer(x),reconcile:x=>control.reconcileIssuer(x)},SCHEDULER_PROOF:{async assertIssuance(){}},ISSUER_LEDGER:{async reconcile(x){return ledger.reconcile(x);}}};
  globalThis.RealIssuerBase=class {constructor(ctx,env){this.ctx=ctx;this.env=env;}};
  const issuerRaw=(await readFile(new URL('../services/v2-issuer/src/index.ts',import.meta.url),'utf8')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.RealIssuerBase;').replace("'../../shared/integrity'",JSON.stringify(new URL('../services/shared/integrity.ts',import.meta.url).href)).replace("'../../shared/v2-issuer-ledger-intent'",JSON.stringify(new URL('../services/shared/v2-issuer-ledger-intent.ts',import.meta.url).href));
  const issuerJs=ts.transpileModule(issuerRaw,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;
@@ -103,7 +105,7 @@ test('real ledger absence fence survives lost acknowledgement and burns the dela
  const aStore=storage(),aArchive=bucket(),authority=new V2LedgerAuthority(aStore,aArchive,gate,namespace,historyKey,publicKey),lStore=storage(),lArchive=bucket(),ledger=new V2Ledger(lStore,gate,authority,lArchive,namespace,stateKey,privateKey);
  const vault=await control.beginVault({id:'bootstrap',kind:'vault-v2-mutation',capability:'cap:v1:'+'b'.repeat(64)});await ledger.bootstrapEmpty(vault);await control.finishVault(vault);
  let value, originalRequest, fenceCalls=0, providerCalls=0; const ds={async get(){return structuredClone(value);},async put(_k,v){value=structuredClone(v);}};
- const env={DISPATCH_ENABLED:'true',OPERATIONS_RESTORE:control,ADMISSIONS:{begin:x=>control.beginIssuer(x),assertEpoch:x=>control.assertIssuer(x),finish:x=>control.finishIssuer(x),reconcile:x=>control.reconcileIssuer(x)},SCHEDULER_PROOF:{async assertIssuance(){}},
+ const env={DISPATCH_ENABLED:'true',OPERATIONS_RESTORE:control,ADMISSIONS:{runningEpoch:()=>control.runningEpoch(),fencedAbsent:x=>control.fencedAbsentIssuer(x),begin:x=>control.beginIssuer(x),assertEpoch:x=>control.assertIssuer(x),finish:x=>control.finishIssuer(x),reconcile:x=>control.reconcileIssuer(x)},SCHEDULER_PROOF:{async assertIssuance(){}},
   ISSUER_LEDGER:{async reconcile(x){return ledger.reconcile(x);},async fenceAbsent(x){await ledger.fenceAbsent(x);if(++fenceCalls===1)throw Error('lost absence acknowledgement');}},
   GUARDED_ISSUER:{async issue({issuance,admission}){providerCalls++;const expectedRevision=await ledger.nextRevision({admission}),intentDigest=await issuerLedgerIntentDigest('capacity',issuance.jobId,[issuance.path,issuance.version]);originalRequest={admission,jobId:issuance.jobId,path:issuance.path,version:issuance.version,expectedRevision,intentDigest};await new Dispatch({storage:ds},env).prepareLedgerIntent({admission,step:'capacity',revision:expectedRevision,intentDigest});throw Error('request not sent');}}};
  const jobId='11111111-1111-4111-8111-111111111111',input={jobId,path:'path',version:1,accountId:'a'.repeat(32),serviceTokenId:'b'.repeat(36),probeUrl:'https://example.test',previousExpiresAt:2e12,refreshSeconds:300};
@@ -130,7 +132,7 @@ test('in-flight original ledger mutation cannot be fenced absent and reconciles 
  let value,release,ready;const blocked=new Promise(resolve=>{release=resolve;}),entered=new Promise(resolve=>{ready=resolve;});const put=lArchive.put;
  lArchive.put=async(...args)=>{if(args[0].endsWith('0000000000000001.json')){ready();await blocked;}return put(...args);};
  const ds={async get(){return structuredClone(value);},async put(_k,v){value=structuredClone(v);}};
- const env={DISPATCH_ENABLED:'true',OPERATIONS_RESTORE:control,ADMISSIONS:{begin:x=>control.beginIssuer(x),assertEpoch:x=>control.assertIssuer(x),finish:x=>control.finishIssuer(x),reconcile:x=>control.reconcileIssuer(x)},SCHEDULER_PROOF:{async assertIssuance(){}},ISSUER_LEDGER:{reconcile:x=>ledger.reconcile(x),fenceAbsent:x=>ledger.fenceAbsent(x)},
+ const env={DISPATCH_ENABLED:'true',OPERATIONS_RESTORE:control,ADMISSIONS:{runningEpoch:()=>control.runningEpoch(),fencedAbsent:x=>control.fencedAbsentIssuer(x),begin:x=>control.beginIssuer(x),assertEpoch:x=>control.assertIssuer(x),finish:x=>control.finishIssuer(x),reconcile:x=>control.reconcileIssuer(x)},SCHEDULER_PROOF:{async assertIssuance(){}},ISSUER_LEDGER:{reconcile:x=>ledger.reconcile(x),fenceAbsent:x=>ledger.fenceAbsent(x)},
   GUARDED_ISSUER:{async issue({issuance,admission}){const expectedRevision=await ledger.nextRevision({admission}),intentDigest=await issuerLedgerIntentDigest('capacity',issuance.jobId,[issuance.path,issuance.version]);await new Dispatch({storage:ds},env).prepareLedgerIntent({admission,step:'capacity',revision:expectedRevision,intentDigest});await ledger.reserveIssuerCapacity({admission,jobId:issuance.jobId,path:issuance.path,version:issuance.version,expectedRevision,intentDigest});throw Error('no provider');}}};
  const jobId='11111111-1111-4111-8111-111111111111',input={jobId,path:'path',version:1,accountId:'a'.repeat(32),serviceTokenId:'b'.repeat(36),probeUrl:'https://example.test',previousExpiresAt:2e12,refreshSeconds:300};
  const issued=new Dispatch({storage:ds},env).issue(input); const outcome=assert.rejects(issued);await entered;
