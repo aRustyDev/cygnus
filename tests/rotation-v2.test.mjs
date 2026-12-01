@@ -1963,3 +1963,25 @@ test('staged PITR consumes but does not dispatch if its prepared marker or bookm
 test('real Scheduler closes the old nested PITR entrypoint',async()=>{
  const f=await sqlFixture();try{const closed=new ClosedRotationSchedulerV2(f.scheduler.ctx,f.env);await assert.rejects(closed.applyFencedRestore({id:'11111111-1111-4111-8111-111111111111'}),/staged restore dispatch required/);}finally{f.db.close();}
 });
+
+test('retired historical reads snapshot caller inputs before an asynchronous gate check',async()=>{
+  const {RetiredSchedulerImport}=await import(url(rawCode));
+  const importer=new RetiredSchedulerImport({},null,null,null,'','a'.repeat(64),'true','','');
+  const original='cap:v1:'+'a'.repeat(64), changed='cap:v1:'+'b'.repeat(64);
+  let release,entered;const held=new Promise(r=>{release=r;}),started=new Promise(r=>{entered=r;});
+  importer.current=async lease=>{entered();await held;assert.equal(lease.capability,original);return {x:{state:{revision:1,binding:{end:1}}},rows:[{id:'one',path:'x',state:'complete',job:'{}',identity:'a'},{id:'two',path:'x',state:'complete',job:'{}',identity:'b'}]};};
+  const lookup={lease:{capability:original},jobId:'one'},result=importer.historicalJob(lookup);
+  await started;lookup.jobId='two';lookup.lease.capability=changed;release();
+  assert.equal((await result).job.id,'one');
+  let releaseStatus,enteredStatus;const heldStatus=new Promise(r=>{releaseStatus=r;}),startedStatus=new Promise(r=>{enteredStatus=r;});
+  importer.current=async lease=>{enteredStatus();await heldStatus;assert.equal(lease.capability,original);return {x:{state:{revision:1,binding:{end:1}}},rows:[]};};
+  const statusInput={lease:{capability:original}},status=importer.status(statusInput);
+  await startedStatus;statusInput.lease.capability=changed;releaseStatus();assert.equal((await status).phase,'complete');
+});
+
+test('disabled retired importer rejects before touching service bindings',async()=>{
+  const f=await sqlFixture();let reads=0;
+  f.env.RETIRED_IMPORT_ENABLED='false';f.env.RETIRED_EXPORT={readStart(){reads++;throw Error('unexpected');}};
+  assert.throws(()=>f.scheduler.retiredBegin({exportId:'22222222-2222-4222-8222-222222222222',lease:{}}),/retired import disabled/);
+  assert.equal(reads,0);f.db.close();
+});

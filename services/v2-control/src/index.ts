@@ -69,6 +69,7 @@ export class ControlState extends DurableObject<Env> {
   completeSchedulerIndex(input:{id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string;indexClaimId:string;indexGuardTag:string;indexPostDigest:string}) {return this.#control.completeSchedulerIndex(input);}
   importLegacyAdmissions(input:LegacyInput) { return this.#control.importLegacyAdmissions(input); }
   importQuarantinedAdmissions(input:QuarantineInput){if(this.env.QUARANTINE_IMPORT_ENABLED!=='true')throw Error('quarantine import disabled');return this.#control.importQuarantinedAdmissions(input);}
+  assertQuarantineImported(input:Parameters<V2OperationsControl['assertQuarantineImported']>[0]){if(this.env.QUARANTINE_IMPORT_ENABLED!=='true')throw Error('quarantine import disabled');return this.#control.assertQuarantineImported(input);}
   reconcileMigrationEvidence(input: {id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}) { return this.#control.reconcileMigrationEvidence(input); }
   acquireRestore(input: { id: string; expectedRevision: number; expectedDigest: string }) { return this.#control.acquireRestore(input); }
   assertRestore(input: { id: string; epoch: number }) { return this.#control.assertRestore(input); }
@@ -76,6 +77,7 @@ export class ControlState extends DurableObject<Env> {
 /** Quarantine-only maintenance capability; it cannot release or resume. */
 export class V2QuarantineImport extends WorkerEntrypoint<Env>{
   import(input:QuarantineInput){return this.env.CONTROL.getByName('control').importQuarantinedAdmissions(input);}
+  assertImported(input:Parameters<V2OperationsControl['assertQuarantineImported']>[0]){return this.env.CONTROL.getByName('control').assertQuarantineImported(input);}
 }
 /** Restricted maintenance capability. It never activates or releases a lease. */
 export class V2AdmissionCompactor extends WorkerEntrypoint<Env>{

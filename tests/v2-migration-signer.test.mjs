@@ -296,7 +296,7 @@ test('quarantine capture rejects source changes during journal publication',asyn
  await assert.rejects(capture({retirementId:id},source,journal,config));assert.equal(journal.map.size,1);
 });
 
-test('workerd quarantine RPC observes a real retired Operations object with thirteen live admissions',async()=>{
+for(const emptyHistory of [false,true]) test(`workerd retired import composes real quarantine and ${emptyHistory?'empty':'nonempty'} history`,async()=>{
  const {Miniflare,convertV4MiniflareOptions}=await import('miniflare'),{mkdtemp,rm}=await import('node:fs/promises'),{tmpdir}=await import('node:os'),{join}=await import('node:path');
  const module=async(path,replacements=[])=>{let content=await loadText(path);for(const [a,b] of replacements)content=content.replace(a,b);return compile(content);};
  const schema={type:'ESModule',path:'services/shared/migration-inventory-schema.js',contents:await module('../services/shared/migration-inventory-schema.ts')};
@@ -309,22 +309,45 @@ test('workerd quarantine RPC observes a real retired Operations object with thir
   {type:'ESModule',path:'services/ledger-v2/src/reconcile-source.js',contents:await module('../services/ledger-v2/src/reconcile-source.ts',[["'../../shared/migration-inventory-schema'","'../../shared/migration-inventory-schema.js'"]])},
   {type:'ESModule',path:'services/shared/v2-migration-rpc.js',contents:await module('../services/shared/v2-migration-rpc.ts')},schema];
  const control=[{type:'ESModule',path:'services/v2-control/src/index.js',contents:await module('../services/v2-control/src/index.ts',[["'../../shared/v2-operations-control'","'../../shared/v2-operations-control.js'"]])},{type:'ESModule',path:'services/shared/v2-operations-control.js',contents:await module('../services/shared/v2-operations-control.ts')}];
+ const exportModule=[{type:'ESModule',path:'services/retired-history-export/src/index.js',contents:await module('../services/retired-history-export/src/index.ts')}];
+ const scheduler=[
+  {type:'ESModule',path:'services/rotation-v2/src/index.js',contents:await module('../services/rotation-v2/src/index.ts',[["'../../rotation/src/index'","'../../rotation/src/index.js'"],["'../../shared/scheduler-history-receipt'","'../../shared/scheduler-history-receipt.js'"],["'../../shared/scheduler-history-v2'","'../../shared/scheduler-history-v2.js'"],["'../../shared/v2-replay-receipt'","'../../shared/v2-replay-receipt.js'"],["'../../shared/scheduler-history-target'","'../../shared/scheduler-history-target.js'"],["'../../shared/scheduler-index-proof'","'../../shared/scheduler-index-proof.js'"]])},
+  {type:'ESModule',path:'services/rotation/src/index.js',contents:await module('../services/rotation/src/index.ts')},
+  {type:'ESModule',path:'services/shared/scheduler-index-proof.js',contents:await module('../services/shared/scheduler-index-proof.ts')},
+  {type:'ESModule',path:'services/shared/scheduler-history-v2.js',contents:await module('../services/shared/scheduler-history-v2.ts')},
+  {type:'ESModule',path:'services/shared/scheduler-history-receipt.js',contents:await module('../services/shared/scheduler-history-receipt.ts')},
+  {type:'ESModule',path:'services/shared/v2-replay-receipt.js',contents:await module('../services/shared/v2-replay-receipt.ts',[["'./scheduler-history-v2'","'./scheduler-history-v2.js'"]])},
+  {type:'ESModule',path:'services/shared/scheduler-history-target.js',contents:await module('../services/shared/scheduler-history-target.ts',[["'./scheduler-history-v2'","'./scheduler-history-v2.js'"],["'./scheduler-history-receipt'","'./scheduler-history-receipt.js'"]])}
+ ];
+ witness[0].contents=witness[0].contents.replace('export class QuarantineReader extends WorkerEntrypoint {','export class QuarantineReader extends WorkerEntrypoint { counts(x){const n=globalThis.__quarantineReads||0;if(x.reset)globalThis.__quarantineReads=0;return n;}').replace('    read(input) {\n        if (this.env.QUARANTINE_READ_ENABLED','    read(input) {\n        globalThis.__quarantineReads=(globalThis.__quarantineReads||0)+1;\n        if (this.env.QUARANTINE_READ_ENABLED');
+ exportModule[0].contents=exportModule[0].contents.replace('export class RetiredHistoryExport extends WorkerEntrypoint {','export class RetiredHistoryExport extends WorkerEntrypoint { counts(x){const n=globalThis.__exportCounts||{start:0,next:0};if(x.reset)globalThis.__exportCounts={start:0,next:0};return n;}').replace('    readStart(x) { return this.safe', '    readStart(x) { (globalThis.__exportCounts??={start:0,next:0}).start++;return this.safe').replace('    readNext(x) { return this.safe', '    readNext(x) { (globalThis.__exportCounts??={start:0,next:0}).next++;return this.safe');
+ const oldScheduler=[...scheduler];oldScheduler[0]={...scheduler[0],contents:await module('./fixtures/rotation-v2-before-retired-import.ts',[["'../../rotation/src/index'","'../../rotation/src/index.js'"],["'../../shared/scheduler-history-receipt'","'../../shared/scheduler-history-receipt.js'"],["'../../shared/scheduler-history-v2'","'../../shared/scheduler-history-v2.js'"],["'../../shared/v2-replay-receipt'","'../../shared/v2-replay-receipt.js'"],["'../../shared/scheduler-history-target'","'../../shared/scheduler-history-target.js'"],["'../../shared/scheduler-index-proof'","'../../shared/scheduler-index-proof.js'"]])};
+ oldScheduler[0].contents+='\nexport class SchedulerV2RetiredImport extends WorkerEntrypoint {}';
  const keys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
  const keyConfig={QUARANTINE_PUBLIC_KEY:Buffer.from(await crypto.subtle.exportKey('spki',keys.publicKey)).toString('base64'),QUARANTINE_PRIVATE_KEY:Buffer.from(await crypto.subtle.exportKey('pkcs8',keys.privateKey)).toString('base64'),QUARANTINE_COMMIT_KEY:Buffer.alloc(32,31).toString('base64'),QUARANTINE_ENCRYPTION_KEY:Buffer.alloc(32,32).toString('base64'),QUARANTINE_CAPTURE_ENABLED:'true',QUARANTINE_READ_ENABLED:'true'};
  const dir=await mkdtemp(join(tmpdir(),'cygnus-quarantine-real-'));let mf;
- const optionsFor=namespace=>convertV4MiniflareOptions({unsafeInspectDurableObjects:true,durableObjectsPersist:join(dir,'do'),r2Persist:join(dir,'r2'),workers:[
+ let schedulerObjectId='';
+ const optionsFor=(namespace,old=false)=>convertV4MiniflareOptions({unsafeInspectDurableObjects:true,durableObjectsPersist:join(dir,'do'),r2Persist:join(dir,'r2'),workers:[
   {name:'source-real',compatibilityDate:'2026-11-30',modules:ops,durableObjects:{OPERATIONS:{className:'OperationsState',useSQLite:true,uniqueKey:'quarantine-test'}},r2Buckets:{OPERATIONS_ARCHIVE:'source-archive'}},
   {name:'witness-real',compatibilityDate:'2026-11-30',modules:witness,r2Buckets:{WITNESS_JOURNAL:'quarantine'},bindings:{...keyConfig,QUARANTINE_SOURCE_NAMESPACE:namespace},serviceBindings:{SOURCE:{name:'source-real',entrypoint:'OperationsRetiredMigration'}}},
-  {name:'history-real',compatibilityDate:'2026-11-30',modules:true,script:`import {WorkerEntrypoint} from 'cloudflare:workers';export class History extends WorkerEntrypoint{current(){return {revision:1,digest:'hmac-sha256:v2:'+'e'.repeat(64),anchorId:'anchor',restoreAuthorized:false};}}export default {fetch(){return new Response(null,{status:404})}};`},
+  {name:'export-real',compatibilityDate:'2026-11-30',modules:exportModule,r2Buckets:{EXPORT_ARCHIVE:'retired-export'},bindings:{EXPORT_ENABLED:'true',SOURCE_NAMESPACE:namespace,EXPORT_KEY:Buffer.alloc(32,61).toString('base64'),EXPORT_ENCRYPTION_KEY:Buffer.alloc(32,62).toString('base64')},serviceBindings:{SOURCE:{name:'source-real',entrypoint:'OperationsRetiredMigration'},QUARANTINE:{name:'witness-real',entrypoint:'QuarantineExportProof'}}},
+  {name:'history-real',compatibilityDate:'2026-11-30',modules:true,script:`import {WorkerEntrypoint} from 'cloudflare:workers';export class History extends WorkerEntrypoint{counts(x){const n=globalThis.__historyReads||0;if(x.reset)globalThis.__historyReads=0;return n;} current(){globalThis.__historyReads=(globalThis.__historyReads||0)+1;return {revision:1,digest:'hmac-sha256:v2:'+'e'.repeat(64),anchorId:'anchor',restoreAuthorized:false};}}export default {fetch(){return new Response(null,{status:404})}};`},
   {name:'control-real',compatibilityDate:'2026-11-30',modules:control,durableObjects:{CONTROL:{className:'ControlState',useSQLite:true}},r2Buckets:{CONTROL_ARCHIVE:'control-journal'},bindings:{CONTROL_ID:'control',TARGET_NAMESPACE:'sha256:'+'a'.repeat(64),HISTORY_KEY:Buffer.alloc(32,41).toString('base64'),ADMISSION_KEY:Buffer.alloc(32,42).toString('base64'),QUARANTINE_IMPORT_ENABLED:'true',QUARANTINE_SOURCE_NAMESPACE:namespace},serviceBindings:{HISTORY:{name:'history-real',entrypoint:'History'},QUARANTINE_WITNESS:{name:'witness-real',entrypoint:'QuarantineReader'}}},
-  {name:'client-control',compatibilityDate:'2026-11-30',modules:true,script:`export default {async fetch(req,env){const x=await req.json();try{return Response.json({ok:true,result:await env[x.binding][x.method](x.input)});}catch(e){return Response.json({ok:false,error:String(e)});}}};`,serviceBindings:{BOOT:{name:'control-real',entrypoint:'V2OperationsBootstrap'},GATE:{name:'control-real',entrypoint:'V2MigrationGate'},IMPORT:{name:'control-real',entrypoint:'V2QuarantineImport'},RESTORE:{name:'control-real',entrypoint:'V2OperationsRestore'},READER:{name:'witness-real',entrypoint:'QuarantineReader'}}},
+  {name:'scheduler-real',compatibilityDate:'2026-11-30',modules:old?oldScheduler:scheduler,durableObjects:{SCHEDULER_V2:{className:'RotationSchedulerV2',useSQLite:true}},r2Buckets:{RETIRED_IMPORT_JOURNAL:'scheduler-import-journal'},bindings:{RETIRED_IMPORT_ENABLED:'true',RETIRED_TARGET_OBJECT_ID:schedulerObjectId,RETIRED_SOURCE_NAMESPACE:namespace,RETIRED_CONTROL_TARGET:'sha256:'+'a'.repeat(64),RETIRED_IMPORT_KEY:Buffer.alloc(32,63).toString('base64')},serviceBindings:{RETIRED_EXPORT:{name:'export-real',entrypoint:'RetiredHistoryExport'},RETIRED_GATE:{name:'control-real',entrypoint:'V2QuarantineImport'}}},
+  {name:'client-control',compatibilityDate:'2026-11-30',modules:true,script:`export default {async fetch(req,env){const x=await req.json();try{return Response.json({ok:true,result:await env[x.binding][x.method](x.input)});}catch(e){return Response.json({ok:false,error:String(e)});}}};`,serviceBindings:{BOOT:{name:'control-real',entrypoint:'V2OperationsBootstrap'},GATE:{name:'control-real',entrypoint:'V2MigrationGate'},IMPORT:{name:'control-real',entrypoint:'V2QuarantineImport'},RESTORE:{name:'control-real',entrypoint:'V2OperationsRestore'},READER:{name:'witness-real',entrypoint:'QuarantineReader'},EXPORT:{name:'export-real',entrypoint:'RetiredHistoryExport'},SCHEDULER:{name:'scheduler-real',entrypoint:'SchedulerV2RetiredImport'},HISTORY:{name:'history-real',entrypoint:'History'}}},
   {name:'client-real',compatibilityDate:'2026-11-30',modules:true,script:`export default {async fetch(req,env){try{return Response.json({ok:true,result:await env.WITNESS.capture(await req.json())})}catch(e){return Response.json({ok:false,error:String(e)})}}}`,serviceBindings:{WITNESS:{name:'witness-real',entrypoint:'QuarantineWitness'}}}
  ]});
  try {
   mf=new Miniflare(optionsFor('sha256:'+'0'.repeat(64)));
   let ns=await mf.getDurableObjectNamespace('OPERATIONS','source-real');const id=ns.idFromName('control').toString(),namespace=objectIdentity('operations',id);
+  schedulerObjectId=(await mf.getDurableObjectNamespace('SCHEDULER_V2','scheduler-real')).idFromName('rotation-scheduler').toString();
   await mf.setOptions(optionsFor(namespace));ns=await mf.getDurableObjectNamespace('OPERATIONS','source-real');const state=ns.get(ns.idFromName('control'));
   const ids=['legacy-00','\uFEFFleading-id','bad space','z','z\0tail','é','e\u0301','\uE000','🧪','x'.repeat(256),'alpha\tbeta','案','legacy-12'].sort((a,b)=>Buffer.compare(Buffer.from(a),Buffer.from(b)));
+  const consumers=[{role:'reader',subject:'consumer'}],job=(id,state)=>({id,path:'access/test',state,job:JSON.stringify({jobId:id,path:'access/test',state,accountId:'account',serviceTokenId:'token',...(id==='job3'?{consumers}:{})})});
+  const schedule={path:'access/test',config:JSON.stringify({path:'access/test'}),next_due:42},pendingSchedule={path:schedule.path,config:schedule.config};
+  const adoption={path:schedule.path,version:1,job_id:'job3',deadline:123,consumers:JSON.stringify(consumers),acknowledgements:'[]'};
+  const snaps=emptyHistory?[]:[JSON.stringify({schedules:[],pendingSchedules:[],jobs:[job('job1','complete'),job('job2','needs_recovery')],adoption:[]}),JSON.stringify({schedules:[schedule],pendingSchedules:[pendingSchedule],jobs:[job('job1','superseded'),job('job3','complete')],adoption:[adoption]})];
+  for(let i=0;i<snaps.length;i++)await state.recordSchedulerHistory({revision:i+1,snapshot:snaps[i]});
   for(const admissionId of ids)await state.begin({id:admissionId,kind:admissionId==='\uFEFFleading-id'?'\uFEFFold-writer':'old-writer'});
   await state.pause();const retirementId='33333333-3333-4333-8333-333333333333';
   const retired=await state.retire({id:retirementId,expectedAdmissionIds:ids,reason:'migration',operator:'operator',requestId:'request',confirm:true});
@@ -335,14 +358,100 @@ test('workerd quarantine RPC observes a real retired Operations object with thir
   const client=await mf.getWorker('client-real'),call=async()=>await(await client.fetch('http://local/',{method:'POST',body:JSON.stringify({retirementId})})).json();
   const result=await call();assert.equal(result.ok,true,result.error);assert.deepEqual(result.result.unresolvedAdmissions.map(x=>x.id),ids);assert.equal(result.result.importAuthorized,false);
   assert.deepEqual(await call(),result);const archive=await mf.getR2Bucket('WITNESS_JOURNAL','witness-real');assert.ok(await archive.get('v1-quarantine-provisional/'+retirementId+'.json'));
-  const controlClient=await mf.getWorker('client-control'),rpc=async(binding,method,input)=>await(await controlClient.fetch('http://local/',{method:'POST',body:JSON.stringify({binding,method,input})})).json();
+  const rpc=async(binding,method,input)=>await(await (await mf.getWorker('client-control')).fetch('http://local/',{method:'POST',body:JSON.stringify({binding,method,input})})).json();
   const lease={id:'migration',epoch:1,capability:'cap:v1:'+'a'.repeat(64),contextDigest:'hmac-sha256:v2:'+'b'.repeat(64),evidenceDigest:'hmac-sha256:v2:'+'c'.repeat(64)};
   assert.equal((await rpc('BOOT','bootstrap',{})).ok,true);assert.equal((await rpc('GATE','acquire',lease)).ok,true);assert.equal((await rpc('GATE','bindEvidence',lease)).ok,true);
   assert.equal((await rpc('READER','capture',{retirementId})).ok,false);
+  const exportId='22222222-2222-4222-8222-222222222222';
+  assert.equal((await rpc('EXPORT','begin',{exportId,retirementId})).ok,true);
+  for(let i=1;i<=snaps.length;i++)assert.equal((await rpc('EXPORT','copy',{exportId,revision:i})).ok,true);
+  let start=await rpc('EXPORT','verifyStart',{exportId});assert.equal(start.ok,true,start.error);
+  for(let i=1;i<=snaps.length;i++){start=await rpc('EXPORT','verifyNext',{exportId,cursor:start.result.cursor});assert.equal(start.ok,true,start.error);}
+  assert.equal((await rpc('EXPORT','seal',{exportId,cursor:start.result.cursor})).ok,true);
+  const read=await rpc('EXPORT','readStart',{exportId});assert.equal(read.ok,true,read.error);
+  assert.equal(read.result.sourceNamespace,namespace);assert.equal(read.result.retirementId,retirementId);
+  const bound={lease,retirementId,sourceNamespace:read.result.sourceNamespace,targetNamespace:'sha256:'+'a'.repeat(64),commitment:read.result.quarantineCommitment,unresolvedAdmissions:read.result.unresolvedAdmissions};
+  assert.equal((await rpc('IMPORT','assertImported',bound)).ok,false);
   const first=await rpc('IMPORT','import',{lease,retirementId,offset:0});assert.equal(first.ok,true,first.error);assert.equal(first.result.nextOffset,8);
+  assert.equal((await rpc('IMPORT','assertImported',bound)).ok,false);
   const last=await rpc('IMPORT','import',{lease,retirementId,offset:8});assert.equal(last.ok,true,last.error);assert.equal(last.result.complete,true);assert.equal(last.result.activationAuthorized,false);
+  const attested=await rpc('IMPORT','assertImported',bound);assert.equal(attested.ok,true,attested.error);assert.deepEqual(attested.result,{matched:true,quiescenceVerified:false,activationAuthorized:false});
+  const wrongNs=await mf.getDurableObjectNamespace('SCHEDULER_V2','scheduler-real');
+  await assert.rejects(async()=>await wrongNs.get(wrongNs.idFromName('wrong-target')).retiredBegin({exportId,lease}),/target differs/);
+  const beforeJournal=await(await mf.getR2Bucket('RETIRED_IMPORT_JOURNAL','scheduler-real')).list();assert.equal(beforeJournal.objects.length,0);
+  // A mixed restored target must not create even a genesis claim.
+  const pinned=wrongNs.get(wrongNs.idFromName('rotation-scheduler'));await assert.rejects(async()=>await pinned.retiredStatus({lease}));
+  const emptyStorage=await mf.unsafeGetDurableObjectStorage('scheduler-real','RotationSchedulerV2',{name:'rotation-scheduler'});
+  for(const [dirty,clean] of [
+    ["UPDATE history_revision SET revision=1","UPDATE history_revision SET revision=0"],
+    ["UPDATE history_revision SET rebased=1","UPDATE history_revision SET rebased=0"],
+    ["UPDATE history_revision SET base_revision=1","UPDATE history_revision SET base_revision=0"],
+    ["UPDATE v2_scheduler_control SET acknowledged_digest='bad'","UPDATE v2_scheduler_control SET acknowledged_digest=NULL"],
+    ["INSERT INTO v2_scheduler_admission VALUES (1,'a','b','c',1,'beginning')","DELETE FROM v2_scheduler_admission"],
+    ["INSERT INTO v2_scheduler_dispatch VALUES (1,'a',1,1,'b','c','d')","DELETE FROM v2_scheduler_dispatch"],
+    ["CREATE TABLE foreign_restore_marker(x TEXT)","DROP TABLE foreign_restore_marker"]]){
+    await emptyStorage.exec(dirty);assert.equal((await rpc('SCHEDULER','begin',{exportId,lease})).ok,false);await emptyStorage.exec(clean);
+    assert.equal((await(await mf.getR2Bucket('RETIRED_IMPORT_JOURNAL','scheduler-real')).list()).objects.length,0);
+  }
+  const imported=await rpc('SCHEDULER','begin',{exportId,lease});assert.equal(imported.ok,true,imported.error);
+  if(emptyHistory){assert.equal(imported.result.phase,'no_history');assert.equal(imported.result.capturedSnapshotImported,false);const status=await rpc('SCHEDULER','status',{lease});assert.equal(status.ok,true,status.error);assert.equal(status.result.phase,'no_history');assert.equal(status.result.capturedSnapshotImported,false);assert.equal((await rpc('SCHEDULER','next',{lease})).ok,false);assert.equal((await rpc('SCHEDULER','historicalJob',{lease,jobId:'job1'})).ok,false);return;}
+
+  await mf.setOptions(optionsFor(namespace,true));
+  const oldNs=await mf.getDurableObjectNamespace('SCHEDULER_V2','scheduler-real');
+  await assert.rejects(async()=>await oldNs.get(oldNs.idFromName('rotation-scheduler')).getSchedule('access/test'),/schema incomplete/);
+  await mf.setOptions(optionsFor(namespace));
+
+  for(const binding of ['READER','EXPORT','HISTORY'])assert.equal((await rpc(binding,'counts',{reset:true})).ok,true);
+  let progress=await rpc('SCHEDULER','next',{lease});assert.equal(progress.ok,true,progress.error);assert.equal(progress.result.phase,'prepared');
+  assert.equal((await rpc('READER','counts',{})).result,2);assert.equal((await rpc('HISTORY','counts',{})).result,4);assert.deepEqual((await rpc('EXPORT','counts',{})).result,{start:2,next:1});
+  // Simulate a crash after persisting the pending guard but before its claim.
+  assert.equal((await rpc('SCHEDULER','status',{lease})).ok,false);
+  const claimBucket=await mf.getR2Bucket('RETIRED_IMPORT_JOURNAL','scheduler-real'),firstKey='retired-scheduler-import/'+schedulerObjectId+'/00000001.json';
+  assert.ok(await claimBucket.get(firstKey));await claimBucket.delete(firstKey);
+  assert.equal((await rpc('SCHEDULER','commit',{lease})).ok,false);
+  assert.equal((await rpc('SCHEDULER','next',{lease})).ok,true);
+
+
+  for(const binding of ['READER','EXPORT','HISTORY'])assert.equal((await rpc(binding,'counts',{reset:true})).ok,true);
+  progress=await rpc('SCHEDULER','commit',{lease});assert.equal(progress.ok,true,progress.error);assert.equal(progress.result.revision,1);
+  assert.equal((await rpc('READER','counts',{})).result,2);assert.equal((await rpc('HISTORY','counts',{})).result,4);assert.deepEqual((await rpc('EXPORT','counts',{})).result,{start:2,next:0});
+
+  const schedulerStorage=await mf.unsafeGetDurableObjectStorage('scheduler-real','RotationSchedulerV2',{name:'rotation-scheduler'});
+  const savedState=[...(await schedulerStorage.exec('SELECT state FROM v2_retired_import'))][0].state;
+  const savedRows=[...(await schedulerStorage.exec('SELECT id,path,state,job,identity FROM v2_retired_jobs ORDER BY id'))].map(x=>({...x}));
+  progress=await rpc('SCHEDULER','next',{lease});assert.equal(progress.ok,true,progress.error);assert.equal(progress.result.phase,'prepared');
+  progress=await rpc('SCHEDULER','commit',{lease});assert.equal(progress.ok,true,progress.error);assert.equal(progress.result.phase,'complete');
+  const statusImport=await rpc('SCHEDULER','status',{lease});assert.equal(statusImport.ok,true,statusImport.error);assert.equal(statusImport.result.jobs,3);assert.equal(statusImport.result.capturedSnapshotImported,true);assert.equal(statusImport.result.activationAuthorized,false);
+  const captured={schedules:[...(await schedulerStorage.exec('SELECT path,config,next_due FROM schedules ORDER BY path'))].map(x=>({...x})),pendingSchedules:[...(await schedulerStorage.exec('SELECT path,config FROM pending_schedules ORDER BY path'))].map(x=>({...x})),jobs:[...(await schedulerStorage.exec('SELECT id,path,state,job FROM jobs ORDER BY id'))].map(x=>({...x})),adoption:[...(await schedulerStorage.exec('SELECT path,version,job_id,deadline,consumers,acknowledgements FROM adoption ORDER BY path'))].map(x=>({...x}))};assert.equal(JSON.stringify(captured),snaps[1]);
+  await schedulerStorage.exec("UPDATE schedules SET next_due=43");assert.equal((await rpc('SCHEDULER','status',{lease})).ok,false);await schedulerStorage.exec("UPDATE schedules SET next_due=42");
+  const oldJob=await rpc('SCHEDULER','historicalJob',{lease,jobId:'job2'});assert.equal(oldJob.ok,true,oldJob.error);assert.equal(oldJob.result.job.state,'needs_recovery');
+  const recentJob=await rpc('SCHEDULER','historicalJob',{lease,jobId:'job1'});assert.equal(recentJob.ok,true,recentJob.error);assert.equal(recentJob.result.job.state,'superseded');
+  assert.equal((await rpc('SCHEDULER','status',{lease:{...lease,capability:'cap:v1:'+'f'.repeat(64)}})).ok,false);
+  const finalState=[...(await schedulerStorage.exec('SELECT state FROM v2_retired_import'))][0].state;
+  const finalRows=[...(await schedulerStorage.exec('SELECT id,path,state,job,identity FROM v2_retired_jobs ORDER BY id'))].map(x=>({...x}));
+  const journal=await mf.getR2Bucket('RETIRED_IMPORT_JOURNAL','scheduler-real'),schedulerNs=await mf.getDurableObjectNamespace('SCHEDULER_V2','scheduler-real');
+  const prefix='retired-scheduler-import/'+schedulerNs.idFromName('rotation-scheduler').toString()+'/';
+  const claim=await(await journal.get(prefix+'00000002.json')).text();
+  const pending={before:JSON.parse(savedState),after:JSON.parse(finalState),rows:finalRows,claim};
+  const rollback=async(p)=>{await schedulerStorage.exec('UPDATE v2_retired_import SET state=?,pending=?',savedState,p===null?null:JSON.stringify(p));await schedulerStorage.exec('DELETE FROM v2_retired_jobs');for(const table of ['jobs','schedules','pending_schedules','adoption'])await schedulerStorage.exec(`DELETE FROM ${table}`);for(const row of savedRows)await schedulerStorage.exec('INSERT INTO v2_retired_jobs VALUES (?,?,?,?,?)',row.id,row.path,row.state,row.job,row.identity);};
+  // A persisted guard and exact retained claim can safely finish a lost acknowledgement.
+  await rollback(pending);assert.equal((await rpc('SCHEDULER','status',{lease})).ok,false);assert.equal((await rpc('SCHEDULER','next',{lease})).ok,true);assert.equal((await rpc('SCHEDULER','commit',{lease})).ok,true);
+  // Tampering with a pending target or a later retained event blocks replay.
+  await rollback({...pending,rows:pending.rows.slice(1)});assert.equal((await rpc('SCHEDULER','next',{lease})).ok,false);
+  await rollback(pending);await journal.put(prefix+'00000003.json','later');assert.equal((await rpc('SCHEDULER','next',{lease})).ok,false);await journal.delete(prefix+'00000003.json');
+  await rollback(null);assert.equal((await rpc('SCHEDULER','status',{lease})).ok,false);assert.equal((await rpc('SCHEDULER','next',{lease})).ok,false);
+
+  assert.equal((await rpc('IMPORT','assertImported',{...bound,commitment:'hmac-sha256:v2:'+'0'.repeat(64)})).ok,false);
+  assert.equal((await rpc('IMPORT','assertImported',{...bound,sourceNamespace:'sha256:'+'0'.repeat(64)})).ok,false);
+  assert.equal((await rpc('IMPORT','assertImported',{...bound,unresolvedAdmissions:bound.unresolvedAdmissions.slice(1)})).ok,false);
+  assert.equal((await rpc('IMPORT','assertImported',{...bound,lease:{...lease,capability:'cap:v1:'+'f'.repeat(64)}})).ok,false);
+
   const status=await rpc('RESTORE','status',{});assert.equal(status.result.legacyUnresolved,13);assert.equal(status.result.quiescenceVerified,false);
   const controlStorage=await mf.unsafeGetDurableObjectStorage('control-real','ControlState',{name:'control'});
   assert.deepEqual([...(await controlStorage.exec("SELECT id,kind FROM v2_control_admissions WHERE owner='legacy-v1-quarantine' ORDER BY id COLLATE BINARY"))].map(row=>({...row})),ids.map(id=>({id,kind:id==='\uFEFFleading-id'?'\uFEFFold-writer':'old-writer'})));
+  await controlStorage.exec('UPDATE v2_control_admissions SET kind=? WHERE id=?','altered',ids[0]);
+  assert.equal((await rpc('IMPORT','assertImported',bound)).ok,false);
+  await controlStorage.exec('UPDATE v2_control_admissions SET kind=? WHERE id=?',ids[0]==='\uFEFFleading-id'?'\uFEFFold-writer':'old-writer',ids[0]);
+  assert.equal((await rpc('IMPORT','assertImported',bound)).ok,true);
  } finally {if(mf)await mf.dispose();await rm(dir,{recursive:true,force:true});}
 });

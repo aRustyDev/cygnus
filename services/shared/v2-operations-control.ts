@@ -763,6 +763,26 @@ export class V2OperationsControl {
     return {nextOffset:end,total:expected.length,complete:end===expected.length,quiescenceVerified:false,activationAuthorized:false};
   }
 
+  /** Verify a complete imported quarantine against a sealed export binding.
+   * This read-only proof does not authorize a source drain or activation. */
+  async assertQuarantineImported(input: {lease:QuarantineInput['lease'];retirementId:string;sourceNamespace:string;targetNamespace:string;commitment:string;unresolvedAdmissions:Array<{id:string;epoch:number;kind:string}>}):Promise<{matched:true;quiescenceVerified:false;activationAuthorized:false}> {
+    input=snapshot(input);
+    if(!this.quarantine || !input || !Array.isArray(input.unresolvedAdmissions) || input.unresolvedAdmissions.length<1 || input.unresolvedAdmissions.length>100 || input.sourceNamespace!==this.quarantine.sourceNamespace || input.targetNamespace!==this.config.targetNamespace || !tagged(input.commitment))fail('quarantine binding unavailable');
+    // Check the authenticated lease around a single retained quarantine read.
+    // This is read-only and never calls the admission import method.
+    await this.assertRetirementEvidence(input.lease);
+    const state=this.read();if(!state || state.pending)fail('quarantine import changed');
+    const observed=await this.quarantine.read({retirementId:input.retirementId});
+    if(!observed||observed.retained!==true||observed.provisional!==true||observed.sourceNamespace!==input.sourceNamespace||observed.retirementId!==input.retirementId||observed.commitment!==input.commitment||observed.quiescenceVerified!==false||observed.externalWriterFenceVerified!==false||observed.credentialFenceVerified!==false||observed.currentSourceVerified!==false||observed.restoreAuthorized!==false||observed.importAuthorized!==false||observed.activationAuthorized!==false||!Array.isArray(observed.unresolvedAdmissions)||JSON.stringify(observed.unresolvedAdmissions)!==JSON.stringify(input.unresolvedAdmissions))fail('quarantine binding differs');
+    if(input.unresolvedAdmissions.some((row,i)=>!row||Object.keys(row).sort().join(',')!=='epoch,id,kind'||!quarantineId(row.id)||!Number.isSafeInteger(row.epoch)||row.epoch<1||!quarantineId(row.kind)||(i>0&&binaryCompare(input.unresolvedAdmissions[i-1].id,row.id)>=0)))fail('quarantine inventory invalid');
+    const expected:AdmissionRow[]=[];
+    for(const row of input.unresolvedAdmissions) expected.push({id:row.id,epoch:row.epoch,kind:row.kind,owner:LEGACY_QUARANTINE,verifier:await hmac(this.config.admissionKey,['cygnus.v2-operations.quarantine-admission.v1',this.config.controlId,this.config.targetNamespace,input.lease.id,input.lease.epoch,input.sourceNamespace,input.retirementId,input.commitment,row]),completed:2});
+    if(JSON.stringify(this.admissionRows().filter(row=>row.owner===LEGACY_QUARANTINE))!==JSON.stringify(expected))fail('quarantine imported set differs');
+    await this.assertRetirementEvidence(input.lease);
+    if(JSON.stringify(this.read())!==JSON.stringify(state) || JSON.stringify(this.admissionRows().filter(row=>row.owner===LEGACY_QUARANTINE))!==JSON.stringify(expected))fail('quarantine evidence changed');
+    return {matched:true,quiescenceVerified:false,activationAuthorized:false};
+  }
+
   async acquireRestore(input: { id: string; expectedRevision: number; expectedDigest: string }): Promise<Lease> {
     input=snapshot(input);
     if (!input || !ident(input.id) || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1 || !tagged(input.expectedDigest)) fail('invalid restore request');

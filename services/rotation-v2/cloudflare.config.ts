@@ -6,9 +6,14 @@ import { bindings, defineConfig, exports } from 'cf/config';
 export default defineConfig({ worker: {
   name: 'cygnus-rotation-v2', entrypoint: './src/index.ts', compatibilityDate: '2026-11-30',
   workersDev: false, previewUrls: false, observability: { enabled: true, redactQueryString: true, traces: { enabled: true } },
-  exports: { RotationSchedulerV2: exports.durableObject({ storage: 'sqlite' }), SchedulerV2Recovery: exports.worker(), SchedulerV2RestorePreparation: exports.worker(), SchedulerV2RestoreScheduling: exports.worker(), SchedulerV2RestoreSource: exports.worker(), SchedulerV2RestoreReplay: exports.worker(), SchedulerV2ReplaySource: exports.worker(), SchedulerV2IssuerProof: exports.worker(), SchedulerV2SuccessorObservation: exports.worker(), SchedulerV2IssuerClaim: exports.worker(), SchedulerV2Issue: exports.worker(), SchedulerV2Bootstrap: exports.worker(), SchedulerV2IndexObservation: exports.worker(), SchedulerV2IndexGuardPrepare: exports.worker(), SchedulerV2IndexApply: exports.worker(), SchedulerV2IndexClosure: exports.worker(), SchedulerV2ReplacementEvidence: exports.worker(), SchedulerV2Bookmark: exports.worker() },
+  exports: { RotationSchedulerV2: exports.durableObject({ storage: 'sqlite' }), SchedulerV2Recovery: exports.worker(), SchedulerV2RestorePreparation: exports.worker(), SchedulerV2RestoreScheduling: exports.worker(), SchedulerV2RestoreSource: exports.worker(), SchedulerV2RestoreReplay: exports.worker(), SchedulerV2ReplaySource: exports.worker(), SchedulerV2IssuerProof: exports.worker(), SchedulerV2SuccessorObservation: exports.worker(), SchedulerV2IssuerClaim: exports.worker(), SchedulerV2Issue: exports.worker(), SchedulerV2Bootstrap: exports.worker(), SchedulerV2IndexObservation: exports.worker(), SchedulerV2IndexGuardPrepare: exports.worker(), SchedulerV2IndexApply: exports.worker(), SchedulerV2IndexClosure: exports.worker(), SchedulerV2RetiredImport: exports.worker(), SchedulerV2ReplacementEvidence: exports.worker(), SchedulerV2Bookmark: exports.worker() },
   env: {
     REPLACEMENT_EVIDENCE_JOB_ID: bindings.text(''),
+    RETIRED_IMPORT_ENABLED: bindings.text('false'), RETIRED_IMPORT_KEY: bindings.secret(),
+    RETIRED_TARGET_OBJECT_ID: bindings.text(''), RETIRED_SOURCE_NAMESPACE: bindings.text(''), RETIRED_CONTROL_TARGET: bindings.text(''),
+    RETIRED_IMPORT_JOURNAL: bindings.r2({ name: 'cygnus-v2-retired-scheduler-import-unconfigured' }),
+    RETIRED_EXPORT: bindings.worker({worker:'cygnus-retired-history-export-unconfigured',exportName:'RetiredHistoryExport'}),
+    RETIRED_GATE: bindings.worker({worker:'cygnus-v2-control-unconfigured',exportName:'V2QuarantineImport'}),
     INDEX_APPLY_ENABLED:bindings.text('false'),INDEX_COMPLETION_ENABLED:bindings.text('false'),INDEX_CLOSURE_ENABLED:bindings.text('false'),INDEX_POST_PUBLIC_KEY:bindings.text(''),
     INDEX_SUCCESSOR_CLAIM:bindings.worker({worker:'cygnus-v2-index-successor-unconfigured',exportName:'IndexSuccessorClaim'}),
     V2_CLAIM_ENABLED: bindings.text('false'),
