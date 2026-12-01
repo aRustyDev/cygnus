@@ -33,3 +33,40 @@ test('lost immutable event acknowledgement can reconcile only exact source outpu
 test('delayed export reads cannot overlap verifier progress',async()=>{const f=await fixture();await f.verifier.begin({exportId:f.exportId,lease:f.lease});const read=f.env.SOURCE.readNext;let release,entered;const started=new Promise(r=>{entered=r;}),waiting=new Promise(r=>{release=r;});f.env.SOURCE.readNext=async x=>{entered();await waiting;return read(x);};const first=f.verifier.next({lease:f.lease});await started;await assert.rejects(f.verifier.next({lease:f.lease}),/unavailable/);release();assert.equal((await first).revision,1);});
 test('rollback to an earlier verifier state does not permit a divergent next event',async()=>{const f=await fixture();await f.verifier.begin({exportId:f.exportId,lease:f.lease});const saved=f.storage.db.prepare('SELECT state FROM retired_checkpoint').get().state;await f.verifier.next({lease:f.lease});await f.verifier.next({lease:f.lease});f.storage.db.prepare('UPDATE retired_checkpoint SET state=?').run(saved);await assert.rejects(f.verifier.next({lease:f.lease}),/unavailable/);});
 test('genesis can be recovered only from exact retained evidence',async()=>{const f=await fixture();await f.verifier.begin({exportId:f.exportId,lease:f.lease});f.storage.db.exec('DELETE FROM retired_checkpoint');assert.equal((await f.verifier.begin({exportId:f.exportId,lease:f.lease})).revision,0);await f.verifier.next({lease:f.lease});f.storage.db.exec('DELETE FROM retired_checkpoint');await assert.rejects(f.verifier.begin({exportId:f.exportId,lease:f.lease}),/unavailable/);});
+
+test('begin resumes an exact immutable genesis after a local transaction failure',async()=>{
+ const f=await fixture(),transaction=f.storage.transactionSync;let interrupted=true;
+ f.storage.transactionSync=fn=>{if(interrupted){interrupted=false;throw Error('local transaction interrupted');}return transaction(fn);};
+ await assert.rejects(f.verifier.begin({exportId:f.exportId,lease:f.lease}),/local transaction interrupted/);
+ assert.equal(f.storage.db.prepare('SELECT count(*) n FROM retired_checkpoint').get().n,0);
+ const genesis=[...f.archive.map.entries()];assert.equal(genesis.length,1);
+ assert.equal((await f.verifier.begin({exportId:f.exportId,lease:f.lease})).revision,0);
+ assert.deepEqual([...f.archive.map.entries()],genesis);
+ await assert.rejects(f.verifier.begin({exportId:f.exportId,lease:f.lease}),/unavailable/);
+ assert.equal((await f.verifier.next({lease:f.lease})).revision,1);
+});
+
+test('interrupted next reconciles only the exact recorded source revision',async()=>{
+ const f=await fixture();await f.verifier.begin({exportId:f.exportId,lease:f.lease});
+ const transaction=f.storage.transactionSync;let interrupted=true;
+ f.storage.transactionSync=fn=>{if(interrupted){interrupted=false;throw Error('local transaction interrupted');}return transaction(fn);};
+ await assert.rejects(f.verifier.next({lease:f.lease}),/local transaction interrupted/);
+ assert.equal(JSON.parse(f.storage.db.prepare('SELECT state FROM retired_checkpoint').get().state).revision,0);
+ const retained=[...f.archive.map.entries()],original=f.snaps[0],changed=JSON.parse(original);changed.jobs[0].state='superseded';const updated=JSON.parse(changed.jobs[0].job);updated.state='superseded';changed.jobs[0].job=JSON.stringify(updated);f.snaps[0]=JSON.stringify(changed);
+ await assert.rejects(f.verifier.next({lease:f.lease}),/unavailable/);
+ assert.deepEqual([...f.archive.map.entries()],retained);
+ f.snaps[0]=original;assert.equal((await f.verifier.next({lease:f.lease})).revision,1);
+ assert.deepEqual([...f.archive.map.entries()],retained);
+});
+
+test('lost prepare and finish responses recover only the original signed proof',async()=>{
+ const f=await fixture();await f.verifier.begin({exportId:f.exportId,lease:f.lease});await f.verifier.next({lease:f.lease});await f.verifier.next({lease:f.lease});
+ await f.verifier.prepare({lease:f.lease}); // The caller loses this acknowledgement.
+ const pending=f.storage.db.prepare('SELECT pending_proof FROM retired_checkpoint').get().pending_proof;
+ await assert.rejects(f.verifier.prepare({lease:f.lease}),/unavailable/);
+ const finished=await f.verifier.finish({lease:f.lease}); // The caller loses this response too.
+ assert.equal(finished.proof,pending);assert.deepEqual(await f.verifier.finish({lease:f.lease}),finished);
+ const key=[...f.archive.map.keys()].find(k=>k.endsWith('/proof.json'));assert.ok(key);
+ f.archive.map.set(key,'conflicting proof');await assert.rejects(f.verifier.finish({lease:f.lease}),/unavailable/);
+ assert.equal(f.storage.db.prepare('SELECT pending_proof FROM retired_checkpoint').get().pending_proof,pending);
+});

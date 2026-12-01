@@ -479,6 +479,13 @@ for(const emptyHistory of [false,true]) test(`workerd retired import composes re
   const begin=await measured('VERIFY','begin',{exportId,lease});assert.equal(begin.value.activationAuthorized,false);assert.equal((await rpc('VERIFY','prepare',{exportId,lease})).ok,false);
   for(let revision=1;revision<=snaps.length;revision++){const next=await measured('VERIFY','next',{exportId,lease});assert.equal(next.value.revision,revision);}
   await measured('VERIFY','prepare',{exportId,lease});const verified=await measured('VERIFY','finish',{exportId,lease});assert.equal(verified.value.activationAuthorized,false);
+  // Earlier verifier journal entries are not rescanned by finish(). This
+  // limitation does not grant activation or establish complete retention.
+  const verifierJournal=await mf.getR2Bucket('JOURNAL','checkpoint-verifier'),verifierFirst=`retired-checkpoint-verifier/${schedulerObjectId}/${exportId}/00000001.json`,verifierFirstBody=await(await verifierJournal.get(verifierFirst)).text();
+  for(const replacement of [null,'altered']){
+   if(replacement===null)await verifierJournal.delete(verifierFirst);else await verifierJournal.put(verifierFirst,replacement);
+   const repeated=await rpc('VERIFY','finish',{exportId,lease});assert.equal(repeated.ok,true,repeated.error);assert.equal(repeated.result.restoreAuthorized,false);assert.equal(repeated.result.activationAuthorized,false);await verifierJournal.put(verifierFirst,verifierFirstBody);
+  }
   const proof=verified.value.proof,parsed=JSON.parse(proof);assert.equal(parsed[1],schedulerObjectId);assert.equal(await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},checkpointKeys.publicKey,Buffer.from(parsed.at(-1).slice(18),'hex'),new TextEncoder().encode(JSON.stringify(parsed.slice(0,-1)))),true);
   assert.equal((await rpc('SEAL','seal',{lease,proof})).ok,false);
   assert.equal((await rpc('CHECKPOINT','complete',{lease,exportId})).ok,false);
@@ -489,7 +496,17 @@ for(const emptyHistory of [false,true]) test(`workerd retired import composes re
   assert.equal((await rpc('CHECKPOINT','complete',{lease,exportId})).ok,false);
   await schedulerStorage.exec('UPDATE schedules SET next_due=43');assert.equal((await rpc('SEAL','seal',{lease,proof})).ok,false);await schedulerStorage.exec('UPDATE schedules SET next_due=42');
   const seal=await measured('SEAL','seal',{lease,proof});assert.equal(seal.value.sealed,true);const observed=await measured('SEALED','observe',{exportId});assert.equal(observed.value.preparedSeq,prepared.value.seq);assert.equal(observed.value.preparedHead,prepared.value.head);
+  // Model an interruption after the seal journal write but before its local SQL transaction.
+  // Only the identical retained record may be reconciled under the still-prepared lease.
+  const sealKey=prefix+'00000003.json',sealJournal=await(await journal.get(sealKey)).text();
+  await schedulerStorage.exec('DROP TABLE v2_retired_seal');
+  await journal.put(sealKey,sealJournal+' ');assert.equal((await rpc('SEAL','seal',{lease,proof})).ok,false);
+  await journal.put(sealKey,sealJournal);await journal.put(prefix+'00000004.json','later');assert.equal((await rpc('SEAL','seal',{lease,proof})).ok,false);await journal.delete(prefix+'00000004.json');
+  assert.equal((await rpc('SEAL','seal',{lease,proof})).ok,true);
+  assert.deepEqual((await rpc('SEALED','observe',{exportId})).result,observed.value);
+  assert.equal((await rpc('SEAL','seal',{lease,proof})).ok,true);
   const completed=await measured('CHECKPOINT','complete',{lease,exportId});assert.equal(completed.value.completed,true);assert.equal(completed.value.restoreAuthorized,false);
+  assert.equal((await rpc('SEAL','seal',{lease,proof})).ok,false); // Prepared-only retry is closed after control completion.
   const controlArchive=await mf.getR2Bucket('CONTROL_ARCHIVE','control-real'),preparedKey=`v2-control/control/${String(prepared.value.seq).padStart(16,'0')}.json`,preparedEvent=await(await controlArchive.get(preparedKey)).text();
   await controlArchive.delete(preparedKey);assert.equal((await rpc('GENESIS','begin',{lease,exportId})).ok,false);assert.equal((await rpc('CHECKPOINT','complete',{lease,exportId})).ok,false);await controlArchive.put(preparedKey,preparedEvent);
   assert.equal((await rpc('GENESIS','current',{lease,exportId})).ok,false);
@@ -497,12 +514,39 @@ for(const emptyHistory of [false,true]) test(`workerd retired import composes re
   await controlStorage.exec('UPDATE v2_control SET state=? WHERE id=1',controlPreparedState);assert.equal((await rpc('GENESIS','begin',{lease,exportId})).ok,false);await controlStorage.exec('UPDATE v2_control SET state=? WHERE id=1',controlFinalState);
   const genesisBegin=(await measured('GENESIS','begin',{lease,exportId})).value;assert.equal(genesisBegin.activationAuthorized,false);
   const genesisStorage=await mf.unsafeGetDurableObjectStorage('retired-genesis','RetiredHistoryGenesis',{name:schedulerObjectId}),pendingGenesis=[...(await genesisStorage.exec('SELECT state FROM retired_history_genesis WHERE id=1'))][0].state;
+  // Model a lost response before the genesis SQL write: the exact pending record
+  // can be reused, but an altered or extra retained record must fail closed.
+  const genesisJournal=await mf.getR2Bucket('JOURNAL','retired-genesis'),genesisPrefix=`retired-history-genesis/${schedulerObjectId}/`,genesis0=await(await genesisJournal.get(genesisPrefix+'0.json')).text();
+  await genesisStorage.exec('DELETE FROM retired_history_genesis WHERE id=1');
+  await genesisJournal.put(genesisPrefix+'0.json',genesis0+' ');assert.equal((await rpc('GENESIS','begin',{lease,exportId})).ok,false);
+  await genesisJournal.put(genesisPrefix+'0.json',genesis0);await genesisJournal.put(genesisPrefix+'2.json','unexpected');assert.equal((await rpc('GENESIS','begin',{lease,exportId})).ok,false);
+  await genesisJournal.delete(genesisPrefix+'2.json');assert.equal((await rpc('GENESIS','begin',{lease,exportId})).ok,true);
+  assert.equal([...(await genesisStorage.exec('SELECT state FROM retired_history_genesis WHERE id=1'))][0].state,pendingGenesis);
   await schedulerStorage.exec('UPDATE schedules SET next_due=43');assert.equal((await rpc('GENESIS','commit',{lease,exportId})).ok,false);await schedulerStorage.exec('UPDATE schedules SET next_due=42');
   const genesisCommit=(await measured('GENESIS','commit',{lease,exportId})).value;assert.equal(genesisCommit.revision,snaps.length);assert.equal(genesisCommit.restoreAuthorized,false);
   const genesisCurrent=(await measured('GENESIS','current',{lease,exportId})).value;assert.deepEqual(genesisCurrent,genesisCommit);assert.equal((await rpc('GENESIS','current',{lease:{...lease,capability:'cap:v1:'+'f'.repeat(64)},exportId})).ok,false);
+  const retainedGenesis1=await(await genesisJournal.get(genesisPrefix+'1.json')).text();
+  await genesisJournal.delete(genesisPrefix+'0.json');assert.equal((await rpc('GENESIS','current',{lease,exportId})).ok,false);await genesisJournal.put(genesisPrefix+'0.json',genesis0);
+  await genesisJournal.delete(genesisPrefix+'1.json');assert.equal((await rpc('GENESIS','current',{lease,exportId})).ok,false);await genesisJournal.put(genesisPrefix+'1.json',retainedGenesis1);
   await controlArchive.put(preparedKey,preparedEvent+' ');assert.equal((await rpc('GENESIS','current',{lease,exportId})).ok,false);await controlArchive.put(preparedKey,preparedEvent);
-  await genesisStorage.exec('UPDATE retired_history_genesis SET state=? WHERE id=1',pendingGenesis);assert.equal((await rpc('GENESIS','current',{lease,exportId})).ok,false);assert.deepEqual((await rpc('GENESIS','commit',{lease,exportId})).result,genesisCommit);
+  await genesisStorage.exec('UPDATE retired_history_genesis SET state=? WHERE id=1',pendingGenesis);assert.equal((await rpc('GENESIS','current',{lease,exportId})).ok,false);
+  const genesis1=await(await genesisJournal.get(genesisPrefix+'1.json')).text();
+  await genesisJournal.put(genesisPrefix+'1.json',genesis1+' ');assert.equal((await rpc('GENESIS','commit',{lease,exportId})).ok,false);
+  await genesisJournal.put(genesisPrefix+'1.json',genesis1);assert.deepEqual((await rpc('GENESIS','commit',{lease,exportId})).result,genesisCommit);
   const exportBucket=await mf.getR2Bucket('EXPORT_ARCHIVE','export-real'),manifestKey=`retired-scheduler-export/${exportId}/manifest.json`,manifest=await(await exportBucket.get(manifestKey)).text();await exportBucket.put(manifestKey,'changed');assert.equal((await rpc('GENESIS','current',{lease,exportId})).ok,false);await exportBucket.put(manifestKey,manifest);
+  // current() observes the seal and final page, but does not scan earlier pages.
+  // An explicit replay checks every retained page and its linked cursor.
+  const replay=async()=>{let page=await rpc('EXPORT','readStart',{exportId});if(!page.ok)return page;for(let i=0;i<snaps.length;i++){page=await rpc('EXPORT','readNext',{exportId,cursor:page.result.cursor});if(!page.ok)return page;assert.equal(page.result.record.revision,i+1);}return page;};
+  assert.equal((await replay()).ok,true);
+  for(const part of ['revision-000001','accepted-000001']){
+   const key=`retired-scheduler-export/${exportId}/${part}.json`,original=await(await exportBucket.get(key)).text();
+   for(const replacement of [null,'altered']){
+    if(replacement===null)await exportBucket.delete(key);else await exportBucket.put(key,replacement);
+    const observed=await rpc('GENESIS','current',{lease,exportId});assert.equal(observed.ok,true,observed.error);assert.equal(observed.result.restoreAuthorized,false);assert.equal(observed.result.activationAuthorized,false);
+    assert.equal((await replay()).ok,false);await exportBucket.put(key,original);
+   }
+  }
+  assert.equal((await replay()).ok,true);
   assert.equal((await rpc('SCHEDULER','next',{lease})).ok,false);await schedulerStorage.exec('DROP TABLE v2_retired_seal');assert.equal((await rpc('GENESIS','current',{lease,exportId})).ok,false);assert.equal((await rpc('SCHEDULER','status',{lease})).ok,false);assert.equal((await rpc('CHECKPOINT','complete',{lease,exportId})).ok,false);assert.equal((await rpc('RESTORE','acquire',{id:'restore',expectedRevision:1,expectedDigest:authority.result.digest})).ok,false);
  } finally {if(mf)await mf.dispose();await rm(dir,{recursive:true,force:true});}
 });
