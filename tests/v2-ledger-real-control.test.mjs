@@ -42,7 +42,7 @@ for (const pausePoint of ['ledger snapshot','authority event']) test(`real Opera
  const ledgerStore=storage(),ledgerArchive=bucket(),ledger=exactLedger(new V2Ledger(ledgerStore,gate,authority,ledgerArchive,namespace,stateKey,privateKey));
  const vault=await control.beginVault({id:'v',kind:'vault-v2-mutation',capability:'cap:v1:'+'b'.repeat(64)});await ledger.bootstrapEmpty(vault);await control.finishVault(vault);
  const issuer=await control.beginIssuer({id:'i',kind:'issuer-v2-dispatch',capability:'cap:v1:'+'c'.repeat(64)});
- const baseAttempt={jobId:'job',path:'path',version:1,accountId:'a'.repeat(32),serviceTokenId:'b'.repeat(36),admission:issuer};
+ const baseAttempt={jobId:'job',path:'path',version:1,accountId:'a'.repeat(32),serviceTokenId:'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',admission:issuer};
  await reserve(ledger,baseAttempt); const attempt=await claimArgs(ledger,baseAttempt);
  const target=pausePoint==='ledger snapshot'?ledgerArchive:authorityArchive,put=target.put;let pauseOnce=true;
  target.put=async(k,v,o)=>{const r=await put(k,v,o);if(pauseOnce && k.endsWith('0000000000000002.json')){pauseOnce=false;await control.pause();}return r;};
@@ -118,7 +118,7 @@ test('lost dirty completion response reconciles exact revision after restart and
  const ledgerStore=storage(),ledgerArchive=bucket();let ledger=exactLedger(new V2Ledger(ledgerStore,gate,authority,ledgerArchive,namespace,stateKey,privateKey));
  const vault=await control.beginVault({id:'genesis',kind:'vault-v2-mutation',capability:'cap:v1:'+'e'.repeat(64)});await ledger.bootstrapEmpty(vault);await control.finishVault(vault);
  const issuer=await control.beginIssuer({id:'issuer',kind:'issuer-v2-dispatch',capability:'cap:v1:'+'c'.repeat(64)});
- const baseAttempt={jobId:'job',path:'p',version:1,accountId:'a'.repeat(32),serviceTokenId:'b'.repeat(36),admission:issuer};
+ const baseAttempt={jobId:'job',path:'p',version:1,accountId:'a'.repeat(32),serviceTokenId:'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',admission:issuer};
  await reserve(ledger,baseAttempt);const attempt=await claimArgs(ledger,baseAttempt);
  assert.equal(await ledger.claimIssue(attempt),true); // caller loses this acknowledgement
  await control.pause();ledger=exactLedger(new V2Ledger(ledgerStore,gate,authority,ledgerArchive,namespace,stateKey,privateKey));
@@ -151,7 +151,7 @@ test('never-issued proof remains under exclusive Vault admission and rejects cla
  await assert.rejects(ledger.fenceNeverIssued({admission:vault,path:'p',jobId:'other',version:1}),/fence differs/);
  await control.finishVault(vault);
  const issuer=await control.beginIssuer({id:'i',kind:'issuer-v2-dispatch',capability:'cap:v1:'+'b'.repeat(64)});
- const blocked={admission:issuer,jobId:'job',path:'p',version:1,accountId:'a'.repeat(32),serviceTokenId:'b'.repeat(36)};
+ const blocked={admission:issuer,jobId:'job',path:'p',version:1,accountId:'a'.repeat(32),serviceTokenId:'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'};
  await assert.rejects(ledger.claimIssue(await claimArgs(ledger,blocked)),/fenced/);
  await assert.rejects(ledger.claimIssue(await claimArgs(ledger,{...blocked,jobId:'other'})),/fenced/);
  const allowed={...blocked,jobId:'job2',path:'p2'};await reserve(ledger,allowed);await ledger.claimIssue(await claimArgs(ledger,allowed));await control.finishIssuer(issuer);
@@ -223,7 +223,7 @@ test('interrupted absence journal resumes exactly without treating provider outc
  assert.equal((await f.control.status()).outstanding,1);
 });
 test('absence fence cannot overtake an in-flight or already committed issuer step',async()=>{
- const f=await absenceFixture(),base={admission:f.issuer,jobId:'job',path:'p',version:1,accountId:'a'.repeat(32),serviceTokenId:'b'.repeat(36)};
+ const f=await absenceFixture(),base={admission:f.issuer,jobId:'job',path:'p',version:1,accountId:'a'.repeat(32),serviceTokenId:'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'};
  await reserve(f.ledger,base);const attempt=await claimArgs(f.ledger,base);
  let entered,release;const arrived=new Promise(r=>{entered=r;}),wait=new Promise(r=>{release=r;}),put=f.ledgerArchive.put;
  f.ledgerArchive.put=async(k,v,o)=>{if(k.endsWith('0000000000000002.json')){entered();await wait;}return put(k,v,o);};
@@ -238,7 +238,7 @@ test('absence fence cannot overtake an in-flight or already committed issuer ste
 });
 
 test('a no-op issuer retry is still journaled and cannot be mistaken for absence',async()=>{
- const f=await absenceFixture(),base={admission:f.issuer,jobId:'job',path:'p',version:1,accountId:'a'.repeat(32),serviceTokenId:'b'.repeat(36)};
+ const f=await absenceFixture(),base={admission:f.issuer,jobId:'job',path:'p',version:1,accountId:'a'.repeat(32),serviceTokenId:'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'};
  await reserve(f.ledger,base);await f.ledger.claimIssue(await claimArgs(f.ledger,base));
  const retry=await claimArgs(f.ledger,base);assert.equal(await f.ledger.claimIssue(retry),false);
  await f.control.pause();

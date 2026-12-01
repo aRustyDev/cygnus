@@ -32,7 +32,7 @@ function fixture() {
   return {ledger:exactLedger(ledger),storage,db,bucket,gate,history,archive,rebaseForTest(stateDigest){head={...head,stateDigest};},accept(a){accepted=a;},fail(){failRecord=true;},recover(){failRecord=false;},loseAck(){loseAck=true;},pause(){paused=true;},resume(){paused=false;}};
 }
 const publication={operationId:'one',path:'p',version:1,itemId:'item',digest:mac};
-const attempt={jobId:'job',path:'p',version:2,accountId:'a'.repeat(32),serviceTokenId:'b'.repeat(36)};
+const attempt={jobId:'job',path:'p',version:2,accountId:'a'.repeat(32),serviceTokenId:'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'};
 test('publication history, deletion and high-water remain coupled to held admission',async()=>{
   const f=fixture(),l=f.ledger; await l.bootstrapEmpty(vault);
   await l.preparePublication({...publication,admission:vault});
@@ -49,6 +49,16 @@ async function capacity(l,a=attempt){const expectedRevision=await l.nextRevision
 async function claimArgs(l,a=attempt){return {...a,admission:issuer,expectedRevision:await l.nextRevision({admission:issuer}),intentDigest:intent('claim',a.jobId,a.path,a.version,a.accountId.toLowerCase(),a.serviceTokenId.toLowerCase())};}
 async function receiptArgs(l){return {jobId:'job',digest:mac,admission:issuer,expectedRevision:await l.nextRevision({admission:issuer}),intentDigest:intent('receipt','job',mac)};}
 async function completeArgs(l){return {jobId:'job',admission:issuer,expectedRevision:await l.nextRevision({admission:issuer}),intentDigest:intent('complete','job')};}
+test('a malformed service token ID cannot create an unrecoverable issuer claim',async()=>{
+  const f=fixture(),l=f.ledger;await l.bootstrapEmpty(vault);f.accept(issuer);await capacity(l);
+  const claim=await claimArgs(l),before=await l.nextRevision({admission:issuer});
+  for(const malformed of ['b'.repeat(36),'bbbbbbbbbbbb-bbbb-bbbb-bbbbbbbbbbbb','-'.repeat(36)])
+    await assert.rejects(l.claimIssue({...claim,serviceTokenId:malformed}),/invalid issue claim/);
+  assert.equal(await l.nextRevision({admission:issuer}),before);
+  assert.equal(f.storage.sql.exec('SELECT COUNT(*) AS n FROM ledger_attempts').one().n,0);
+  assert.equal(await l.claimIssue({...claim,serviceTokenId:claim.serviceTokenId.toUpperCase()}),true);
+  assert.equal(f.storage.sql.exec('SELECT token_id FROM ledger_attempts').one().token_id,attempt.serviceTokenId);
+});
 test('one-use issuer attempt remains fenced even on retry, receipt precedes settlement',async()=>{
   const f=fixture(),l=f.ledger;await l.bootstrapEmpty(vault);await l.preparePublication({...publication,admission:vault});await l.completePublication({...publication,admission:vault});
   f.accept(issuer);await capacity(l);assert.equal(await l.claimIssue(await claimArgs(l)),true);assert.equal(await l.claimIssue(await claimArgs(l)),false);
@@ -156,7 +166,7 @@ test('multiple reservations cannot overbook completion slots; failed reservation
 
 test('multiple durable reservations hold independent row and byte headroom',async()=>{
   const f=fixture(),l=f.ledger;await l.bootstrapEmpty(vault);f.accept(issuer);
-  const second={jobId:'job2',path:'p2',version:1,accountId:'c'.repeat(32),serviceTokenId:'d'.repeat(36)};
+  const second={jobId:'job2',path:'p2',version:1,accountId:'c'.repeat(32),serviceTokenId:'dddddddd-dddd-dddd-dddd-dddddddddddd'};
   await capacity(l);await capacity(l,second);
   let slots=f.db.prepare('SELECT count(*) AS n,sum(attempt_slot) AS a,sum(publication_slot) AS p,sum(receipt_slots) AS r,sum(remaining) AS bytes FROM ledger_capacity_reservations').get();
   assert.deepEqual({...slots},{n:2,a:2,p:2,r:10,bytes:65536});

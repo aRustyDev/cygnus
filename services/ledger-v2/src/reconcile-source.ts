@@ -236,7 +236,7 @@ export function validateTargetIdentifiers(input:{operationsSnapshot:string;vault
       if ('item_id' in row && !text(row.item_id)) fail('target item ID unavailable');
       if ('admission_id' in row && !text(row.admission_id)) fail('target admission ID unavailable');
       if ('account_id' in row && (typeof row.account_id!=='string' || !/^[0-9a-f]{32}$/.test(row.account_id))) fail('target issuer account unavailable');
-      if ('token_id' in row && (typeof row.token_id!=='string' || !/^[0-9a-f-]{36}$/.test(row.token_id))) fail('target issuer token unavailable');
+      if ('token_id' in row && (typeof row.token_id!=='string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(row.token_id))) fail('target issuer token unavailable');
       if (name==='paths' && row.managed===1 && (typeof row.path!=='string' || !/^[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/.test(row.path))) fail('target managed path unavailable');
     }
   }

@@ -74,6 +74,13 @@ test('token state is retained in capture but unsupported identity import stays c
   assert.throws(()=>reconcileLegacySource(f.encode()),/unsupported unresolved token writers/);
   f.operations.token_writers=[];f.operations.token_registry=[];assert.throws(()=>planLegacyLedgerImport(f.encode()),/unsupported identity token state import/);
 });
+test('source preflight rejects token identifiers the v2 issuer cannot use',()=>{
+  const f=fixture();
+  f.operations.issuer_attempts.push({job_id:'job',path:'p',account_id:'a'.repeat(32),token_id:'b'.repeat(36),admission_id:'issuer:job',created_at:'2026-01-01',settled:1,version:2});
+  assert.throws(()=>validateTargetIdentifiers(f.encode()),/target issuer token unavailable/);
+  f.operations.issuer_attempts[0].token_id='bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+  assert.doesNotThrow(()=>validateTargetIdentifiers(f.encode()));
+});
 test('signed inventory parser rejects unexpected fields instead of retaining their contents',()=>{
   const f=fixture();f.vault.versions[0].extra_secret='never-include-this';
   assert.throws(()=>planLegacyLedgerImport(f.encode()),error=>/schema differs/.test(String(error)) && !String(error).includes('never-include-this'));

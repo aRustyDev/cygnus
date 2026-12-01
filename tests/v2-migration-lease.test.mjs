@@ -437,7 +437,7 @@ test('target identifier limits reject inaccessible paths, items and operations',
    assert.throws(()=>validateTargetIdentifiers(changed(table,column,'a'.repeat(129),ops)),/target operation ID/);
    for(const bad of ['bad_id','bad id',''])assert.throws(()=>validateTargetIdentifiers(changed(table,column,bad,ops)),/target operation ID/);
  }
- const withAttempt=job=>{const copy=structuredClone(bundle),data=JSON.parse(copy.operationsSnapshot);data[1].find(([name])=>name==='issuer_attempts')[1].push({job_id:job,path:'managed/example',account_id:'a'.repeat(32),token_id:'b'.repeat(36),admission_id:'issuer',created_at:'2026-01-01T00:00:00.000Z',settled:1,version:1});copy.operationsSnapshot=JSON.stringify(data);return copy;};
+ const withAttempt=job=>{const copy=structuredClone(bundle),data=JSON.parse(copy.operationsSnapshot);data[1].find(([name])=>name==='issuer_attempts')[1].push({job_id:job,path:'managed/example',account_id:'a'.repeat(32),token_id:'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',admission_id:'issuer',created_at:'2026-01-01T00:00:00.000Z',settled:1,version:1});copy.operationsSnapshot=JSON.stringify(data);return copy;};
  assert.doesNotThrow(()=>validateTargetIdentifiers(withAttempt('a'.repeat(121))));
  assert.throws(()=>validateTargetIdentifiers(withAttempt('a'.repeat(122))),/target issuer ID/);
  for(const [table,ops] of [['versions',false],['vault_publications',true]]) {

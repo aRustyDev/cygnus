@@ -652,7 +652,7 @@ export class V2Ledger {
     },input.expectedRevision,undefined,false,action);
   }
   async claimIssue(input: WithAdmission<Attempt & {expectedRevision:number;intentDigest:string}>): Promise<boolean> {
-    if (!input || input.admission?.kind !== 'issuer-v2-dispatch' || !name(input.jobId) || !name(input.path) || !version(input.version) || !version(input.expectedRevision) || !/^[0-9a-f]{32}$/i.test(input.accountId) || !/^[0-9a-f-]{36}$/i.test(input.serviceTokenId)) fail('invalid issue claim');
+    if (!input || input.admission?.kind !== 'issuer-v2-dispatch' || !name(input.jobId) || !name(input.path) || !version(input.version) || !version(input.expectedRevision) || typeof input.accountId !== 'string' || !/^[0-9a-f]{32}$/i.test(input.accountId) || typeof input.serviceTokenId !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(input.serviceTokenId)) fail('invalid issue claim');
     const action=await this.#intent('claim',input.jobId,[input.path,input.version,input.accountId.toLowerCase(),input.serviceTokenId.toLowerCase()],input.intentDigest);
     return this.#run(input.admission,true,()=>{
       const sql=this.storage.sql, account=input.accountId.toLowerCase(), token=input.serviceTokenId.toLowerCase();

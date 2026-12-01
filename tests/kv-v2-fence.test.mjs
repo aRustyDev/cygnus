@@ -549,7 +549,7 @@ test('real Vault, ledger and Ops persist cancellation tombstone against delayed 
   assert.equal(f.db.prepare('SELECT job_id FROM quarantined_paths WHERE path=?').get('managed').job_id,'job');
   await assert.rejects(rotation.reserveRotation({path:'managed',jobId:'next'}),/quarantined/);
   const admission=await control.beginIssuer({id:'late-issuer',kind:'issuer-v2-dispatch',capability:'cap:v1:'+'a'.repeat(64)});
-  const accountId='a'.repeat(32), serviceTokenId='b'.repeat(36);
+  const accountId='a'.repeat(32), serviceTokenId='bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
   const intentDigest='sha256:'+createHash('sha256').update(JSON.stringify(['cygnus.v2-issuer-ledger-intent.v1','claim','job','managed',1,accountId,serviceTokenId])).digest('hex');
   await assert.rejects(ledger.claimIssue({admission,path:'managed',jobId:'job',version:1,accountId,serviceTokenId,expectedRevision:await ledger.nextRevision({admission}),intentDigest}),/fenced/);
 });
@@ -642,7 +642,7 @@ test('malformed audit acknowledgements are rejected before dirtying the Vault', 
 test('Vault promotion integrates with the current real issuer-capacity ledger and authority', async () => {
   const {f,control,ledger,ledgerStore}=await actualLedgerFixture(), items=new Map();
   const rotation=new RotationKVV2({}, {VAULT:{getByName:()=>f.vault}}), receipts=new IssuerKVV2({}, {VAULT:{getByName:()=>f.vault}});
-  const path='managed',jobId='job',version=1,accountId='a'.repeat(32),serviceTokenId='b'.repeat(36);
+  const path='managed',jobId='job',version=1,accountId='a'.repeat(32),serviceTokenId='bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
   await rotation.markManaged({path,requestId:'manage'});await rotation.reserveRotation({path,jobId});
   const admission=await control.beginIssuer({id:'issuer:job',kind:'issuer-v2-dispatch',capability:'cap:v1:'+'a'.repeat(64)});
   const intent=(step,...fields)=>'sha256:'+createHash('sha256').update(JSON.stringify(['cygnus.v2-issuer-ledger-intent.v1',step,jobId,...fields])).digest('hex');
@@ -816,7 +816,7 @@ test('issuer preflight rejects a missing or mismatched Vault reconciliation key 
 test('maintenance fences a delayed managed publication against issuer-owned ledger capacity', async () => {
   const {f,control,ledger}=await actualLedgerFixture(true),items=new Map();
   const rotation=new RotationKVV2({}, {VAULT:{getByName:()=>f.vault}}),receipts=new IssuerKVV2({}, {VAULT:{getByName:()=>f.vault}});
-  const path='managed',jobId='job',version=1,accountId='a'.repeat(32),serviceTokenId='b'.repeat(36);
+  const path='managed',jobId='job',version=1,accountId='a'.repeat(32),serviceTokenId='bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
   await rotation.markManaged({path,requestId:'manage'});await rotation.reserveRotation({path,jobId});
   const admission=await control.beginIssuer({id:'issuer:job',kind:'issuer-v2-dispatch',capability:'cap:v1:'+'a'.repeat(64)});
   const intent=(step,...fields)=>'sha256:'+createHash('sha256').update(JSON.stringify(['cygnus.v2-issuer-ledger-intent.v1',step,jobId,...fields])).digest('hex');
@@ -855,7 +855,7 @@ test('issuer capability is bound to the exact Vault job for proof, receipt and r
 test('actual dispatch, Vault, authorities and Operations reconcile a lost receipt delivery after restart', async () => {
   const {f,control,ledger}=await actualLedgerFixture(true),jobId='11111111-1111-4111-8111-111111111111',path='managed',version=1;
   const rotation=new RotationKVV2({}, {VAULT:{getByName:()=>f.vault}});await rotation.markManaged({path,requestId:'manage'});await rotation.reserveRotation({path,jobId});
-  const issuance={jobId,path,version,accountId:'a'.repeat(32),serviceTokenId:'b'.repeat(36),probeUrl:'https://probe.example/',previousExpiresAt:Date.now()+3600000,refreshSeconds:300};
+  const issuance={jobId,path,version,accountId:'a'.repeat(32),serviceTokenId:'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',probeUrl:'https://probe.example/',previousExpiresAt:Date.now()+3600000,refreshSeconds:300};
   let state,providerCalls=0,delayedReceipt,durableDigest;
   const storage={async get(){return structuredClone(state);},async put(_key,value){state=structuredClone(value);}};
   const env={DISPATCH_ENABLED:'true',OPERATIONS_RESTORE:{pause:control.pause.bind(control),status:control.status.bind(control)},
