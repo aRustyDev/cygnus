@@ -90,10 +90,16 @@ async function jobTags(key: CryptoKey, row: JobRow): Promise<{ identity: string;
 }
 
 export class SchedulerHistoryTarget {
-  constructor(private storage: Storage, private archive: Archive, private config: TargetConfig) {
-    storage.sql.exec('CREATE TABLE IF NOT EXISTS scheduler_target_import (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL)');
-    storage.sql.exec('CREATE TABLE IF NOT EXISTS scheduler_target_jobs (job_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, ordinal INTEGER NOT NULL, identity_tag TEXT NOT NULL, payload_tag TEXT NOT NULL, segment_commitment TEXT NOT NULL, previous_commitment TEXT)');
-    storage.sql.exec('CREATE TABLE IF NOT EXISTS scheduler_target_lookup (id INTEGER PRIMARY KEY CHECK (id=1), state TEXT NOT NULL, mac TEXT NOT NULL)');
+  constructor(private storage: Storage, private archive: Archive, private config: TargetConfig, initialize=true) {
+    if(initialize) this.initializeSchema();
+  }
+  initializeSchema(check?:()=>void):void {
+    this.storage.transactionSync(()=>{
+      this.storage.sql.exec('CREATE TABLE IF NOT EXISTS scheduler_target_import (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL)');
+      this.storage.sql.exec('CREATE TABLE IF NOT EXISTS scheduler_target_jobs (job_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, ordinal INTEGER NOT NULL, identity_tag TEXT NOT NULL, payload_tag TEXT NOT NULL, segment_commitment TEXT NOT NULL, previous_commitment TEXT)');
+      this.storage.sql.exec('CREATE TABLE IF NOT EXISTS scheduler_target_lookup (id INTEGER PRIMARY KEY CHECK (id=1), state TEXT NOT NULL, mac TEXT NOT NULL)');
+      check?.();
+    });
   }
   private state(): State | null {
     const row = this.storage.sql.exec('SELECT state FROM scheduler_target_import WHERE id = 1').toArray()[0] as { state: string } | undefined;
@@ -131,10 +137,11 @@ export class SchedulerHistoryTarget {
     if (verified.records.length !== 1 || verified.records[0].revision !== state.revision) fail('archive revision differs');
     return { commitment: verified.commitment, snapshot: parseSnapshot(verified.records[0].snapshot) };
   }
-  private cas(before: State, after: State): void {
+  private cas(before: State, after: State, check?:()=>void): void {
     this.storage.transactionSync(() => {
       if (JSON.stringify(this.state()) !== JSON.stringify(before)) fail('import cursor changed');
       this.storage.sql.exec('UPDATE scheduler_target_import SET state = ? WHERE id = 1', JSON.stringify(after));
+      check?.();
     });
   }
   async preflightBegin():Promise<boolean> {
@@ -143,7 +150,7 @@ export class SchedulerHistoryTarget {
     if(this.storage.sql.exec('SELECT job_id FROM scheduler_target_jobs LIMIT 1').toArray().length) fail('target index is not empty');
     return true;
   }
-  async begin(): Promise<void> {
+  async begin(check?:()=>void): Promise<void> {
     const config = await this.trusted();
     // Validate key and all codec identity fields before persisting anything.
     await createSchedulerHistorySegment({ sourceNamespace: config.sourceNamespace, targetNamespace: config.targetNamespace, migrationId: config.migrationId,
@@ -154,16 +161,18 @@ export class SchedulerHistoryTarget {
       if (this.storage.sql.exec('SELECT job_id FROM scheduler_target_jobs LIMIT 1').toArray().length) fail('target index is not empty');
       const state: State = { config, phase: 'segments', revision: 1, previous: null, pending: null, jobCount: 0, cursor: 0 };
       this.storage.sql.exec('INSERT INTO scheduler_target_import (id, state) VALUES (1, ?)', JSON.stringify(state));
+      check?.();
     });
   }
-  async importRevision(expectedRevision: number): Promise<void> {
+  async importRevision(expectedRevision: number, check?:()=>void): Promise<void> {
     const state = this.current(await this.trusted());
     if (state.phase !== 'segments' || state.revision !== expectedRevision) fail('import revision unavailable');
     const segment = await this.segment(state);
     if (state.revision === state.config.end && segment.commitment !== state.config.finalCommitment) fail('final commitment differs');
-    this.cas(state, { ...state, phase: 'indexing', pending: segment.commitment, jobCount: segment.snapshot.jobs.length, cursor: 0 });
+    this.cas(state, { ...state, phase: 'indexing', pending: segment.commitment, jobCount: segment.snapshot.jobs.length, cursor: 0 },check);
   }
-  async indexBatch(expectedRevision: number, limit = MAX_BATCH): Promise<void> {
+  async indexBatch(expectedRevision: number, limit = MAX_BATCH, bound?:{rows:number;bytes:number}, check?:()=>void): Promise<void> {
+    if(bound && (!Number.isSafeInteger(bound.rows) || bound.rows<1 || bound.rows>2048 || !Number.isSafeInteger(bound.bytes) || bound.bytes<1 || bound.bytes>MAX_SNAPSHOT_BYTES)) fail('index bound invalid');
     const state = this.current(await this.trusted());
     if (state.phase !== 'indexing' || state.revision !== expectedRevision || !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_BATCH) fail('index batch unavailable');
     const segment = await this.segment(state);
@@ -178,10 +187,15 @@ export class SchedulerHistoryTarget {
         this.storage.sql.exec(`INSERT INTO scheduler_target_jobs VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(job_id) DO UPDATE SET revision=excluded.revision, ordinal=excluded.ordinal, payload_tag=excluded.payload_tag, segment_commitment=excluded.segment_commitment, previous_commitment=excluded.previous_commitment`,
           entry.row.id, state.revision, entry.ordinal, entry.identity, entry.payload, segment.commitment, state.previous);
       }
+      if(bound) {
+        const size=this.storage.sql.exec(`SELECT count(*) AS count,COALESCE(sum(length(CAST(job_id AS BLOB))+length(CAST(revision AS BLOB))+length(CAST(ordinal AS BLOB))+length(CAST(identity_tag AS BLOB))+length(CAST(payload_tag AS BLOB))+length(CAST(segment_commitment AS BLOB))+COALESCE(length(CAST(previous_commitment AS BLOB)),0)),0) AS bytes FROM (SELECT * FROM scheduler_target_jobs LIMIT ?)`,bound.rows+1).toArray()[0] as {count:number;bytes:number}|undefined;
+        if(!size || !Number.isSafeInteger(size.count) || size.count>bound.rows || !Number.isSafeInteger(size.bytes) || size.bytes>bound.bytes) fail('index observation capacity exceeded');
+      }
       const done = end === state.jobCount, last = state.revision === state.config.end;
       const after: State = done ? { ...state, phase: last ? 'indexed' : 'segments', revision: last ? state.revision : state.revision + 1,
         previous: last ? state.previous : segment.commitment, pending: last ? segment.commitment : null, jobCount: 0, cursor: 0 } : { ...state, cursor: end };
       this.storage.sql.exec('UPDATE scheduler_target_import SET state = ? WHERE id = 1', JSON.stringify(after));
+      check?.();
     });
   }
   async status(): Promise<{ phase: State['phase']; revision: number; cursor: number; evidenceScope: 'historical'; currentArchiveVerified: false; currentSourceVerified: false; activationAuthorized: false; restoreAuthorized: false }> {
@@ -205,12 +219,13 @@ export class SchedulerHistoryTarget {
        (value.candidate!==null && (!value.candidate || !Number.isSafeInteger(value.candidate.revision) || value.candidate.revision<1 || value.candidate.revision>=value.revision))) fail('lookup cursor invalid');
     return value;
   }
-  private async putLookup(before:{state:string;mac:string}|null, value:Lookup):Promise<void> {
+  private async putLookup(before:{state:string;mac:string}|null, value:Lookup,check?:()=>void):Promise<void> {
     const encoded=JSON.stringify(value); if(byteLength(encoded)>32_768) fail('lookup cursor oversized');
     const mac=await digest(await signingKey(this.config.key),'cygnus.scheduler-target.lookup-cursor.v1',[value]);
     this.storage.transactionSync(()=>{
       if(JSON.stringify(this.lookupRow())!==JSON.stringify(before)) fail('lookup cursor changed');
       this.storage.sql.exec('INSERT INTO scheduler_target_lookup VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state,mac=excluded.mac',encoded,mac);
+      check?.();
     });
   }
   async preflightBeginLookup(input:{id:string;jobId:string}):Promise<boolean> {
@@ -224,16 +239,16 @@ export class SchedulerHistoryTarget {
     }
     return true;
   }
-  async beginLookup(input:{id:string;jobId:string}):Promise<void> {
+  async beginLookup(input:{id:string;jobId:string},check?:()=>void):Promise<void> {
     if(!await this.preflightBeginLookup(input)) return;
     const config=await this.trusted(), before=this.lookupRow();
-    await this.putLookup(before,{config,id:input.id,jobId:input.jobId,revision:1,previous:null,candidate:null,phase:'walking'});
+    await this.putLookup(before,{config,id:input.id,jobId:input.jobId,revision:1,previous:null,candidate:null,phase:'walking'},check);
   }
   async preflightLookupNext(input:{id:string;jobId:string;expectedRevision:number}):Promise<void> {
     const config=await this.trusted(), state=this.current(config), lookup=await this.lookupState(config);
     if(state.phase!=='indexed' || !input || typeof input.id!=='string' || typeof input.jobId!=='string' || !Number.isSafeInteger(input.expectedRevision) || input.id!==lookup.id || input.jobId!==lookup.jobId || lookup.phase!=='walking' || input.expectedRevision!==lookup.revision) fail('lookup cursor differs');
   }
-  async lookupNext(input:{id:string;jobId:string;expectedRevision:number}):Promise<void> {
+  async lookupNext(input:{id:string;jobId:string;expectedRevision:number},check?:()=>void):Promise<void> {
     const config=await this.trusted(), state=this.current(config), before=this.lookupRow(), lookup=await this.lookupState(config);
     if(state.phase!=='indexed' || !input || input.id!==lookup.id || input.jobId!==lookup.jobId || lookup.phase!=='walking' || input.expectedRevision!==lookup.revision) fail('lookup cursor differs');
     const revision=lookup.revision, previous=lookup.previous;
@@ -248,7 +263,7 @@ export class SchedulerHistoryTarget {
     const last=revision===config.end;
     if(last && segment.commitment!==config.finalCommitment) fail('final commitment differs');
     if(JSON.stringify(this.current(await this.trusted()))!==JSON.stringify(state)) fail('history chain changed');
-    await this.putLookup(before,{...lookup,revision:revision+1,previous:segment.commitment,candidate,phase:last?'complete':'walking'});
+    await this.putLookup(before,{...lookup,revision:revision+1,previous:segment.commitment,candidate,phase:last?'complete':'walking'},check);
   }
   async lookupStatus(input:{id:string;jobId:string}):Promise<{id:string;jobId:string;phase:'walking'|'complete';nextRevision:number|null;job?:unknown|null;coverage:'anchored-revision-range';throughRevision:number;currentArchiveVerified:false;currentSourceVerified:false;absenceAuthoritative:false;activationAuthorized:false;restoreAuthorized:false}> {
     const config=await this.trusted(), state=this.current(config), row=this.lookupRow(), lookup=await this.lookupState(config);

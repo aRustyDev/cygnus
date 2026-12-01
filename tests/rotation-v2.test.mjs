@@ -53,7 +53,8 @@ async function sqlFixture() {
     async list() { return new Map(); }, async getAlarm() { return null; }, async setAlarm() {}, async sync() {}, async getCurrentBookmark() { return 'z'; }, async onNextSessionRestoreBookmark() { return 'undo'; } };
   const calls = [], admissions = new Map(), env = { V2_OPERATIONS: { async begin({ id, kind, capability }) { assert.match(capability, /^cap:v1:[0-9a-f]{64}$/); calls.push(['begin', id]); const value={id,kind,epoch:1,capability}; admissions.set(id,{...value,state:'active'}); return value; }, async assertEpoch(input) { assert.match(input.capability, /^cap:v1:[0-9a-f]{64}$/); calls.push(['assert', input.id]); }, async finish(input) { assert.match(input.capability, /^cap:v1:[0-9a-f]{64}$/); calls.push(['finish', input.id]); admissions.get(input.id).state='completed'; }, async reconcile(input) { const row=admissions.get(input.id); if (!row) return {state:'absent'}; assert.equal(input.capability,row.capability); return {state:row.state,epoch:row.epoch}; } },
     DELTA_AUTHORITY: { async recordSchedulerDelta(input) { calls.push(['record', input]); return { revision: input.revision, digest: 'hmac-sha256:v2:' + 'd'.repeat(64) }; } }, RESTORE_CONTROL: {} };
-  let init; const ctx = { storage, blockConcurrencyWhile(fn) { init = fn(); }, abort(reason) { throw new Error(reason); } };
+  Object.assign(env,{INDEX_OBSERVATION_KEY:Buffer.alloc(32,22).toString('base64'),RESTORE_OBSERVATION_KEY:Buffer.alloc(32,23).toString('base64')});
+  let init; const ctx = { storage, id:{toString(){return 'c'.repeat(64);}}, blockConcurrencyWhile(fn) { init = fn(); }, abort(reason) { throw new Error(reason); } };
   const scheduler = new RotationSchedulerV2(ctx, env); await init;
   return { db, storage, env, calls, scheduler };
 }
@@ -103,7 +104,7 @@ test('v2 starts closed and v1 state cannot be adopted as a v2 namespace', async 
   f.db.exec('DROP TABLE v2_scheduler_control; DROP TABLE v2_scheduler_dirty; DROP TABLE v2_scheduler_outbox; DROP TABLE v2_scheduler_bootstrap');
   f.db.prepare('INSERT INTO schedules(path, config, next_due) VALUES (?, ?, ?)').run(config.path, JSON.stringify(config), 1);
   const before = f.db.serialize();
-  let init; new RotationSchedulerV2({ storage: f.storage, blockConcurrencyWhile(fn) { init = fn(); } }, f.env); await assert.rejects(init, /new empty namespace/);
+  let init; new RotationSchedulerV2({ storage: f.storage, id:{toString(){return 'c'.repeat(64);}}, blockConcurrencyWhile(fn) { init = fn(); } }, f.env); await assert.rejects(init, /new empty namespace/);
   assert.deepEqual(f.db.serialize(), before);
   f.db.close();
 });
@@ -112,7 +113,7 @@ test('a partially missing trigger schema is not repaired after reopening', async
   const f = await sqlFixture();
   f.db.exec('DROP TRIGGER v2_jobs_update');
   const before = f.db.serialize();
-  let init; new RotationSchedulerV2({ storage: f.storage, blockConcurrencyWhile(fn) { init = fn(); } }, f.env); await assert.rejects(init, /schema incomplete/);
+  let init; new RotationSchedulerV2({ storage: f.storage, id:{toString(){return 'c'.repeat(64);}}, blockConcurrencyWhile(fn) { init = fn(); } }, f.env); await assert.rejects(init, /schema incomplete/);
   assert.deepEqual(f.db.serialize(), before);
   assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM sqlite_schema WHERE name = 'v2_jobs_update'").get().n, 0);
   f.db.close();
@@ -363,7 +364,7 @@ test('uncertain admission begin and finish retain the same capability for reconc
     assert.equal(intent.id,first.id); assert.equal(intent.capability,first.capability);
     assert.equal(intent.phase, stage.startsWith('begin') ? 'beginning' : 'finishing');
     operations = f.db.prepare('SELECT COUNT(*) AS n FROM schedules WHERE path = ?').get(config.path).n;
-    let init; f.scheduler = new RotationSchedulerV2({ storage: f.storage, blockConcurrencyWhile(fn) { init = fn(); } }, f.env); await init; recoveryReady = true;
+    let init; f.scheduler = new RotationSchedulerV2({ storage: f.storage, id:{toString(){return 'c'.repeat(64);}}, blockConcurrencyWhile(fn) { init = fn(); } }, f.env); await init; recoveryReady = true;
     await f.scheduler.reconcileAdmission();
     assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_scheduler_admission').get().n, 0);
     assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM schedules WHERE path = ?').get(config.path).n, operations);
@@ -385,7 +386,7 @@ test('an interrupted history recorder remains fenced without a quiescence proof'
   assert.equal(status.recoveryAuthorized,false);
   const capability=f.db.prepare('SELECT capability FROM v2_scheduler_admission').get().capability;
   assert.ok(!JSON.stringify(status).includes(capability));
-  let init; f.scheduler = new RotationSchedulerV2({ storage: f.storage, blockConcurrencyWhile(fn) { init = fn(); } }, f.env); await init;
+  let init; f.scheduler = new RotationSchedulerV2({ storage: f.storage, id:{toString(){return 'c'.repeat(64);}}, blockConcurrencyWhile(fn) { init = fn(); } }, f.env); await init;
   assert.deepEqual(await f.scheduler.historyRecoveryStatus(),status);
   const original=f.db.prepare('SELECT delta FROM v2_scheduler_dispatch').get().delta;
   f.db.prepare('UPDATE v2_scheduler_dispatch SET delta=?').run(original+' ');
@@ -468,10 +469,10 @@ test('lost undo acknowledgement still aborts and restore verification rejects a 
   f.db.close();
 });
 
-async function bootstrapFixture(extraRevisions=0,twoJobs=false) {
+async function bootstrapFixture(extraRevisions=0,twoJobs=false,extraPadding=0) {
   const f = await sqlFixture();
   const schedules = Array.from({ length: 20 }, (_, i) => {
-    const item = { ...config, path: `access/item-${String(i).padStart(2, '0')}`, serviceTokenId: i.toString(16).padStart(36, '0') };
+    const item = { ...config, path: `access/item-${String(i).padStart(2, '0')}`, serviceTokenId: i.toString(16).padStart(36, '0'), ...(i===0 && extraPadding ? {padding:'\\'.repeat(extraPadding)} : {}) };
     return { path: item.path, config: JSON.stringify(item), next_due: 1000 + i };
   });
   const historical = { id: 'job-old', path: 'access/old', state: 'complete', job: JSON.stringify({ ...config, path: 'access/old', jobId: 'job-old', state: 'complete', createdAt: 1, previousExpiresAt: 1 }) };
@@ -657,7 +658,7 @@ test('signed bootstrap verifies ordered archives and imports final state in resu
   assert.equal((await f.scheduler.bootstrapStatus()).phase, 'importing');
   await f.scheduler.bootstrapImportBatch();
   assert.equal((await f.scheduler.bootstrapStatus()).cursor, 16);
-  let init; f.scheduler = new RotationSchedulerV2({ storage: f.storage, blockConcurrencyWhile(fn) { init = fn(); }, abort(reason) { throw new Error(reason); } }, f.env); await init;
+  let init; f.scheduler = new RotationSchedulerV2({ storage: f.storage, id:{toString(){return 'c'.repeat(64);}}, blockConcurrencyWhile(fn) { init = fn(); }, abort(reason) { throw new Error(reason); } }, f.env); await init;
   await f.scheduler.bootstrapImportBatch();
   assert.deepEqual(await f.scheduler.bootstrapStatus(), { phase: 'imported', revision: 2, cursor: 21, activationAuthorized: false });
   assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM schedules').get().n, 20);
@@ -767,16 +768,104 @@ async function importedWithHistory() {
 
 test('source drift during index archive read durably fences any advanced cursor',async()=>{
   const f=await importedWithHistory(), observe=f.env.MIGRATION_SOURCE_EVIDENCE.observe, get=f.env.MIGRATION_ARCHIVE.get;
+  const preBootstrap=JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap WHERE id=1').get().state);
+  const schema=f.db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name LIMIT 129").all();
+  const imports=f.db.prepare('SELECT id,state FROM scheduler_target_import LIMIT 2').all(),jobs=f.db.prepare('SELECT job_id,revision,ordinal,identity_tag,payload_tag,segment_commitment,previous_commitment FROM scheduler_target_jobs ORDER BY job_id LIMIT 513').all(),lookup=f.db.prepare('SELECT id,state,mac FROM scheduler_target_lookup LIMIT 2').all();
   f.env.MIGRATION_ARCHIVE.get=async name=>{const value=await get(name); f.env.MIGRATION_SOURCE_EVIDENCE.observe=async()=>({...await observe(),operationsBookmark:'changed'}); return value;};
   await assert.rejects(f.scheduler.bootstrapHistoryNext(),/source fence changed/);
   assert.equal(JSON.parse(f.db.prepare('SELECT state FROM scheduler_target_import').get().state).phase,'indexing');
-  assert.equal(JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state).historyGuard.operation,'history-next');
+  const stored=f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state,guard=JSON.parse(stored).historyGuard;
+  assert.equal(guard.operation,'history-next');assert.equal(guard.version,'cygnus.scheduler.index-guard.v2');assert.deepEqual(guard.action,{kind:'segment',revision:1});
+  assert.match(guard.preCommitment,/^hmac-sha256:v2:[0-9a-f]{64}$/);assert.match(guard.tag,/^hmac-sha256:v2:[0-9a-f]{64}$/);
+  const before=JSON.stringify(['cygnus.scheduler.index-observation.v1','c'.repeat(64),guard.id,preBootstrap,schema,imports,jobs,lookup]);
+  assert.equal(guard.preProjection,before);
+  const proofKey=await crypto.subtle.importKey('raw',Buffer.alloc(32,22),{name:'HMAC',hash:'SHA-256'},false,['verify']);
+  assert.equal(await crypto.subtle.verify('HMAC',proofKey,Buffer.from(guard.preCommitment.slice('hmac-sha256:v2:'.length),'hex'),encoder.encode(JSON.stringify(['cygnus.scheduler.index-guard.pre-state.v2',before]))),true);
+  assert.equal(await crypto.subtle.verify('HMAC',proofKey,Buffer.from(guard.tag.slice('hmac-sha256:v2:'.length),'hex'),encoder.encode(JSON.stringify(['cygnus.scheduler.index-guard.v2','c'.repeat(64),guard.id,guard.operation,guard.action,guard.preCommitment]))),true);
   f.env.MIGRATION_SOURCE_EVIDENCE.observe=observe;
+  for(const edit of [g=>{g.action.revision=2;},g=>{g.preCommitment='hmac-sha256:v2:'+'f'.repeat(64);},g=>{g.operation='lookup-next';},g=>{delete g.version;}]) {
+    const forged=JSON.parse(stored);edit(forged.historyGuard);f.db.prepare('UPDATE v2_scheduler_bootstrap SET state=?').run(JSON.stringify(forged));
+    await assert.rejects(f.scheduler.observeIndexGuard(),/legacy or invalid|invalid history guard/);
+  }
+  const legacy=JSON.parse(stored);legacy.historyGuard={id:guard.id,operation:guard.operation};
+  f.db.prepare('UPDATE v2_scheduler_bootstrap SET state=?').run(JSON.stringify(legacy));
+  await assert.rejects(f.scheduler.observeIndexGuard(),/legacy or invalid history guard/);
+  await assert.rejects(f.scheduler.bootstrapHistoryStatus(),/history page requires reconciliation/);
+  f.db.prepare('UPDATE v2_scheduler_bootstrap SET state=?').run(stored);
   await assert.rejects(f.scheduler.bootstrapHistoryStatus(),/history page requires reconciliation/);
   await assert.rejects(f.scheduler.bootstrapHistoryNext(),/history page requires reconciliation/);
-  let init; f.scheduler=new RotationSchedulerV2({storage:f.storage,blockConcurrencyWhile(fn){init=fn();}},f.env); await init;
+  let init; f.scheduler=new RotationSchedulerV2({storage:f.storage,id:{toString(){return 'c'.repeat(64);}},blockConcurrencyWhile(fn){init=fn();}},f.env); await init;
+  assert.equal((await f.scheduler.observeIndexGuard()).id,guard.id);
+  assert.equal(JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state).historyGuard.preProjection,guard.preProjection);
   await assert.rejects(f.scheduler.bootstrapStatus(),/history page requires reconciliation/);
   f.db.close();
+});
+
+test('history-begin retains exact pre-schema state before creating index tables',async()=>{
+ const f=await bootstrapFixture();await f.scheduler.bootstrapBegin(f.evidence);await f.scheduler.bootstrapVerifyNext();await f.scheduler.bootstrapVerifyNext();
+ while((await f.scheduler.bootstrapStatus()).phase==='importing') await f.scheduler.bootstrapImportBatch();
+ assert.equal(f.db.prepare("SELECT count(*) n FROM sqlite_schema WHERE name LIKE 'scheduler_target_%'").get().n,0);
+ const before=JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state),transaction=f.storage.transactionSync.bind(f.storage);let injected=false;
+ f.storage.transactionSync=fn=>{if(!injected && fn.toString().includes('INSERT INTO scheduler_target_import')){injected=true;throw Error('injected post-schema crash');}return transaction(fn);};
+ await assert.rejects(f.scheduler.bootstrapHistoryBegin(),/injected post-schema crash/);
+ const guard=JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state).historyGuard;
+ assert.equal(guard.version,'cygnus.scheduler.index-guard.v2');assert.deepEqual(guard.action,{kind:'history-begin'});
+ const pre=JSON.parse(guard.preProjection);assert.deepEqual(pre[3],before);assert.equal(pre[4].some(x=>x.name==='scheduler_target_import'),false);assert.deepEqual(pre.slice(5),[[],[],[]]);
+ assert.equal(f.db.prepare("SELECT count(*) n FROM sqlite_schema WHERE name IN ('scheduler_target_import','scheduler_target_jobs','scheduler_target_lookup')").get().n,3);
+ assert.equal((await f.scheduler.observeIndexGuard()).id,guard.id);
+ await assert.rejects(f.scheduler.bootstrapHistoryBegin(),/requires reconciliation/);f.db.close();
+});
+
+test('large signed bootstrap guard remains bounded and observable after interruption',async()=>{
+ const f=await bootstrapFixture(0,false,20000);await f.scheduler.bootstrapBegin(f.evidence);await f.scheduler.bootstrapVerifyNext();await f.scheduler.bootstrapVerifyNext();
+ while((await f.scheduler.bootstrapStatus()).phase==='importing')await f.scheduler.bootstrapImportBatch();
+ const snapshot=JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state).snapshot;
+ assert.ok(Buffer.byteLength(snapshot)>150000);assert.ok(Buffer.byteLength(snapshot)<=512*1024);
+ const transaction=f.storage.transactionSync.bind(f.storage);let injected=false;
+ f.storage.transactionSync=fn=>{if(!injected && fn.toString().includes('INSERT INTO scheduler_target_import')){injected=true;throw Error('injected post-schema crash');}return transaction(fn);};
+ await assert.rejects(f.scheduler.bootstrapHistoryBegin(),/injected post-schema crash/);
+ const row=f.db.prepare('SELECT state,length(CAST(state AS BLOB)) bytes FROM v2_scheduler_bootstrap').get(),guard=JSON.parse(row.state).historyGuard;
+ assert.ok(row.bytes<7*1024*1024);assert.ok(Buffer.byteLength(guard.preProjection)<=2*1024*1024);
+ const page=await f.scheduler.observeIndexPage({id:guard.id,offset:0,commitment:null});assert.ok(page.total<=2*1024*1024);assert.ok(page.next!==null);f.db.close();
+});
+
+test('oversized signed bootstrap observation fails before guard and index mutation',async()=>{
+ const f=await bootstrapFixture(0,false,55000);await f.scheduler.bootstrapBegin(f.evidence);await f.scheduler.bootstrapVerifyNext();await f.scheduler.bootstrapVerifyNext();
+ while((await f.scheduler.bootstrapStatus()).phase==='importing')await f.scheduler.bootstrapImportBatch();
+ const before=f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state;
+ await assert.rejects(f.scheduler.bootstrapHistoryBegin(),/index observation exceeds bound|lacks mutation headroom/);
+ assert.equal(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state,before);
+ assert.equal(f.db.prepare("SELECT count(*) n FROM sqlite_schema WHERE name IN ('scheduler_target_import','scheduler_target_jobs','scheduler_target_lookup')").get().n,0);f.db.close();
+});
+
+test('index batch crossing observation row capacity rolls back and leaves observable guard',async()=>{
+ const f=await importedWithHistory();await f.scheduler.bootstrapHistoryNext();
+ const insert=f.db.prepare('INSERT INTO scheduler_target_jobs VALUES (?,?,?,?,?,?,?)');
+ for(let i=0;i<512;i++)insert.run(`existing-${String(i).padStart(3,'0')}`,1,i,'a'.repeat(64),'b'.repeat(64),'hmac-sha256:v2:'+'c'.repeat(64),null);
+ const before=f.db.prepare('SELECT state FROM scheduler_target_import').get().state;
+ await assert.rejects(f.scheduler.bootstrapHistoryNext(),/index observation capacity exceeded/);
+ assert.equal(f.db.prepare('SELECT count(*) n FROM scheduler_target_jobs').get().n,512);
+ assert.equal(f.db.prepare('SELECT state FROM scheduler_target_import').get().state,before);
+ const guard=JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state).historyGuard;
+ assert.deepEqual(guard.action,{kind:'index',revision:1,cursor:0,limit:50});
+ assert.equal((await f.scheduler.observeIndexPage({id:guard.id,offset:0,commitment:null})).activationAuthorized,false);f.db.close();
+});
+
+test('index batch crossing raw byte capacity rolls back and leaves observable guard',async()=>{
+ const f=await importedWithHistory();await f.scheduler.bootstrapHistoryNext();
+ f.db.prepare('INSERT INTO scheduler_target_jobs VALUES (?,?,?,?,?,?,?)').run('x'.repeat(523900),1,0,'a'.repeat(64),'b'.repeat(64),'hmac-sha256:v2:'+'c'.repeat(64),null);
+ const before=f.db.prepare('SELECT state FROM scheduler_target_import').get().state;
+ await assert.rejects(f.scheduler.bootstrapHistoryNext(),/index observation capacity exceeded/);
+ assert.equal(f.db.prepare('SELECT count(*) n FROM scheduler_target_jobs').get().n,1);assert.equal(f.db.prepare('SELECT state FROM scheduler_target_import').get().state,before);
+ const guard=JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state).historyGuard;
+ assert.equal((await f.scheduler.observeIndexPage({id:guard.id,offset:0,commitment:null})).activationAuthorized,false);f.db.close();
+});
+
+test('index guard creation refuses a changed pre-state and does not commit a guard',async()=>{
+ const f=await importedWithHistory(),transaction=f.storage.transactionSync.bind(f.storage);let injected=false;
+ f.storage.transactionSync=fn=>{if(!injected && fn.toString().includes('v2_scheduler_bootstrap SET state')){injected=true;const row=JSON.parse(f.db.prepare('SELECT state FROM scheduler_target_import').get().state);row.cursor=1;f.db.prepare('UPDATE scheduler_target_import SET state=?').run(JSON.stringify(row));}return transaction(fn);};
+ await assert.rejects(f.scheduler.bootstrapHistoryNext(),/index pre-state changed/);assert.equal(injected,true);
+ assert.equal(JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state).historyGuard,undefined);f.db.close();
 });
 
 test('guarded index observation pages bind actual rows, operation, owner and keys',async()=>{
@@ -803,7 +892,7 @@ test('guarded index observation pages bind actual rows, operation, owner and key
  const saved=f.db.prepare('SELECT state FROM v2_scheduler_bootstrap WHERE id=1').get().state;
  const changed=JSON.parse(saved),snapshot=JSON.parse(changed.snapshot);snapshot.schedules[0].config=JSON.stringify({...JSON.parse(snapshot.schedules[0].config),intervalSeconds:9999});snapshot.pendingSchedules[0].config=snapshot.schedules[0].config;changed.snapshot=JSON.stringify(snapshot);
  f.db.prepare('UPDATE v2_scheduler_bootstrap SET state=? WHERE id=1').run(JSON.stringify(changed));
- await assert.rejects(f.scheduler.observeIndexPage({id:guard.id,offset:8192,commitment:first.commitment}),/observation changed/);
+ await assert.rejects(f.scheduler.observeIndexPage({id:guard.id,offset:8192,commitment:first.commitment}),/observation changed|invalid history guard/);
  f.db.prepare('UPDATE v2_scheduler_bootstrap SET state=? WHERE id=1').run(saved);
  let observations=0;f.env.MIGRATION_SOURCE_EVIDENCE.observe=async()=>{if(++observations===3)f.db.prepare('DELETE FROM scheduler_target_jobs WHERE job_id=?').run('job-002');return observe();};
  await assert.rejects(f.scheduler.observeIndexPage({id:guard.id,offset:0,commitment:null}),/observation changed/);
@@ -828,11 +917,12 @@ test('source drift during lookup archive read fences both status and replay afte
   f.env.MIGRATION_ARCHIVE.get=async name=>{const value=await get(name);f.env.MIGRATION_SOURCE_EVIDENCE.observe=async()=>({...await observe(),schedulerBookmark:'changed'});return value;};
   await assert.rejects(f.scheduler.bootstrapHistoricalLookupNext({...input,expectedRevision:1}),/source fence changed/);
   assert.equal(JSON.parse(f.db.prepare('SELECT state FROM scheduler_target_lookup').get().state).revision,2);
-  assert.equal(JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state).historyGuard.operation,'lookup-next');
+  const guarded=JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state).historyGuard;
+  assert.equal(guarded.operation,'lookup-next');assert.deepEqual(guarded.action,{kind:'lookup-next',id:'lookup-race',jobId:'job-old',expectedRevision:1});
   f.env.MIGRATION_SOURCE_EVIDENCE.observe=observe;
   await assert.rejects(f.scheduler.bootstrapHistoricalLookupStatus(input),/history page requires reconciliation/);
   await assert.rejects(f.scheduler.bootstrapHistoricalLookupNext({...input,expectedRevision:1}),/history page requires reconciliation/);
-  let init; f.scheduler=new RotationSchedulerV2({storage:f.storage,blockConcurrencyWhile(fn){init=fn();}},f.env);await init;
+  let init; f.scheduler=new RotationSchedulerV2({storage:f.storage,id:{toString(){return 'c'.repeat(64);}},blockConcurrencyWhile(fn){init=fn();}},f.env);await init;
   await assert.rejects(f.scheduler.bootstrapHistoricalLookupStatus(input),/history page requires reconciliation/);
   f.db.close();
 });
