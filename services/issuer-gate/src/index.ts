@@ -4,6 +4,7 @@ import type { Issuance } from '../../issuer/src/index';
 type Admission = { jobId: string; generation: number; epoch: number };
 type GateProof = { gate: Admission; signature: string };
 type IssuerAdmission = { id: string; kind: 'issuer-v2-dispatch'; epoch: number; capability: string };
+type CompletedResult = { itemId: string; digest: string; receiptDigest:string };
 type GateStatus = { generation: number; epoch: number; paused: boolean; outstanding: number; drained: boolean };
 interface Env {
   GATE: DurableObjectNamespace<IssuanceGate>;
@@ -15,7 +16,7 @@ interface Env {
     inspectToken(input: { accountId: string; serviceTokenId: string }): Promise<{ createdAt: string; expiresAt: string | null }>;
   };
   PROVIDER_V2: {
-    issue(input: { issuance: Issuance; admission: IssuerAdmission; gateProof: GateProof }): Promise<{ itemId: string; digest: string }>;
+    issue(input: { issuance: Issuance; admission: IssuerAdmission; gateProof: GateProof }): Promise<CompletedResult>;
     verify(input: Issuance, itemId: string): Promise<{ digest: string }>;
     inspectToken(input: { accountId: string; serviceTokenId: string }): Promise<{ createdAt: string; expiresAt: string | null }>;
   };
@@ -393,10 +394,17 @@ export class IssuanceGate extends DurableObject<Env> {
     if(!input || !uuid(input.jobId) || !integer(input.generation) || !integer(input.epoch)) throw new Error('invalid issuer gate admission');
     this.ctx.storage.transactionSync(()=>{this.assertAdmission(input);const rows=this.ctx.storage.sql.exec('UPDATE issuer_gate_admissions SET completed=2 WHERE job_id=? AND generation=? AND epoch=? AND completed=0 RETURNING job_id',input.jobId.toLowerCase(),input.generation,input.epoch).toArray();if(rows.length!==1)throw new Error('issuer gate permission already consumed');this.status();});
   }
-  /** Complete only a consumed v2 provider call. */
-  completeV2(input:Admission):void {
+  /** Exact consumed admission, even if pause followed provider dispatch. */
+  assertReturned(input:Admission):void {
     if(!input || !uuid(input.jobId) || !integer(input.generation) || !integer(input.epoch)) throw new Error('invalid issuer gate admission');
-    this.ctx.storage.transactionSync(()=>{this.status();const rows=this.ctx.storage.sql.exec('UPDATE issuer_gate_admissions SET completed=1 WHERE job_id=? AND generation=? AND epoch=? AND completed=2 RETURNING job_id',input.jobId.toLowerCase(),input.generation,input.epoch).toArray();if(rows.length!==1)throw new Error('conflict: issuer gate consumption unavailable');this.status();});
+    const state=this.status(),row=this.ctx.storage.sql.exec<{generation:number;epoch:number;completed:number}>('SELECT generation,epoch,completed FROM issuer_gate_admissions WHERE job_id=?',input.jobId.toLowerCase()).toArray()[0];
+    if(!row || row.completed!==2 || row.generation!==input.generation || row.epoch!==input.epoch || state.generation!==input.generation || state.epoch<input.epoch) throw new Error('conflict: issuer gate consumption unavailable');
+  }
+  /** A completed gate row requires an independently retained exact result. */
+  async completeV2(source:{gate:Admission;targetId:string;signature:string;result:CompletedResult}):Promise<void> {
+    const input=structuredClone(source);this.assertReturned(input?.gate);
+    await assertCompletionRecord(this.env,input.gate,input.targetId,input.signature,input.result);
+    this.ctx.storage.transactionSync(()=>{this.assertReturned(input.gate);const rows=this.ctx.storage.sql.exec('UPDATE issuer_gate_admissions SET completed=1 WHERE job_id=? AND generation=? AND epoch=? AND completed=2 RETURNING job_id',input.gate.jobId.toLowerCase(),input.gate.generation,input.gate.epoch).toArray();if(rows.length!==1)throw new Error('conflict: issuer gate consumption unavailable');this.status();});
   }
 
   // Called only after the delegate returns success. An RPC failure before this
@@ -461,6 +469,48 @@ function proofFields(issuance:Issuance,admission:IssuerAdmission,gate:Admission)
 }
 async function proofKey(secret:string,usage:KeyUsage[]):Promise<CryptoKey> {
   if(typeof secret!=='string'||!/^[A-Za-z0-9+/]{43}=$/.test(secret)) throw new Error('issuer gate proof key unavailable');const raw=atob(secret);if(raw.length!==32||btoa(raw)!==secret)throw new Error('issuer gate proof key unavailable');return crypto.subtle.importKey('raw',Uint8Array.from(raw,c=>c.charCodeAt(0)),{name:'HMAC',hash:'SHA-256'},false,usage);
+}
+async function targetIdentifier(env:Env,issuance:Issuance):Promise<string>{
+  if(env.ISSUER_TARGET_FENCE_KEY===env.ISSUER_GATE_PROOF_KEY)throw new Error('issuer target fence unavailable');
+  const key=await proofKey(env.ISSUER_TARGET_FENCE_KEY,['sign']);
+  const bytes=await crypto.subtle.sign('HMAC',key,encoder.encode(JSON.stringify(['cygnus.issuer-gate.target-key.v1',issuance.accountId.toLowerCase(),issuance.serviceTokenId.toLowerCase()])));
+  return Array.from(new Uint8Array(bytes),v=>v.toString(16).padStart(2,'0')).join('');
+}
+async function completionMac(secret:string,fields:unknown[]):Promise<string>{
+  const key=await proofKey(secret,['sign']),bytes=await crypto.subtle.sign('HMAC',key,encoder.encode(JSON.stringify(fields)));
+  return 'hmac-sha256:v2:'+Array.from(new Uint8Array(bytes),v=>v.toString(16).padStart(2,'0')).join('');
+}
+async function verifyCompletionMac(secret:string,fields:unknown[],tag:string):Promise<boolean>{
+  if(!proofTag.test(tag))return false;
+  const key=await proofKey(secret,['verify']),bytes=Uint8Array.from(tag.slice('hmac-sha256:v2:'.length).match(/../g)!,v=>parseInt(v,16));
+  return crypto.subtle.verify('HMAC',key,bytes,encoder.encode(JSON.stringify(fields)));
+}
+async function readCompletion(env:Env,jobId:string,targetId:string):Promise<{gate:Admission;signature:string;body:string}>{
+  if(!uuid(jobId) || jobId!==jobId.toLowerCase() || !/^[0-9a-f]{64}$/.test(targetId) || env.ISSUER_TARGET_FENCE_KEY===env.ISSUER_GATE_PROOF_KEY)throw new Error('issuer completion unavailable');
+  const item=await env.ISSUER_DISPATCH_JOURNAL.get(`v2-issuer-completion/${jobId}.json`);
+  if(!item || !Number.isSafeInteger(item.size) || item.size<1 || item.size>4096)throw new Error('issuer completion unavailable');
+  const body=await item.text();let f:unknown;try{f=JSON.parse(body);}catch{throw new Error('issuer completion unavailable');}
+  if(!Array.isArray(f) || f.length!==8 || JSON.stringify(f)!==body || encoder.encode(body).length!==item.size || f[0]!=='cygnus.issuer-gate.completion.v1' || f[1]!==targetId || f[2]!==jobId || !integer(f[3]) || f[3]<1 || !integer(f[4]) || f[4]<1 || typeof f[5]!=='string' || !proofTag.test(f[5]) || typeof f[6]!=='string' || !proofTag.test(f[6]) || typeof f[7]!=='string' || !await verifyCompletionMac(env.ISSUER_TARGET_FENCE_KEY,f.slice(0,7),f[7]))throw new Error('issuer completion differs');
+  return {gate:{jobId,generation:f[3],epoch:f[4]},signature:f[5],body};
+}
+async function completionBody(env:Env,gate:Admission,targetId:string,signature:string,result:CompletedResult):Promise<string>{
+  if(env.ISSUER_TARGET_FENCE_KEY===env.ISSUER_GATE_PROOF_KEY || !gate || !uuid(gate.jobId) || gate.jobId!==gate.jobId.toLowerCase() || !integer(gate.generation) || gate.generation<1 || !integer(gate.epoch) || gate.epoch<1 || !/^[0-9a-f]{64}$/.test(targetId) || !proofTag.test(signature) || !result || typeof result.itemId!=='string' || !result.itemId || result.itemId.length>512 || !proofTag.test(result.digest) || !proofTag.test(result.receiptDigest))throw new Error('issuer completion unavailable');
+  const resultTag=await completionMac(env.ISSUER_TARGET_FENCE_KEY,['cygnus.issuer-gate.result.v1',targetId,gate.jobId,gate.generation,gate.epoch,signature,result.itemId,result.digest,result.receiptDigest]);
+  const fields=['cygnus.issuer-gate.completion.v1',targetId,gate.jobId,gate.generation,gate.epoch,signature,resultTag];
+  return JSON.stringify([...fields,await completionMac(env.ISSUER_TARGET_FENCE_KEY,fields)]);
+}
+async function exactJournal(bucket:R2Bucket,path:string,body:string):Promise<void>{
+  const item=await bucket.get(path);if(!item || item.size!==encoder.encode(body).length || item.size>4096 || await item.text()!==body)throw new Error('issuer completion evidence differs');
+}
+async function assertDispatchRecords(env:Env,gate:Admission,targetId:string,signature:string):Promise<void>{
+  const target=JSON.stringify(['cygnus.issuer-gate.target-claim.v1',targetId,gate.jobId,gate.generation,gate.epoch,signature]);
+  const job=JSON.stringify(['cygnus.issuer-gate.dispatch.v1',gate.jobId,gate.generation,gate.epoch,signature]);
+  await Promise.all([exactJournal(env.ISSUER_TARGET_JOURNAL,`v2-issuer-target/${targetId}.json`,target),exactJournal(env.ISSUER_DISPATCH_JOURNAL,`v2-issuer-dispatch/${gate.jobId}.json`,job)]);
+}
+async function assertCompletionRecord(env:Env,gate:Admission,targetId:string,signature:string,result:CompletedResult):Promise<void>{
+  const body=await completionBody(env,gate,targetId,signature,result);
+  await assertDispatchRecords(env,gate,targetId,signature);
+  await exactJournal(env.ISSUER_DISPATCH_JOURNAL,`v2-issuer-completion/${gate.jobId}.json`,body);
 }
 async function mintProof(secret:string,issuance:Issuance,admission:IssuerAdmission,gate:Admission):Promise<GateProof> {
   const key=await proofKey(secret,['sign']),bytes=await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(JSON.stringify(proofFields(issuance,admission,gate))));return {gate,signature:'hmac-sha256:v2:'+Array.from(new Uint8Array(bytes),x=>x.toString(16).padStart(2,'0')).join('')};
@@ -529,11 +579,28 @@ export class IssuerTargetSuccessorObservation extends WorkerEntrypoint<Env> {
     if(!Array.isArray(fields) || fields.length!==6 || JSON.stringify(fields)!==body || target.size!==encoder.encode(body).length || fields[0]!=='cygnus.issuer-gate.target-claim.v1' || fields[1]!==targetId || fields[2]!==x.previousJobId || !integer(fields[3]) || fields[3]<1 || !integer(fields[4]) || fields[4]<1 || typeof fields[5]!=='string' || !proofTag.test(fields[5]))throw Error('target observation differs');
     const prior={jobId:x.previousJobId,generation:fields[3] as number,epoch:fields[4] as number},jobBody=JSON.stringify(['cygnus.issuer-gate.dispatch.v1',prior.jobId,prior.generation,prior.epoch,fields[5]]),jobKey=`v2-issuer-dispatch/${prior.jobId}.json`,owner=this.env.GATE.getByName('issuance');
     await owner.assertCompleted(prior);const job=await this.env.ISSUER_DISPATCH_JOURNAL.get(jobKey);if(!job || job.size!==encoder.encode(jobBody).length || await job.text()!==jobBody)throw Error('target observation differs');
-    const tagBytes=await crypto.subtle.sign('HMAC',key,encoder.encode(JSON.stringify(['cygnus.issuer-gate.target-observation.v1',body,jobBody]))),claimTag='hmac-sha256:v2:'+Array.from(new Uint8Array(tagBytes),v=>v.toString(16).padStart(2,'0')).join('');
+    const completed=await readCompletion(this.env,prior.jobId,targetId);
+    if(JSON.stringify(completed.gate)!==JSON.stringify(prior) || completed.signature!==fields[5])throw Error('target completion differs');
+    const tagBytes=await crypto.subtle.sign('HMAC',key,encoder.encode(JSON.stringify(['cygnus.issuer-gate.target-observation.v2',body,jobBody,completed.body]))),claimTag='hmac-sha256:v2:'+Array.from(new Uint8Array(tagBytes),v=>v.toString(16).padStart(2,'0')).join('');
     await this.env.V2_ISSUER_PROOF.assertEpoch(a);await owner.assertCompleted(prior);
     const again=await this.env.ISSUER_TARGET_JOURNAL.get(targetKey),jobAgain=await this.env.ISSUER_DISPATCH_JOURNAL.get(jobKey);if(!again || again.size!==target.size || await again.text()!==body || !jobAgain || jobAgain.size!==encoder.encode(jobBody).length || await jobAgain.text()!==jobBody)throw Error('target observation changed');
+    await exactJournal(this.env.ISSUER_DISPATCH_JOURNAL,`v2-issuer-completion/${prior.jobId}.json`,completed.body);
     await this.env.V2_ISSUER_PROOF.assertEpoch(a);await owner.assertCompleted(prior);
     return {targetId,claimTag,quiescenceProven:false,successorAuthorized:false};
+  }
+  /** Bind the last returned issuer result to the observed Vault publication. */
+  async assertPriorCompletion(source:{admission:IssuerAdmission;issuance:Issuance;previousJobId:string;itemId:string;itemDigest:string;receiptDigest:string}):Promise<{completionVerified:true;quiescenceProven:false;successorAuthorized:false}>{
+    const x=structuredClone(source),i=x?.issuance,a=x?.admission;
+    if(!i || !a || a.kind!=='issuer-v2-dispatch' || a.id!==`issuer:${i.jobId}` || !uuid(i.jobId) || !uuid(x.previousJobId) || x.previousJobId!==x.previousJobId.toLowerCase() || i.jobId===x.previousJobId || !/^[0-9a-f]{32}$/i.test(i.accountId) || !uuid(i.serviceTokenId))throw Error('invalid completion observation');
+    await this.env.V2_ISSUER_PROOF.assertEpoch(a);
+    const targetId=await targetIdentifier(this.env,i),record=await readCompletion(this.env,x.previousJobId,targetId),owner=this.env.GATE.getByName('issuance');
+    await owner.assertCompleted(record.gate);
+    const expected=await completionBody(this.env,record.gate,targetId,record.signature,{itemId:x.itemId,digest:x.itemDigest,receiptDigest:x.receiptDigest});
+    if(expected!==record.body)throw Error('issuer completion result differs');
+    await exactJournal(this.env.ISSUER_DISPATCH_JOURNAL,`v2-issuer-dispatch/${x.previousJobId}.json`,JSON.stringify(['cygnus.issuer-gate.dispatch.v1',x.previousJobId,record.gate.generation,record.gate.epoch,record.signature]));
+    await this.env.V2_ISSUER_PROOF.assertEpoch(a);await owner.assertCompleted(record.gate);
+    await exactJournal(this.env.ISSUER_DISPATCH_JOURNAL,`v2-issuer-completion/${x.previousJobId}.json`,expected);
+    return {completionVerified:true,quiescenceProven:false,successorAuthorized:false};
   }
 }
 
@@ -560,9 +627,19 @@ export class GuardedIssuerV2 extends WorkerEntrypoint<Env> {
     await gate.assertAdmission(gateAdmission);
     const result = await this.env.PROVIDER_V2.issue({...input,gateProof});
     if (!result || typeof result.itemId !== 'string' || !result.itemId || result.itemId.length > 512 ||
-        typeof result.digest !== 'string' || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(result.digest)) throw new Error('issuer gate delegate result invalid');
-    await gate.completeV2(gateAdmission);
-    return result;
+        typeof result.digest !== 'string' || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(result.digest) || typeof result.receiptDigest!=='string' || !proofTag.test(result.receiptDigest)) throw new Error('issuer gate delegate result invalid');
+    // Never infer provider completion from a gate row.  Only the wrapper that
+    // received a successful delegate result may retain this exact commitment.
+    const capturedResult={itemId:result.itemId,digest:result.digest,receiptDigest:result.receiptDigest},targetId=await targetIdentifier(this.env,input.issuance);
+    await gate.assertReturned(gateAdmission);
+    await assertDispatchRecords(this.env,gateAdmission,targetId,gateProof.signature);
+    const body=await completionBody(this.env,gateAdmission,targetId,gateProof.signature,capturedResult);
+    let created:R2Object|null;
+    try {created=await this.env.ISSUER_DISPATCH_JOURNAL.put(`v2-issuer-completion/${gateAdmission.jobId}.json`,body,{onlyIf:new Headers({'If-None-Match':'*'})});}
+    catch {throw new Error('conflict: issuer completion journal outcome unknown');}
+    if(!created)throw new Error('conflict: issuer completion already recorded');
+    await gate.completeV2({gate:gateAdmission,targetId,signature:gateProof.signature,result:capturedResult});
+    return {itemId:result.itemId,digest:result.digest};
   }
   verify(input: Issuance, itemId: string) { return this.env.PROVIDER_V2.verify(input, itemId); }
   inspectToken(input: { accountId: string; serviceTokenId: string }) { return this.env.PROVIDER_V2.inspectToken(input); }

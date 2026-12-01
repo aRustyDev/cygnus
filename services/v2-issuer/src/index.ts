@@ -87,7 +87,7 @@ export class V2Issuer extends WorkerEntrypoint<Env> {
     return { createdAt: token.created_at!, expiresAt: Number.isFinite(expires) ? token.expires_at! : null };
   }
 
-  async issue(request: { issuance: Issuance; admission: IssuerAdmission; gateProof: GateProof }): Promise<{ itemId: string; digest: string }> {
+  async issue(request: { issuance: Issuance; admission: IssuerAdmission; gateProof: GateProof }): Promise<{ itemId: string; digest: string; receiptDigest:string }> {
     if (this.env.ISSUER_ENABLED !== 'true') throw new Error('conflict: v2 issuer disabled');
     if (!request || !request.issuance || typeof request.issuance.jobId !== 'string' || !/^[A-Za-z0-9-]{1,121}$/.test(request.issuance.jobId) || !request.admission || request.admission.kind !== 'issuer-v2-dispatch' || request.admission.id !== `issuer:${request.issuance.jobId}`) throw new Error('invalid issuer admission');
     const input=structuredClone(request.issuance),issuerAdmission={...request.admission},gateProof=request.gateProof && {gate:{...request.gateProof.gate},signature:request.gateProof.signature};
@@ -178,7 +178,7 @@ export class V2Issuer extends WorkerEntrypoint<Env> {
     await this.#ledgerMutation(issuerAdmission, input.jobId, 'receipt', [digest], (expectedRevision, intentDigest) => this.env.V2_LEDGER.recordReceipt({ admission: issuerAdmission, jobId: input.jobId, digest, expectedRevision, intentDigest }));
     const staged = await this.env.V2_STAGE.stage({ admission:issuerAdmission, operationId: input.jobId, path: input.path, version: input.version, data });
     await this.#ledgerMutation(issuerAdmission, input.jobId, 'complete', [], (expectedRevision, intentDigest) => this.env.V2_LEDGER.completeIssue({ admission: issuerAdmission, jobId: input.jobId, expectedRevision, intentDigest }));
-    return { itemId: staged.itemId, digest: await signSecret(this.env.INTEGRITY_KEY, input.path, data, input.version, staged.itemId) };
+    return { itemId: staged.itemId, digest: await signSecret(this.env.INTEGRITY_KEY, input.path, data, input.version, staged.itemId), receiptDigest:digest };
   }
 
   async verify(input: Issuance, itemId: string): Promise<{ digest: string }> {

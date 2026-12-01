@@ -20,6 +20,7 @@ const anotherJob = '22222222-2222-4222-8222-222222222222';
 const activationId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const anotherActivation = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const validResult = { itemId: 'test-item', digest: 'hmac-sha256:v2:' + 'a'.repeat(64) };
+const v2Result = { ...validResult, receiptDigest:'hmac-sha256:v2:'+'b'.repeat(64) };
 const input = { jobId, path: 'test', version: 1, accountId: 'a'.repeat(32), serviceTokenId: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
   probeUrl: 'https://example.com', previousExpiresAt: 2000000000000, refreshSeconds: 300 };
 
@@ -31,9 +32,10 @@ function fixture() {
   } }, transactionSync(fn) { db.exec('BEGIN'); try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; } } };
   const gate = new IssuanceGate({ storage }, {});
   let calls = 0;
-  const records=new Map(),journal={records,async put(key,body){if(records.has(key))return null;records.set(key,body);return {key};}},targets=new Map(),targetJournal={records:targets,async put(key,body){if(targets.has(key))return null;targets.set(key,body);return {key};}};
+  const records=new Map(),journal={records,async get(key){const body=records.get(key);return body===undefined?null:{size:Buffer.byteLength(body),async text(){return body;}};},async put(key,body){if(records.has(key))return null;records.set(key,body);return {key};}},targets=new Map(),targetJournal={records:targets,async get(key){const body=targets.get(key);return body===undefined?null:{size:Buffer.byteLength(body),async text(){return body;}};},async put(key,body){if(targets.has(key))return null;targets.set(key,body);return {key};}};
   const env = { ISSUER_TARGET_JOURNAL:targetJournal,ISSUER_TARGET_FENCE_KEY:Buffer.alloc(32,34).toString('base64'),ISSUER_DISPATCH_JOURNAL:journal,ISSUER_GATE_PROOF_KEY:Buffer.alloc(32,33).toString('base64'), ISSUER_GENERATION: '1', GATE: { getByName: () => gate }, PROVIDER: { issue: async () => { calls++; return validResult; },
     verify: async () => ({ digest: 'test' }), inspectToken: async () => ({ createdAt: 'test', expiresAt: null }) } };
+  gate.env=env;
   const issuer = new GuardedIssuer({}, env), admin = new IssuanceGateAdmin({}, env);
   return { db, storage, gate, env, issuer, admin, calls: () => calls };
 }
@@ -357,7 +359,7 @@ test('v2 guarded issuer holds separate gate admission and forwards the exact cap
     const held = { id: `issuer:${jobId}`, kind: 'issuer-v2-dispatch', epoch: 4, capability: 'cap:v1:' + 'a'.repeat(64) };
     let checks = 0, calls = 0;
     f.env.V2_ISSUER_PROOF = { async assertEpoch(admission) { assert.deepEqual(admission, held); checks++; } };
-    f.env.PROVIDER_V2 = { async issue(request) { assert.deepEqual(request.issuance,input);assert.deepEqual(request.admission,held);const proof=new IssuerGateProof({},f.env);await proof.assert(request);await proof.consume(request);calls++;return validResult; } };
+    f.env.PROVIDER_V2 = { async issue(request) { assert.deepEqual(request.issuance,input);assert.deepEqual(request.admission,held);const proof=new IssuerGateProof({},f.env);await proof.assert(request);await proof.consume(request);calls++;return v2Result; } };
     const issuer = new GuardedIssuerV2({}, f.env);
     assert.deepEqual(await issuer.issue({ issuance: input, admission: held }), validResult);
     assert.equal(checks, 2); assert.equal(calls, 1);
@@ -389,7 +391,7 @@ test('v2 gate proof binds the full issuance and Operations admission and consume
   {...request,admission:{...held,epoch:5}},
   {...request,gateProof:{...request.gateProof,signature:'hmac-sha256:v2:'+'0'.repeat(64)}},
  ]) await assert.rejects(proof.consume(altered),/invalid issuer gate proof/);
- const results=await Promise.allSettled([proof.consume(request),proof.consume(request)]);assert.equal(results.filter(x=>x.status==='fulfilled').length,1);assert.equal(results.filter(x=>x.status==='rejected').length,1);return validResult;}};
+ const results=await Promise.allSettled([proof.consume(request),proof.consume(request)]);assert.equal(results.filter(x=>x.status==='fulfilled').length,1);assert.equal(results.filter(x=>x.status==='rejected').length,1);return v2Result;}};
  assert.deepEqual(await new GuardedIssuerV2({},f.env).issue({issuance:input,admission:held}),validResult);
  await assert.rejects(proof.consume(captured),/fenced|consumed/);assert.equal(f.gate.status().outstanding,0);
  }finally{f.db.close();}
@@ -397,7 +399,7 @@ test('v2 gate proof binds the full issuance and Operations admission and consume
 
 test('a consumed provider call remains outstanding after pause until the delegate completes',async()=>{
  const f=fixture();try{f.gate.activate({id:activationId,expectedGeneration:0,expectedEpoch:0});const held={id:`issuer:${jobId}`,kind:'issuer-v2-dispatch',epoch:4,capability:'cap:v1:'+'a'.repeat(64)};f.env.V2_ISSUER_PROOF={async assertEpoch(){}};const proof=new IssuerGateProof({},f.env);let entered,release;const atProvider=new Promise(r=>entered=r),wait=new Promise(r=>release=r);
- f.env.PROVIDER_V2={async issue(request){await proof.consume(request);entered();await wait;return validResult;}};
+ f.env.PROVIDER_V2={async issue(request){await proof.consume(request);entered();await wait;return v2Result;}};
  const pending=new GuardedIssuerV2({},f.env).issue({issuance:input,admission:held});await atProvider;assert.equal(f.gate.status().outstanding,1);const paused=f.admin.pause();assert.equal(paused.drained,false);assert.equal(paused.outstanding,1);release();assert.deepEqual(await pending,validResult);assert.equal(f.gate.status().drained,true);
  }finally{f.db.close();}
 });
@@ -429,14 +431,14 @@ test('lost dispatch journal acknowledgement remains fenced and is not a permit',
 
 test('concurrent delayed conditional dispatch writes produce at most one permit',async()=>{
  const f=fixture();try{f.gate.activate({id:activationId,expectedGeneration:0,expectedEpoch:0});const held={id:`issuer:${jobId}`,kind:'issuer-v2-dispatch',epoch:4,capability:'cap:v1:'+'a'.repeat(64)};f.env.V2_ISSUER_PROOF={async assertEpoch(){}};const verifier=new IssuerGateProof({},f.env),original=f.env.ISSUER_DISPATCH_JOURNAL.put;let release,entered,once=true;const delayed=new Promise(r=>release=r),waiting=new Promise(r=>entered=r);
- f.env.ISSUER_DISPATCH_JOURNAL.put=async(...args)=>{if(once){once=false;entered();await delayed;}return original(...args);};f.env.PROVIDER_V2={async issue(request){const first=verifier.consume(request);await waiting;await assert.rejects(verifier.consume(request),/target requires reconciliation/);release();await first;return validResult;}};
- assert.deepEqual(await new GuardedIssuerV2({},f.env).issue({issuance:input,admission:held}),validResult);assert.equal(f.env.ISSUER_DISPATCH_JOURNAL.records.size,1);
+ f.env.ISSUER_DISPATCH_JOURNAL.put=async(...args)=>{if(once){once=false;entered();await delayed;}return original(...args);};f.env.PROVIDER_V2={async issue(request){const first=verifier.consume(request);await waiting;await assert.rejects(verifier.consume(request),/target requires reconciliation/);release();await first;return v2Result;}};
+ assert.deepEqual(await new GuardedIssuerV2({},f.env).issue({issuance:input,admission:held}),validResult);assert.equal(f.env.ISSUER_DISPATCH_JOURNAL.records.size,2);
  }finally{f.db.close();}
 });
 
 test('independent target claim blocks a different job after gate rollback and completion',async()=>{
  const f=fixture();try{f.gate.activate({id:activationId,expectedGeneration:0,expectedEpoch:0});f.env.V2_ISSUER_PROOF={async assertEpoch(){}};const verifier=new IssuerGateProof({},f.env);let posts=0;
- f.env.PROVIDER_V2={async issue(request){await verifier.consume(request);posts++;return validResult;}};
+ f.env.PROVIDER_V2={async issue(request){await verifier.consume(request);posts++;return v2Result;}};
  const held=id=>({id:`issuer:${id}`,kind:'issuer-v2-dispatch',epoch:4,capability:'cap:v1:'+'a'.repeat(64)});
  assert.deepEqual(await new GuardedIssuerV2({},f.env).issue({issuance:input,admission:held(jobId)}),validResult);assert.equal(posts,1);
  // Restore the local gate to a state predating the first admission, leaving the separately retained target record intact.
@@ -450,7 +452,7 @@ test('independent target claim blocks a different job after gate rollback and co
 
 test('lost target claim acknowledgement never sends a provider request or permits a different job',async()=>{
  const f=fixture();try{f.gate.activate({id:activationId,expectedGeneration:0,expectedEpoch:0});f.env.V2_ISSUER_PROOF={async assertEpoch(){}};const verifier=new IssuerGateProof({},f.env),put=f.env.ISSUER_TARGET_JOURNAL.put;let posts=0;
- f.env.ISSUER_TARGET_JOURNAL.put=async(...args)=>{await put(...args);throw Error('lost acknowledgement');};f.env.PROVIDER_V2={async issue(request){await verifier.consume(request);posts++;return validResult;}};
+ f.env.ISSUER_TARGET_JOURNAL.put=async(...args)=>{await put(...args);throw Error('lost acknowledgement');};f.env.PROVIDER_V2={async issue(request){await verifier.consume(request);posts++;return v2Result;}};
  const held=id=>({id:`issuer:${id}`,kind:'issuer-v2-dispatch',epoch:4,capability:'cap:v1:'+'a'.repeat(64)});
  await assert.rejects(new GuardedIssuerV2({},f.env).issue({issuance:input,admission:held(jobId)}),/target journal outcome unknown/);f.env.ISSUER_TARGET_JOURNAL.put=put;
  await assert.rejects(new GuardedIssuerV2({},f.env).issue({issuance:{...input,jobId:anotherJob},admission:held(anotherJob)}),/target requires reconciliation/);
@@ -461,5 +463,67 @@ test('lost target claim acknowledgement never sends a provider request or permit
 test('target journal key must be distinct and valid before a gate admission',async()=>{
  const f=fixture();try{f.gate.activate({id:activationId,expectedGeneration:0,expectedEpoch:0});f.env.V2_ISSUER_PROOF={async assertEpoch(){}};const held={id:`issuer:${jobId}`,kind:'issuer-v2-dispatch',epoch:4,capability:'cap:v1:'+'a'.repeat(64)},issuer=new GuardedIssuerV2({},f.env);
  for(const key of ['',f.env.ISSUER_GATE_PROOF_KEY]){f.env.ISSUER_TARGET_FENCE_KEY=key;await assert.rejects(issuer.issue({issuance:input,admission:held}),/key unavailable|key must be distinct/);assert.equal(f.gate.status().outstanding,0);assert.equal(f.env.ISSUER_TARGET_JOURNAL.records.size,0);}
+ }finally{f.db.close();}
+});
+
+test('v2 completion requires a retained exact issuer result, not a completed row or a matching target alone',async()=>{
+ const f=fixture();try{
+  f.gate.activate({id:activationId,expectedGeneration:0,expectedEpoch:0});
+  const held={id:`issuer:${jobId}`,kind:'issuer-v2-dispatch',epoch:4,capability:'cap:v1:'+'a'.repeat(64)};
+  f.env.V2_ISSUER_PROOF={async assertEpoch(){}};const proof=new IssuerGateProof({},f.env);let captured,release,entered;
+  const wait=new Promise(r=>release=r),started=new Promise(r=>entered=r);
+  f.env.PROVIDER_V2={async issue(req){captured=req;await proof.consume(req);entered();await wait;return v2Result;}};
+  const pending=new GuardedIssuerV2({},f.env).issue({issuance:input,admission:held});await started;
+  const targetPath=[...f.env.ISSUER_TARGET_JOURNAL.records.keys()][0],targetId=targetPath.split('/').at(-1).replace('.json','');
+  const completion={gate:captured.gateProof.gate,targetId,signature:captured.gateProof.signature,result:v2Result};
+  await assert.rejects(f.gate.completeV2(completion),/completion evidence differs/);
+  // Simulate a stale binary falsely completing the local row. Independent
+  // evidence is still absent and the successor observer refuses it.
+  f.db.prepare('UPDATE issuer_gate_admissions SET completed=1 WHERE job_id=?').run(jobId);
+  const observer=new rawExports.IssuerTargetSuccessorObservation({},f.env),next={issuance:{...input,jobId:anotherJob,version:2},admission:{...held,id:`issuer:${anotherJob}`},previousJobId:jobId};
+  await assert.rejects(observer.observe(next),/completion unavailable/);
+  f.db.prepare('UPDATE issuer_gate_admissions SET completed=2 WHERE job_id=?').run(jobId);release();assert.deepEqual(await pending,validResult);
+  const key=`v2-issuer-completion/${jobId}.json`,body=f.env.ISSUER_DISPATCH_JOURNAL.records.get(key);assert.ok(body);assert.ok(!body.includes(held.capability));assert.ok(!body.includes(input.path));assert.ok(!body.includes(v2Result.itemId));assert.ok(!body.includes(v2Result.digest));assert.ok(!body.includes(v2Result.receiptDigest));
+  assert.equal((await observer.observe(next)).successorAuthorized,false);
+  const prior={...next,itemId:v2Result.itemId,itemDigest:v2Result.digest,receiptDigest:v2Result.receiptDigest};
+  assert.deepEqual(await observer.assertPriorCompletion(prior),{completionVerified:true,quiescenceProven:false,successorAuthorized:false});
+  for(const altered of [{...prior,itemId:'wrong'},{...prior,itemDigest:'hmac-sha256:v2:'+'c'.repeat(64)},{...prior,receiptDigest:'hmac-sha256:v2:'+'d'.repeat(64)},{...prior,issuance:{...prior.issuance,serviceTokenId:'cccccccc-cccc-cccc-cccc-cccccccccccc'}}])await assert.rejects(observer.assertPriorCompletion(altered));
+  f.env.ISSUER_DISPATCH_JOURNAL.records.set(key,body.replace('completion.v1','completion.v2'));await assert.rejects(observer.observe(next));await assert.rejects(observer.assertPriorCompletion(prior));
+ }finally{f.db.close();}
+});
+
+test('lost completion acknowledgement retains an unresolved gate and never repeats issuance',async()=>{
+ const f=fixture();try{
+  f.gate.activate({id:activationId,expectedGeneration:0,expectedEpoch:0});const held={id:`issuer:${jobId}`,kind:'issuer-v2-dispatch',epoch:4,capability:'cap:v1:'+'a'.repeat(64)};
+  f.env.V2_ISSUER_PROOF={async assertEpoch(){}};const proof=new IssuerGateProof({},f.env),put=f.env.ISSUER_DISPATCH_JOURNAL.put;let posts=0;
+  f.env.PROVIDER_V2={async issue(req){await proof.consume(req);posts++;return v2Result;}};
+  f.env.ISSUER_DISPATCH_JOURNAL.put=async(key,...args)=>{const result=await put(key,...args);if(key.startsWith('v2-issuer-completion/'))throw Error('lost completion response');return result;};
+  const issuer=new GuardedIssuerV2({},f.env);await assert.rejects(issuer.issue({issuance:input,admission:held}),/completion journal outcome unknown/);
+  assert.equal(posts,1);assert.equal(f.gate.status().outstanding,1);assert.ok(f.env.ISSUER_DISPATCH_JOURNAL.records.has(`v2-issuer-completion/${jobId}.json`));
+  await assert.rejects(issuer.issue({issuance:input,admission:held}),/already admitted/);assert.equal(posts,1);assert.equal(f.admin.pause().drained,false);
+ }finally{f.db.close();}
+});
+
+test('a delayed completion journal write keeps pause fenced until the exact result returns',async()=>{
+ const f=fixture();try{
+  f.gate.activate({id:activationId,expectedGeneration:0,expectedEpoch:0});const held={id:`issuer:${jobId}`,kind:'issuer-v2-dispatch',epoch:4,capability:'cap:v1:'+'a'.repeat(64)};
+  f.env.V2_ISSUER_PROOF={async assertEpoch(){}};const proof=new IssuerGateProof({},f.env),put=f.env.ISSUER_DISPATCH_JOURNAL.put;let release,entered,posts=0;
+  const waiting=new Promise(r=>release=r),started=new Promise(r=>entered=r);
+  f.env.PROVIDER_V2={async issue(req){await proof.consume(req);posts++;return v2Result;}};
+  f.env.ISSUER_DISPATCH_JOURNAL.put=async(key,...args)=>{if(key.startsWith('v2-issuer-completion/')){entered();await waiting;}return put(key,...args);};
+  const pending=new GuardedIssuerV2({},f.env).issue({issuance:input,admission:held});await started;
+  assert.equal(f.admin.pause().drained,false);assert.equal(f.gate.status().outstanding,1);assert.equal(f.env.ISSUER_DISPATCH_JOURNAL.records.has(`v2-issuer-completion/${jobId}.json`),false);
+  release();assert.deepEqual(await pending,validResult);assert.equal(posts,1);assert.equal(f.gate.status().drained,true);
+ }finally{f.db.close();}
+});
+
+test('a rejected completion write that arrives later cannot clear an unresolved gate',async()=>{
+ const f=fixture();try{
+  f.gate.activate({id:activationId,expectedGeneration:0,expectedEpoch:0});const held={id:`issuer:${jobId}`,kind:'issuer-v2-dispatch',epoch:4,capability:'cap:v1:'+'a'.repeat(64)};
+  f.env.V2_ISSUER_PROOF={async assertEpoch(){}};const proof=new IssuerGateProof({},f.env),put=f.env.ISSUER_DISPATCH_JOURNAL.put;let release,late,posts=0;
+  const waiting=new Promise(r=>release=r);f.env.PROVIDER_V2={async issue(req){await proof.consume(req);posts++;return v2Result;}};
+  f.env.ISSUER_DISPATCH_JOURNAL.put=async(key,...args)=>{if(key.startsWith('v2-issuer-completion/')){late=(async()=>{await waiting;return put(key,...args);})();throw Error('unknown result');}return put(key,...args);};
+  await assert.rejects(new GuardedIssuerV2({},f.env).issue({issuance:input,admission:held}),/completion journal outcome unknown/);assert.equal(f.admin.pause().drained,false);
+  release();await late;assert.ok(f.env.ISSUER_DISPATCH_JOURNAL.records.has(`v2-issuer-completion/${jobId}.json`));assert.equal(f.gate.status().outstanding,1);assert.equal(posts,1);
  }finally{f.db.close();}
 });

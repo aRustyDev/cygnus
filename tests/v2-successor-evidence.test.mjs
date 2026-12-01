@@ -15,7 +15,7 @@ function fixture(){
  CONTROL:{async assertEpoch(){if(paused)throw Error('paused');}},
  SCHEDULER:{async observe(x){return {revision:3,digest:h,previousJobId:x.previousJobId,previousVersion:x.previousVersion,consumerCount:1,historyVerified:true,quiescenceProven:false,successorAuthorized:false};}},
  VAULT:{async observe(){return {itemId:'item-123',itemDigest:h,receiptDigest:h,historyVerified:true,providerCurrentVerified:false,quiescenceProven:false,successorAuthorized:false};}},
- TARGET:{async observe(){return {targetId:'d'.repeat(64),claimTag:h,quiescenceProven:false,successorAuthorized:false};}}};
+ TARGET:{async observe(){return {targetId:'d'.repeat(64),claimTag:h,quiescenceProven:false,successorAuthorized:false};},async assertPriorCompletion(){return {completionVerified:true,quiescenceProven:false,successorAuthorized:false};}}};
  function instance(id){const ctx={id:{toString:()=>id},storage:{async get(){return structuredClone(states.get(id));},async put(_k,v){states.set(id,structuredClone(v));}}};return new SuccessorEvidence(ctx,env);}
  return {env,objects,states,instance,pause(){paused=true;},lose(){lose=true;}};
 }
