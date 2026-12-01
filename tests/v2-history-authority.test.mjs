@@ -23,7 +23,10 @@ const { V2OperationsControl } = await import(`data:text/javascript;base64,${Buff
 const enc = new TextEncoder(), hex = b => Buffer.from(b).toString('hex'), historyKey = Buffer.alloc(32, 11).toString('base64');
 const testAdmission = { id: 'admission', epoch: 4, kind: 'scheduler-v2-history-drain', capability: 'cap:v1:' + 'a'.repeat(64) };
 const base = { sourceNamespace: 'sha256:' + 'a'.repeat(64), targetNamespace: 'sha256:' + 'b'.repeat(64), migrationId: 'migration-one', epoch: 3, keyId: 'history-key', anchorId: 'anchor-one', anchorKeyId: 'anchor-key', receiptKeyId: 'receipt-key', historyKey };
-const delta = revision => JSON.stringify({ format: 'cygnus-scheduler-delta-v2', revision, changes: [{ table: 'schedules', op: 'upsert', key: 'alpha', row: { path: 'alpha', config: '{}', next_due: 100 } }] });
+const delta = revision => {
+  const id=`request-${revision}:updated`,event=JSON.stringify({requestId:`request-${revision}`,path:'alpha',phase:'updated'}),row={id,event};
+  return JSON.stringify({ format: 'cygnus-scheduler-delta-v3', revision, changes: [{ table: 'schedules', op: 'upsert', key: 'alpha', row: { path: 'alpha', config: '{}', next_due: 100 } },{table:'audit_identities',op:'upsert',key:id,row},{table:'audit_outbox',op:'upsert',key:id,row}] });
+};
 function fixtureStorage() {
   const db = new DatabaseSync(':memory:');
   return { db, sql: { exec(query, ...args) { const statement = db.prepare(query), rows = statement.columns().length ? statement.all(...args) : (statement.run(...args), []); return { toArray: () => rows }; } },
@@ -68,6 +71,56 @@ test('authority accepts pinned signed bootstrap and records consecutive canonica
   await assert.rejects(f.instance.recordSchedulerDelta({ ...input, delta: delta(13).replace('alpha', 'other') }), /divergent replay|invalid delta/);
   await assert.rejects(f.instance.recordSchedulerDelta({ ...input, revision: 15, delta: delta(15) }), /consecutive/);
   f.storage.db.close();
+});
+
+test('v3 cannot append to a legacy or mixed authenticated history',async()=>{
+  const f=await authorityFixture();await f.instance.bootstrap(f.proofs);
+  const legacy=JSON.stringify({format:'cygnus-scheduler-delta-v2',revision:13,changes:[]});
+  await assert.rejects(f.instance.recordSchedulerDelta({revision:13,delta:legacy,admission:testAdmission}),/legacy audit delta/);
+  // Simulate a valid legacy event written by the prior authority version.
+  const state=JSON.parse(f.storage.db.prepare('SELECT state FROM v2_history_authority WHERE id=1').get().state);
+  const fields=['cygnus.scheduler-history.authority-event.v1',state.source,state.target,state.migration,state.anchor,state.base,state.baseTag,13,state.head,legacy];
+  const key=await crypto.subtle.importKey('raw',Buffer.from(historyKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+  const digest='hmac-sha256:v2:'+hex(await crypto.subtle.sign('HMAC',key,enc.encode(JSON.stringify(fields))));
+  const body=JSON.stringify([...fields,digest]);f.archive.objects.set(`v2-history-authority/${base.targetNamespace}/${base.migrationId}/0000000000000001.json`,body);
+  f.storage.db.prepare('UPDATE v2_history_authority SET state=? WHERE id=1').run(JSON.stringify({...state,revision:13,head:digest,lastBody:body}));
+  await assert.rejects(f.instance.recordSchedulerDelta({revision:14,delta:delta(14),admission:testAdmission}),/legacy or unauthenticated audit history/);
+  f.storage.db.close();
+});
+
+test('a legacy event after a v3 prefix also fences future appends',async()=>{
+  const f=await authorityFixture();await f.instance.bootstrap(f.proofs);
+  await f.instance.recordSchedulerDelta({revision:13,delta:delta(13),admission:testAdmission});
+  const state=JSON.parse(f.storage.db.prepare('SELECT state FROM v2_history_authority WHERE id=1').get().state),legacy=JSON.stringify({format:'cygnus-scheduler-delta-v2',revision:14,changes:[]});
+  const fields=['cygnus.scheduler-history.authority-event.v1',state.source,state.target,state.migration,state.anchor,state.base,state.baseTag,14,state.head,legacy];
+  const key=await crypto.subtle.importKey('raw',Buffer.from(historyKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+  const digest='hmac-sha256:v2:'+hex(await crypto.subtle.sign('HMAC',key,enc.encode(JSON.stringify(fields)))),body=JSON.stringify([...fields,digest]);
+  f.archive.objects.set(`v2-history-authority/${base.targetNamespace}/${base.migrationId}/0000000000000002.json`,body);
+  f.storage.db.prepare('UPDATE v2_history_authority SET state=? WHERE id=1').run(JSON.stringify({...state,revision:14,head:digest,lastBody:body}));
+  await assert.rejects(f.instance.recordSchedulerDelta({revision:15,delta:delta(15),admission:testAdmission}),/legacy or unauthenticated audit history/);
+  f.storage.db.close();
+});
+
+test('v3 delta requires one matching immutable identity and pending outbox event',()=>{
+  const value=JSON.parse(delta(13));validateSchedulerDelta(JSON.stringify(value),13);
+  for(const changes of [value.changes.slice(0,-1),[...value.changes,{table:'audit_identities',op:'delete',key:'request-13:updated',row:null}],value.changes.map(c=>c.table==='audit_outbox'?{...c,row:{...c.row,event:'{}'}}:c)]) {
+    assert.throws(()=>validateSchedulerDelta(JSON.stringify({...value,changes}),13),/invalid audit|invalid delta/);
+  }
+});
+
+test('independent authority rejects an audit identity reused in a later revision',async()=>{
+  const f=await authorityFixture();await f.instance.bootstrap(f.proofs);
+  await f.instance.recordSchedulerDelta({revision:13,delta:delta(13),admission:testAdmission});
+  const reused=JSON.parse(delta(13));reused.revision=14;
+  await assert.rejects(f.instance.recordSchedulerDelta({revision:14,delta:JSON.stringify(reused),admission:testAdmission}),/audit identity reused/);
+  assert.equal((await f.instance.current()).revision,13);f.storage.db.close();
+});
+
+test('authority rejects an append that would exceed restore archive inventory budget',async()=>{
+  const f=await authorityFixture();await f.instance.bootstrap(f.proofs);
+  for(let revision=13;revision<=35;revision++) await f.instance.recordSchedulerDelta({revision,delta:delta(revision),admission:testAdmission});
+  await assert.rejects(f.instance.recordSchedulerDelta({revision:36,delta:delta(36),admission:testAdmission}),/audit history exceeds restorable bound/);
+  assert.equal((await f.instance.current()).revision,35);f.storage.db.close();
 });
 
 test('pending writes reconcile lost acknowledgements and reject divergent retries', async () => {

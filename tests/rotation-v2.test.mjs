@@ -17,6 +17,8 @@ const code = (await load('../services/rotation-v2/src/index.ts')).replace("impor
   .replace("'../../rotation/src/index'", `'${baseUrl}'`).replace("'../../shared/scheduler-history-receipt'", `'${receiptUrl}'`)
   .replace("'../../shared/scheduler-history-v2'", `'${codecUrl}'`).replace("'../../shared/scheduler-history-target'", `'${targetUrl}'`);
 const { RotationSchedulerV2, SchedulerV2ReplacementEvidence, SchedulerV2Issue } = await import(url(code));
+const authorityCode=(await load('../services/shared/v2-history-authority.ts')).replaceAll("'./scheduler-history-receipt'",`'${receiptUrl}'`).replaceAll("'./scheduler-history-v2'",`'${codecUrl}'`);
+const {V2HistoryAuthority}=await import(url(authorityCode));
 const { createSchedulerHistorySegment } = await import(codecUrl);
 const encoder = new TextEncoder(), hex = input => Buffer.from(input).toString('hex');
 const key = Buffer.alloc(32, 71).toString('base64');
@@ -54,7 +56,7 @@ const config = { path: 'access/test', accountId: 'a'.repeat(32), serviceTokenId:
 
 test('interrupted fresh initialization rolls back every schema change and can restart', async () => {
   // Each SQL statement in the atomic initialization can fail independently.
-  for (let failAt = 1; failAt <= 28; failAt++) {
+  for (let failAt = 1; failAt <= 35; failAt++) {
     const db = new DatabaseSync(':memory:');
     let count = 0, injecting = true, inTransaction = false;
     const storage = {
@@ -79,7 +81,7 @@ test('interrupted fresh initialization rolls back every schema change and can re
     injecting = false;
     const restarted = new RotationSchedulerV2(ctx, {}); await init;
     assert.throws(() => restarted.historyState(), /not bootstrapped/);
-    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sqlite_schema WHERE type = 'trigger' AND name LIKE 'v2_%'").get().n, 12);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sqlite_schema WHERE type = 'trigger' AND name LIKE 'v2_%'").get().n, 18);
     db.close();
   }
 });
@@ -120,8 +122,10 @@ test('actual scheduler mutations atomically emit ordered bounded row deltas and 
   await f.scheduler.drainHistory();
   const records = f.calls.filter(call => call[0] === 'record');
   const deltas = records.map(([, item]) => JSON.parse(item.delta));
-  assert.deepEqual(deltas[0].changes.map(row => [row.table, row.op, row.key]), [['schedules','upsert',config.path], ['pending_schedules','upsert',config.path]]);
-  assert.deepEqual(deltas[1].changes.map(row => [row.table, row.op]), [['pending_schedules','delete']]);
+  assert.equal(deltas[0].format,'cygnus-scheduler-delta-v3');
+  assert.deepEqual(deltas[0].changes.filter(row=>!row.table.startsWith('audit_')).map(row => [row.table, row.op, row.key]), [['schedules','upsert',config.path], ['pending_schedules','upsert',config.path]]);
+  assert.deepEqual(deltas[1].changes.filter(row=>!row.table.startsWith('audit_')).map(row => [row.table, row.op]), [['pending_schedules','delete']]);
+  for(const delta of deltas) assert.deepEqual(delta.changes.filter(row=>row.table.startsWith('audit_')).map(row=>row.table),['audit_identities','audit_outbox']);
   assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM history_outbox').get().n, 0);
   assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_scheduler_outbox').get().n, 0);
   assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_scheduler_dispatch').get().n, 0);
@@ -196,6 +200,13 @@ test('reused audit IDs roll back the whole mutation, even when the visible event
     assert.equal(f.db.prepare('SELECT revision FROM history_revision').get().revision,before);
     assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_scheduler_admission').get().n,0);
     await f.scheduler.configure(other,'unique-request');
+    // Simulate a separately authorized future export. The retained identity
+    // must still prevent ID reuse even if its outbox row has been removed.
+    f.db.exec('UPDATE v2_scheduler_control SET ready=0');
+    f.db.prepare('DELETE FROM audit_outbox WHERE id=?').run('reused-request:rotation-configure-pending');
+    f.db.exec('UPDATE v2_scheduler_control SET ready=1');
+    await assert.rejects(f.scheduler.configure({...config,intervalSeconds:9001},'reused-request'),/audit event ID already used/);
+    assert.equal(JSON.parse(f.db.prepare('SELECT config FROM schedules WHERE path=?').get(config.path).config).intervalSeconds,config.intervalSeconds);
   } finally {f.db.close();}
 });
 
@@ -415,6 +426,20 @@ test('oversized mutations roll back state and trigger-captured rows atomically',
   f.db.close();
 });
 
+test('Scheduler stops before exceeding authenticated audit restore capacity',async()=>{
+  const f=await readyFixture();
+  try {
+    for(let i=0;i<32;i++) await f.scheduler.configure({...config,intervalSeconds:8000+i},`capacity-${i}`);
+    assert.equal(f.db.prepare('SELECT revision FROM history_revision').get().revision,34);
+    const before=f.db.prepare('SELECT config FROM schedules WHERE path=?').get(config.path).config;
+    await assert.rejects(f.scheduler.configure({...config,intervalSeconds:9999},'overflow'),/audit restore capacity/);
+    assert.equal(f.db.prepare('SELECT config FROM schedules WHERE path=?').get(config.path).config,before);
+    assert.equal(f.db.prepare('SELECT count(*) n FROM audit_identities').get().n,32);
+    assert.equal(f.db.prepare('SELECT count(*) n FROM audit_outbox').get().n,32);
+    assert.equal(f.db.prepare('SELECT count(*) n FROM v2_scheduler_admission').get().n,0);
+  } finally {f.db.close();}
+});
+
 test('v2 restore consumes independent permit and records exact undo before aborting', async () => {
   const f = await sqlFixture(), events = [], id = '11111111-1111-4111-8111-111111111111';
   f.env.RESTORE_CONTROL = { async consumeRestore(input) { events.push(['consume', input.id]); return { bookmark: 'a' }; },
@@ -497,6 +522,27 @@ async function restoreHistoryFixture(extraRevisions=0) {
  return {...f,id,setAuthorized(value){authorized=value;},recorded:()=>recorded};
 }
 
+test('real Scheduler and authority retain and verify authenticated audit rows',async()=>{
+ const f=await restoreHistoryFixture(),db=new DatabaseSync(':memory:'),objects=new Map();
+ const storage={sql:{exec(query,...args){const stmt=db.prepare(query),rows=stmt.columns().length?stmt.all(...args):(stmt.run(...args),[]);return {toArray:()=>rows};}},transactionSync(fn){db.exec('BEGIN');try{const value=fn();db.exec('COMMIT');return value;}catch(e){db.exec('ROLLBACK');throw e;}}};
+ const archive={async get(k){const body=objects.get(k);return body===undefined?null:{size:Buffer.byteLength(body),text:async()=>body};},async head(k){return objects.has(k)?{}:null;},async put(k,body){if(objects.has(k))return null;objects.set(k,body);return {};},async list({prefix,limit}){const keys=[...objects.keys()].filter(k=>k.startsWith(prefix)).sort();return {objects:keys.slice(0,limit).map(key=>({key})),truncated:keys.length>limit};}};
+ const expected={...baseId,anchorId:'anchor-one',anchorKeyId:'anchor-key',anchorPublicKey:f.evidence.anchorPublic,receiptKeyId:'receipt-key',receiptPublicKey:f.evidence.receiptPublic,historyKey:key};
+ const gate={async assertHistory(a){if(a.kind!=='scheduler-v2-history-drain')throw Error('wrong admission');},async assertHistoryReconcile(){}};
+ const authority=new V2HistoryAuthority(storage,archive,expected,gate);
+ try {
+  const boot=await authority.bootstrap(f.evidence);assert.equal(boot.digest,f.evidence.genesis);
+  f.env.DELTA_AUTHORITY=authority;f.env.RESTORE_HISTORY_ARCHIVE=archive;
+  await f.scheduler.configure({...config,path:'access/real-authority'},'real-authority');
+  assert.equal((await authority.current()).revision,3);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM audit_identities').get().n,1);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM audit_outbox').get().n,1);
+  await f.scheduler.verifyFencedRestore({id:f.id});assert.equal(f.recorded(),1);
+  const entry=f.db.prepare('SELECT id,event FROM audit_outbox').get();
+  f.db.exec('UPDATE v2_scheduler_control SET ready=0');f.db.prepare('UPDATE audit_outbox SET event=? WHERE id=?').run('{}',entry.id);f.db.exec('UPDATE v2_scheduler_control SET ready=1');
+  await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/rows differ/);
+ } finally {db.close();f.db.close();}
+});
+
 test('fenced restore verifies the imported baseline against independent genesis and current authority',async()=>{
  const f=await restoreHistoryFixture();
  try {
@@ -521,22 +567,13 @@ test('fenced restore verifies the imported baseline against independent genesis 
  }finally{f.db.close();}
 });
 
-test('restored Scheduler rows and a historical head must match the full authenticated high-water chain',async()=>{
+test('restored Scheduler and audit rows must match the authenticated high-water chain',async()=>{
  const f=await restoreHistoryFixture();
  try {
   const next={...config,path:'access/new'};
   await f.scheduler.configure(next,'first');await f.scheduler.activate(next,'second');
-  f.db.exec('DELETE FROM audit_outbox');
   assert.equal((await f.env.DELTA_AUTHORITY.current()).revision,4);
   await f.scheduler.verifyFencedRestore({id:f.id});assert.equal(f.recorded(),1);
-  // Simulate a restore to the exact migrated baseline while authority stays at 4.
-  const snapshot=JSON.parse(f.snapshots[1]);
-  f.db.exec('UPDATE v2_scheduler_control SET ready=0; DELETE FROM schedules; DELETE FROM pending_schedules; DELETE FROM jobs; DELETE FROM adoption');
-  const schedule=f.db.prepare('INSERT INTO schedules VALUES (?,?,?)');for(const row of snapshot.schedules)schedule.run(row.path,row.config,row.next_due);
-  const pending=f.db.prepare('INSERT INTO pending_schedules VALUES (?,?)');for(const row of snapshot.pendingSchedules)pending.run(row.path,row.config);
-  f.db.prepare('UPDATE v2_scheduler_control SET ready=1,acknowledged_revision=2,acknowledged_digest=?').run(f.evidence.genesis);
-  f.db.exec('UPDATE history_revision SET revision=2');
-  await f.scheduler.verifyFencedRestore({id:f.id});assert.equal(f.recorded(),2);
   const first=f.prefix+'0000000000000001.json',second=f.prefix+'0000000000000002.json',a=f.history.get(first),b=f.history.get(second);
   f.history.delete(first);await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/archive unavailable/);f.history.set(first,a);
   f.history.set(first,b);await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/chain differs/);f.history.set(first,a);
@@ -544,10 +581,21 @@ test('restored Scheduler rows and a historical head must match the full authenti
   await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/authentication failed/);f.history.set(second,b);
   f.db.prepare('UPDATE v2_scheduler_control SET acknowledged_digest=?').run('hmac-sha256:v2:'+'f'.repeat(64));
   await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/high-water differs/);
-  f.db.prepare('UPDATE v2_scheduler_control SET acknowledged_digest=?').run(f.evidence.genesis);
+  f.db.prepare('UPDATE v2_scheduler_control SET acknowledged_digest=?').run((await f.env.DELTA_AUTHORITY.current()).digest);
   f.db.exec('UPDATE v2_scheduler_control SET ready=0');f.db.prepare('UPDATE schedules SET next_due=next_due+1 WHERE path=?').run('access/item-00');f.db.exec('UPDATE v2_scheduler_control SET ready=1');
   await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/rows differ/);
-  assert.equal(f.recorded(),2);
+  f.db.exec('UPDATE v2_scheduler_control SET ready=0');f.db.prepare('UPDATE schedules SET next_due=next_due-1 WHERE path=?').run('access/item-00');f.db.exec('UPDATE v2_scheduler_control SET ready=1');
+  const stored=f.db.prepare('SELECT id,event FROM audit_outbox ORDER BY id LIMIT 1').get();
+  f.db.exec('UPDATE v2_scheduler_control SET ready=0');f.db.prepare('DELETE FROM audit_outbox WHERE id=?').run(stored.id);f.db.exec('UPDATE v2_scheduler_control SET ready=1');
+  await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/rows differ/);
+  f.db.exec('UPDATE v2_scheduler_control SET ready=0');f.db.prepare('INSERT INTO audit_outbox VALUES (?,?)').run(stored.id,stored.event);f.db.exec('UPDATE v2_scheduler_control SET ready=1');
+  f.db.exec('UPDATE v2_scheduler_control SET ready=0');f.db.prepare('UPDATE audit_identities SET event=? WHERE id=?').run('{}',stored.id);f.db.exec('UPDATE v2_scheduler_control SET ready=1');
+  await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/rows differ/);
+  // A restore to an older valid revision cannot silently lose later audits.
+  f.db.prepare('UPDATE v2_scheduler_control SET acknowledged_revision=2,acknowledged_digest=?').run(f.evidence.genesis);
+  f.db.exec('UPDATE history_revision SET revision=2');
+  await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/audit tail requires reconciliation/);
+  assert.equal(f.recorded(),1);
  }finally{f.db.close();}
 });
 
@@ -566,8 +614,8 @@ test('restored verification fails closed for advanced heads, untrusted state, an
   f.db.prepare('INSERT INTO v2_scheduler_control VALUES (2,1,2,?)').run(f.evidence.genesis);
   await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/singleton state differs/);
   f.db.exec('DELETE FROM v2_scheduler_control WHERE id=2; PRAGMA ignore_check_constraints=OFF');
-  f.db.exec("INSERT INTO audit_outbox VALUES ('unsettled','{}')");
-  await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/pending state/);f.db.exec('DELETE FROM audit_outbox');
+  f.db.exec("UPDATE v2_scheduler_control SET ready=0; INSERT INTO audit_outbox VALUES ('unsettled','{}'); UPDATE v2_scheduler_control SET ready=1");
+  await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/rows differ/);f.db.exec("UPDATE v2_scheduler_control SET ready=0; DELETE FROM audit_outbox; UPDATE v2_scheduler_control SET ready=1");
   const current=f.env.DELTA_AUTHORITY.current;let count=0;
   f.env.DELTA_AUTHORITY.current=async()=>{const x=await current();return ++count===2?{...x,digest:'hmac-sha256:v2:'+'e'.repeat(64)}:x;};
   await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/verification changed/);

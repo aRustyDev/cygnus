@@ -147,7 +147,7 @@ export async function verifySchedulerHistorySegment(serialized: string, expected
 const MAX_AUTHORITY_DELTA = 512 * 1024;
 function authorityDeltaBytes(value:string):number {return encoder.encode(value).byteLength;}
 function authorityDeltaFail(message:string):never {throw new Error(`scheduler history authority: ${message}`);}
-/** Parse only a bounded, canonical v2 delta with the declared revision. */
+/** Parse a bounded canonical legacy-v2 or audit-authenticated v3 delta. */
 export function validateSchedulerDelta(delta: string, revision: number): void {
   if (typeof delta !== 'string' || !delta || delta.length > MAX_AUTHORITY_DELTA || authorityDeltaBytes(delta) > MAX_AUTHORITY_DELTA || !Number.isSafeInteger(revision) || revision < 1) authorityDeltaFail('invalid delta');
   // Preflight allocation amplification before JSON.parse. Values nested in
@@ -165,18 +165,23 @@ export function validateSchedulerDelta(delta: string, revision: number): void {
   try { value = JSON.parse(delta); } catch { return authorityDeltaFail('invalid delta'); }
   if (!value || typeof value !== 'object' || Array.isArray(value) || JSON.stringify(value) !== delta) authorityDeltaFail('noncanonical delta');
   const object = value as { format?: unknown; revision?: unknown; changes?: unknown };
-  if (Object.keys(object).join(',') !== 'format,revision,changes' || object.format !== 'cygnus-scheduler-delta-v2' || object.revision !== revision || !Array.isArray(object.changes) || object.changes.length > 32) authorityDeltaFail('invalid delta envelope');
+  if (Object.keys(object).join(',') !== 'format,revision,changes' || !['cygnus-scheduler-delta-v2','cygnus-scheduler-delta-v3'].includes(object.format as string) || object.revision !== revision || !Array.isArray(object.changes) || object.changes.length > 32) authorityDeltaFail('invalid delta envelope');
   const schemas: Record<string, { primary: string; fields: string[]; numbers: string[] }> = {
     schedules: { primary: 'path', fields: ['path', 'config', 'next_due'], numbers: ['next_due'] },
     pending_schedules: { primary: 'path', fields: ['path', 'config'], numbers: [] },
     jobs: { primary: 'id', fields: ['id', 'path', 'state', 'job'], numbers: [] },
     adoption: { primary: 'path', fields: ['path', 'version', 'job_id', 'deadline', 'consumers', 'acknowledgements'], numbers: ['version', 'deadline'] },
   };
+  if(object.format==='cygnus-scheduler-delta-v3') {
+    schemas.audit_identities={primary:'id',fields:['id','event'],numbers:[]};
+    schemas.audit_outbox={primary:'id',fields:['id','event'],numbers:[]};
+  }
+  const audit=new Map<string,{key:string;event:string}>();
   for (const change of object.changes) {
     if (!change || typeof change !== 'object' || Array.isArray(change) || Object.keys(change).join(',') !== 'table,op,key,row') authorityDeltaFail('invalid delta change');
     const { table, op, key, row } = change as Record<string, unknown>;
     if (typeof table !== 'string' || !Object.hasOwn(schemas, table) || !['upsert', 'delete'].includes(op as string) || typeof key !== 'string' || !key || key.length > 512) authorityDeltaFail('invalid delta change');
-    if (op === 'delete') { if (row !== null) authorityDeltaFail('invalid delta deletion'); continue; }
+    if (op === 'delete') { if (row !== null || table==='audit_identities' || table==='audit_outbox') authorityDeltaFail('invalid delta deletion'); continue; }
     if (!row || typeof row !== 'object' || Array.isArray(row)) authorityDeltaFail('invalid delta row');
     const schema = schemas[table], fields = row as Record<string, unknown>;
     if (Object.keys(fields).join(',') !== schema.fields.join(',') || fields[schema.primary] !== key) authorityDeltaFail('invalid delta row');
@@ -184,5 +189,14 @@ export function validateSchedulerDelta(delta: string, revision: number): void {
       const v = fields[name];
       if (schema.numbers.includes(name) ? typeof v !== 'number' || !Number.isSafeInteger(v) || v < 0 : typeof v !== 'string' || v.length > MAX_AUTHORITY_DELTA) authorityDeltaFail('invalid delta row');
     }
+    if(table==='audit_identities' || table==='audit_outbox') {
+      if(audit.has(table) || typeof fields.event!=='string') authorityDeltaFail('invalid audit delta');
+      let event:unknown;try{event=JSON.parse(fields.event);}catch{return authorityDeltaFail('invalid audit delta');}
+      if(!event || typeof event!=='object' || Array.isArray(event) || JSON.stringify(event)!==fields.event) authorityDeltaFail('invalid audit delta');
+      const item=event as Record<string,unknown>,keys=Object.keys(item).join(',');
+      if(!['requestId,path,phase','requestId,path,phase,jobId'].includes(keys) || typeof item.requestId!=='string' || !item.requestId || typeof item.path!=='string' || !item.path || typeof item.phase!=='string' || !item.phase || (item.jobId!==undefined && (typeof item.jobId!=='string' || !item.jobId)) || key!==`${item.requestId}:${item.phase}`) authorityDeltaFail('invalid audit delta');
+      audit.set(table,{key,event:fields.event});
+    }
   }
+  if(object.format==='cygnus-scheduler-delta-v3' && (audit.size!==2 || JSON.stringify(audit.get('audit_identities'))!==JSON.stringify(audit.get('audit_outbox')))) authorityDeltaFail('invalid audit pair');
 }

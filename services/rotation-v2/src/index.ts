@@ -64,6 +64,7 @@ type Bootstrap = { anchor: string; receipt: string; evidence: VerifiedMigrationE
 // an already retained audit ID; the transaction must roll back completely.
 const auditCollisions = new WeakSet<object>();
 function auditCollision(): Error { const error=new Error('conflict: scheduler audit event ID already used');auditCollisions.add(error);return error; }
+function auditCapacity(): Error { const error=new Error('conflict: scheduler audit restore capacity reached');auditCollisions.add(error);return error; }
 
 function createAdmissionCapability(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
@@ -149,10 +150,16 @@ const tables: Array<{ name: string; key: string; columns: string[] }> = [
   { name: 'jobs', key: 'id', columns: ['id', 'path', 'state', 'job'] },
   { name: 'adoption', key: 'path', columns: ['path', 'version', 'job_id', 'deadline', 'consumers', 'acknowledgements'] },
 ];
+// The retained identity row is never deleted by this version. A future
+// delivery protocol must authenticate both acknowledgement and retention.
+const auditTables: Array<{ name:string; key:string; columns:string[] }> = [
+  { name:'audit_identities',key:'id',columns:['id','event'] },
+  { name:'audit_outbox',key:'id',columns:['id','event'] },
+];
 
 function triggerDefinitions(): Record<string, string> {
   const definitions: Record<string, string> = {};
-  for (const table of tables) {
+  for (const table of [...tables,...auditTables]) {
     const row = `json_object(${table.columns.map(column => `'${column}', NEW.${column}`).join(', ')})`;
     definitions[`v2_${table.name}_insert`] = `CREATE TRIGGER v2_${table.name}_insert AFTER INSERT ON ${table.name} WHEN (SELECT ready FROM v2_scheduler_control WHERE id = 1) = 1 BEGIN INSERT INTO v2_scheduler_dirty (table_name, op, item_key, row_json) VALUES ('${table.name}', 'upsert', NEW.${table.key}, ${row}); END`;
     definitions[`v2_${table.name}_update`] = `CREATE TRIGGER v2_${table.name}_update AFTER UPDATE ON ${table.name} WHEN (SELECT ready FROM v2_scheduler_control WHERE id = 1) = 1 BEGIN INSERT INTO v2_scheduler_dirty (table_name, op, item_key, row_json) SELECT '${table.name}', 'delete', OLD.${table.key}, NULL WHERE OLD.${table.key} != NEW.${table.key}; INSERT INTO v2_scheduler_dirty (table_name, op, item_key, row_json) VALUES ('${table.name}', 'upsert', NEW.${table.key}, ${row}); END`;
@@ -177,6 +184,7 @@ async function preflightSchema(storage: DurableObjectStorage): Promise<void> {
       sql.exec('CREATE TABLE pending_schedules (path TEXT PRIMARY KEY, config TEXT NOT NULL)');
       sql.exec('CREATE TABLE jobs (id TEXT PRIMARY KEY, path TEXT NOT NULL, state TEXT NOT NULL, job TEXT NOT NULL)');
       sql.exec('CREATE TABLE audit_outbox (id TEXT PRIMARY KEY, event TEXT NOT NULL)');
+      sql.exec('CREATE TABLE audit_identities (id TEXT PRIMARY KEY, event TEXT NOT NULL)');
       sql.exec('CREATE TABLE adoption (path TEXT PRIMARY KEY, version INTEGER NOT NULL, job_id TEXT NOT NULL, deadline INTEGER NOT NULL, consumers TEXT NOT NULL, acknowledgements TEXT NOT NULL)');
       sql.exec('CREATE TABLE history_revision (id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL, rebased INTEGER NOT NULL DEFAULT 0, base_revision INTEGER NOT NULL DEFAULT 0)');
       sql.exec('INSERT INTO history_revision (id, revision) VALUES (1, 0)');
@@ -193,7 +201,7 @@ async function preflightSchema(storage: DurableObjectStorage): Promise<void> {
     });
     return;
   }
-  for (const name of ['schedules', 'pending_schedules', 'jobs', 'adoption', 'audit_outbox', 'history_revision', 'history_outbox', 'v2_scheduler_control', 'v2_scheduler_dirty', 'v2_scheduler_outbox', 'v2_scheduler_bootstrap', 'v2_scheduler_admission', 'v2_scheduler_dispatch']) {
+  for (const name of ['schedules', 'pending_schedules', 'jobs', 'adoption', 'audit_outbox', 'audit_identities', 'history_revision', 'history_outbox', 'v2_scheduler_control', 'v2_scheduler_dirty', 'v2_scheduler_outbox', 'v2_scheduler_bootstrap', 'v2_scheduler_admission', 'v2_scheduler_dispatch']) {
     if (!objects.some(row => row.name === name && row.type === 'table')) throw new Error('conflict: v2 scheduler schema incomplete');
   }
   if (!objects.some(row => row.name === 'one_active_job' && row.type === 'index' && row.sql === "CREATE UNIQUE INDEX one_active_job ON jobs(path) WHERE state NOT IN ('complete', 'superseded')") ||
@@ -206,6 +214,7 @@ async function preflightSchema(storage: DurableObjectStorage): Promise<void> {
     history_revision: 'id:INTEGER:0:1,revision:INTEGER:1:0,rebased:INTEGER:1:0,base_revision:INTEGER:1:0',
     history_outbox: 'revision:INTEGER:0:1,snapshot:TEXT:1:0',
     audit_outbox: 'id:TEXT:0:1,event:TEXT:1:0',
+    audit_identities: 'id:TEXT:0:1,event:TEXT:1:0',
     v2_scheduler_control: 'id:INTEGER:0:1,ready:INTEGER:1:0,acknowledged_revision:INTEGER:1:0,acknowledged_digest:TEXT:0:0',
     v2_scheduler_dirty: 'seq:INTEGER:0:1,table_name:TEXT:1:0,op:TEXT:1:0,item_key:TEXT:1:0,row_json:TEXT:0:0',
     v2_scheduler_outbox: 'revision:INTEGER:0:1,delta:TEXT:1:0',
@@ -296,7 +305,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
       if (old) { if (old.anchor !== input.anchor || old.receipt !== input.receipt || old.authorityDigest !== current.digest) throw new Error('conflict: v2 bootstrap differs'); return; }
       const control = sql.exec<{ ready: number; acknowledged_revision: number }>('SELECT ready, acknowledged_revision FROM v2_scheduler_control WHERE id = 1').toArray()[0];
       if (!control || control.ready !== 0 || control.acknowledged_revision !== 0 || sql.exec('SELECT 1 FROM v2_scheduler_dirty LIMIT 1').toArray().length || sql.exec('SELECT 1 FROM v2_scheduler_outbox LIMIT 1').toArray().length ||
-          tables.some(table => sql.exec(`SELECT 1 FROM ${table.name} LIMIT 1`).toArray().length)) throw new Error('conflict: v2 bootstrap target is not empty');
+          [...tables,...auditTables].some(table => sql.exec(`SELECT 1 FROM ${table.name} LIMIT 1`).toArray().length)) throw new Error('conflict: v2 bootstrap target is not empty');
       sql.exec('INSERT INTO v2_scheduler_bootstrap (id, state) VALUES (1, ?)', JSON.stringify(state));
     });
   }
@@ -342,7 +351,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
       const control = sql.exec<{ ready: number; acknowledged_revision: number }>('SELECT ready, acknowledged_revision FROM v2_scheduler_control WHERE id = 1').toArray()[0];
       const revision = sql.exec<{ revision: number; rebased: number; base_revision: number }>('SELECT revision, rebased, base_revision FROM history_revision WHERE id = 1').toArray()[0];
       if (!control || control.ready !== 0 || control.acknowledged_revision !== 0 || !revision || revision.revision !== 0 || revision.rebased !== 0 || revision.base_revision !== 0 ||
-          sql.exec('SELECT 1 FROM history_outbox LIMIT 1').toArray().length || sql.exec('SELECT 1 FROM audit_outbox LIMIT 1').toArray().length) throw new Error('conflict: v2 bootstrap target changed');
+          sql.exec('SELECT 1 FROM history_outbox LIMIT 1').toArray().length || sql.exec('SELECT 1 FROM audit_outbox LIMIT 1').toArray().length || sql.exec('SELECT 1 FROM audit_identities LIMIT 1').toArray().length) throw new Error('conflict: v2 bootstrap target changed');
       for (const row of rows.slice(state.cursor, end)) {
         const table = tables.find(item => item.name === row.table);
         if (!table || table.columns.length !== row.values.length) throw new Error('conflict: v2 bootstrap row invalid');
@@ -703,27 +712,39 @@ export class RotationSchedulerV2 extends RotationScheduler {
 
   protected override audit = (requestId: string, path: string, phase: string, jobId?: string, historyChanged = true): void => {
     const sql = this.ctx.storage.sql;
+    // This assertion examines business changes before adding audit rows.
+    if (!historyChanged && sql.exec('SELECT seq FROM v2_scheduler_dirty LIMIT 1').toArray().length) throw new Error('conflict: v2 scheduler unrecorded changes');
+    const event = { requestId, path, phase, ...(jobId ? { jobId } : {}) };
+    const eventId=`${requestId}:${phase}`;
+    if(typeof requestId!=='string' || !requestId || typeof path!=='string' || !path || typeof phase!=='string' || !phase || eventId.length>512) throw new Error('conflict: invalid v2 audit event');
+    // Permanent identity rows make a reused ID fail even after eventual export.
+    if(sql.exec('SELECT id FROM audit_identities WHERE id=?',eventId).toArray().length || sql.exec('SELECT id FROM audit_outbox WHERE id=?',eventId).toArray().length) throw auditCollision();
+    const payload=JSON.stringify(event);
+    sql.exec('INSERT INTO audit_identities(id,event) VALUES (?,?)',eventId,payload);
+    sql.exec('INSERT INTO audit_outbox(id,event) VALUES (?,?)',eventId,payload);
     const size = sql.exec<{ count: number; bytes: number }>(`SELECT COUNT(*) AS count, COALESCE(SUM(length(CAST(item_key AS BLOB)) + COALESCE(length(CAST(row_json AS BLOB)), 0)), 0) AS bytes
       FROM (SELECT item_key, row_json FROM v2_scheduler_dirty ORDER BY seq LIMIT 33)`).toArray()[0];
     if (!size || !Number.isSafeInteger(size.count) || size.count > MAX_CHANGES || !Number.isSafeInteger(size.bytes) || size.bytes > MAX_DELTA_BYTES) throw new Error('conflict: v2 scheduler change limit exceeded');
     const dirty = sql.exec<{ seq: number; table_name: string; op: 'upsert' | 'delete'; item_key: string; row_json: string | null }>(
       'SELECT seq, table_name, op, item_key, row_json FROM v2_scheduler_dirty ORDER BY seq LIMIT 33').toArray();
     if (dirty.length > MAX_CHANGES) throw new Error('conflict: v2 scheduler change limit exceeded');
-    if (!historyChanged && dirty.length) throw new Error('conflict: v2 scheduler unrecorded changes');
-    const event = { requestId, path, phase, ...(jobId ? { jobId } : {}) };
-    // A retained ID cannot be reused even for an identical event: the event
-    // omits details such as a schedule's configuration and cannot establish
-    // that a second request is an exact replay of the first mutation.
-    const eventId=`${requestId}:${phase}`;
-    if(sql.exec('SELECT id FROM audit_outbox WHERE id=?',eventId).toArray().length) throw auditCollision();
-    sql.exec('INSERT INTO audit_outbox(id, event) VALUES (?, ?)',eventId,JSON.stringify(event));
-    if (!historyChanged) return;
     const previous = sql.exec<{ revision: number }>('SELECT revision FROM history_revision WHERE id = 1').toArray()[0];
     if (!previous || !Number.isSafeInteger(previous.revision) || previous.revision < 0 || !Number.isSafeInteger(previous.revision + 1)) throw new Error('conflict: invalid v2 revision');
     const revision = previous.revision + 1;
+    const baseline=this.#bootstrapState()?.evidence?.end;
+    if(typeof baseline!=='number' || !Number.isSafeInteger(baseline) || baseline<1 || baseline>MAX_RESTORE_MIGRATION_REVISIONS || revision-baseline>MAX_RESTORE_DELTAS || revision+5>MAX_RESTORE_ARCHIVE_READS) throw auditCapacity();
+    let rowCount=0,rawBytes=0;
+    for(const table of [...tables,...auditTables]) {
+      const bytes=table.columns.map(column=>`COALESCE(length(CAST(${column} AS BLOB)),0)`).join('+');
+      const row=sql.exec<{count:number;bytes:number}>(`SELECT count(*) count,COALESCE(sum(${bytes}),0) bytes FROM (SELECT ${table.columns.join(',')} FROM ${table.name} LIMIT 2049)`).toArray()[0];
+      if(!row || !Number.isSafeInteger(row.count) || !Number.isSafeInteger(row.bytes) || row.count<0 || row.bytes<0 || (rowCount+=row.count)>2048 || (rawBytes+=row.bytes)>MAX_BOOTSTRAP_SNAPSHOT) throw auditCapacity();
+    }
+    const business=super.historyState().snapshot;
+    const audit=Object.fromEntries(auditTables.map(table=>[table.name,sql.exec<{id:string;event:string}>(`SELECT id,event FROM ${table.name} ORDER BY id LIMIT 2049`).toArray()]));
+    if(new TextEncoder().encode(business).byteLength>MAX_BOOTSTRAP_SNAPSHOT || new TextEncoder().encode(JSON.stringify(audit)).byteLength>MAX_BOOTSTRAP_SNAPSHOT) throw auditCapacity();
     const changes: Change[] = dirty.map(item => ({ table: item.table_name, op: item.op, key: item.item_key,
       row: item.row_json === null ? null : JSON.parse(item.row_json) as Record<string, unknown> }));
-    const delta = JSON.stringify({ format: 'cygnus-scheduler-delta-v2', revision, changes });
+    const delta = JSON.stringify({ format: 'cygnus-scheduler-delta-v3', revision, changes });
     if (delta.length > MAX_DELTA_BYTES || new TextEncoder().encode(delta).byteLength > MAX_DELTA_BYTES) throw new Error('conflict: v2 scheduler delta oversized');
     sql.exec('UPDATE history_revision SET revision = ? WHERE id = 1', revision);
     sql.exec('INSERT INTO v2_scheduler_outbox (revision, delta) VALUES (?, ?)', revision, delta);
@@ -884,13 +905,14 @@ export class RotationSchedulerV2 extends RotationScheduler {
     if(!state || Object.keys(state).sort().join(',')!=='anchor,authorityDigest,cursor,evidence,phase,previous,receipt,revision,snapshot' || state.phase!=='imported' || state.historyGuard || typeof state.snapshot!=='string') throw new Error('conflict: restore bootstrap unavailable');
     const readLocal=()=>{
       const schema=sql.exec<{name:string;type:string;sql:string|null}>("SELECT name,type,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY name").toArray();
-      const names=new Set(['schedules','pending_schedules','jobs','adoption','audit_outbox','history_revision','history_outbox','v2_scheduler_control','v2_scheduler_dirty','v2_scheduler_outbox','v2_scheduler_bootstrap','v2_scheduler_admission','v2_scheduler_dispatch','one_active_job','cygnus_v2_restore_markers','scheduler_target_import','scheduler_target_jobs','scheduler_target_lookup','__cf_kv','_cf_METADATA',...Object.keys(triggerDefinitions())]);
+      const names=new Set(['schedules','pending_schedules','jobs','adoption','audit_outbox','audit_identities','history_revision','history_outbox','v2_scheduler_control','v2_scheduler_dirty','v2_scheduler_outbox','v2_scheduler_bootstrap','v2_scheduler_admission','v2_scheduler_dispatch','one_active_job','cygnus_v2_restore_markers','scheduler_target_import','scheduler_target_jobs','scheduler_target_lookup','__cf_kv','_cf_METADATA',...Object.keys(triggerDefinitions())]);
       if(schema.some(item=>!names.has(item.name))) throw new Error('conflict: restore unsupported schema');
       const ddl:Record<string,string>={
         schedules:'CREATE TABLE schedules (path TEXT PRIMARY KEY, config TEXT NOT NULL, next_due INTEGER NOT NULL)',
         pending_schedules:'CREATE TABLE pending_schedules (path TEXT PRIMARY KEY, config TEXT NOT NULL)',
         jobs:'CREATE TABLE jobs (id TEXT PRIMARY KEY, path TEXT NOT NULL, state TEXT NOT NULL, job TEXT NOT NULL)',
         audit_outbox:'CREATE TABLE audit_outbox (id TEXT PRIMARY KEY, event TEXT NOT NULL)',
+        audit_identities:'CREATE TABLE audit_identities (id TEXT PRIMARY KEY, event TEXT NOT NULL)',
         adoption:'CREATE TABLE adoption (path TEXT PRIMARY KEY, version INTEGER NOT NULL, job_id TEXT NOT NULL, deadline INTEGER NOT NULL, consumers TEXT NOT NULL, acknowledgements TEXT NOT NULL)',
         history_revision:'CREATE TABLE history_revision (id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL, rebased INTEGER NOT NULL DEFAULT 0, base_revision INTEGER NOT NULL DEFAULT 0)',
         history_outbox:'CREATE TABLE history_outbox (revision INTEGER PRIMARY KEY, snapshot TEXT NOT NULL)',
@@ -918,10 +940,10 @@ export class RotationSchedulerV2 extends RotationScheduler {
       const indexState=sql.exec<{state:string}>('SELECT state FROM scheduler_target_import WHERE id=1').toArray()[0]?.state;
       const rows=sql.exec<{revision:number;rebased:number;base_revision:number;ready:number;acknowledged_revision:number;acknowledged_digest:string|null}>(
         'SELECT h.revision,h.rebased,h.base_revision,c.ready,c.acknowledged_revision,c.acknowledged_digest FROM history_revision h JOIN v2_scheduler_control c ON h.id=c.id WHERE h.id=1').toArray();
-      for(const table of ['history_outbox','audit_outbox','v2_scheduler_dirty','v2_scheduler_outbox','v2_scheduler_admission','v2_scheduler_dispatch']) if(sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).toArray().length) throw new Error('conflict: restore pending state requires reconciliation');
+      for(const table of ['history_outbox','v2_scheduler_dirty','v2_scheduler_outbox','v2_scheduler_admission','v2_scheduler_dispatch']) if(sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).toArray().length) throw new Error('conflict: restore pending state requires reconciliation');
       const head=rows[0];if(rows.length!==1 || !head || head.ready!==1 || head.rebased!==0 || head.base_revision!==0 || !Number.isSafeInteger(head.revision) || head.revision<1 || head.revision!==head.acknowledged_revision || !head.acknowledged_digest || !DIGEST.test(head.acknowledged_digest)) throw new Error('conflict: restore Scheduler head invalid');
       let count=0,bytes=0;
-      for(const table of tables) {
+      for(const table of [...tables,...auditTables]) {
         const size=table.columns.map(column=>`COALESCE(length(CAST(${column} AS BLOB)),0)`).join('+');
         const row=sql.exec<{count:number;bytes:number}>(`SELECT count(*) AS count,COALESCE(sum(${size}),0) AS bytes FROM (SELECT ${table.columns.join(',')} FROM ${table.name} LIMIT 2049)`).toArray()[0];
         if(!row || !Number.isSafeInteger(row.count) || !Number.isSafeInteger(row.bytes) || row.count<0 || row.bytes<0 || (count+=row.count)>2048 || (bytes+=row.bytes)>MAX_BOOTSTRAP_SNAPSHOT) throw new Error('conflict: restore snapshot exceeds bound');
@@ -929,7 +951,9 @@ export class RotationSchedulerV2 extends RotationScheduler {
       const snapshot=super.historyState().snapshot;
       if(new TextEncoder().encode(snapshot).byteLength>MAX_BOOTSTRAP_SNAPSHOT) throw new Error('conflict: restore snapshot exceeds bound');
       bootstrapRows(snapshot);
-      return {head,snapshot,schema,index,indexState,bootstrap:JSON.stringify(this.#bootstrapState())};
+      const audit=Object.fromEntries(auditTables.map(table=>[table.name,sql.exec<{id:string;event:string}>(`SELECT id,event FROM ${table.name} ORDER BY id LIMIT 2049`).toArray()]));
+      if(new TextEncoder().encode(JSON.stringify(audit)).byteLength>MAX_BOOTSTRAP_SNAPSHOT) throw new Error('conflict: restore audit state exceeds bound');
+      return {head,snapshot,audit,schema,index,indexState,bootstrap:JSON.stringify(this.#bootstrapState())};
     };
     const auxiliary=async()=>{if((await this.ctx.storage.list({limit:1})).size || await this.ctx.storage.getAlarm()!==null)throw new Error('conflict: restore KV or alarm state requires reconciliation');};
     await auxiliary();await preflightSchema(this.ctx.storage);
@@ -939,6 +963,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
     const high=await env.DELTA_AUTHORITY.current();
     // The budget includes all sequential GETs and the four prefix LISTs below.
     if(!high || high.restoreAuthorized!==false || high.anchorId!==verified.anchorId || !Number.isSafeInteger(high.revision) || high.revision<local.head.revision || high.revision-verified.end>MAX_RESTORE_DELTAS || high.revision+5>MAX_RESTORE_ARCHIVE_READS || !DIGEST.test(high.digest)) throw new Error('conflict: restore authority unavailable or exceeds bound');
+    if(high.revision!==local.head.revision) throw new Error('conflict: restored audit tail requires reconciliation');
     const read=async(bucket:R2Bucket,key:string,max:number):Promise<string>=>{
       const object=await bucket.get(key);if(!object || !Number.isSafeInteger(object.size) || object.size<1 || object.size>max) throw new Error('conflict: restore history archive unavailable');
       const body=await object.text();if(new TextEncoder().encode(body).byteLength!==object.size) throw new Error('conflict: restore history archive size differs');return body;
@@ -972,7 +997,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
     if(local.indexState!==expectedIndexState || local.index.length!==index.size) throw new Error('conflict: restore historical index differs');
     for(const row of local.index) if(JSON.stringify(index.get(row.job_id))!==JSON.stringify(row)) throw new Error('conflict: restore historical index differs');
     const expectedRows=new Map<string,Map<string,unknown[]>>();
-    for(const table of tables) expectedRows.set(table.name,new Map());
+    for(const table of [...tables,...auditTables]) expectedRows.set(table.name,new Map());
     for(const row of bootstrapRows(finalSnapshot!)) {const table=tables.find(x=>x.name===row.table)!;expectedRows.get(row.table)!.set(String(row.values[table.columns.indexOf(table.key)]),row.values);}
     const prefix=`v2-history-authority/${verified.targetNamespace}/${verified.migrationId}/`;
     const genesis=await read(env.RESTORE_HISTORY_ARCHIVE,`${prefix}0000000000000000.json`,MAX_DELTA_BYTES+4096);
@@ -984,21 +1009,23 @@ export class RotationSchedulerV2 extends RotationScheduler {
       let event:unknown;try{event=JSON.parse(body);}catch{throw new Error('conflict: restore history event invalid');}
       if(!Array.isArray(event) || event.length!==11 || JSON.stringify(event)!==body || event[0]!==AUTHORITY_DOMAIN || event[1]!==verified.sourceNamespace || event[2]!==verified.targetNamespace || event[3]!==verified.migrationId || event[4]!==verified.anchorId || event[5]!==verified.end || event[6]!==verified.finalCommitment || event[7]!==revision || event[8]!==previous || typeof event[9]!=='string' || typeof event[10]!=='string' || !DIGEST.test(event[10])) throw new Error('conflict: restore history chain differs');
       validateSchedulerDelta(event[9],revision);
+      if((JSON.parse(event[9]) as {format:string}).format!=='cygnus-scheduler-delta-v3') throw new Error('conflict: legacy scheduler audit history unavailable');
       if(!await verifyAuthorityDigest(env.MIGRATION_HISTORY_KEY,event[10],event.slice(0,10))) throw new Error('conflict: restore history authentication failed');
       if(revision<=local.head.revision) for(const change of (JSON.parse(event[9]) as {changes:Change[]}).changes) {
-        const table=tables.find(x=>x.name===change.table);if(!table) throw new Error('conflict: restore delta table invalid');
+        const table=[...tables,...auditTables].find(x=>x.name===change.table);if(!table) throw new Error('conflict: restore delta table invalid');
         const rows=expectedRows.get(table.name)!;
         if(change.op==='delete') {if(!rows.delete(change.key)) throw new Error('conflict: restore delta deletion differs');}
-        else rows.set(change.key,table.columns.map(column=>change.row![column]));
+        else {if(auditTables.some(item=>item.name===table.name) && rows.has(change.key)) throw new Error('conflict: restore audit identity reused');rows.set(change.key,table.columns.map(column=>change.row![column]));}
       }
       previous=event[10];if(revision===local.head.revision)localDigest=previous;
     }
     if(previous!==high.digest || localDigest!==local.head.acknowledged_digest) throw new Error('conflict: restore history high-water differs');
     const historyKeys=Array.from({length:high.revision-verified.end+1},(_,i)=>`${prefix}${String(i).padStart(16,'0')}.json`);
     await complete(env.RESTORE_HISTORY_ARCHIVE,prefix,historyKeys);
-    const actual=new Map<string,Map<string,unknown[]>>();for(const table of tables)actual.set(table.name,new Map());
+    const actual=new Map<string,Map<string,unknown[]>>();for(const table of [...tables,...auditTables])actual.set(table.name,new Map());
     for(const row of bootstrapRows(local.snapshot)){const table=tables.find(x=>x.name===row.table)!;actual.get(row.table)!.set(String(row.values[table.columns.indexOf(table.key)]),row.values);}
-    for(const table of tables) {
+    for(const table of auditTables) for(const row of local.audit[table.name]) actual.get(table.name)!.set(row.id,[row.id,row.event]);
+    for(const table of [...tables,...auditTables]) {
       const left=expectedRows.get(table.name)!,right=actual.get(table.name)!;
       if(left.size!==right.size) throw new Error('conflict: restored Scheduler rows differ');
       for(const [key,row] of left) if(!right.has(key) || JSON.stringify(right.get(key))!==JSON.stringify(row)) throw new Error('conflict: restored Scheduler rows differ');

@@ -113,6 +113,35 @@ export class V2HistoryAuthority {
     this.same(state);
   }
 
+  // A v3 append is permitted only on a fully authenticated v3-from-genesis
+  // chain. Looking only at the latest event would miss a legacy mixed prefix.
+  private async assertAuditChain(state:State,candidate:string):Promise<void> {
+    const count=state.revision-state.base;
+    if(!Number.isSafeInteger(count) || count<0 || count>=32 || state.base>16 || state.revision+6>40) fail('audit history exceeds restorable bound');
+    let previous=await mac(this.config.historyKey,[DOMAIN,'genesis',state.source,state.target,state.migration,state.anchor,state.base,state.baseTag,state.anchorEvidence,state.receiptEvidence]);
+    const genesis=JSON.stringify([DOMAIN,'genesis',state.source,state.target,state.migration,state.anchor,state.base,state.baseTag,previous]);
+    if(!await this.readExact(this.key(0),genesis)) fail('audit genesis unavailable or differs');
+    const identities=new Set<string>();
+    for(let sequence=1;sequence<=count;sequence++) {
+      const item=await this.archive.get(this.key(sequence));
+      if(!item || !Number.isSafeInteger(item.size) || item.size<1 || item.size>MAX_DELTA+4096) fail('audit history unavailable');
+      const body=await item.text();if(bytes(body)!==item.size) fail('audit history differs');
+      let event:unknown;try{event=JSON.parse(body);}catch{return fail('audit history differs');}
+      const revision=state.base+sequence;
+      if(!Array.isArray(event) || event.length!==11 || JSON.stringify(event)!==body || event[0]!==DOMAIN || event[1]!==state.source || event[2]!==state.target || event[3]!==state.migration || event[4]!==state.anchor || event[5]!==state.base || event[6]!==state.baseTag || event[7]!==revision || event[8]!==previous || typeof event[9]!=='string' || typeof event[10]!=='string') fail('audit history differs');
+      validateSchedulerDelta(event[9],revision);
+      if((JSON.parse(event[9]) as {format:string}).format!=='cygnus-scheduler-delta-v3' || !await verifyMac(this.config.historyKey,event.slice(0,10),event[10])) fail('legacy or unauthenticated audit history');
+      const changes=(JSON.parse(event[9]) as {changes:Array<{table:string;key:string}>}).changes,identity=changes.find(change=>change.table==='audit_identities');
+      if(!identity || identities.has(identity.key)) fail('audit identity reused');identities.add(identity.key);
+      previous=event[10];
+    }
+    const proposed=(JSON.parse(candidate) as {changes:Array<{table:string;key:string}>}).changes.find(change=>change.table==='audit_identities');
+    if(!proposed || identities.has(proposed.key)) fail('audit identity reused');
+    if(previous!==state.head) fail('audit history differs');
+    this.same(state);
+    return;
+  }
+
   /** Bootstrap from externally pinned, separately authenticated evidence. */
   async bootstrap(input: { anchor: string; receipt: string }): Promise<{ revision: number; digest: string }> {
     if (!input || typeof input.anchor !== 'string' || typeof input.receipt !== 'string') fail('invalid bootstrap');
@@ -178,7 +207,11 @@ export class V2HistoryAuthority {
       this.same(state);
       return { revision: state.revision, digest: state.head };
     }
+    // Historical v2 events remain verifiable/reconcilable, but appending a
+    // new unauthenticated-audit delta would make v3 restoration ambiguous.
+    if ((JSON.parse(input.delta) as {format:string}).format!=='cygnus-scheduler-delta-v3') fail('legacy audit delta cannot be appended');
     if (input.revision !== state.revision + 1 || !Number.isSafeInteger(input.revision)) fail('revision is not consecutive');
+    await this.assertAuditChain(state,input.delta);
     if (state.pending === null) {
       await this.stable(state);
       const before = state;
