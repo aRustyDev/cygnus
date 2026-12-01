@@ -2,6 +2,7 @@ import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
 import type { Issuance } from '../../issuer/src/index';
 
 type Admission = { jobId: string; generation: number; epoch: number };
+type IssuerAdmission = { id: string; kind: 'issuer-v2-dispatch'; epoch: number; capability: string };
 type GateStatus = { generation: number; epoch: number; paused: boolean; outstanding: number; drained: boolean };
 interface Env {
   GATE: DurableObjectNamespace<IssuanceGate>;
@@ -12,7 +13,18 @@ interface Env {
     verify(input: Issuance, itemId: string): Promise<{ digest: string }>;
     inspectToken(input: { accountId: string; serviceTokenId: string }): Promise<{ createdAt: string; expiresAt: string | null }>;
   };
+  PROVIDER_V2: {
+    issue(input: { issuance: Issuance; admission: IssuerAdmission }): Promise<{ itemId: string; digest: string }>;
+    verify(input: Issuance, itemId: string): Promise<{ digest: string }>;
+    inspectToken(input: { accountId: string; serviceTokenId: string }): Promise<{ createdAt: string; expiresAt: string | null }>;
+  };
+  V2_ISSUER_PROOF: { assertEpoch(input: IssuerAdmission): Promise<void> };
   ISSUER_GENERATION: string;
+  RESTORE_TARGET_NAMESPACE: string;
+  RESTORE_HISTORY_KEY_ID: string;
+  RESTORE_HISTORY_PUBLIC_KEY: string;
+  RESTORE_CONSUMER_KEY_ID: string;
+  RESTORE_CONSUMER_PUBLIC_KEY: string;
 }
 
 const uuid = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
@@ -23,12 +35,96 @@ const safeLimit = 9007199254740991;
 const invalidUuid = (column: string) => `(typeof(${column}) != 'text' OR length(${column}) != 36 OR ${column} != lower(${column}) OR substr(${column}, 9, 1) != '-' OR substr(${column}, 14, 1) != '-' OR substr(${column}, 19, 1) != '-' OR substr(${column}, 24, 1) != '-' OR length(replace(${column}, '-', '')) != 32 OR replace(${column}, '-', '') GLOB '*[^0-9a-f]*')`;
 const invalidAdmission = `(${invalidUuid('job_id')} OR typeof(generation) != 'integer' OR generation < 1 OR generation > ${safeLimit} OR typeof(epoch) != 'integer' OR epoch < 1 OR epoch > ${safeLimit} OR typeof(completed) != 'integer' OR completed NOT IN (0, 1))`;
 const invalidActivation = `(${invalidUuid('id')} OR typeof(expected_generation) != 'integer' OR expected_generation < 0 OR expected_generation >= ${safeLimit} OR typeof(expected_epoch) != 'integer' OR expected_epoch < 0 OR expected_epoch >= ${safeLimit} OR typeof(generation) != 'integer' OR generation != expected_generation + 1 OR generation > ${safeLimit})`;
+const invalidRestore = `(${invalidUuid('id')} OR typeof(generation) != 'integer' OR generation < 0 OR generation > ${safeLimit} OR typeof(epoch) != 'integer' OR epoch < 0 OR epoch > ${safeLimit} OR typeof(target) != 'text' OR length(target) != 32 OR target GLOB '*[^0-9a-f]*' OR typeof(selected) != 'text' OR length(selected) < 1 OR length(selected) > 1024 OR typeof(before_bookmark) != 'text' OR length(before_bookmark) < 1 OR length(before_bookmark) > 1024 OR state NOT IN ('held', 'completed') OR (state = 'held' AND evidence_digest IS NOT NULL) OR (state = 'completed' AND (typeof(evidence_digest) != 'text' OR length(evidence_digest) != 64 OR evidence_digest GLOB '*[^0-9a-f]*')) OR (release_claim IS NULL) != (release_digest IS NULL) OR (release_claim IS NULL) != (release_id IS NULL) OR (release_digest IS NOT NULL AND (typeof(release_claim) != 'text' OR length(release_claim) > 8192 OR ${invalidUuid('release_id')} OR typeof(release_digest) != 'text' OR length(release_digest) != 71 OR substr(release_digest, 1, 7) != 'sha256:' OR substr(release_digest, 8) GLOB '*[^0-9a-f]*')) OR (state = 'completed' AND release_claim IS NULL)) `;
+type RestoreLease = { id: string; generation: number; epoch: number; target: string; selected: string; before_bookmark: string; state: string; evidence_digest: string | null; release_claim: string | null; release_digest: string | null; release_id: string | null };
+export type RestoreReleaseClaim = { rootId: string; claimId: string; operationId: string; target: string; generation: number; epoch: number; restored: string; undo: string; operationsEpoch: number; operationsRevision: number; operationsDigest: string; anchorId: string };
+const restoreDomain = 'cygnus.issuer-gate.restore-release.v1';
+const claimDomain = 'cygnus.issuer-gate.restore-release-claim.v1';
+const evidenceTag = /^sha256:[0-9a-f]{64}$/;
+const signatureTag = /^ecdsa-p256-sha256:[0-9a-f]{128}$/;
+const identifier = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value);
+const bookmark = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9-]{1,1024}$/.test(value);
+const encoder = new TextEncoder();
+
+function canonicalReleaseClaim(input: RestoreReleaseClaim): string {
+  if (!input || typeof input !== 'object' || Object.keys(input).sort().join(',') !== 'anchorId,claimId,epoch,generation,operationId,operationsDigest,operationsEpoch,operationsRevision,restored,rootId,target,undo' ||
+      !uuid(input.rootId) || input.rootId !== input.rootId.toLowerCase() || !uuid(input.claimId) || input.claimId !== input.claimId.toLowerCase() ||
+      !uuid(input.operationId) || input.operationId !== input.operationId.toLowerCase() || !/^[0-9a-f]{32}$/.test(input.target) ||
+      !integer(input.generation) || !integer(input.epoch) || !bookmark(input.restored) || !bookmark(input.undo) ||
+      !integer(input.operationsEpoch) || !integer(input.operationsRevision) ||
+      typeof input.operationsDigest !== 'string' || !/^(?:sha256:[0-9a-f]{64}|hmac-sha256:v2:[0-9a-f]{64})$/.test(input.operationsDigest) || !identifier(input.anchorId)) throw new Error('invalid restore release claim');
+  return JSON.stringify([claimDomain, input.rootId, input.claimId, input.operationId, input.target, input.generation, input.epoch,
+    input.restored, input.undo, input.operationsEpoch, input.operationsRevision, input.operationsDigest, input.anchorId]);
+}
+function parseReleaseClaim(serialized: string): RestoreReleaseClaim {
+  if (typeof serialized !== 'string' || serialized.length > 8192) throw new Error('invalid restore release claim');
+  let values: unknown;
+  try { values = JSON.parse(serialized); } catch { throw new Error('invalid restore release claim'); }
+  if (!Array.isArray(values) || values.length !== 13 || values[0] !== claimDomain) throw new Error('invalid restore release claim');
+  const [_, rootId, claimId, operationId, target, generation, epoch, restored, undo, operationsEpoch, operationsRevision, operationsDigest, anchorId] = values;
+  const claim = { rootId, claimId, operationId, target, generation, epoch, restored, undo, operationsEpoch, operationsRevision, operationsDigest, anchorId } as RestoreReleaseClaim;
+  if (canonicalReleaseClaim(claim) !== serialized) throw new Error('invalid restore release claim');
+  return claim;
+}
+
+async function restoreKey(encoded: string): Promise<{ key: CryptoKey; x: string; y: string }> {
+  if (typeof encoded !== 'string' || !/^[A-Za-z0-9+/]{122}==$/.test(encoded)) throw new Error('invalid restore verification key');
+  let binary: string;
+  try { binary = atob(encoded); } catch { throw new Error('invalid restore verification key'); }
+  const bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
+  const prefix = '3059301306072a8648ce3d020106082a8648ce3d03010703420004';
+  if (bytes.length !== 91 || btoa(binary) !== encoded || Array.from(bytes.slice(0, 27), b => b.toString(16).padStart(2, '0')).join('') !== prefix) throw new Error('invalid restore verification key');
+  const key = await crypto.subtle.importKey('spki', bytes, { name: 'ECDSA', namedCurve: 'P-256' }, true, ['verify']);
+  const exported = new Uint8Array(await crypto.subtle.exportKey('spki', key));
+  const jwk = await crypto.subtle.exportKey('jwk', key);
+  if (exported.length !== bytes.length || !exported.every((b, i) => b === bytes[i]) || typeof jwk.x !== 'string' || typeof jwk.y !== 'string') throw new Error('invalid restore verification key');
+  return { key, x: jwk.x, y: jwk.y };
+}
+
+// Evidence must be signed by two independently controlled authorities. A
+// signature attests their reconciled external evidence; it does not by itself
+// inspect provider state or establish Cloudflare control-plane isolation.
+async function verifyRestoreReceipt(receipt: string, env: Env, historical = false): Promise<{ values: unknown[]; digest: string }> {
+  if (typeof receipt !== 'string' || receipt.length > 8192 || encoder.encode(receipt).byteLength > 8192) throw new Error('invalid restore receipt');
+  let quoted = false, escaped = false, commas = 0;
+  for (let i = 0; i < receipt.length; i++) {
+    const char = receipt[i];
+    if (quoted) { if (escaped) escaped = false; else if (char === '\\') escaped = true; else if (char === '"') quoted = false; }
+    else if (char === '"') quoted = true;
+    else if ((char === '[' && i !== 0) || (char === ']' && i !== receipt.length - 1) || char === '{' || char === '}') throw new Error('invalid restore receipt');
+    else if (char === ',' && ++commas > 19) throw new Error('invalid restore receipt');
+  }
+  let values: unknown;
+  try { values = JSON.parse(receipt); } catch { throw new Error('invalid restore receipt'); }
+  if (!Array.isArray(values) || values.length !== 20 || JSON.stringify(values) !== receipt || values[0] !== restoreDomain ||
+      !uuid(values[1]) || (values[1] as string) !== (values[1] as string).toLowerCase() || !uuid(values[2]) || (values[2] as string) !== (values[2] as string).toLowerCase() ||
+      typeof values[3] !== 'string' || !/^[0-9a-f]{32}$/.test(values[3]) || !integer(values[4]) || !integer(values[5]) ||
+      !bookmark(values[6]) || !bookmark(values[7]) || !bookmark(values[8]) || !bookmark(values[9]) || values[8] === values[7] ||
+      typeof values[10] !== 'string' || !evidenceTag.test(values[10]) || typeof values[11] !== 'string' || !evidenceTag.test(values[11]) ||
+      typeof values[12] !== 'string' || !evidenceTag.test(values[12]) || !integer(values[13]) || !integer(values[14]) ||
+      !identifier(values[15]) || !identifier(values[16]) || values[15] !== env.RESTORE_HISTORY_KEY_ID || values[16] !== env.RESTORE_CONSUMER_KEY_ID || values[15] === values[16] ||
+      typeof values[17] !== 'string' || !evidenceTag.test(values[17]) ||
+      typeof values[18] !== 'string' || !signatureTag.test(values[18]) || typeof values[19] !== 'string' || !signatureTag.test(values[19])) throw new Error('invalid restore receipt');
+  const now = Date.now(), issued = values[13] as number, expires = values[14] as number;
+  if (issued > now || expires <= issued || expires - issued > 900000 || (!historical && (now - issued > 300000 || expires <= now))) throw new Error('restore receipt expired');
+  const [history, consumers] = await Promise.all([restoreKey(env.RESTORE_HISTORY_PUBLIC_KEY), restoreKey(env.RESTORE_CONSUMER_PUBLIC_KEY)]);
+  if (history.x === consumers.x && history.y === consumers.y) throw new Error('restore authorities must be independent');
+  const signature = (value: unknown) => Uint8Array.from((value as string).slice('ecdsa-p256-sha256:'.length).match(/../g)!, pair => parseInt(pair, 16));
+  const body = values.slice(0, 18);
+  const [historyOk, consumerOk] = await Promise.all([
+    crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, history.key, signature(values[18]), encoder.encode(JSON.stringify(['history', ...body]))),
+    crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, consumers.key, signature(values[19]), encoder.encode(JSON.stringify(['consumers', ...body]))),
+  ]);
+  if (!historyOk || !consumerOk) throw new Error('invalid restore receipt');
+  const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(receipt))), b => b.toString(16).padStart(2, '0')).join('');
+  return { values, digest };
+}
 
 /** Independently retained control state. Never include this DO in Scheduler or Operations restores. */
 export class IssuanceGate extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    const tables = ['issuer_gate', 'issuer_gate_admissions', 'issuer_gate_activations'];
+    const tables = ['issuer_gate', 'issuer_gate_admissions', 'issuer_gate_activations', 'issuer_gate_restores'];
     const indexDefinitions: Record<string, string> = {
       issuer_gate_outstanding: 'CREATE INDEX issuer_gate_outstanding ON issuer_gate_admissions(job_id) WHERE completed = 0',
       issuer_gate_invalid_admission: `CREATE INDEX issuer_gate_invalid_admission ON issuer_gate_admissions(job_id) WHERE ${invalidAdmission}`,
@@ -37,14 +133,20 @@ export class IssuanceGate extends DurableObject<Env> {
       issuer_gate_admission_epoch: 'CREATE INDEX issuer_gate_admission_epoch ON issuer_gate_admissions(epoch DESC)',
       issuer_gate_activation_generation: 'CREATE UNIQUE INDEX issuer_gate_activation_generation ON issuer_gate_activations(generation DESC)',
       issuer_gate_activation_epoch: 'CREATE INDEX issuer_gate_activation_epoch ON issuer_gate_activations(expected_epoch DESC)',
+      issuer_gate_restore_held: "CREATE UNIQUE INDEX issuer_gate_restore_held ON issuer_gate_restores(state) WHERE state = 'held'",
+      issuer_gate_invalid_restore: `CREATE INDEX issuer_gate_invalid_restore ON issuer_gate_restores(id) WHERE ${invalidRestore}`,
+      issuer_gate_restore_generation: "CREATE INDEX issuer_gate_restore_generation ON issuer_gate_restores(generation DESC) WHERE state = 'completed'",
+      issuer_gate_restore_epoch: "CREATE INDEX issuer_gate_restore_epoch ON issuer_gate_restores(epoch DESC) WHERE state = 'completed'",
+      issuer_gate_restore_claim_id: 'CREATE UNIQUE INDEX issuer_gate_restore_claim_id ON issuer_gate_restores(release_id) WHERE release_id IS NOT NULL',
     };
     const triggerDefinitions: Record<string, string> = {
       issuer_gate_activation_insert: 'CREATE TRIGGER issuer_gate_activation_insert AFTER INSERT ON issuer_gate_activations BEGIN UPDATE issuer_gate SET activation_count = activation_count + 1 WHERE id = 1; END',
       issuer_gate_activation_delete: 'CREATE TRIGGER issuer_gate_activation_delete AFTER DELETE ON issuer_gate_activations BEGIN UPDATE issuer_gate SET activation_count = activation_count - 1 WHERE id = 1; END',
+      issuer_gate_restore_immutable: "CREATE TRIGGER issuer_gate_restore_immutable BEFORE DELETE ON issuer_gate_restores BEGIN SELECT RAISE(ABORT, 'restore history is immutable'); END",
     };
     const indexes = Object.keys(indexDefinitions);
     const triggers = Object.keys(triggerDefinitions);
-    const present = ctx.storage.sql.exec<{ name: string; type: string; sql: string }>("SELECT name, type, sql FROM sqlite_schema WHERE name IN ('issuer_gate', 'issuer_gate_admissions', 'issuer_gate_activations', 'issuer_gate_outstanding', 'issuer_gate_invalid_admission', 'issuer_gate_invalid_activation', 'issuer_gate_admission_generation', 'issuer_gate_admission_epoch', 'issuer_gate_activation_generation', 'issuer_gate_activation_epoch', 'issuer_gate_activation_insert', 'issuer_gate_activation_delete')").toArray();
+    const present = ctx.storage.sql.exec<{ name: string; type: string; sql: string }>("SELECT name, type, sql FROM sqlite_schema WHERE name IN ('issuer_gate', 'issuer_gate_admissions', 'issuer_gate_activations', 'issuer_gate_restores', 'issuer_gate_outstanding', 'issuer_gate_invalid_admission', 'issuer_gate_invalid_activation', 'issuer_gate_admission_generation', 'issuer_gate_admission_epoch', 'issuer_gate_activation_generation', 'issuer_gate_activation_epoch', 'issuer_gate_restore_held', 'issuer_gate_invalid_restore', 'issuer_gate_restore_generation', 'issuer_gate_restore_epoch', 'issuer_gate_restore_claim_id', 'issuer_gate_activation_insert', 'issuer_gate_activation_delete', 'issuer_gate_restore_immutable')").toArray();
     if (present.length === 0) {
       // Initialize the complete schema atomically. A partial schema must never
       // be repaired into an apparently drained control object.
@@ -53,6 +155,7 @@ export class IssuanceGate extends DurableObject<Env> {
         ctx.storage.sql.exec('INSERT INTO issuer_gate VALUES (1, 0, 0, 1, 0)');
         ctx.storage.sql.exec('CREATE TABLE issuer_gate_admissions (job_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, epoch INTEGER NOT NULL, completed INTEGER NOT NULL DEFAULT 0)');
         ctx.storage.sql.exec('CREATE TABLE issuer_gate_activations (id TEXT PRIMARY KEY, expected_generation INTEGER NOT NULL, expected_epoch INTEGER NOT NULL, generation INTEGER NOT NULL)');
+        ctx.storage.sql.exec('CREATE TABLE issuer_gate_restores (id TEXT PRIMARY KEY, generation INTEGER NOT NULL, epoch INTEGER NOT NULL, target TEXT NOT NULL, selected TEXT NOT NULL, before_bookmark TEXT NOT NULL, state TEXT NOT NULL, evidence_digest TEXT, release_claim TEXT, release_digest TEXT, release_id TEXT)');
         for (const definition of Object.values(indexDefinitions)) ctx.storage.sql.exec(definition);
         for (const definition of Object.values(triggerDefinitions)) ctx.storage.sql.exec(definition);
       });
@@ -63,6 +166,7 @@ export class IssuanceGate extends DurableObject<Env> {
       issuer_gate: 'id:INTEGER:0:1,generation:INTEGER:1:0,epoch:INTEGER:1:0,paused:INTEGER:1:0,activation_count:INTEGER:1:0',
       issuer_gate_admissions: 'job_id:TEXT:0:1,generation:INTEGER:1:0,epoch:INTEGER:1:0,completed:INTEGER:1:0',
       issuer_gate_activations: 'id:TEXT:0:1,expected_generation:INTEGER:1:0,expected_epoch:INTEGER:1:0,generation:INTEGER:1:0',
+      issuer_gate_restores: 'id:TEXT:0:1,generation:INTEGER:1:0,epoch:INTEGER:1:0,target:TEXT:1:0,selected:TEXT:1:0,before_bookmark:TEXT:1:0,state:TEXT:1:0,evidence_digest:TEXT:0:0,release_claim:TEXT:0:0,release_digest:TEXT:0:0,release_id:TEXT:0:0',
     };
     for (const table of tables) {
       const columns = ctx.storage.sql.exec<{ name: string; type: string; notnull: number; pk: number }>(`PRAGMA table_info(${table})`).toArray();
@@ -78,7 +182,8 @@ export class IssuanceGate extends DurableObject<Env> {
         !integer(state.activation_count) || state.activation_count !== state.generation || state.epoch < state.generation ||
         (state.generation === 0 && (state.epoch !== 0 || state.paused !== 1))) throw new Error('issuer gate control state invalid');
     if (this.ctx.storage.sql.exec(`SELECT job_id FROM issuer_gate_admissions INDEXED BY issuer_gate_invalid_admission WHERE ${invalidAdmission} LIMIT 1`).toArray().length ||
-        this.ctx.storage.sql.exec(`SELECT id FROM issuer_gate_activations INDEXED BY issuer_gate_invalid_activation WHERE ${invalidActivation} LIMIT 1`).toArray().length) throw new Error('issuer gate history state invalid');
+        this.ctx.storage.sql.exec(`SELECT id FROM issuer_gate_activations INDEXED BY issuer_gate_invalid_activation WHERE ${invalidActivation} LIMIT 1`).toArray().length ||
+        this.ctx.storage.sql.exec(`SELECT id FROM issuer_gate_restores INDEXED BY issuer_gate_invalid_restore WHERE ${invalidRestore} LIMIT 1`).toArray().length) throw new Error('issuer gate history state invalid');
     const maxGeneration = this.ctx.storage.sql.exec<{ generation: number }>('SELECT generation FROM issuer_gate_admissions ORDER BY generation DESC LIMIT 1').toArray()[0]?.generation ?? 0;
     const maxEpoch = this.ctx.storage.sql.exec<{ epoch: number }>('SELECT epoch FROM issuer_gate_admissions ORDER BY epoch DESC LIMIT 1').toArray()[0]?.epoch ?? 0;
     const activationGeneration = this.ctx.storage.sql.exec<{ generation: number }>('SELECT generation FROM issuer_gate_activations ORDER BY generation DESC LIMIT 1').toArray()[0]?.generation ?? 0;
@@ -86,6 +191,15 @@ export class IssuanceGate extends DurableObject<Env> {
     if (maxGeneration > state.generation || maxEpoch > state.epoch || activationGeneration !== state.generation || activationEpoch >= state.epoch) throw new Error('issuer gate history state invalid');
     const outstanding = this.ctx.storage.sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM issuer_gate_admissions WHERE completed = 0').toArray()[0].count;
     if (!integer(outstanding) || this.ctx.storage.sql.exec('SELECT job_id FROM issuer_gate_admissions WHERE completed = 0 AND (generation != ? OR (? = 0 AND epoch != ?) OR (? = 1 AND epoch >= ?)) LIMIT 1', state.generation, state.paused, state.epoch, state.paused, state.epoch).toArray().length) throw new Error('issuer gate admission state invalid');
+    const held = this.ctx.storage.sql.exec<RestoreLease>("SELECT * FROM issuer_gate_restores WHERE state = 'held'").toArray();
+    if (held.length > 1 || (held.length === 1 && (state.paused !== 1 || outstanding !== 0 || held[0].generation !== state.generation || held[0].epoch !== state.epoch))) throw new Error('issuer gate restore state invalid');
+    if (held[0]?.release_claim) {
+      const claim = parseReleaseClaim(held[0].release_claim);
+      if (claim.rootId !== held[0].id || claim.claimId !== held[0].release_id || claim.target !== held[0].target || claim.generation !== held[0].generation || claim.epoch !== held[0].epoch) throw new Error('issuer gate restore state invalid');
+    }
+    const completedGeneration = this.ctx.storage.sql.exec<{ generation: number }>("SELECT generation FROM issuer_gate_restores WHERE state = 'completed' ORDER BY generation DESC LIMIT 1").toArray()[0]?.generation ?? -1;
+    const completedEpoch = this.ctx.storage.sql.exec<{ epoch: number }>("SELECT epoch FROM issuer_gate_restores WHERE state = 'completed' ORDER BY epoch DESC LIMIT 1").toArray()[0]?.epoch ?? -1;
+    if (completedGeneration >= state.generation || completedEpoch >= state.epoch) throw new Error('issuer gate restore state invalid');
     return { generation: state.generation, epoch: state.epoch, paused: state.paused === 1, outstanding, drained: state.paused === 1 && outstanding === 0 };
   }
 
@@ -102,10 +216,11 @@ export class IssuanceGate extends DurableObject<Env> {
   }
 
   /** Explicit administrative activation only; this does not verify deployment, provider, or restore evidence. */
-  activate(input: { id: string; expectedGeneration: number; expectedEpoch: number }): GateStatus {
+  #activate(input: { id: string; expectedGeneration: number; expectedEpoch: number }): GateStatus {
     if (!input || !uuid(input.id) || !integer(input.expectedGeneration) || !integer(input.expectedEpoch)) throw new Error('invalid issuer gate activation');
     const id = input.id.toLowerCase();
     return this.ctx.storage.transactionSync(() => {
+      if (this.ctx.storage.sql.exec("SELECT id FROM issuer_gate_restores WHERE state = 'held' LIMIT 1").toArray().length) throw new Error('conflict: issuer restore lease held');
       const old = this.ctx.storage.sql.exec<{ expected_generation: number; expected_epoch: number; generation: number }>('SELECT expected_generation, expected_epoch, generation FROM issuer_gate_activations WHERE id = ?', id).toArray()[0];
       if (old) {
         if (old.expected_generation !== input.expectedGeneration || old.expected_epoch !== input.expectedEpoch) throw new Error('conflict: issuer gate activation differs');
@@ -120,6 +235,101 @@ export class IssuanceGate extends DurableObject<Env> {
       this.ctx.storage.sql.exec('UPDATE issuer_gate SET generation = generation + 1, epoch = epoch + 1, paused = 0 WHERE id = 1');
       return this.status();
     });
+  }
+
+  /** Acquire a single durable lease before any Scheduler PITR operation. */
+  acquireRestore(input: { id: string; target: string; selected: string; before: string }): GateStatus {
+    if (!input || !uuid(input.id) || typeof input.target !== 'string' || !/^[0-9a-f]{32}$/.test(input.target) ||
+        input.target !== this.env.RESTORE_TARGET_NAMESPACE || !bookmark(input.selected) || !bookmark(input.before) || input.selected >= input.before) throw new Error('invalid issuer restore lease');
+    const id = input.id.toLowerCase();
+    return this.ctx.storage.transactionSync(() => {
+      const status = this.status();
+      const prior = this.ctx.storage.sql.exec<RestoreLease>('SELECT * FROM issuer_gate_restores WHERE id = ?', id).toArray()[0];
+      if (prior) {
+        if (prior.state !== 'held' || prior.target !== input.target || prior.selected !== input.selected || prior.before_bookmark !== input.before ||
+            prior.epoch !== status.epoch || prior.generation !== status.generation || !status.drained) throw new Error('conflict: issuer restore lease differs');
+        return status;
+      }
+      if (!status.drained || this.ctx.storage.sql.exec("SELECT id FROM issuer_gate_restores WHERE state = 'held' LIMIT 1").toArray().length) throw new Error('conflict: issuer gate not available for restore');
+      this.ctx.storage.sql.exec("INSERT INTO issuer_gate_restores VALUES (?, ?, ?, ?, ?, ?, 'held', NULL, NULL, NULL, NULL)", id, status.generation, status.epoch, input.target, input.selected, input.before);
+      return this.status();
+    });
+  }
+
+  restoreLease(input: { id: string }): { id: string; generation: number; epoch: number; target: string; selected: string; before: string; state: string } | null {
+    if (!input || !uuid(input.id)) throw new Error('invalid issuer restore lease');
+    this.status();
+    const row = this.ctx.storage.sql.exec<RestoreLease>('SELECT * FROM issuer_gate_restores WHERE id = ?', input.id.toLowerCase()).toArray()[0];
+    return row ? { id: row.id, generation: row.generation, epoch: row.epoch, target: row.target, selected: row.selected, before: row.before_bookmark, state: row.state } : null;
+  }
+
+  /** Persist exactly one coordinator-frozen release claim; it never releases the lease. */
+  async claimRestoreRelease(input: RestoreReleaseClaim): Promise<{ claimDigest: string }> {
+    const content = canonicalReleaseClaim(input);
+    const digest = 'sha256:' + Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(content))), b => b.toString(16).padStart(2, '0')).join('');
+    return this.ctx.storage.transactionSync(() => {
+      const status = this.status();
+      const lease = this.ctx.storage.sql.exec<RestoreLease>('SELECT * FROM issuer_gate_restores WHERE id = ?', input.rootId).toArray()[0];
+      if (!lease || lease.state !== 'held' || !status.drained || lease.target !== input.target || lease.generation !== input.generation || lease.epoch !== input.epoch ||
+          status.generation !== input.generation || status.epoch !== input.epoch || input.restored === lease.before_bookmark) throw new Error('conflict: issuer restore fence changed');
+      if (lease.release_claim !== null) {
+        if (lease.release_id !== input.claimId || lease.release_claim !== content || lease.release_digest !== digest) throw new Error('conflict: restore release claim differs');
+        return { claimDigest: digest };
+      }
+      this.ctx.storage.sql.exec('UPDATE issuer_gate_restores SET release_claim = ?, release_digest = ?, release_id = ? WHERE id = ?', content, digest, input.claimId, input.rootId);
+      return { claimDigest: digest };
+    });
+  }
+
+  /** Atomically consume a separately signed reconciliation receipt and activate one new generation. */
+  async #completeRestore(input: { receipt: string }): Promise<GateStatus> {
+    if (!input) throw new Error('invalid restore receipt');
+    const proof = await verifyRestoreReceipt(input.receipt, this.env);
+    const v = proof.values, restoreId = v[1] as string, activationId = v[2] as string;
+    const captured = this.ctx.storage.sql.exec<RestoreLease>('SELECT * FROM issuer_gate_restores WHERE id = ?', restoreId).toArray()[0];
+    if (!captured?.release_claim || !captured.release_digest) throw new Error('conflict: issuer restore release claim unavailable');
+    const digest = 'sha256:' + Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(captured.release_claim))), b => b.toString(16).padStart(2, '0')).join('');
+    if (digest !== captured.release_digest || digest !== v[17]) throw new Error('conflict: issuer restore release claim differs');
+    return this.ctx.storage.transactionSync(() => {
+      const status = this.status();
+      const lease = this.ctx.storage.sql.exec<RestoreLease>('SELECT * FROM issuer_gate_restores WHERE id = ?', restoreId).toArray()[0];
+      if (!lease || lease.target !== this.env.RESTORE_TARGET_NAMESPACE || lease.target !== v[3] || lease.generation !== v[4] || lease.epoch !== v[5] ||
+          lease.selected !== v[6] || lease.before_bookmark !== v[7]) throw new Error('conflict: issuer restore evidence differs');
+      const claim = lease.release_claim ? parseReleaseClaim(lease.release_claim) : null;
+      if (!claim || lease.release_claim !== captured.release_claim || lease.release_digest !== digest || claim.rootId !== lease.id || claim.claimId !== lease.release_id || claim.target !== lease.target ||
+          claim.generation !== lease.generation || claim.epoch !== lease.epoch || claim.restored !== v[8] || claim.undo !== v[9]) throw new Error('conflict: issuer restore release claim differs');
+      if (lease.state === 'completed') {
+        const activation = this.ctx.storage.sql.exec<{ expected_generation: number; expected_epoch: number; generation: number }>('SELECT expected_generation, expected_epoch, generation FROM issuer_gate_activations WHERE id = ?', activationId).toArray()[0];
+        if (lease.evidence_digest !== proof.digest || !activation || activation.expected_generation !== lease.generation || activation.expected_epoch !== lease.epoch ||
+            status.paused || status.generation !== lease.generation + 1 || status.epoch !== lease.epoch + 1) throw new Error('conflict: issuer restore completion superseded');
+        return status;
+      }
+      if (lease.state !== 'held' || !status.drained || status.generation !== lease.generation || status.epoch !== lease.epoch ||
+          (v[14] as number) <= Date.now() || !Number.isSafeInteger(status.generation + 1) || !Number.isSafeInteger(status.epoch + 1)) throw new Error('conflict: issuer restore fence changed');
+      this.ctx.storage.sql.exec('INSERT INTO issuer_gate_activations VALUES (?, ?, ?, ?)', activationId, status.generation, status.epoch, status.generation + 1);
+      this.ctx.storage.sql.exec("UPDATE issuer_gate_restores SET state = 'completed', evidence_digest = ? WHERE id = ?", proof.digest, restoreId);
+      this.ctx.storage.sql.exec('UPDATE issuer_gate SET generation = generation + 1, epoch = epoch + 1, paused = 0 WHERE id = 1');
+      return this.status();
+    });
+  }
+
+  /** Read-only reconciliation after a lost reply; never mutates or authorizes activation. */
+  async #reconcileRestoreCompletion(input: { receipt: string }): Promise<{ id: string; committed: true; evidenceScope: 'historical'; currentStateVerified: false; activationAuthorized: false }> {
+    if (!input) throw new Error('invalid restore receipt');
+    const proof = await verifyRestoreReceipt(input.receipt, this.env, true);
+    const v = proof.values, restoreId = v[1] as string, activationId = v[2] as string;
+    const lease = this.ctx.storage.sql.exec<RestoreLease>('SELECT * FROM issuer_gate_restores WHERE id = ?', restoreId).toArray()[0];
+    if (!lease?.release_claim || !lease.release_digest) throw new Error('restore completion not recorded');
+    const digest = 'sha256:' + Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(lease.release_claim))), b => b.toString(16).padStart(2, '0')).join('');
+    this.status();
+    const after = this.ctx.storage.sql.exec<RestoreLease>('SELECT * FROM issuer_gate_restores WHERE id = ?', restoreId).toArray()[0];
+    const activation = this.ctx.storage.sql.exec<{ expected_generation: number; expected_epoch: number; generation: number }>('SELECT expected_generation, expected_epoch, generation FROM issuer_gate_activations WHERE id = ?', activationId).toArray()[0];
+    if (!after || JSON.stringify(after) !== JSON.stringify(lease) || digest !== lease.release_digest || lease.state !== 'completed' || lease.evidence_digest !== proof.digest || lease.target !== this.env.RESTORE_TARGET_NAMESPACE || lease.target !== v[3] ||
+        lease.generation !== v[4] || lease.epoch !== v[5] || lease.selected !== v[6] || lease.before_bookmark !== v[7] || !activation ||
+        activation.expected_generation !== lease.generation || activation.expected_epoch !== lease.epoch || activation.generation !== lease.generation + 1) throw new Error('restore completion not recorded');
+    const claim = lease.release_claim ? parseReleaseClaim(lease.release_claim) : null;
+    if (!claim || lease.release_digest !== v[17] || claim.rootId !== lease.id || claim.claimId !== lease.release_id || claim.restored !== v[8] || claim.undo !== v[9]) throw new Error('restore completion not recorded');
+    return { id: restoreId, committed: true, evidenceScope: 'historical', currentStateVerified: false, activationAuthorized: false };
   }
 
   begin(input: { jobId: string; generation: number }): Admission {
@@ -157,10 +367,17 @@ export class IssuanceGate extends DurableObject<Env> {
 
 /** Private control-plane binding; access must be limited to trusted operators. */
 export class IssuanceGateAdmin extends WorkerEntrypoint<Env> {
-  private gate() { return this.env.GATE.getByName('issuance'); }
-  status() { return this.gate().status(); }
-  pause() { return this.gate().pause(); }
-  activate(input: { id: string; expectedGeneration: number; expectedEpoch: number }) { return this.gate().activate(input); }
+  #gate() { return this.env.GATE.getByName('issuance'); }
+  status() { return this.#gate().status(); }
+  pause() { return this.#gate().pause(); }
+}
+
+/** Separate private recovery binding; never expose to ordinary issuers. */
+export class IssuanceGateRestore extends WorkerEntrypoint<Env> {
+  #gate() { return this.env.GATE.getByName('issuance'); }
+  acquire(input: { id: string; target: string; selected: string; before: string }) { return this.#gate().acquireRestore(input); }
+  lease(input: { id: string }) { return this.#gate().restoreLease(input); }
+  claimRelease(input: RestoreReleaseClaim) { return this.#gate().claimRestoreRelease(input); }
 }
 
 /** Private v2 issuer facade. The underlying issuer must not be callable around this facade. */
@@ -182,6 +399,28 @@ export class GuardedIssuer extends WorkerEntrypoint<Env> {
   }
   verify(input: Issuance, itemId: string) { return this.env.PROVIDER.verify(input, itemId); }
   inspectToken(input: { accountId: string; serviceTokenId: string }) { return this.env.PROVIDER.inspectToken(input); }
+}
+
+/** Dedicated v2 facade: only the dispatch Worker receives this binding. */
+export class GuardedIssuerV2 extends WorkerEntrypoint<Env> {
+  async issue(input: { issuance: Issuance; admission: IssuerAdmission }): Promise<{ itemId: string; digest: string }> {
+    if (!input || !input.issuance || !uuid(input.issuance.jobId) || !input.admission || input.admission.kind !== 'issuer-v2-dispatch' ||
+        input.admission.id !== `issuer:${input.issuance.jobId}` || !/^[1-9][0-9]{0,15}$/.test(this.env.ISSUER_GENERATION)) throw new Error('invalid issuer gate request');
+    const generation = Number(this.env.ISSUER_GENERATION);
+    if (!Number.isSafeInteger(generation)) throw new Error('invalid issuer gate generation');
+    await this.env.V2_ISSUER_PROOF.assertEpoch(input.admission);
+    const gate = this.env.GATE.getByName('issuance');
+    const gateAdmission = await gate.begin({ jobId: input.issuance.jobId, generation });
+    await gate.assertAdmission(gateAdmission);
+    await this.env.V2_ISSUER_PROOF.assertEpoch(input.admission);
+    const result = await this.env.PROVIDER_V2.issue(input);
+    if (!result || typeof result.itemId !== 'string' || !result.itemId || result.itemId.length > 512 ||
+        typeof result.digest !== 'string' || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(result.digest)) throw new Error('issuer gate delegate result invalid');
+    await gate.complete(gateAdmission);
+    return result;
+  }
+  verify(input: Issuance, itemId: string) { return this.env.PROVIDER_V2.verify(input, itemId); }
+  inspectToken(input: { accountId: string; serviceTokenId: string }) { return this.env.PROVIDER_V2.inspectToken(input); }
 }
 
 export default { fetch(): Response { return new Response('Not Found', { status: 404 }); } };

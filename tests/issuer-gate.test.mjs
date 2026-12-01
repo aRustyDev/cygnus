@@ -5,10 +5,15 @@ import { readFile } from 'node:fs/promises';
 import ts from 'typescript';
 
 globalThis.IssuanceGateTestBase = class { constructor(ctx, env) { this.ctx = ctx; this.env = env; } };
-const source = (await readFile(new URL('../services/issuer-gate/src/index.ts', import.meta.url), 'utf8'))
+const rawSource = (await readFile(new URL('../services/issuer-gate/src/index.ts', import.meta.url), 'utf8'))
   .replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.IssuanceGateTestBase, WorkerEntrypoint = globalThis.IssuanceGateTestBase;');
+// Exercise internal transitions without exporting those # methods in Workers RPC.
+const source = rawSource.replace('  #activate(', '  activate(').replace('  async #completeRestore(', '  async completeRestore(')
+  .replace('  async #reconcileRestoreCompletion(', '  async reconcileRestoreCompletion(');
 const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-const { IssuanceGate, IssuanceGateAdmin, GuardedIssuer, default: worker } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+const { IssuanceGate, IssuanceGateAdmin, GuardedIssuer, GuardedIssuerV2, default: worker } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+const rawJs = ts.transpileModule(rawSource, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
+const rawExports = await import(`data:text/javascript;base64,${Buffer.from(rawJs).toString('base64')}`);
 
 const jobId = '11111111-1111-4111-8111-111111111111';
 const anotherJob = '22222222-2222-4222-8222-222222222222';
@@ -39,14 +44,14 @@ test('issuer gate defaults paused, requires explicit generation activation, and 
     await assert.rejects(f.issuer.issue(input), /fenced/);
     assert.equal(f.calls(), 0);
     const command = { id: activationId, expectedGeneration: 0, expectedEpoch: 0 };
-    assert.deepEqual(f.admin.activate(command), { generation: 1, epoch: 1, paused: false, outstanding: 0, drained: false });
-    assert.deepEqual(f.admin.activate(command), f.gate.status());
+    assert.deepEqual(f.gate.activate(command), { generation: 1, epoch: 1, paused: false, outstanding: 0, drained: false });
+    assert.deepEqual(f.gate.activate(command), f.gate.status());
     assert.deepEqual(await f.issuer.issue(input), validResult);
     assert.equal(f.calls(), 1);
     await assert.rejects(f.issuer.issue(input), /already admitted/);
     assert.deepEqual(f.admin.pause(), { generation: 1, epoch: 2, paused: true, outstanding: 0, drained: true });
-    assert.throws(() => f.admin.activate(command), /superseded/);
-    assert.deepEqual(f.admin.activate({ id: anotherActivation, expectedGeneration: 1, expectedEpoch: 2 }),
+    assert.throws(() => f.gate.activate(command), /superseded/);
+    assert.deepEqual(f.gate.activate({ id: anotherActivation, expectedGeneration: 1, expectedEpoch: 2 }),
       { generation: 2, epoch: 3, paused: false, outstanding: 0, drained: false });
     await assert.rejects(f.issuer.issue({ ...input, jobId: anotherJob }), /fenced/);
     assert.equal(f.calls(), 1);
@@ -56,7 +61,7 @@ test('issuer gate defaults paused, requires explicit generation activation, and 
 test('pause never drains or activates while a previously admitted delegate can still dispatch', async () => {
   const f = fixture();
   try {
-    f.admin.activate({ id: activationId, expectedGeneration: 0, expectedEpoch: 0 });
+    f.gate.activate({ id: activationId, expectedGeneration: 0, expectedEpoch: 0 });
     let dispatch;
     const entered = new Promise(resolve => { dispatch = resolve; });
     let finish;
@@ -68,12 +73,12 @@ test('pause never drains or activates while a previously admitted delegate can s
     await assert.rejects(f.issuer.issue(input), /already admitted/);
     assert.equal(dispatches, 1);
     assert.deepEqual(f.admin.pause(), { generation: 1, epoch: 2, paused: true, outstanding: 1, drained: false });
-    assert.throws(() => f.admin.activate({ id: anotherActivation, expectedGeneration: 1, expectedEpoch: 2 }), /not paused and drained/);
+    assert.throws(() => f.gate.activate({ id: anotherActivation, expectedGeneration: 1, expectedEpoch: 2 }), /not paused and drained/);
     await assert.rejects(f.issuer.issue(input), /fenced/);
     finish();
     assert.deepEqual(await pending, validResult);
     assert.deepEqual(f.admin.status(), { generation: 1, epoch: 2, paused: true, outstanding: 0, drained: true });
-    f.admin.activate({ id: anotherActivation, expectedGeneration: 1, expectedEpoch: 2 });
+    f.gate.activate({ id: anotherActivation, expectedGeneration: 1, expectedEpoch: 2 });
     f.env.ISSUER_GENERATION = '2';
     await assert.rejects(f.issuer.issue(input), /already admitted/);
   } finally { f.db.close(); }
@@ -82,7 +87,7 @@ test('pause never drains or activates while a previously admitted delegate can s
 test('pause after the admission check still waits for a delegate that can dispatch', async () => {
   const f = fixture();
   try {
-    f.admin.activate({ id: activationId, expectedGeneration: 0, expectedEpoch: 0 });
+    f.gate.activate({ id: activationId, expectedGeneration: 0, expectedEpoch: 0 });
     let entered, release;
     const called = new Promise(resolve => { entered = resolve; });
     const wait = new Promise(resolve => { release = resolve; });
@@ -127,6 +132,7 @@ test('partial or altered gate schemas never reinitialize lost admissions', () =>
     'DROP TABLE issuer_gate_admissions',
     'DROP INDEX issuer_gate_outstanding',
     'DROP TRIGGER issuer_gate_activation_insert',
+    'DROP TRIGGER issuer_gate_restore_immutable',
     'ALTER TABLE issuer_gate ADD COLUMN unexpected TEXT',
     'DROP INDEX issuer_gate_invalid_admission; CREATE INDEX issuer_gate_invalid_admission ON issuer_gate_admissions(job_id)',
   ]) {
@@ -141,7 +147,7 @@ test('partial or altered gate schemas never reinitialize lost admissions', () =>
 test('removing recorded activation history fails closed without scanning it on each admission', () => {
   const f = fixture();
   try {
-    f.admin.activate({ id: activationId, expectedGeneration: 0, expectedEpoch: 0 });
+    f.gate.activate({ id: activationId, expectedGeneration: 0, expectedEpoch: 0 });
     f.db.exec('DELETE FROM issuer_gate_activations');
     assert.throws(() => f.gate.status(), /issuer gate control state invalid/);
     assert.throws(() => f.gate.begin({ jobId, generation: 1 }), /issuer gate control state invalid/);
@@ -151,7 +157,7 @@ test('removing recorded activation history fails closed without scanning it on e
 test('invalid gate state cannot complete an in-flight admission', async () => {
   const f = fixture();
   try {
-    f.admin.activate({ id: activationId, expectedGeneration: 0, expectedEpoch: 0 });
+    f.gate.activate({ id: activationId, expectedGeneration: 0, expectedEpoch: 0 });
     f.env.PROVIDER.issue = async () => { f.db.exec('UPDATE issuer_gate SET paused = 2'); return validResult; };
     await assert.rejects(f.issuer.issue(input), /issuer gate control state invalid/);
     assert.equal(f.db.prepare('SELECT completed FROM issuer_gate_admissions WHERE job_id = ?').get(jobId).completed, 0);
@@ -161,7 +167,7 @@ test('invalid gate state cannot complete an in-flight admission', async () => {
 test('a paused pre-dispatch admission remains fenced and a restore cannot resume it', async () => {
   const f = fixture();
   try {
-    f.admin.activate({ id: activationId, expectedGeneration: 0, expectedEpoch: 0 });
+    f.gate.activate({ id: activationId, expectedGeneration: 0, expectedEpoch: 0 });
     const admission = f.gate.begin({ jobId, generation: 1 });
     f.admin.pause();
     const restarted = new IssuanceGate({ storage: f.storage }, {});
@@ -169,7 +175,7 @@ test('a paused pre-dispatch admission remains fenced and a restore cannot resume
     assert.throws(() => restarted.assertAdmission(admission), /fenced/);
     assert.throws(() => f.gate.assertAdmission(admission), /fenced/);
     assert.equal(f.admin.status().drained, false);
-    assert.throws(() => f.admin.activate({ id: anotherActivation, expectedGeneration: 1, expectedEpoch: 2 }), /not paused and drained/);
+    assert.throws(() => f.gate.activate({ id: anotherActivation, expectedGeneration: 1, expectedEpoch: 2 }), /not paused and drained/);
     assert.equal(f.calls(), 0);
   } finally { f.db.close(); }
 });
@@ -178,12 +184,12 @@ test('delegate error or malformed response leaves the durable claim unresolved a
   for (const provider of [async () => { throw new Error('lost acknowledgement'); }, async () => ({ itemId: '', digest: 'invalid' })]) {
     const f = fixture();
     try {
-      f.admin.activate({ id: activationId, expectedGeneration: 0, expectedEpoch: 0 });
+      f.gate.activate({ id: activationId, expectedGeneration: 0, expectedEpoch: 0 });
       f.env.PROVIDER.issue = provider;
       await assert.rejects(f.issuer.issue(input));
       await assert.rejects(f.issuer.issue(input), /already admitted/);
       assert.equal(f.admin.pause().outstanding, 1);
-      assert.throws(() => f.admin.activate({ id: anotherActivation, expectedGeneration: 1, expectedEpoch: 2 }), /not paused and drained/);
+      assert.throws(() => f.gate.activate({ id: anotherActivation, expectedGeneration: 1, expectedEpoch: 2 }), /not paused and drained/);
     } finally { f.db.close(); }
   }
 });
@@ -193,9 +199,180 @@ test('admin and guarded issuer expose only private contracts and a 404 default f
   try {
     assert.equal(f.admin.begin, undefined);
     assert.equal(f.admin.complete, undefined);
+    assert.equal(f.admin.activate, undefined);
     assert.equal(f.issuer.pause, undefined);
+    assert.equal(rawExports.IssuanceGate.prototype.activate, undefined);
+    assert.equal(rawExports.IssuanceGate.prototype.completeRestore, undefined);
+    assert.equal(rawExports.IssuanceGate.prototype.reconcileRestoreCompletion, undefined);
+    assert.equal(rawExports.IssuanceGateAdmin.prototype.gate, undefined);
+    assert.equal(rawExports.IssuanceGateRestore.prototype.gate, undefined);
     assert.equal(worker.fetch().status, 404);
     assert.deepEqual(await f.issuer.verify(input, 'item'), { digest: 'test' });
     assert.deepEqual(await f.issuer.inspectToken(input), { createdAt: 'test', expiresAt: null });
+  } finally { f.db.close(); }
+});
+
+const restoreId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+const restoreClaimId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+const restoreTarget = 'a'.repeat(32);
+const restoreInput = { id: restoreId, target: restoreTarget, selected: '0001', before: '0002' };
+const releaseClaim = { rootId: restoreId, claimId: restoreClaimId, operationId: restoreId, target: restoreTarget, generation: 1, epoch: 2,
+  restored: '0003', undo: '0004', operationsEpoch: 4, operationsRevision: 6, operationsDigest: 'sha256:' + 'd'.repeat(64), anchorId: 'anchor-1' };
+async function restoreAuthorities(f) {
+  const make = () => crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const history = await make(), consumers = await make();
+  const encode = async key => Buffer.from(await crypto.subtle.exportKey('spki', key)).toString('base64');
+  Object.assign(f.gate.env, { RESTORE_TARGET_NAMESPACE: restoreTarget, RESTORE_HISTORY_KEY_ID: 'history-1',
+    RESTORE_HISTORY_PUBLIC_KEY: await encode(history.publicKey), RESTORE_CONSUMER_KEY_ID: 'consumers-1', RESTORE_CONSUMER_PUBLIC_KEY: await encode(consumers.publicKey) });
+  return { history, consumers };
+}
+async function restoreReceipt(keys, claimDigest, changes = {}) {
+  const now = Date.now();
+  const values = ['cygnus.issuer-gate.restore-release.v1', restoreId, anotherActivation, restoreTarget, 1, 2,
+    '0001', '0002', '0003', '0004', 'sha256:' + 'a'.repeat(64), 'sha256:' + 'b'.repeat(64),
+    'sha256:' + 'c'.repeat(64), now, now + 60000, 'history-1', 'consumers-1', claimDigest];
+  for (const [index, value] of Object.entries(changes)) values[Number(index)] = value;
+  const sign = async (role, key) => 'ecdsa-p256-sha256:' + Buffer.from(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key.privateKey,
+    new TextEncoder().encode(JSON.stringify([role, ...values])))).toString('hex');
+  return JSON.stringify([...values, await sign('history', keys.history), await sign('consumers', keys.consumers)]);
+}
+
+test('a durable restore lease blocks ordinary activation and needs two independently signed receipts', async () => {
+  const f = fixture();
+  try {
+    const keys = await restoreAuthorities(f);
+    f.gate.activate({ id: activationId, expectedGeneration: 0, expectedEpoch: 0 });
+    f.admin.pause();
+    assert.deepEqual(f.gate.acquireRestore(restoreInput), { generation: 1, epoch: 2, paused: true, outstanding: 0, drained: true });
+    assert.deepEqual(f.gate.acquireRestore(restoreInput), f.gate.status());
+    assert.throws(() => f.gate.activate({ id: anotherActivation, expectedGeneration: 1, expectedEpoch: 2 }), /restore lease held/);
+    assert.throws(() => f.gate.acquireRestore({ ...restoreInput, before: '0003' }), /lease differs/);
+    const restarted = new IssuanceGate({ storage: f.storage }, f.gate.env);
+    assert.equal(restarted.restoreLease({ id: restoreId }).state, 'held');
+    assert.throws(() => restarted.activate({ id: anotherActivation, expectedGeneration: 1, expectedEpoch: 2 }), /restore lease held/);
+    const { claimDigest } = await restarted.claimRestoreRelease(releaseClaim);
+    const receipt = await restoreReceipt(keys, claimDigest);
+    const parsed = JSON.parse(receipt); parsed[11] = 'sha256:' + 'd'.repeat(64);
+    await assert.rejects(restarted.completeRestore({ receipt: JSON.stringify(parsed) }), /invalid restore receipt/);
+    await assert.rejects(restarted.completeRestore({ receipt: await restoreReceipt(keys, claimDigest, { 3: 'b'.repeat(32) }) }), /evidence differs/);
+    assert.equal(restarted.restoreLease({ id: restoreId }).state, 'held');
+    assert.deepEqual(await restarted.completeRestore({ receipt }), { generation: 2, epoch: 3, paused: false, outstanding: 0, drained: false });
+    assert.equal(restarted.restoreLease({ id: restoreId }).state, 'completed');
+    assert.throws(() => f.db.exec(`DELETE FROM issuer_gate_restores WHERE id = '${restoreId}'`), /immutable/);
+    assert.deepEqual(await restarted.completeRestore({ receipt }), restarted.status());
+    assert.throws(() => restarted.acquireRestore(restoreInput), /lease differs/);
+  } finally { f.db.close(); }
+});
+
+test('restore lease refuses untrusted authorities, replay, bad receipts and unresolved issuance', async () => {
+  const f = fixture();
+  try {
+    const keys = await restoreAuthorities(f);
+    f.gate.activate({ id: activationId, expectedGeneration: 0, expectedEpoch: 0 });
+    const admission = f.gate.begin({ jobId, generation: 1 });
+    f.admin.pause();
+    assert.throws(() => f.gate.acquireRestore(restoreInput), /not available/);
+    f.gate.complete(admission);
+    f.gate.acquireRestore(restoreInput);
+    const { claimDigest } = await f.gate.claimRestoreRelease(releaseClaim);
+    await assert.rejects(f.gate.completeRestore({ receipt: await restoreReceipt(keys, claimDigest, { 13: Date.now() - 3600000, 14: Date.now() - 1000 }) }), /expired/);
+    const receipt = await restoreReceipt(keys, claimDigest);
+    const original = f.gate.env.RESTORE_CONSUMER_PUBLIC_KEY;
+    f.gate.env.RESTORE_CONSUMER_PUBLIC_KEY = f.gate.env.RESTORE_HISTORY_PUBLIC_KEY;
+    await assert.rejects(f.gate.completeRestore({ receipt }), /independent/);
+    f.gate.env.RESTORE_CONSUMER_PUBLIC_KEY = original;
+    f.gate.env.RESTORE_HISTORY_KEY_ID = '';
+    await assert.rejects(f.gate.completeRestore({ receipt }), /invalid/);
+    f.gate.env.RESTORE_HISTORY_KEY_ID = 'history-1';
+    await assert.rejects(f.gate.completeRestore({ receipt: '[0,'.repeat(5000) + '0' }), /invalid/);
+    assert.equal(f.gate.restoreLease({ id: restoreId }).state, 'held');
+    assert.throws(() => f.gate.activate({ id: anotherActivation, expectedGeneration: 1, expectedEpoch: 2 }), /restore lease held/);
+  } finally { f.db.close(); }
+});
+
+test('an impossible completed restore cannot make the gate appear drained', async () => {
+  const f = fixture();
+  try {
+    await restoreAuthorities(f);
+    f.gate.activate({ id: activationId, expectedGeneration: 0, expectedEpoch: 0 }); f.gate.pause();
+    f.gate.acquireRestore(restoreInput);
+    await f.gate.claimRestoreRelease(releaseClaim);
+    f.db.prepare("UPDATE issuer_gate_restores SET state = 'completed', evidence_digest = ? WHERE id = ?").run('a'.repeat(64), restoreId);
+    assert.throws(() => f.gate.status(), /restore state invalid/);
+    assert.throws(() => f.gate.activate({ id: anotherActivation, expectedGeneration: 1, expectedEpoch: 2 }), /restore state invalid/);
+  } finally { f.db.close(); }
+});
+
+test('expired exact receipt reconciles a committed lost acknowledgement but never releases a held lease', async () => {
+  const originalNow = Date.now, start = originalNow(), f = fixture(), pending = fixture();
+  try {
+    const keys = await restoreAuthorities(f), pendingKeys = await restoreAuthorities(pending);
+    for (const item of [f, pending]) {
+      item.gate.activate({ id: activationId, expectedGeneration: 0, expectedEpoch: 0 }); item.gate.pause();
+      item.gate.acquireRestore(restoreInput);
+    }
+    Date.now = () => start;
+    const firstClaim = await f.gate.claimRestoreRelease(releaseClaim), pendingClaim = await pending.gate.claimRestoreRelease(releaseClaim);
+    const receipt = await restoreReceipt(keys, firstClaim.claimDigest), uncommittedReceipt = await restoreReceipt(pendingKeys, pendingClaim.claimDigest);
+    await f.gate.completeRestore({ receipt });
+    Date.now = () => start + 120000;
+    await assert.rejects(f.gate.completeRestore({ receipt }), /expired/);
+    assert.deepEqual(await f.gate.reconcileRestoreCompletion({ receipt }), { id: restoreId, committed: true, evidenceScope: 'historical', currentStateVerified: false, activationAuthorized: false });
+    await assert.rejects(pending.gate.completeRestore({ receipt: uncommittedReceipt }), /expired/);
+    await assert.rejects(pending.gate.reconcileRestoreCompletion({ receipt: uncommittedReceipt }), /not recorded/);
+    assert.equal(pending.gate.restoreLease({ id: restoreId }).state, 'held');
+    const altered = JSON.parse(receipt); altered[12] = 'sha256:' + 'd'.repeat(64);
+    await assert.rejects(f.gate.reconcileRestoreCompletion({ receipt: JSON.stringify(altered) }), /invalid restore receipt/);
+  } finally { Date.now = originalNow; f.db.close(); pending.db.close(); }
+});
+
+test('only one frozen operation and its exact signed claim can complete a restore', async () => {
+  const f = fixture();
+  try {
+    const keys = await restoreAuthorities(f);
+    f.gate.activate({ id: activationId, expectedGeneration: 0, expectedEpoch: 0 }); f.gate.pause(); f.gate.acquireRestore(restoreInput);
+    const noClaim = await restoreReceipt(keys, 'sha256:' + '0'.repeat(64));
+    await assert.rejects(f.gate.completeRestore({ receipt: noClaim }), /claim unavailable/);
+    const later = { ...releaseClaim, claimId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', operationId: 'ffffffff-ffff-4fff-8fff-ffffffffffff', restored: '0008', undo: '0009' };
+    const { claimDigest } = await f.gate.claimRestoreRelease(later);
+    assert.deepEqual(await f.gate.claimRestoreRelease(later), { claimDigest });
+    await assert.rejects(f.gate.claimRestoreRelease(releaseClaim), /claim differs/);
+    // A validly signed earlier observation is stale even if it names the same root lease.
+    await assert.rejects(f.gate.completeRestore({ receipt: await restoreReceipt(keys, claimDigest) }), /claim differs/);
+    const exact = await restoreReceipt(keys, claimDigest, { 8: '0008', 9: '0009' });
+    const corrupted = JSON.parse(f.db.prepare('SELECT release_claim FROM issuer_gate_restores WHERE id = ?').get(restoreId).release_claim);
+    corrupted[10] += 1;
+    f.db.prepare('UPDATE issuer_gate_restores SET release_claim = ? WHERE id = ?').run(JSON.stringify(corrupted), restoreId);
+    await assert.rejects(f.gate.completeRestore({ receipt: exact }), /claim differs/);
+    assert.equal(f.gate.restoreLease({ id: restoreId }).state, 'held');
+  } finally { f.db.close(); }
+});
+
+
+test('v2 guarded issuer holds separate gate admission and forwards the exact capability', async () => {
+  const f = fixture();
+  try {
+    f.gate.activate({ id: activationId, expectedGeneration: 0, expectedEpoch: 0 });
+    const held = { id: `issuer:${jobId}`, kind: 'issuer-v2-dispatch', epoch: 4, capability: 'cap:v1:' + 'a'.repeat(64) };
+    let checks = 0, calls = 0;
+    f.env.V2_ISSUER_PROOF = { async assertEpoch(admission) { assert.deepEqual(admission, held); checks++; } };
+    f.env.PROVIDER_V2 = { async issue(request) { assert.deepEqual(request, { issuance: input, admission: held }); calls++; return validResult; } };
+    const issuer = new GuardedIssuerV2({}, f.env);
+    assert.deepEqual(await issuer.issue({ issuance: input, admission: held }), validResult);
+    assert.equal(checks, 2); assert.equal(calls, 1);
+    assert.equal(f.gate.status().outstanding, 0);
+  } finally { f.db.close(); }
+});
+
+test('v2 guarded issuer leaves gate admission outstanding on uncertain provider outcome', async () => {
+  const f = fixture();
+  try {
+    f.gate.activate({ id: activationId, expectedGeneration: 0, expectedEpoch: 0 });
+    const held = { id: `issuer:${jobId}`, kind: 'issuer-v2-dispatch', epoch: 4, capability: 'cap:v1:' + 'a'.repeat(64) };
+    f.env.V2_ISSUER_PROOF = { async assertEpoch() {} };
+    f.env.PROVIDER_V2 = { async issue() { throw Error('unknown'); } };
+    await assert.rejects(new GuardedIssuerV2({}, f.env).issue({ issuance: input, admission: held }), /unknown/);
+    assert.equal(f.gate.status().outstanding, 1);
+    assert.equal(f.admin.pause().drained, false);
   } finally { f.db.close(); }
 });

@@ -1,0 +1,136 @@
+import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
+import type { Issuance } from '../../issuer/src/index';
+
+type Admission = { id: string; kind: 'issuer-v2-dispatch'; epoch: number; capability: string };
+type Result = { itemId: string; digest: string };
+type State = { id: string; capability: string; epoch: number | null; phase: 'beginning' | 'admitted' | 'dispatching' | 'result' | 'finished' | 'cancelled' | 'draining' | 'drained' | 'cancelling'; result?: Result };
+interface Env {
+  DISPATCH: DurableObjectNamespace<Dispatch>;
+  DISPATCH_ENABLED: string;
+  OPERATIONS_RESTORE: { pause(): Promise<{ epoch: number; maintenance: boolean; outstanding: number }>; status(): Promise<{ epoch: number; maintenance: boolean; outstanding: number; restoreLease: unknown | null }> };
+  ADMISSIONS: { begin(input: { id: string; kind: 'issuer-v2-dispatch'; capability: string }): Promise<Admission>; assertEpoch(input: Admission): Promise<void>; finish(input: Admission): Promise<void>; reconcile(input: { id: string; kind: 'issuer-v2-dispatch'; capability: string }): Promise<{ state: 'absent' } | { state: 'active' | 'completed' | 'cancelled'; epoch: number }>; cancel(input: { id: string; kind: 'issuer-v2-dispatch'; capability: string }): Promise<{ state: 'cancelled'; epoch: number }>; lookup(input: { id: string; kind: 'issuer-v2-dispatch'; capability: string }): Promise<{ state: 'absent' } | { state: 'active' | 'completed' | 'cancelled'; epoch: number }>; cancelUnderRestore(input: { id: string; kind: 'issuer-v2-dispatch'; capability: string; restoreId: string; restoreEpoch: number }): Promise<{ state: 'cancelled'; epoch: number }> };
+  SCHEDULER_PROOF: { assertIssuance(input: { admission: Admission; issuance: Issuance }): Promise<void> };
+  GUARDED_ISSUER: { issue(input: { issuance: Issuance; admission: Admission }): Promise<Result> };
+}
+const uuid = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(v);
+const validResult = (r: Result): boolean => !!r && typeof r.itemId === 'string' && r.itemId.length > 0 && r.itemId.length <= 512 && /^hmac-sha256:v2:[0-9a-f]{64}$/.test(r.digest);
+function admission(state: State): Admission {
+  if (!Number.isSafeInteger(state.epoch) || (state.epoch ?? 0) < 1) throw new Error('conflict: issuer admission unavailable');
+  return { id: state.id, kind: 'issuer-v2-dispatch', epoch: state.epoch as number, capability: state.capability };
+}
+/** One durable dispatch per job. This namespace is excluded from Scheduler PITR. */
+export class Dispatch extends DurableObject<Env> {
+  #busy = false;
+  async issue(input: Issuance): Promise<Result> {
+    if (this.env.DISPATCH_ENABLED !== 'true') throw new Error('conflict: issuer dispatch disabled');
+    if (!input || !uuid(input.jobId)) throw new Error('invalid issuer job');
+    if (this.#busy) throw new Error('conflict: issuer dispatch busy');
+    this.#busy = true;
+    try {
+      const id = `issuer:${input.jobId}`;
+      if (await this.ctx.storage.get<State>('state')) throw new Error('conflict: issuer dispatch already recorded');
+      const random = crypto.getRandomValues(new Uint8Array(32));
+      const state: State = { id, capability: `cap:v1:${Array.from(random, x => x.toString(16).padStart(2, '0')).join('')}`, epoch: null, phase: 'beginning' };
+      await this.ctx.storage.put('state', state);
+      const held = await this.env.ADMISSIONS.begin({ id, kind: 'issuer-v2-dispatch', capability: state.capability });
+      if (!held || held.id !== id || held.kind !== 'issuer-v2-dispatch' || held.capability !== state.capability || !Number.isSafeInteger(held.epoch) || held.epoch < 1) throw new Error('conflict: issuer admission differs');
+      state.epoch = held.epoch; state.phase = 'admitted'; await this.ctx.storage.put('state', state);
+      await this.env.ADMISSIONS.assertEpoch(held);
+      await this.env.SCHEDULER_PROOF.assertIssuance({ admission: held, issuance: input });
+      await this.env.ADMISSIONS.assertEpoch(held);
+      // A crash after this marker never automatically re-enters the provider.
+      state.phase = 'dispatching'; await this.ctx.storage.put('state', state);
+      const result = await this.env.GUARDED_ISSUER.issue({ issuance: input, admission: held });
+      if (!validResult(result)) throw new Error('conflict: issuer result invalid');
+      state.result = result; state.phase = 'result'; await this.ctx.storage.put('state', state);
+      await this.env.ADMISSIONS.finish(held);
+      state.phase = 'finished'; await this.ctx.storage.put('state', state);
+      return result;
+    } finally { this.#busy = false; }
+  }
+  // Admin-only recovery. A durable local phase proves that no provider call
+  // was sent; a paused Operations admission fences any delayed continuation.
+  async reconcileUndispatched(input: { jobId: string }): Promise<{ drained: true }> {
+    if (!input || !uuid(input.jobId) || this.#busy) throw new Error('conflict: issuer reconciliation unavailable');
+    this.#busy = true;
+    try {
+      const state = await this.ctx.storage.get<State>('state');
+      if (!state || state.id !== `issuer:${input.jobId}` || !['beginning', 'admitted', 'draining', 'cancelling', 'drained', 'cancelled'].includes(state.phase)) throw new Error('conflict: issuer outcome requires recovery');
+      const request = { id: state.id, kind: 'issuer-v2-dispatch' as const, capability: state.capability };
+      // A pending exact begin can prevent pause; reconcile only that same
+      // capability-bound journal action, then pause before any drain.
+      try { await this.env.OPERATIONS_RESTORE.pause(); }
+      catch { await this.env.ADMISSIONS.reconcile(request); await this.env.OPERATIONS_RESTORE.pause(); }
+      const status = await this.env.OPERATIONS_RESTORE.status();
+      if (!status.maintenance || status.restoreLease) throw new Error('conflict: issuer maintenance unavailable');
+      const observed = await this.env.ADMISSIONS.reconcile(request);
+      if (state.phase === 'drained' || state.phase === 'cancelled') {
+        if ((state.phase === 'drained' && (observed.state !== 'completed' || observed.epoch !== state.epoch)) || (state.phase === 'cancelled' && (observed.state !== 'cancelled' || observed.epoch !== state.epoch))) throw new Error('conflict: issuer reconciliation differs');
+        return { drained: true };
+      }
+      if (observed.state === 'active') {
+        if (state.phase === 'cancelling' || (state.epoch !== null && state.epoch !== observed.epoch)) throw new Error('conflict: issuer admission differs');
+        state.epoch = observed.epoch; state.phase = 'draining'; await this.ctx.storage.put('state', state);
+        await this.env.ADMISSIONS.finish(admission(state));
+        state.phase = 'drained'; await this.ctx.storage.put('state', state);
+        return { drained: true };
+      }
+      if (observed.state === 'completed' && state.phase === 'draining' && state.epoch === observed.epoch) {
+        state.phase = 'drained'; await this.ctx.storage.put('state', state); return { drained: true };
+      }
+      if ((observed.state === 'absent' || observed.state === 'cancelled') && ['beginning', 'cancelling'].includes(state.phase)) {
+        state.phase = 'cancelling'; await this.ctx.storage.put('state', state);
+        const cancelled = await this.env.ADMISSIONS.cancel(request);
+        if (!cancelled || cancelled.state !== 'cancelled' || !Number.isSafeInteger(cancelled.epoch) || cancelled.epoch < 1 || (observed.state === 'cancelled' && observed.epoch !== cancelled.epoch)) throw new Error('conflict: issuer cancellation differs');
+        state.epoch = cancelled.epoch; state.phase = 'cancelled'; await this.ctx.storage.put('state', state); return { drained: true };
+      }
+      throw new Error('conflict: issuer admission requires reconciliation');
+    } finally { this.#busy = false; }
+  }
+  // Only a lease-scoped immutable cancellation can rule out a delayed begin.
+  // Active, completed, admitted, and dispatching outcomes stay fenced; these
+  // require independent gate/provider reconciliation before any drain.
+  async cancelUndispatched(input: { jobId: string; restoreId: string; restoreEpoch: number }): Promise<{ cancelled: true }> {
+    if (!input || !uuid(input.jobId) || !uuid(input.restoreId) || !Number.isSafeInteger(input.restoreEpoch) || input.restoreEpoch < 1 || this.#busy) throw new Error('conflict: issuer cancellation unavailable');
+    this.#busy = true;
+    try {
+      const state = await this.ctx.storage.get<State>('state');
+      if (!state || state.id !== `issuer:${input.jobId}` || !['beginning', 'cancelled'].includes(state.phase)) throw new Error('conflict: issuer outcome requires recovery');
+      const request = { id: state.id, kind: 'issuer-v2-dispatch' as const, capability: state.capability };
+      const observed = await this.env.ADMISSIONS.lookup(request);
+      if (observed.state !== 'absent' && observed.state !== 'cancelled') throw new Error('conflict: issuer admission requires reconciliation');
+      const cancelled = await this.env.ADMISSIONS.cancelUnderRestore({ ...request, restoreId: input.restoreId, restoreEpoch: input.restoreEpoch });
+      if (!cancelled || cancelled.state !== 'cancelled' || !Number.isSafeInteger(cancelled.epoch) || cancelled.epoch < 1 || (observed.state === 'cancelled' && observed.epoch !== cancelled.epoch)) throw new Error('conflict: issuer cancellation differs');
+      state.epoch = cancelled.epoch; state.phase = 'cancelled'; await this.ctx.storage.put('state', state);
+      return { cancelled: true };
+    } finally { this.#busy = false; }
+  }
+  // Only finish an already durably captured provider result; never issue again.
+  async reconcile(input: { jobId: string }): Promise<Result> {
+    if (!input || !uuid(input.jobId) || this.#busy) throw new Error('conflict: issuer dispatch unavailable');
+    this.#busy = true;
+    try {
+      const state = await this.ctx.storage.get<State>('state');
+      if (!state || state.id !== `issuer:${input.jobId}` || !state.result || !validResult(state.result) || !['result', 'finished'].includes(state.phase)) throw new Error('conflict: issuer outcome requires recovery');
+      if (state.phase === 'result') { await this.env.ADMISSIONS.finish(admission(state)); state.phase = 'finished'; await this.ctx.storage.put('state', state); }
+      return state.result;
+    } finally { this.#busy = false; }
+  }
+}
+/** Only the rotation Workflow receives this binding. */
+export class V2IssuerDispatch extends WorkerEntrypoint<Env> {
+  issue(input: Issuance) { if (!input || !uuid(input.jobId)) throw new Error('invalid issuer job'); return this.env.DISPATCH.getByName(input.jobId).issue(input); }
+  reconcile(input: { jobId: string }) { if (!input || !uuid(input.jobId)) throw new Error('invalid issuer job'); return this.env.DISPATCH.getByName(input.jobId).reconcile(input); }
+}
+/** Separate, restore-coordinator-only binding. */
+export class V2IssuerDispatchRecovery extends WorkerEntrypoint<Env> {
+  reconcileUndispatched(input: { jobId: string }) {
+    if (!input || !uuid(input.jobId)) throw new Error('invalid issuer job');
+    return this.env.DISPATCH.getByName(input.jobId).reconcileUndispatched(input);
+  }
+  cancelUndispatched(input: { jobId: string; restoreId: string; restoreEpoch: number }) {
+    if (!input || !uuid(input.jobId)) throw new Error('invalid issuer job');
+    return this.env.DISPATCH.getByName(input.jobId).cancelUndispatched(input);
+  }
+}
+export default { fetch(): Response { return new Response('Not Found', { status: 404 }); } };

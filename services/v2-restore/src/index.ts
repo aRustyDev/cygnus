@@ -1,0 +1,290 @@
+import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
+
+type GateState = { generation: number; epoch: number; paused: boolean; outstanding: number; drained: boolean };
+type Lease = { id: string; generation: number; epoch: number; target: string; selected: string; before: string; state: string };
+type Phase = 'preparing' | 'captured' | 'ready' | 'dispatching' | 'claimed' | 'baseline_recorded' | 'undo_recorded' | 'verified' | 'release_frozen';
+type OperationsState = { epoch: number; maintenance: boolean; outstanding: number };
+type OperationsLease = { id: string; epoch: number; revision: number; digest: string; anchorId: string };
+type AuthorityState = { revision: number; digest: string; anchorId: string; restoreAuthorized: false };
+type FrozenClaim = { rootId: string; claimId: string; operationId: string; target: string; generation: number; epoch: number; restored: string; undo: string; operationsEpoch: number; operationsRevision: number; operationsDigest: string; anchorId: string };
+type Restore = { id: string; rootId: string; target: string; selected: string; phase: Phase; before: string | null;
+  gateGeneration: number | null; gateEpoch: number | null; operationsEpoch: number | null; operationsRevision: number | null; operationsDigest: string | null; operationsAnchorId: string | null;
+  baseline: string | null; undo: string | null; restored: string | null; undoOf: string | null; release: FrozenClaim | null };
+interface Env {
+  RESTORE: DurableObjectNamespace<RestoreCoordinator>;
+  GATE_ADMIN: { pause(): Promise<GateState>; status(): Promise<GateState> };
+  GATE_RESTORE: { acquire(input: { id: string; target: string; selected: string; before: string }): Promise<GateState>; lease(input: { id: string }): Promise<Lease | null>; claimRelease(input: FrozenClaim): Promise<{ claimDigest: string }> };
+  OPERATIONS_CONTROL: { pause(): Promise<OperationsState>; status(): Promise<OperationsState>; acquireRestore(input: { id: string; expectedRevision: number; expectedDigest: string }): Promise<OperationsLease>; assertRestore(input: { id: string; epoch: number }): Promise<OperationsLease> };
+  OPERATIONS_AUTHORITY: { current(): Promise<AuthorityState> };
+  SCHEDULER: { currentBookmark(): Promise<string>; applyRestore(input: { id: string }): Promise<void>; verifyRestore(input: { id: string }): Promise<void> };
+  TARGET_NAMESPACE: string;
+}
+const uuid = (s: unknown): s is string => typeof s === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(s);
+const bookmark = (s: unknown): s is string => typeof s === 'string' && /^[A-Za-z0-9-]{1,1024}$/.test(s);
+
+/** Independent control state. Never include this namespace or the gate in Scheduler PITR. */
+export class RestoreCoordinator extends DurableObject<Env> {
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    const present = ctx.storage.sql.exec<{ name: string; type: string }>("SELECT name, type FROM sqlite_schema WHERE name IN ('v2_restore_ops', 'v2_restore_active')").toArray();
+    if (present.length === 0) {
+      if (ctx.storage.sql.exec("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != '__cf_kv' LIMIT 1").toArray().length) throw new Error('restore schema incompatible');
+      ctx.storage.transactionSync(() => {
+        ctx.storage.sql.exec('CREATE TABLE v2_restore_ops (id TEXT PRIMARY KEY, record TEXT NOT NULL)');
+        ctx.storage.sql.exec('CREATE TABLE v2_restore_active (id INTEGER PRIMARY KEY CHECK(id = 1), operation_id TEXT NOT NULL)');
+      });
+    } else if (present.length !== 2 || present.some(row => row.type !== 'table')) throw new Error('restore schema incomplete');
+    const expected: Record<string, string> = { v2_restore_ops: 'id:TEXT:0:1,record:TEXT:1:0', v2_restore_active: 'id:INTEGER:0:1,operation_id:TEXT:1:0' };
+    for (const table of Object.keys(expected)) {
+      const columns = ctx.storage.sql.exec<{ name: string; type: string; notnull: number; pk: number }>(`PRAGMA table_info(${table})`).toArray();
+      if (columns.map(column => `${column.name}:${column.type}:${column.notnull}:${column.pk}`).join(',') !== expected[table]) throw new Error('restore schema incompatible');
+    }
+    this.#active();
+  }
+  #read(id: string): Restore | null {
+    const row = this.ctx.storage.sql.exec<{ record: string }>('SELECT record FROM v2_restore_ops WHERE id = ?', id).toArray()[0];
+    if (!row) return null;
+    const value = JSON.parse(row.record) as Restore;
+    const phases = ['preparing','captured','ready','dispatching','claimed','baseline_recorded','undo_recorded','verified','release_frozen'];
+    const needsBaseline = ['baseline_recorded','undo_recorded','verified','release_frozen'].includes(value?.phase);
+    const needsUndo = ['undo_recorded','verified','release_frozen'].includes(value?.phase);
+    if (!value || typeof value !== 'object' || Object.keys(value).sort().join(',') !== 'baseline,before,gateEpoch,gateGeneration,id,operationsAnchorId,operationsDigest,operationsEpoch,operationsRevision,phase,release,restored,rootId,selected,target,undo,undoOf' ||
+        !uuid(value.id) || value.id !== id || !uuid(value.rootId) || !/^[0-9a-f]{32}$/.test(value.target) || value.target !== this.env.TARGET_NAMESPACE || !bookmark(value.selected) || !phases.includes(value.phase) ||
+        (value.undoOf === null ? value.rootId !== value.id : !uuid(value.undoOf) || value.undoOf === value.id || value.rootId === value.id) ||
+        (value.phase === 'preparing' ? value.before !== null || value.gateGeneration !== null || value.gateEpoch !== null || value.operationsEpoch !== null || value.operationsRevision !== null || value.operationsDigest !== null || value.operationsAnchorId !== null :
+          !bookmark(value.before) || value.selected >= value.before || !Number.isSafeInteger(value.gateGeneration) || (value.gateGeneration as number) < 0 || !Number.isSafeInteger(value.gateEpoch) || (value.gateEpoch as number) < 0 ||
+          !Number.isSafeInteger(value.operationsEpoch) || (value.operationsEpoch as number) < 1 || !Number.isSafeInteger(value.operationsRevision) || (value.operationsRevision as number) < 0 ||
+          typeof value.operationsDigest !== 'string' || !/^(?:sha256:[0-9a-f]{64}|hmac-sha256:v2:[0-9a-f]{64})$/.test(value.operationsDigest) ||
+          typeof value.operationsAnchorId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value.operationsAnchorId)) ||
+        (needsBaseline ? !bookmark(value.baseline) || !value.before || value.baseline <= value.before : value.baseline !== null) ||
+        (needsUndo ? !bookmark(value.undo) || !value.baseline || value.undo < value.baseline : value.undo !== null) ||
+        (['verified','release_frozen'].includes(value.phase) ? !bookmark(value.restored) || value.restored === value.before : value.restored !== null) ||
+        (value.phase === 'release_frozen' ? !value.release || Object.keys(value.release).sort().join(',') !== 'anchorId,claimId,epoch,generation,operationId,operationsDigest,operationsEpoch,operationsRevision,restored,rootId,target,undo' || value.release.rootId !== value.rootId || value.release.operationId !== value.id || value.release.target !== value.target ||
+          value.release.generation !== value.gateGeneration || value.release.epoch !== value.gateEpoch || value.release.restored !== value.restored || value.release.undo !== value.undo || !uuid(value.release.claimId) ||
+          value.release.operationsEpoch !== value.operationsEpoch || value.release.operationsRevision !== value.operationsRevision || value.release.operationsDigest !== value.operationsDigest || value.release.anchorId !== value.operationsAnchorId ||
+          !Number.isSafeInteger(value.release.operationsEpoch) || value.release.operationsEpoch < 0 || !Number.isSafeInteger(value.release.operationsRevision) || value.release.operationsRevision < 0 ||
+          typeof value.release.operationsDigest !== 'string' || !/^(?:sha256:[0-9a-f]{64}|hmac-sha256:v2:[0-9a-f]{64})$/.test(value.release.operationsDigest) || typeof value.release.anchorId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value.release.anchorId) : value.release !== null)) throw new Error('restore state invalid');
+    return value;
+  }
+  #active(): Restore | null {
+    const rows = this.ctx.storage.sql.exec<{ operation_id: string }>('SELECT operation_id FROM v2_restore_active').toArray();
+    if (rows.length > 1) throw new Error('restore state invalid');
+    const row = rows[0];
+    if (!row) {
+      if (this.ctx.storage.sql.exec('SELECT id FROM v2_restore_ops LIMIT 1').toArray().length) throw new Error('restore active state missing');
+      return null;
+    }
+    const operation = this.#read(row.operation_id);
+    if (!operation) throw new Error('restore state invalid');
+    return operation;
+  }
+  #cas(before: Restore, after: Restore): void {
+    this.ctx.storage.transactionSync(() => {
+      if (JSON.stringify(this.#active()) !== JSON.stringify(before)) throw new Error('conflict: restore state changed');
+      this.ctx.storage.sql.exec('UPDATE v2_restore_ops SET record = ? WHERE id = ?', JSON.stringify(after), before.id);
+    });
+  }
+  async #held(state: Restore): Promise<void> {
+    if (state.before === null || state.gateGeneration === null || state.gateEpoch === null || state.operationsEpoch === null || state.operationsRevision === null || state.operationsDigest === null || state.operationsAnchorId === null) throw new Error('restore fence unavailable');
+    const root = this.#read(state.rootId);
+    if (!root || root.rootId !== root.id || root.undoOf !== null || root.target !== state.target || root.gateGeneration !== state.gateGeneration || root.gateEpoch !== state.gateEpoch ||
+        root.operationsEpoch !== state.operationsEpoch || root.operationsRevision !== state.operationsRevision || root.operationsDigest !== state.operationsDigest || root.operationsAnchorId !== state.operationsAnchorId || !root.before) throw new Error('restore root unavailable');
+    const [gate, lease, ops, authority] = await Promise.all([this.env.GATE_ADMIN.status(), this.env.GATE_RESTORE.lease({ id: state.rootId }),
+      this.env.OPERATIONS_CONTROL.assertRestore({ id: state.rootId, epoch: state.operationsEpoch }), this.env.OPERATIONS_AUTHORITY.current()]);
+    if (!gate || !gate.drained || !gate.paused || gate.outstanding !== 0 || gate.generation !== state.gateGeneration || gate.epoch !== state.gateEpoch ||
+        !lease || lease.id !== state.rootId || lease.state !== 'held' || lease.target !== root.target || lease.selected !== root.selected || lease.before !== root.before ||
+        lease.generation !== gate.generation || lease.epoch !== gate.epoch || !ops || ops.id !== state.rootId || ops.epoch !== state.operationsEpoch ||
+        ops.revision !== state.operationsRevision || ops.digest !== state.operationsDigest || ops.anchorId !== state.operationsAnchorId ||
+        !authority || authority.revision !== state.operationsRevision || authority.digest !== state.operationsDigest || authority.anchorId !== state.operationsAnchorId || authority.restoreAuthorized !== false) throw new Error('restore fence changed');
+  }
+
+  /** Persist intent before pausing. Retrying preparation never dispatches PITR. */
+  async prepare(input: { id: string; bookmark: string; target: string }): Promise<void> {
+    if (!input || !uuid(input.id) || !bookmark(input.bookmark) || !/^[0-9a-f]{32}$/.test(input.target) || input.target !== this.env.TARGET_NAMESPACE) throw new Error('invalid restore request');
+    this.ctx.storage.transactionSync(() => {
+      const active = this.#active();
+      if (active) {
+        if (active.id !== input.id || active.undoOf !== null || active.target !== input.target || active.selected !== input.bookmark) throw new Error('conflict: restore already exists');
+        return;
+      }
+      if (this.#read(input.id)) throw new Error('conflict: restore id already used');
+      const state: Restore = { id: input.id, rootId: input.id, target: input.target, selected: input.bookmark, phase: 'preparing', before: null,
+        gateGeneration: null, gateEpoch: null, operationsEpoch: null, operationsRevision: null, operationsDigest: null, operationsAnchorId: null,
+        baseline: null, undo: null, restored: null, undoOf: null, release: null };
+      this.ctx.storage.sql.exec('INSERT INTO v2_restore_ops VALUES (?, ?)', input.id, JSON.stringify(state));
+      this.ctx.storage.sql.exec('INSERT INTO v2_restore_active VALUES (1, ?)', input.id);
+    });
+    let state = this.#active()!;
+    if (state.phase === 'preparing') {
+      const gate = await this.env.GATE_ADMIN.pause();
+      if (!gate || !gate.paused || !gate.drained || gate.outstanding !== 0 || !Number.isSafeInteger(gate.generation) || !Number.isSafeInteger(gate.epoch)) throw new Error('restore gate not drained');
+      const ops = await this.env.OPERATIONS_CONTROL.pause();
+      if (!ops || !ops.maintenance || ops.outstanding !== 0 || !Number.isSafeInteger(ops.epoch) || ops.epoch < 1) throw new Error('restore Operations not drained');
+      const authority = await this.env.OPERATIONS_AUTHORITY.current();
+      if (!authority || !Number.isSafeInteger(authority.revision) || authority.revision < 0 || typeof authority.digest !== 'string' ||
+          !/^(?:sha256:[0-9a-f]{64}|hmac-sha256:v2:[0-9a-f]{64})$/.test(authority.digest) || typeof authority.anchorId !== 'string' ||
+          !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(authority.anchorId) || authority.restoreAuthorized !== false) throw new Error('restore authority unavailable');
+      const before = await this.env.SCHEDULER.currentBookmark();
+      const [after, opsAfter, authorityAfter] = await Promise.all([this.env.GATE_ADMIN.status(), this.env.OPERATIONS_CONTROL.status(), this.env.OPERATIONS_AUTHORITY.current()]);
+      if (!bookmark(before) || input.bookmark >= before || !after?.drained || after.generation !== gate.generation || after.epoch !== gate.epoch ||
+          !opsAfter?.maintenance || opsAfter.outstanding !== 0 || opsAfter.epoch !== ops.epoch || !authorityAfter || authorityAfter.restoreAuthorized !== false ||
+          authorityAfter.revision !== authority.revision || authorityAfter.digest !== authority.digest || authorityAfter.anchorId !== authority.anchorId) throw new Error('restore source or gate changed');
+      this.#cas(state, { ...state, phase: 'captured', before, gateGeneration: gate.generation, gateEpoch: gate.epoch,
+        operationsEpoch: ops.epoch, operationsRevision: authority.revision, operationsDigest: authority.digest, operationsAnchorId: authority.anchorId });
+      state = this.#active()!;
+    }
+    if (state.phase === 'captured') {
+      const ops = await this.env.OPERATIONS_CONTROL.acquireRestore({ id: state.rootId, expectedRevision: state.operationsRevision!, expectedDigest: state.operationsDigest! });
+      if (!ops || ops.id !== state.rootId || ops.epoch !== state.operationsEpoch || ops.revision !== state.operationsRevision || ops.digest !== state.operationsDigest || ops.anchorId !== state.operationsAnchorId) throw new Error('restore Operations fence changed');
+      await this.env.GATE_RESTORE.acquire({ id: state.rootId, target: state.target, selected: state.selected, before: state.before! });
+      await this.#held(state);
+      if (await this.env.SCHEDULER.currentBookmark() !== state.before) throw new Error('restore source changed');
+      await this.#held(state);
+      this.#cas(state, { ...state, phase: 'ready' });
+      state = this.#active()!;
+    }
+    if (state.phase !== 'ready') throw new Error('restore preparation unavailable');
+    await this.#held(state);
+  }
+
+  /** Persist dispatch before calling Scheduler. Never retry a claimed or ambiguous PITR. */
+  async dispatch(input: { id: string }): Promise<{ scheduled: boolean; outcome: 'unknown' }> {
+    const state = this.#active();
+    if (!input || !uuid(input.id) || !state || state.id !== input.id || state.phase !== 'ready') throw new Error('restore dispatch unavailable');
+    await this.#held(state);
+    if (await this.env.SCHEDULER.currentBookmark() !== state.before) throw new Error('restore source changed');
+    await this.#held(state);
+    this.#cas(state, { ...state, phase: 'dispatching' });
+    try { await this.env.SCHEDULER.applyRestore({ id: input.id }); } catch { /* abort and transport errors are both ambiguous */ }
+    const after = this.#active();
+    if (!after || after.id !== input.id || !['undo_recorded', 'verified'].includes(after.phase)) throw new Error('restore outcome unknown; gate remains fenced');
+    return { scheduled: true, outcome: 'unknown' };
+  }
+
+  // Called only by the private Scheduler recovery binding.
+  async consumeRestore(input: { id: string }): Promise<{ bookmark: string }> {
+    const state = this.#active();
+    if (!input || !state || state.id !== input.id || state.phase !== 'dispatching') throw new Error('restore permit unavailable');
+    await this.#held(state);
+    this.#cas(state, { ...state, phase: 'claimed' });
+    return { bookmark: state.selected };
+  }
+  async recordRestoreBaseline(input: { id: string; bookmark: string }): Promise<void> {
+    const state = this.#active();
+    if (!input || !state || state.id !== input.id || state.phase !== 'claimed' || !bookmark(input.bookmark) || !state.before || input.bookmark <= state.before) throw new Error('restore baseline unavailable');
+    await this.#held(state);
+    this.#cas(state, { ...state, phase: 'baseline_recorded', baseline: input.bookmark });
+  }
+  async recordRestoreUndo(input: { id: string; bookmark: string }): Promise<void> {
+    const state = this.#active();
+    if (!input || !state || state.id !== input.id || state.phase !== 'baseline_recorded' || !bookmark(input.bookmark) || !state.baseline || input.bookmark < state.baseline) throw new Error('restore undo unavailable');
+    await this.#held(state);
+    this.#cas(state, { ...state, phase: 'undo_recorded', undo: input.bookmark });
+  }
+  async authorizeRestoreVerification(input: { id: string }): Promise<void> {
+    const state = this.#active();
+    if (!input || !state || state.id !== input.id || !['undo_recorded', 'verified'].includes(state.phase)) throw new Error('restore verification unavailable');
+    await this.#held(state);
+    if (JSON.stringify(this.#active()) !== JSON.stringify(state)) throw new Error('restore state changed');
+  }
+  async recordRestoreVerified(input: { id: string; bookmark: string }): Promise<void> {
+    const state = this.#active();
+    if (!input || !state || state.id !== input.id || !bookmark(input.bookmark) || !['undo_recorded', 'verified'].includes(state.phase)) throw new Error('restore verification unavailable');
+    await this.#held(state);
+    if (state.phase === 'verified') { if (state.restored !== input.bookmark) throw new Error('restore verification differs'); return; }
+    if (input.bookmark === state.before) throw new Error('restore marker not crossed');
+    this.#cas(state, { ...state, phase: 'verified', restored: input.bookmark });
+  }
+  async verify(input: { id: string }): Promise<void> {
+    const state = this.#active();
+    if (!input || !state || state.id !== input.id || !['undo_recorded', 'verified'].includes(state.phase)) throw new Error('restore verification unavailable');
+    await this.#held(state);
+    await this.env.SCHEDULER.verifyRestore(input);
+    const after = this.#active();
+    if (!after || after.id !== input.id || after.phase !== 'verified') throw new Error('restore verification incomplete');
+    await this.#held(after);
+  }
+
+  /** Undo uses the exact independently recorded bookmark and retains the root lease. */
+  async prepareUndo(input: { id: string; undoOf: string }): Promise<void> {
+    if (!input || !uuid(input.id) || !uuid(input.undoOf) || input.id === input.undoOf) throw new Error('invalid restore undo');
+    const prior = this.#active();
+    if (!prior || prior.id !== input.undoOf || prior.phase !== 'verified' || !prior.undo) throw new Error('restore undo unavailable');
+    await this.#held(prior);
+    const before = await this.env.SCHEDULER.currentBookmark();
+    if (!bookmark(before) || prior.undo >= before) throw new Error('restore undo bookmark unavailable');
+    await this.#held(prior);
+    this.ctx.storage.transactionSync(() => {
+      if (JSON.stringify(this.#active()) !== JSON.stringify(prior) || this.#read(input.id)) throw new Error('conflict: restore state changed');
+      const state: Restore = { ...prior, id: input.id, selected: prior.undo!, before, phase: 'ready', baseline: null, undo: null, restored: null, undoOf: prior.id, release: null };
+      this.ctx.storage.sql.exec('INSERT INTO v2_restore_ops VALUES (?, ?)', state.id, JSON.stringify(state));
+      this.ctx.storage.sql.exec('UPDATE v2_restore_active SET operation_id = ? WHERE id = 1', state.id);
+    });
+  }
+
+  // Not exported by RestoreAdmin until the independent Operations lease and
+  // signer services are wired. Once frozen, no further restore/undo dispatch is
+  // possible. A failed gate claim stays frozen and may only retry the same data.
+  async #freezeRelease(input: { id: string; claimId: string }): Promise<{ claimDigest: string }> {
+    if (!input || !uuid(input.id) || !uuid(input.claimId)) throw new Error('invalid restore release claim');
+    let state = this.#active();
+    if (!state || state.id !== input.id || !['verified', 'release_frozen'].includes(state.phase)) throw new Error('restore release unavailable');
+    const observe = async (current: Restore): Promise<OperationsLease> => {
+      await this.#held(current);
+      if (await this.env.SCHEDULER.currentBookmark() !== current.restored) throw new Error('restore Scheduler changed');
+      const ops = await this.env.OPERATIONS_CONTROL.assertRestore({ id: current.rootId, epoch: current.operationsEpoch! });
+      if (!ops || ops.id !== current.rootId || !Number.isSafeInteger(ops.epoch) || ops.epoch < 1 ||
+          !Number.isSafeInteger(ops.revision) || ops.revision < 0 || typeof ops.digest !== 'string' || !/^(?:sha256:[0-9a-f]{64}|hmac-sha256:v2:[0-9a-f]{64})$/.test(ops.digest) ||
+          typeof ops.anchorId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(ops.anchorId)) throw new Error('restore Operations fence unavailable');
+      await this.#held(current);
+      if (await this.env.SCHEDULER.currentBookmark() !== current.restored) throw new Error('restore Scheduler changed');
+      const after = await this.env.OPERATIONS_CONTROL.assertRestore({ id: current.rootId, epoch: current.operationsEpoch! });
+      if (!after || after.id !== ops.id || after.epoch !== ops.epoch || after.revision !== ops.revision || after.digest !== ops.digest || after.anchorId !== ops.anchorId) throw new Error('restore Operations fence changed');
+      return ops;
+    };
+    if (state.phase === 'verified') {
+      const ops = await observe(state);
+      const release: FrozenClaim = { rootId: state.rootId, claimId: input.claimId, operationId: state.id, target: state.target,
+        generation: state.gateGeneration!, epoch: state.gateEpoch!, restored: state.restored!, undo: state.undo!,
+        operationsEpoch: ops.epoch, operationsRevision: ops.revision, operationsDigest: ops.digest, anchorId: ops.anchorId };
+      this.#cas(state, { ...state, phase: 'release_frozen', release });
+      state = this.#active()!;
+    }
+    if (state.phase !== 'release_frozen' || !state.release || state.release.claimId !== input.claimId) throw new Error('restore release claim differs');
+    const ops = await observe(state);
+    if (ops.epoch !== state.release.operationsEpoch || ops.revision !== state.release.operationsRevision || ops.digest !== state.release.operationsDigest || ops.anchorId !== state.release.anchorId) throw new Error('restore Operations fence changed');
+    const result = await this.env.GATE_RESTORE.claimRelease(state.release);
+    if (!result || typeof result.claimDigest !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(result.claimDigest)) throw new Error('restore release claim unavailable');
+    const after = await observe(state);
+    if (after.epoch !== ops.epoch || after.revision !== ops.revision || after.digest !== ops.digest || after.anchorId !== ops.anchorId || JSON.stringify(this.#active()) !== JSON.stringify(state)) throw new Error('restore state changed');
+    return result;
+  }
+  status(input: { id: string }): { id: string; phase: Phase; undoAvailable: boolean; maintenanceRequired: true; restoreAuthorized: false; activationAuthorized: false } | null {
+    if (!input || !uuid(input.id)) throw new Error('invalid restore id');
+    const state = this.#read(input.id);
+    const active = this.#active();
+    return state ? { id: state.id, phase: state.phase, undoAvailable: active?.id === state.id && state.phase === 'verified' && !!state.undo,
+      maintenanceRequired: true, restoreAuthorized: false, activationAuthorized: false } : null;
+  }
+}
+
+/** Operator-only service; no method activates or releases the gate. */
+export class RestoreAdmin extends WorkerEntrypoint<Env> {
+  #state() { return this.env.RESTORE.getByName('restore'); }
+  prepare(input: { id: string; bookmark: string; target: string }) { return this.#state().prepare(input); }
+  dispatch(input: { id: string }) { return this.#state().dispatch(input); }
+  verify(input: { id: string }) { return this.#state().verify(input); }
+  prepareUndo(input: { id: string; undoOf: string }) { return this.#state().prepareUndo(input); }
+  status(input: { id: string }) { return this.#state().status(input); }
+}
+
+/** Only the v2 Scheduler recovery entrypoint should bind this capability. */
+export class SchedulerRestoreControl extends WorkerEntrypoint<Env> {
+  #state() { return this.env.RESTORE.getByName('restore'); }
+  consumeRestore(input: { id: string }) { return this.#state().consumeRestore(input); }
+  recordRestoreBaseline(input: { id: string; bookmark: string }) { return this.#state().recordRestoreBaseline(input); }
+  recordRestoreUndo(input: { id: string; bookmark: string }) { return this.#state().recordRestoreUndo(input); }
+  authorizeRestoreVerification(input: { id: string }) { return this.#state().authorizeRestoreVerification(input); }
+  recordRestoreVerified(input: { id: string; bookmark: string }) { return this.#state().recordRestoreVerified(input); }
+}
+export default { fetch(): Response { return new Response('Not Found', { status: 404 }); } };
