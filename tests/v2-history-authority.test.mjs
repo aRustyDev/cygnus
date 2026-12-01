@@ -7,12 +7,12 @@ import ts from 'typescript';
 const options = { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } };
 const receipt = ts.transpileModule(await readFile(new URL('../services/shared/scheduler-history-receipt.ts', import.meta.url), 'utf8'), options).outputText;
 const receiptUrl = `data:text/javascript;base64,${Buffer.from(receipt).toString('base64')}`;
-const authorityCode = ts.transpileModule(await readFile(new URL('../services/shared/v2-history-authority.ts', import.meta.url), 'utf8'), options).outputText.replace("'./scheduler-history-receipt'", `'${receiptUrl}'`);
+const codecCode = ts.transpileModule(await readFile(new URL('../services/shared/scheduler-history-v2.ts', import.meta.url), 'utf8'), options).outputText;
+const codecUrl = `data:text/javascript;base64,${Buffer.from(codecCode).toString('base64')}`;
+const authorityCode = ts.transpileModule(await readFile(new URL('../services/shared/v2-history-authority.ts', import.meta.url), 'utf8'), options).outputText.replace("'./scheduler-history-receipt'", `'${receiptUrl}'`).replaceAll("'./scheduler-history-v2'", `'${codecUrl}'`);
 const { V2HistoryAuthority, validateSchedulerDelta } = await import(`data:text/javascript;base64,${Buffer.from(authorityCode).toString('base64')}`);
 const witnessCode = ts.transpileModule(await readFile(new URL('../services/shared/scheduler-highwater-witness.ts', import.meta.url), 'utf8'), options).outputText;
 const { SchedulerHighWaterWitness } = await import(`data:text/javascript;base64,${Buffer.from(witnessCode).toString('base64')}`);
-const codecCode = ts.transpileModule(await readFile(new URL('../services/shared/scheduler-history-v2.ts', import.meta.url), 'utf8'), options).outputText;
-const codecUrl = `data:text/javascript;base64,${Buffer.from(codecCode).toString('base64')}`;
 const { createSchedulerHistorySegment } = await import(codecUrl);
 const signerCode = ts.transpileModule(await readFile(new URL('../services/shared/scheduler-completion-signer.ts', import.meta.url), 'utf8'), options).outputText
   .replace("'./scheduler-history-receipt'", `'${receiptUrl}'`).replace("'./scheduler-history-v2'", `'${codecUrl}'`);

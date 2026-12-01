@@ -463,24 +463,110 @@ async function bootstrapFixture(extraRevisions=0) {
   return { ...f, evidence, objects, snapshots };
 }
 
-async function readyFixture() {
+async function readyFixture(withHistory=false) {
   const f = await bootstrapFixture();
   await f.scheduler.bootstrapBegin(f.evidence);
   await f.scheduler.bootstrapVerifyNext(); await f.scheduler.bootstrapVerifyNext();
   await f.scheduler.bootstrapImportBatch(); await f.scheduler.bootstrapImportBatch();
+  if(withHistory) {
+    await f.scheduler.bootstrapHistoryBegin();
+    for(let n=0;n<20 && (await f.scheduler.bootstrapHistoryStatus()).phase!=='indexed';n++) await f.scheduler.bootstrapHistoryNext();
+    assert.equal((await f.scheduler.bootstrapHistoryStatus()).phase,'indexed');
+  }
   f.storage.sql.exec('UPDATE v2_scheduler_control SET ready = 1 WHERE id = 1'); // Test-only simulation; no activation API exists.
   const signing = await crypto.subtle.importKey('raw', Buffer.from(key, 'base64'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   let previous = f.evidence.genesis, revision = 2;
+  const history=new Map(),prefix=`v2-history-authority/${baseId.targetNamespace}/${baseId.migrationId}/`;
+  history.set(prefix+'0000000000000000.json',JSON.stringify(['cygnus.scheduler-history.authority-event.v1','genesis',baseId.sourceNamespace,baseId.targetNamespace,baseId.migrationId,'anchor-one',2,f.evidence.finalCommitment,previous]));
+  f.env.RESTORE_HISTORY_ARCHIVE={async get(name){const value=history.get(name);return value===undefined?null:{size:Buffer.byteLength(value),text:async()=>value};}};
   f.env.DELTA_AUTHORITY.current = async () => ({ revision, digest: previous, anchorId: 'anchor-one', restoreAuthorized: false });
   f.env.DELTA_AUTHORITY.recordSchedulerDelta = async input => {
     f.calls.push(['record', input]);
     const fields = ['cygnus.scheduler-history.authority-event.v1', baseId.sourceNamespace, baseId.targetNamespace, baseId.migrationId, 'anchor-one', 2, f.evidence.finalCommitment, input.revision, previous, input.delta];
     previous = 'hmac-sha256:v2:' + hex(await crypto.subtle.sign('HMAC', signing, encoder.encode(JSON.stringify(fields))));
     revision = input.revision;
+    history.set(prefix+String(revision-2).padStart(16,'0')+'.json',JSON.stringify([...fields,previous]));
     return { revision: input.revision, digest: previous };
   };
-  return f;
+  return {...f,history,prefix};
 }
+
+async function restoreHistoryFixture() {
+ const f=await readyFixture(true),id='11111111-1111-4111-8111-111111111111';let authorized=true,recorded=0;
+ f.env.RESTORE_CONTROL={async authorizeRestoreVerification(){if(!authorized)throw Error('restore fence changed');},async recordRestoreVerified(){recorded++;}};
+ return {...f,id,setAuthorized(value){authorized=value;},recorded:()=>recorded};
+}
+
+test('fenced restore verifies the imported baseline against independent genesis and current authority',async()=>{
+ const f=await restoreHistoryFixture();
+ try {
+  await f.scheduler.verifyFencedRestore({id:f.id});assert.equal(f.recorded(),1);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM scheduler_target_jobs').get().n,1);
+  const indexRow=f.db.prepare('SELECT * FROM scheduler_target_jobs WHERE job_id=?').get('job-old');
+  f.db.prepare('UPDATE scheduler_target_jobs SET payload_tag=? WHERE job_id=?').run('f'.repeat(64),'job-old');
+  await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/historical index differs/);
+  f.db.prepare('UPDATE scheduler_target_jobs SET payload_tag=? WHERE job_id=?').run(indexRow.payload_tag,'job-old');
+  const historical=`scheduler-history-v2/${baseId.targetNamespace}/${baseId.migrationId}/1.json`,archived=f.objects.get(historical);
+  f.objects.delete(historical);await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/archive unavailable/);f.objects.set(historical,archived);
+  assert.equal(f.db.prepare('SELECT ready FROM v2_scheduler_control').get().ready,1);
+  f.history.delete(f.prefix+'0000000000000000.json');
+  await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/archive unavailable/);assert.equal(f.recorded(),1);
+ }finally{f.db.close();}
+});
+
+test('restored Scheduler rows and a historical head must match the full authenticated high-water chain',async()=>{
+ const f=await restoreHistoryFixture();
+ try {
+  const next={...config,path:'access/new'};
+  await f.scheduler.configure(next,'first');await f.scheduler.activate(next,'second');
+  f.db.exec('DELETE FROM audit_outbox');
+  assert.equal((await f.env.DELTA_AUTHORITY.current()).revision,4);
+  await f.scheduler.verifyFencedRestore({id:f.id});assert.equal(f.recorded(),1);
+  // Simulate a restore to the exact migrated baseline while authority stays at 4.
+  const snapshot=JSON.parse(f.snapshots[1]);
+  f.db.exec('UPDATE v2_scheduler_control SET ready=0; DELETE FROM schedules; DELETE FROM pending_schedules; DELETE FROM jobs; DELETE FROM adoption');
+  const schedule=f.db.prepare('INSERT INTO schedules VALUES (?,?,?)');for(const row of snapshot.schedules)schedule.run(row.path,row.config,row.next_due);
+  const pending=f.db.prepare('INSERT INTO pending_schedules VALUES (?,?)');for(const row of snapshot.pendingSchedules)pending.run(row.path,row.config);
+  f.db.prepare('UPDATE v2_scheduler_control SET ready=1,acknowledged_revision=2,acknowledged_digest=?').run(f.evidence.genesis);
+  f.db.exec('UPDATE history_revision SET revision=2');
+  await f.scheduler.verifyFencedRestore({id:f.id});assert.equal(f.recorded(),2);
+  const first=f.prefix+'0000000000000001.json',second=f.prefix+'0000000000000002.json',a=f.history.get(first),b=f.history.get(second);
+  f.history.delete(first);await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/archive unavailable/);f.history.set(first,a);
+  f.history.set(first,b);await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/chain differs/);f.history.set(first,a);
+  const altered=JSON.parse(b);altered[10]='hmac-sha256:v2:'+'f'.repeat(64);f.history.set(second,JSON.stringify(altered));
+  await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/authentication failed/);f.history.set(second,b);
+  f.db.prepare('UPDATE v2_scheduler_control SET acknowledged_digest=?').run('hmac-sha256:v2:'+'f'.repeat(64));
+  await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/high-water differs/);
+  f.db.prepare('UPDATE v2_scheduler_control SET acknowledged_digest=?').run(f.evidence.genesis);
+  f.db.exec('UPDATE v2_scheduler_control SET ready=0');f.db.prepare('UPDATE schedules SET next_due=next_due+1 WHERE path=?').run('access/item-00');f.db.exec('UPDATE v2_scheduler_control SET ready=1');
+  await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/rows differ/);
+  assert.equal(f.recorded(),2);
+ }finally{f.db.close();}
+});
+
+test('restored verification fails closed for advanced heads, untrusted state, and fence changes',async()=>{
+ const f=await restoreHistoryFixture();
+ try {
+  f.db.exec('UPDATE history_revision SET revision=3; UPDATE v2_scheduler_control SET acknowledged_revision=3');
+  await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/authority unavailable/);
+  f.db.exec('UPDATE history_revision SET revision=2; UPDATE v2_scheduler_control SET acknowledged_revision=2');
+  f.db.exec('CREATE TABLE unexpected_restore_state (value TEXT)');
+  await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/unsupported schema/);f.db.exec('DROP TABLE unexpected_restore_state');
+  f.db.exec('ALTER TABLE scheduler_target_import RENAME TO saved_import; CREATE TABLE scheduler_target_import (id INTEGER PRIMARY KEY, state TEXT NOT NULL); INSERT INTO scheduler_target_import SELECT * FROM saved_import; DROP TABLE saved_import');
+  await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/schema differs/);
+  f.db.exec('ALTER TABLE scheduler_target_import RENAME TO saved_import; CREATE TABLE scheduler_target_import (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL); INSERT INTO scheduler_target_import SELECT * FROM saved_import; DROP TABLE saved_import');
+  f.db.exec('PRAGMA ignore_check_constraints=ON');
+  f.db.prepare('INSERT INTO v2_scheduler_control VALUES (2,1,2,?)').run(f.evidence.genesis);
+  await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/singleton state differs/);
+  f.db.exec('DELETE FROM v2_scheduler_control WHERE id=2; PRAGMA ignore_check_constraints=OFF');
+  f.db.exec("INSERT INTO audit_outbox VALUES ('unsettled','{}')");
+  await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/pending state/);f.db.exec('DELETE FROM audit_outbox');
+  const current=f.env.DELTA_AUTHORITY.current;let count=0;
+  f.env.DELTA_AUTHORITY.current=async()=>{const x=await current();return ++count===2?{...x,digest:'hmac-sha256:v2:'+'e'.repeat(64)}:x;};
+  await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/verification changed/);
+  assert.equal(f.recorded(),0);
+ }finally{f.db.close();}
+});
 
 test('signed bootstrap verifies ordered archives and imports final state in resumable bounded batches while closed', async () => {
   const f = await bootstrapFixture();

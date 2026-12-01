@@ -143,3 +143,46 @@ export async function verifySchedulerHistorySegment(serialized: string, expected
   if (!valid) invalid();
   return { identity: { ...expected }, records, commitment: tag };
 }
+
+const MAX_AUTHORITY_DELTA = 512 * 1024;
+function authorityDeltaBytes(value:string):number {return encoder.encode(value).byteLength;}
+function authorityDeltaFail(message:string):never {throw new Error(`scheduler history authority: ${message}`);}
+/** Parse only a bounded, canonical v2 delta with the declared revision. */
+export function validateSchedulerDelta(delta: string, revision: number): void {
+  if (typeof delta !== 'string' || !delta || delta.length > MAX_AUTHORITY_DELTA || authorityDeltaBytes(delta) > MAX_AUTHORITY_DELTA || !Number.isSafeInteger(revision) || revision < 1) authorityDeltaFail('invalid delta');
+  // Preflight allocation amplification before JSON.parse. Values nested in
+  // SQL rows are scalar; embedded config/job JSON is stored as a string.
+  let quoted = false, escape = false, depth = 0, structural = 0;
+  for (const char of delta) {
+    if (quoted) { if (escape) escape = false; else if (char === '\\') escape = true; else if (char === '"') quoted = false; }
+    else if (char === '"') quoted = true;
+    else if (char === '{' || char === '[') { if (++depth > 4 || ++structural > 1000) authorityDeltaFail('delta structure oversized'); }
+    else if (char === '}' || char === ']') { if (--depth < 0 || ++structural > 1000) authorityDeltaFail('invalid delta structure'); }
+    else if (char === ',' && ++structural > 1000) authorityDeltaFail('delta structure oversized');
+  }
+  if (quoted || depth !== 0) authorityDeltaFail('invalid delta structure');
+  let value: unknown;
+  try { value = JSON.parse(delta); } catch { return authorityDeltaFail('invalid delta'); }
+  if (!value || typeof value !== 'object' || Array.isArray(value) || JSON.stringify(value) !== delta) authorityDeltaFail('noncanonical delta');
+  const object = value as { format?: unknown; revision?: unknown; changes?: unknown };
+  if (Object.keys(object).join(',') !== 'format,revision,changes' || object.format !== 'cygnus-scheduler-delta-v2' || object.revision !== revision || !Array.isArray(object.changes) || object.changes.length > 32) authorityDeltaFail('invalid delta envelope');
+  const schemas: Record<string, { primary: string; fields: string[]; numbers: string[] }> = {
+    schedules: { primary: 'path', fields: ['path', 'config', 'next_due'], numbers: ['next_due'] },
+    pending_schedules: { primary: 'path', fields: ['path', 'config'], numbers: [] },
+    jobs: { primary: 'id', fields: ['id', 'path', 'state', 'job'], numbers: [] },
+    adoption: { primary: 'path', fields: ['path', 'version', 'job_id', 'deadline', 'consumers', 'acknowledgements'], numbers: ['version', 'deadline'] },
+  };
+  for (const change of object.changes) {
+    if (!change || typeof change !== 'object' || Array.isArray(change) || Object.keys(change).join(',') !== 'table,op,key,row') authorityDeltaFail('invalid delta change');
+    const { table, op, key, row } = change as Record<string, unknown>;
+    if (typeof table !== 'string' || !Object.hasOwn(schemas, table) || !['upsert', 'delete'].includes(op as string) || typeof key !== 'string' || !key || key.length > 512) authorityDeltaFail('invalid delta change');
+    if (op === 'delete') { if (row !== null) authorityDeltaFail('invalid delta deletion'); continue; }
+    if (!row || typeof row !== 'object' || Array.isArray(row)) authorityDeltaFail('invalid delta row');
+    const schema = schemas[table], fields = row as Record<string, unknown>;
+    if (Object.keys(fields).join(',') !== schema.fields.join(',') || fields[schema.primary] !== key) authorityDeltaFail('invalid delta row');
+    for (const name of schema.fields) {
+      const v = fields[name];
+      if (schema.numbers.includes(name) ? typeof v !== 'number' || !Number.isSafeInteger(v) || v < 0 : typeof v !== 'string' || v.length > MAX_AUTHORITY_DELTA) authorityDeltaFail('invalid delta row');
+    }
+  }
+}

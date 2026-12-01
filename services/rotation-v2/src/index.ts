@@ -2,7 +2,7 @@ import { WorkerEntrypoint } from 'cloudflare:workers';
 import { RotationScheduler, isSchedulerRejection } from '../../rotation/src/index';
 import type { Issuance } from '../../issuer/src/index';
 import { verifyMigrationEvidence, type ExpectedMigrationEvidence, type VerifiedMigrationEvidence } from '../../shared/scheduler-history-receipt';
-import { verifySchedulerHistorySegment } from '../../shared/scheduler-history-v2';
+import { verifySchedulerHistorySegment, validateSchedulerDelta } from '../../shared/scheduler-history-v2';
 import { parseSnapshot, SchedulerHistoryTarget } from '../../shared/scheduler-history-target';
 import type { MigrationFence } from '../../shared/scheduler-history-migration';
 
@@ -32,6 +32,7 @@ type V2Env = BaseEnv & {
     current(): Promise<{ revision: number; digest: string; anchorId: string; restoreAuthorized: false }>;
   };
   MIGRATION_ARCHIVE: R2Bucket;
+  RESTORE_HISTORY_ARCHIVE: R2Bucket;
   MIGRATION_SOURCE_EVIDENCE: { observe():Promise<MigrationFence> };
   MIGRATION_SOURCE: string; MIGRATION_TARGET: string; MIGRATION_ID: string; MIGRATION_EPOCH: string; MIGRATION_KEY_ID: string;
   MIGRATION_ANCHOR_ID: string; MIGRATION_ANCHOR_KEY_ID: string; MIGRATION_ANCHOR_PUBLIC_KEY: string;
@@ -53,6 +54,11 @@ const RESTORE_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const ISSUER_JOB_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const MAX_BOOTSTRAP_REVISIONS = 4096;
 const MAX_BOOTSTRAP_SNAPSHOT = 512 * 1024;
+// A bounded synchronous verification path; larger histories remain fenced.
+const MAX_RESTORE_DELTAS = 32;
+const MAX_RESTORE_MIGRATION_REVISIONS = 16;
+const MAX_RESTORE_HISTORICAL_ROWS = 512;
+const MAX_RESTORE_ARCHIVE_READS = 40;
 type Bootstrap = { anchor: string; receipt: string; evidence: VerifiedMigrationEvidence; authorityDigest: string; phase: 'verifying' | 'importing' | 'imported'; revision: number; previous: string | null; snapshot: string | null; cursor: number; historyGuard?: {id:string;operation:string} };
 // Only thrown synchronously inside the mutation transaction after detecting
 // an already retained audit ID; the transaction must roll back completely.
@@ -869,6 +875,132 @@ export class RotationSchedulerV2 extends RotationScheduler {
     finally { this.ctx.abort('V2 Scheduler restore scheduled; independent fence remains held'); }
   }
 
+  /** Compare the restored business rows to an authenticated historical revision.
+   * This neither reconciles external provider state nor authorizes release. */
+  async #verifyRestoredHistory(input:{id:string}):Promise<void> {
+    const env=this.env as V2Env,sql=this.ctx.storage.sql,control=env.RESTORE_CONTROL;
+    if(this.#admissionInFlight || this.#historyPageInFlight) throw new Error('conflict: restore Scheduler invocation in flight');
+    const state=this.#bootstrapState();
+    if(!state || Object.keys(state).sort().join(',')!=='anchor,authorityDigest,cursor,evidence,phase,previous,receipt,revision,snapshot' || state.phase!=='imported' || state.historyGuard || typeof state.snapshot!=='string') throw new Error('conflict: restore bootstrap unavailable');
+    const readLocal=()=>{
+      const schema=sql.exec<{name:string;type:string;sql:string|null}>("SELECT name,type,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY name").toArray();
+      const names=new Set(['schedules','pending_schedules','jobs','adoption','audit_outbox','history_revision','history_outbox','v2_scheduler_control','v2_scheduler_dirty','v2_scheduler_outbox','v2_scheduler_bootstrap','v2_scheduler_admission','v2_scheduler_dispatch','one_active_job','cygnus_v2_restore_markers','scheduler_target_import','scheduler_target_jobs','scheduler_target_lookup','__cf_kv','_cf_METADATA',...Object.keys(triggerDefinitions())]);
+      if(schema.some(item=>!names.has(item.name))) throw new Error('conflict: restore unsupported schema');
+      const ddl:Record<string,string>={
+        schedules:'CREATE TABLE schedules (path TEXT PRIMARY KEY, config TEXT NOT NULL, next_due INTEGER NOT NULL)',
+        pending_schedules:'CREATE TABLE pending_schedules (path TEXT PRIMARY KEY, config TEXT NOT NULL)',
+        jobs:'CREATE TABLE jobs (id TEXT PRIMARY KEY, path TEXT NOT NULL, state TEXT NOT NULL, job TEXT NOT NULL)',
+        audit_outbox:'CREATE TABLE audit_outbox (id TEXT PRIMARY KEY, event TEXT NOT NULL)',
+        adoption:'CREATE TABLE adoption (path TEXT PRIMARY KEY, version INTEGER NOT NULL, job_id TEXT NOT NULL, deadline INTEGER NOT NULL, consumers TEXT NOT NULL, acknowledgements TEXT NOT NULL)',
+        history_revision:'CREATE TABLE history_revision (id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL, rebased INTEGER NOT NULL DEFAULT 0, base_revision INTEGER NOT NULL DEFAULT 0)',
+        history_outbox:'CREATE TABLE history_outbox (revision INTEGER PRIMARY KEY, snapshot TEXT NOT NULL)',
+        v2_scheduler_control:'CREATE TABLE v2_scheduler_control (id INTEGER PRIMARY KEY CHECK (id = 1), ready INTEGER NOT NULL, acknowledged_revision INTEGER NOT NULL, acknowledged_digest TEXT)',
+        v2_scheduler_dirty:'CREATE TABLE v2_scheduler_dirty (seq INTEGER PRIMARY KEY AUTOINCREMENT, table_name TEXT NOT NULL, op TEXT NOT NULL, item_key TEXT NOT NULL, row_json TEXT)',
+        v2_scheduler_outbox:'CREATE TABLE v2_scheduler_outbox (revision INTEGER PRIMARY KEY, delta TEXT NOT NULL)',
+        v2_scheduler_bootstrap:'CREATE TABLE v2_scheduler_bootstrap (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL)',
+        v2_scheduler_admission:'CREATE TABLE v2_scheduler_admission (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), id TEXT NOT NULL, kind TEXT NOT NULL, capability TEXT NOT NULL, epoch INTEGER, phase TEXT NOT NULL)',
+        v2_scheduler_dispatch:'CREATE TABLE v2_scheduler_dispatch (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), admission_id TEXT NOT NULL, epoch INTEGER NOT NULL, revision INTEGER NOT NULL, previous_digest TEXT NOT NULL, delta TEXT NOT NULL, commitment TEXT NOT NULL)',
+        scheduler_target_import:'CREATE TABLE scheduler_target_import (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL)',
+        scheduler_target_jobs:'CREATE TABLE scheduler_target_jobs (job_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, ordinal INTEGER NOT NULL, identity_tag TEXT NOT NULL, payload_tag TEXT NOT NULL, segment_commitment TEXT NOT NULL, previous_commitment TEXT)',
+        scheduler_target_lookup:'CREATE TABLE scheduler_target_lookup (id INTEGER PRIMARY KEY CHECK (id=1), state TEXT NOT NULL, mac TEXT NOT NULL)',
+        cygnus_v2_restore_markers:'CREATE TABLE cygnus_v2_restore_markers (id TEXT PRIMARY KEY)',
+      };
+      for(const item of schema) if(Object.hasOwn(ddl,item.name) && (item.type!=='table' || item.sql!==ddl[item.name])) throw new Error('conflict: restore schema differs');
+      for(const table of ['scheduler_target_import','scheduler_target_jobs','scheduler_target_lookup']) if(!schema.some(item=>item.name===table)) throw new Error('conflict: restore historical index unavailable');
+      if(sql.exec('SELECT 1 FROM scheduler_target_lookup LIMIT 1').toArray().length) throw new Error('conflict: restore historical lookup requires reconciliation');
+      if(schema.some(item=>item.name==='cygnus_v2_restore_markers') && sql.exec('SELECT 1 FROM cygnus_v2_restore_markers LIMIT 1').toArray().length) throw new Error('conflict: restore marker state requires reconciliation');
+      for(const table of ['history_revision','v2_scheduler_control','v2_scheduler_bootstrap','scheduler_target_import']) if(sql.exec(`SELECT 1 FROM ${table} LIMIT 2`).toArray().length!==1) throw new Error('conflict: restore singleton state differs');
+      const indexSize=sql.exec<{count:number;bytes:number}>(`SELECT count(*) count,COALESCE(sum(length(CAST(job_id AS BLOB))+length(CAST(revision AS BLOB))+length(CAST(ordinal AS BLOB))+length(CAST(identity_tag AS BLOB))+length(CAST(payload_tag AS BLOB))+length(CAST(segment_commitment AS BLOB))+COALESCE(length(CAST(previous_commitment AS BLOB)),0)),0) bytes FROM (SELECT * FROM scheduler_target_jobs LIMIT ${MAX_RESTORE_HISTORICAL_ROWS+1})`).toArray()[0];
+      const indexStateSize=sql.exec<{bytes:number}>('SELECT length(CAST(state AS BLOB)) bytes FROM scheduler_target_import WHERE id=1').toArray()[0];
+      if(!indexSize || !Number.isSafeInteger(indexSize.count) || indexSize.count>MAX_RESTORE_HISTORICAL_ROWS || !Number.isSafeInteger(indexSize.bytes) || indexSize.bytes>MAX_BOOTSTRAP_SNAPSHOT || !indexStateSize || !Number.isSafeInteger(indexStateSize.bytes) || indexStateSize.bytes>32_768) throw new Error('conflict: restore historical index exceeds bound');
+      const index=sql.exec<{job_id:string;revision:number;ordinal:number;identity_tag:string;payload_tag:string;segment_commitment:string;previous_commitment:string|null}>('SELECT job_id,revision,ordinal,identity_tag,payload_tag,segment_commitment,previous_commitment FROM scheduler_target_jobs ORDER BY job_id LIMIT ?',MAX_RESTORE_HISTORICAL_ROWS+1).toArray();
+      if(index.length>MAX_RESTORE_HISTORICAL_ROWS || new TextEncoder().encode(JSON.stringify(index)).byteLength>MAX_BOOTSTRAP_SNAPSHOT) throw new Error('conflict: restore historical index exceeds bound');
+      const indexState=sql.exec<{state:string}>('SELECT state FROM scheduler_target_import WHERE id=1').toArray()[0]?.state;
+      const rows=sql.exec<{revision:number;rebased:number;base_revision:number;ready:number;acknowledged_revision:number;acknowledged_digest:string|null}>(
+        'SELECT h.revision,h.rebased,h.base_revision,c.ready,c.acknowledged_revision,c.acknowledged_digest FROM history_revision h JOIN v2_scheduler_control c ON h.id=c.id WHERE h.id=1').toArray();
+      for(const table of ['history_outbox','audit_outbox','v2_scheduler_dirty','v2_scheduler_outbox','v2_scheduler_admission','v2_scheduler_dispatch']) if(sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).toArray().length) throw new Error('conflict: restore pending state requires reconciliation');
+      const head=rows[0];if(rows.length!==1 || !head || head.ready!==1 || head.rebased!==0 || head.base_revision!==0 || !Number.isSafeInteger(head.revision) || head.revision<1 || head.revision!==head.acknowledged_revision || !head.acknowledged_digest || !DIGEST.test(head.acknowledged_digest)) throw new Error('conflict: restore Scheduler head invalid');
+      let count=0,bytes=0;
+      for(const table of tables) {
+        const size=table.columns.map(column=>`COALESCE(length(CAST(${column} AS BLOB)),0)`).join('+');
+        const row=sql.exec<{count:number;bytes:number}>(`SELECT count(*) AS count,COALESCE(sum(${size}),0) AS bytes FROM (SELECT ${table.columns.join(',')} FROM ${table.name} LIMIT 2049)`).toArray()[0];
+        if(!row || !Number.isSafeInteger(row.count) || !Number.isSafeInteger(row.bytes) || row.count<0 || row.bytes<0 || (count+=row.count)>2048 || (bytes+=row.bytes)>MAX_BOOTSTRAP_SNAPSHOT) throw new Error('conflict: restore snapshot exceeds bound');
+      }
+      const snapshot=super.historyState().snapshot;
+      if(new TextEncoder().encode(snapshot).byteLength>MAX_BOOTSTRAP_SNAPSHOT) throw new Error('conflict: restore snapshot exceeds bound');
+      bootstrapRows(snapshot);
+      return {head,snapshot,schema,index,indexState,bootstrap:JSON.stringify(this.#bootstrapState())};
+    };
+    const auxiliary=async()=>{if((await this.ctx.storage.list({limit:1})).size || await this.ctx.storage.getAlarm()!==null)throw new Error('conflict: restore KV or alarm state requires reconciliation');};
+    await auxiliary();await preflightSchema(this.ctx.storage);
+    const local=readLocal(),expected=this.#evidenceConfig(),verified=await verifyMigrationEvidence(state.anchor,state.receipt,expected);
+    if(JSON.stringify(verified)!==JSON.stringify(state.evidence) || verified.end>MAX_RESTORE_MIGRATION_REVISIONS || state.revision!==verified.end || state.previous!==verified.finalCommitment || state.cursor!==bootstrapRows(state.snapshot).length || verified.end>local.head.revision || !await verifyAuthorityDigest(env.MIGRATION_HISTORY_KEY,state.authorityDigest,genesisFields(verified,state.anchor,state.receipt))) throw new Error('conflict: restore migration evidence differs or exceeds bound');
+    await control.authorizeRestoreVerification(input);
+    const high=await env.DELTA_AUTHORITY.current();
+    if(!high || high.restoreAuthorized!==false || high.anchorId!==verified.anchorId || !Number.isSafeInteger(high.revision) || high.revision<local.head.revision || high.revision-verified.end>MAX_RESTORE_DELTAS || high.revision+1>MAX_RESTORE_ARCHIVE_READS || !DIGEST.test(high.digest)) throw new Error('conflict: restore authority unavailable or exceeds bound');
+    const read=async(bucket:R2Bucket,key:string,max:number):Promise<string>=>{
+      const object=await bucket.get(key);if(!object || !Number.isSafeInteger(object.size) || object.size<1 || object.size>max) throw new Error('conflict: restore history archive unavailable');
+      const body=await object.text();if(new TextEncoder().encode(body).byteLength!==object.size) throw new Error('conflict: restore history archive size differs');return body;
+    };
+    type IndexRow={job_id:string;revision:number;ordinal:number;identity_tag:string;payload_tag:string;segment_commitment:string;previous_commitment:string|null};
+    const index=new Map<string,IndexRow>();let migrationPrevious:string|null=null,finalSnapshot:string|null=null,observedJobs=0,lastPrevious:string|null=null;
+    for(let revision=1;revision<=verified.end;revision++) {
+      const body=await read(env.MIGRATION_ARCHIVE,`scheduler-history-v2/${verified.targetNamespace}/${verified.migrationId}/${revision}.json`,8*1024*1024);
+      const segment=await verifySchedulerHistorySegment(body,{sourceNamespace:verified.sourceNamespace,targetNamespace:verified.targetNamespace,migrationId:verified.migrationId,epoch:verified.epoch,keyId:verified.keyId,firstRevision:revision,previousCommitment:migrationPrevious},env.MIGRATION_HISTORY_KEY);
+      if(segment.records.length!==1 || segment.records[0].revision!==revision) throw new Error('conflict: restore migration history differs');
+      const snapshot=parseSnapshot(segment.records[0].snapshot);
+      if((observedJobs+=snapshot.jobs.length)>MAX_RESTORE_HISTORICAL_ROWS) throw new Error('conflict: restore historical verification exceeds bound');
+      for(let ordinal=0;ordinal<snapshot.jobs.length;ordinal++) {
+        const row=snapshot.jobs[ordinal],job=JSON.parse(row.job) as {accountId:string;serviceTokenId:string};
+        const identity=(await dispatchCommitment(env.MIGRATION_HISTORY_KEY,['cygnus.scheduler-target.job-identity.v1',row.id,row.path,job.accountId.toLowerCase(),job.serviceTokenId.toLowerCase()])).slice('hmac-sha256:v2:'.length);
+        const payload=(await dispatchCommitment(env.MIGRATION_HISTORY_KEY,['cygnus.scheduler-target.job-payload.v1',row.id,row.path,row.state,row.job])).slice('hmac-sha256:v2:'.length);
+        if(index.has(row.id) && index.get(row.id)!.identity_tag!==identity) throw new Error('conflict: restore historical job identity differs');
+        index.set(row.id,{job_id:row.id,revision,ordinal,identity_tag:identity,payload_tag:payload,segment_commitment:segment.commitment,previous_commitment:migrationPrevious});
+      }
+      lastPrevious=migrationPrevious;migrationPrevious=segment.commitment;
+      if(revision===verified.end) finalSnapshot=segment.records[0].snapshot;
+    }
+    if(migrationPrevious!==verified.finalCommitment || finalSnapshot!==state.snapshot) throw new Error('conflict: restore baseline differs');
+    const expectedIndexState=JSON.stringify({config:verified,phase:'indexed',revision:verified.end,previous:lastPrevious,pending:verified.finalCommitment,jobCount:0,cursor:0});
+    if(local.indexState!==expectedIndexState || local.index.length!==index.size) throw new Error('conflict: restore historical index differs');
+    for(const row of local.index) if(JSON.stringify(index.get(row.job_id))!==JSON.stringify(row)) throw new Error('conflict: restore historical index differs');
+    const expectedRows=new Map<string,Map<string,unknown[]>>();
+    for(const table of tables) expectedRows.set(table.name,new Map());
+    for(const row of bootstrapRows(finalSnapshot!)) {const table=tables.find(x=>x.name===row.table)!;expectedRows.get(row.table)!.set(String(row.values[table.columns.indexOf(table.key)]),row.values);}
+    const prefix=`v2-history-authority/${verified.targetNamespace}/${verified.migrationId}/`;
+    const genesis=await read(env.RESTORE_HISTORY_ARCHIVE,`${prefix}0000000000000000.json`,MAX_DELTA_BYTES+4096);
+    const expectedGenesis=JSON.stringify([AUTHORITY_DOMAIN,'genesis',verified.sourceNamespace,verified.targetNamespace,verified.migrationId,verified.anchorId,verified.end,verified.finalCommitment,state.authorityDigest]);
+    if(genesis!==expectedGenesis) throw new Error('conflict: restore genesis archive differs');
+    let previous=state.authorityDigest, localDigest=local.head.revision===verified.end?previous:null;
+    for(let revision=verified.end+1;revision<=high.revision;revision++) {
+      const body=await read(env.RESTORE_HISTORY_ARCHIVE,`${prefix}${String(revision-verified.end).padStart(16,'0')}.json`,MAX_DELTA_BYTES+4096);
+      let event:unknown;try{event=JSON.parse(body);}catch{throw new Error('conflict: restore history event invalid');}
+      if(!Array.isArray(event) || event.length!==11 || JSON.stringify(event)!==body || event[0]!==AUTHORITY_DOMAIN || event[1]!==verified.sourceNamespace || event[2]!==verified.targetNamespace || event[3]!==verified.migrationId || event[4]!==verified.anchorId || event[5]!==verified.end || event[6]!==verified.finalCommitment || event[7]!==revision || event[8]!==previous || typeof event[9]!=='string' || typeof event[10]!=='string' || !DIGEST.test(event[10])) throw new Error('conflict: restore history chain differs');
+      validateSchedulerDelta(event[9],revision);
+      if(!await verifyAuthorityDigest(env.MIGRATION_HISTORY_KEY,event[10],event.slice(0,10))) throw new Error('conflict: restore history authentication failed');
+      if(revision<=local.head.revision) for(const change of (JSON.parse(event[9]) as {changes:Change[]}).changes) {
+        const table=tables.find(x=>x.name===change.table);if(!table) throw new Error('conflict: restore delta table invalid');
+        const rows=expectedRows.get(table.name)!;
+        if(change.op==='delete') {if(!rows.delete(change.key)) throw new Error('conflict: restore delta deletion differs');}
+        else rows.set(change.key,table.columns.map(column=>change.row![column]));
+      }
+      previous=event[10];if(revision===local.head.revision)localDigest=previous;
+    }
+    if(previous!==high.digest || localDigest!==local.head.acknowledged_digest) throw new Error('conflict: restore history high-water differs');
+    const actual=new Map<string,Map<string,unknown[]>>();for(const table of tables)actual.set(table.name,new Map());
+    for(const row of bootstrapRows(local.snapshot)){const table=tables.find(x=>x.name===row.table)!;actual.get(row.table)!.set(String(row.values[table.columns.indexOf(table.key)]),row.values);}
+    for(const table of tables) {
+      const left=expectedRows.get(table.name)!,right=actual.get(table.name)!;
+      if(left.size!==right.size) throw new Error('conflict: restored Scheduler rows differ');
+      for(const [key,row] of left) if(!right.has(key) || JSON.stringify(right.get(key))!==JSON.stringify(row)) throw new Error('conflict: restored Scheduler rows differ');
+    }
+    await control.authorizeRestoreVerification(input);
+    const after=await env.DELTA_AUTHORITY.current();
+    await control.authorizeRestoreVerification(input);
+    await auxiliary();await preflightSchema(this.ctx.storage);
+    if(this.#admissionInFlight || this.#historyPageInFlight || JSON.stringify(after)!==JSON.stringify(high) || JSON.stringify(readLocal())!==JSON.stringify(local)) throw new Error('conflict: restore verification changed');
+  }
+
   async verifyFencedRestore(input: { id: string }): Promise<void> {
     if (!input || !RESTORE_ID.test(input.id)) throw new Error('invalid v2 restore id');
     const control = (this.env as V2Env).RESTORE_CONTROL;
@@ -879,6 +1011,8 @@ export class RotationSchedulerV2 extends RotationScheduler {
     const bookmark = await this.ctx.storage.getCurrentBookmark();
     const after = await this.ctx.storage.getCurrentBookmark();
     if (!bookmark || after !== bookmark || marker()) throw new Error('conflict: v2 restore state changed');
+    await this.#verifyRestoredHistory(input);
+    if(marker()) throw new Error('conflict: v2 restore marker remains');
     await control.recordRestoreVerified({ id: input.id, bookmark });
   }
 }

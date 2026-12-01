@@ -1,4 +1,6 @@
 import { verifyMigrationEvidence, type ExpectedMigrationEvidence } from './scheduler-history-receipt';
+import { validateSchedulerDelta } from './scheduler-history-v2';
+export { validateSchedulerDelta } from './scheduler-history-v2';
 
 // The R2 journal is an independent rollback detector, not a substitute for
 // administrative access controls or an independently pinned bootstrap anchor.
@@ -39,46 +41,6 @@ async function verifyMac(secret: string, fields: unknown[], value: string): Prom
   const raw = Uint8Array.from(value.slice('hmac-sha256:v2:'.length).match(/../g)!, part => parseInt(part, 16));
   const key = await crypto.subtle.importKey('raw', encodeKey(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
   return crypto.subtle.verify('HMAC', key, raw, encoder.encode(JSON.stringify(fields)));
-}
-
-/** Parse only a bounded, canonical v2 delta with the declared revision. */
-export function validateSchedulerDelta(delta: string, revision: number): void {
-  if (typeof delta !== 'string' || !delta || delta.length > MAX_DELTA || bytes(delta) > MAX_DELTA || !Number.isSafeInteger(revision) || revision < 1) fail('invalid delta');
-  // Preflight allocation amplification before JSON.parse. Values nested in
-  // SQL rows are scalar; embedded config/job JSON is stored as a string.
-  let quoted = false, escape = false, depth = 0, structural = 0;
-  for (const char of delta) {
-    if (quoted) { if (escape) escape = false; else if (char === '\\') escape = true; else if (char === '"') quoted = false; }
-    else if (char === '"') quoted = true;
-    else if (char === '{' || char === '[') { if (++depth > 4 || ++structural > 1000) fail('delta structure oversized'); }
-    else if (char === '}' || char === ']') { if (--depth < 0 || ++structural > 1000) fail('invalid delta structure'); }
-    else if (char === ',' && ++structural > 1000) fail('delta structure oversized');
-  }
-  if (quoted || depth !== 0) fail('invalid delta structure');
-  let value: unknown;
-  try { value = JSON.parse(delta); } catch { return fail('invalid delta'); }
-  if (!value || typeof value !== 'object' || Array.isArray(value) || JSON.stringify(value) !== delta) fail('noncanonical delta');
-  const object = value as { format?: unknown; revision?: unknown; changes?: unknown };
-  if (Object.keys(object).join(',') !== 'format,revision,changes' || object.format !== 'cygnus-scheduler-delta-v2' || object.revision !== revision || !Array.isArray(object.changes) || object.changes.length > 32) fail('invalid delta envelope');
-  const schemas: Record<string, { primary: string; fields: string[]; numbers: string[] }> = {
-    schedules: { primary: 'path', fields: ['path', 'config', 'next_due'], numbers: ['next_due'] },
-    pending_schedules: { primary: 'path', fields: ['path', 'config'], numbers: [] },
-    jobs: { primary: 'id', fields: ['id', 'path', 'state', 'job'], numbers: [] },
-    adoption: { primary: 'path', fields: ['path', 'version', 'job_id', 'deadline', 'consumers', 'acknowledgements'], numbers: ['version', 'deadline'] },
-  };
-  for (const change of object.changes) {
-    if (!change || typeof change !== 'object' || Array.isArray(change) || Object.keys(change).join(',') !== 'table,op,key,row') fail('invalid delta change');
-    const { table, op, key, row } = change as Record<string, unknown>;
-    if (typeof table !== 'string' || !Object.hasOwn(schemas, table) || !['upsert', 'delete'].includes(op as string) || typeof key !== 'string' || !key || key.length > 512) fail('invalid delta change');
-    if (op === 'delete') { if (row !== null) fail('invalid delta deletion'); continue; }
-    if (!row || typeof row !== 'object' || Array.isArray(row)) fail('invalid delta row');
-    const schema = schemas[table], fields = row as Record<string, unknown>;
-    if (Object.keys(fields).join(',') !== schema.fields.join(',') || fields[schema.primary] !== key) fail('invalid delta row');
-    for (const name of schema.fields) {
-      const v = fields[name];
-      if (schema.numbers.includes(name) ? typeof v !== 'number' || !Number.isSafeInteger(v) || v < 0 : typeof v !== 'string' || v.length > MAX_DELTA) fail('invalid delta row');
-    }
-  }
 }
 
 /**
