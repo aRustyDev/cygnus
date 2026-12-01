@@ -305,6 +305,51 @@ async function simulateVerifiedActivation(f) {
   f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1', JSON.stringify({ ...before, seq: 1, epoch: 2, maintenance: false, head: digest, lastBody: body }));
 }
 
+test('v2 control snapshots admission, cancellation and lease inputs before awaits', async () => {
+  const f=controlFixture(); await f.instance.bootstrap(); await simulateVerifiedActivation(f);
+  // Exercise the production method rather than the fixture's default-epoch wrapper.
+  f.instance=new NativeControl(f.storage,f.archive,f.history,f.config);
+  const request={id:'original',kind:'scheduler-start',capability:'cap:v1:'+'a'.repeat(64),expectedEpoch:2};
+  const beginning=f.instance.beginScheduler(request);
+  request.id='changed';request.kind='scheduler-disable';request.capability='cap:v1:'+'b'.repeat(64);request.expectedEpoch=99;
+  const admission=await beginning;
+  assert.equal(admission.id,'original');assert.equal(admission.kind,'scheduler-start');
+  await f.instance.assertScheduler(admission);
+  await f.instance.finishScheduler(admission);await f.instance.pause();
+  const cancel={id:'cancel-original',kind:'scheduler-start',capability:'cap:v1:'+'c'.repeat(64)};
+  const cancelling=f.instance.cancelScheduler(cancel);
+  cancel.id='cancel-changed';cancel.kind='scheduler-disable';cancel.capability='cap:v1:'+'d'.repeat(64);
+  assert.deepEqual(await cancelling,{state:'cancelled',epoch:3});
+  assert.deepEqual(await f.instance.lookupScheduler({id:'cancel-original',kind:'scheduler-start',capability:'cap:v1:'+'c'.repeat(64)}),{state:'cancelled',epoch:3});
+  const absent={id:'never-started',kind:'scheduler-start',capability:'cap:v1:'+'e'.repeat(64),expectedEpoch:2};
+  const absence=f.instance.fencedAbsentScheduler(absent);absent.id='changed';absent.expectedEpoch=99;
+  assert.deepEqual(await absence,{state:'fenced_absent',epoch:3});
+  const lease={id:'restore-original',expectedRevision:f.current.revision,expectedDigest:f.current.digest};
+  const acquiring=f.instance.acquireRestore(lease);lease.id='restore-changed';lease.expectedRevision=99;lease.expectedDigest='hmac-sha256:v2:'+'f'.repeat(64);
+  assert.equal((await acquiring).id,'restore-original');
+  f.storage.db.close();
+});
+
+test('v2 control snapshots migration lease and specialized proof inputs', async () => {
+  const f=controlFixture(); await f.instance.bootstrap();
+  const request={id:'migration-original',capability:'cap:v1:'+'a'.repeat(64),contextDigest:'hmac-sha256:v2:'+'b'.repeat(64)};
+  const acquiring=f.instance.acquireMigration(request);
+  request.id='migration-changed';request.capability='cap:v1:'+'c'.repeat(64);request.contextDigest='hmac-sha256:v2:'+'d'.repeat(64);
+  assert.deepEqual(await acquiring,{id:'migration-original',epoch:1});
+  f.storage.db.close();
+
+  const g=controlFixture();await g.instance.bootstrap();await simulateVerifiedActivation(g);
+  const admission=await g.instance.beginScheduler({id:'history-one',kind:'scheduler-v2-history-drain',capability:'cap:v1:'+'e'.repeat(64)});
+  let reads=0;
+  const changing={...admission,get kind(){return reads++===0?'scheduler-v2-history-drain':'scheduler-v2-read';}};
+  await g.instance.assertHistory(changing);
+  await g.instance.finishScheduler(admission);await g.instance.pause();
+  const restore=await g.instance.acquireRestore({id:'restore',expectedRevision:g.current.revision,expectedDigest:g.current.digest});
+  const cancelled={id:'restore-cancel',kind:'scheduler-start',capability:'cap:v1:'+'f'.repeat(64),restoreId:restore.id,restoreEpoch:restore.epoch};
+  const pending=g.instance.cancelSchedulerUnderRestore(cancelled);cancelled.restoreId='changed';cancelled.restoreEpoch=99;cancelled.id='changed';
+  assert.deepEqual(await pending,{state:'cancelled',epoch:restore.epoch});g.storage.db.close();
+});
+
 test('v2 control starts paused, binds immutable restore lease and blocks stale history', async () => {
   const f = controlFixture(); await f.instance.bootstrap();
   assert.deepEqual(await f.instance.status(), { epoch: 1, maintenance: true, outstanding: 0, restoreLease: null });

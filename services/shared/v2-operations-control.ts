@@ -17,6 +17,7 @@ type LegacyBundle=SignedMigrationBundle;
 type LegacyInput={lease:{id:string;epoch:number;capability:string};bundle:LegacyBundle;retirementId:string;offset:number};
 interface LegacyProofs {assertRetiredBound(input:{lease:LegacyInput['lease'];bundle:LegacyBundle}):Promise<void>; observe(input:{retirementId:string;bundle:LegacyBundle}):Promise<{observed:true;unresolvedAdmissions:number;topologyVerified:false;quiescenceVerified:false;externalWriterFenceVerified:false;credentialFenceVerified:false;currentSourceVerified:false;restoreAuthorized:false;importAuthorized:false;activationAuthorized:false}>}
 function fail(message: string): never { throw new Error(`v2 operations control: ${message}`); }
+function snapshot<T>(input:T):T { try { return structuredClone(input); } catch { return fail('invalid request'); } }
 const ident = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value);
 const OWNER = 'scheduler-v2';
 const ISSUER_OWNER = 'issuer-v2';
@@ -293,6 +294,7 @@ export class V2OperationsControl {
     return { epoch: state.epoch, maintenance: state.maintenance, outstanding: this.outstanding(), restoreLease: state.lease?.kind === 'migration' ? null : state.lease,...(state.lease?.kind==='migration'?{migrationActive:true as const,legacyUnresolved:unresolved,quiescenceVerified:false as const}:unresolved?{legacyUnresolved:unresolved,quiescenceVerified:false as const}:{}) };
   }
   private async begin(owner: string, input: { id: string; kind: string; capability: string; expectedEpoch:number }): Promise<SchedulerAdmission> {
+    input=snapshot(input);
     if (!input || !ident(input.id) || !ownerKindValid(owner, input.kind) || typeof input.capability !== 'string' || !capabilityPattern.test(input.capability) || !Number.isSafeInteger(input.expectedEpoch) || input.expectedEpoch < 1) fail('invalid admission');
     const prior = this.read(); if (!prior) fail('admission unavailable');
     const existing = this.storage.sql.exec('SELECT epoch, kind, owner, verifier, completed FROM v2_control_admissions WHERE id=?', input.id).toArray()[0] as { epoch: number; kind: string; owner: string; verifier: string; completed: number } | undefined;
@@ -323,6 +325,7 @@ export class V2OperationsControl {
   }
   /** No tombstone is needed once the authenticated epoch has advanced past an epoch-bound request. */
   private async fencedAbsent(owner:string,input:{id:string;kind:string;capability:string;expectedEpoch:number}):Promise<{state:'fenced_absent';epoch:number}> {
+    input=snapshot(input);
     if(!input || !ident(input.id)||!ownerKindValid(owner,input.kind)||typeof input.capability!=='string'||!capabilityPattern.test(input.capability)||!Number.isSafeInteger(input.expectedEpoch)||input.expectedEpoch<1) fail('invalid admission');
     const state=this.read();if(!state) fail('not bootstrapped');const rows=await this.stable(state);
     if(!state.maintenance || state.epoch<=input.expectedEpoch || this.admitted(rows,input.id)) fail('epoch absence unavailable');
@@ -332,6 +335,7 @@ export class V2OperationsControl {
   fencedAbsentVault(input:{id:string;kind:string;capability:string;expectedEpoch:number}) {return this.fencedAbsent(VAULT_OWNER,input);}
   fencedAbsentIssuer(input:{id:string;kind:string;capability:string;expectedEpoch:number}) {return this.fencedAbsent(ISSUER_OWNER,input);}
   private async assert(owner: string, input: SchedulerAdmission): Promise<void> {
+    input=snapshot(input);
     if (!this.validInput(owner, input)) fail('invalid admission');
     // Help only an already persisted running cancellation. This preserves the
     // same epoch and outstanding admission while allowing an issuer holding
@@ -363,6 +367,7 @@ export class V2OperationsControl {
   }
   /** Proof-only drain after pause; does not authorize new work or restore. */
   private async assertReconcile(owner: string, input: SchedulerAdmission): Promise<void> {
+    input=snapshot(input);
     if (!this.validInput(owner,input)) fail('invalid admission');
     const state=this.read(); if (!state) fail('not bootstrapped');
     const admissions=await this.stable(state);
@@ -370,10 +375,11 @@ export class V2OperationsControl {
     if (!state.maintenance || state.lease || !row || row.completed!==0 || row.owner!==owner || row.kind!==input.kind || row.epoch!==input.epoch || row.epoch+1!==state.epoch || !await this.validCapability(owner,input,row.verifier)) fail('reconciliation admission fenced');
     this.sameRows(state,admissions);
   }
-  assertSchedulerReconcile(input: SchedulerAdmission) { if (!input || input.kind !== 'scheduler-v2-history-drain') fail('history reconciliation unavailable'); return this.assertReconcile(OWNER,input); }
+  assertSchedulerReconcile(input: SchedulerAdmission) { input=snapshot(input); if (!input || input.kind !== 'scheduler-v2-history-drain') fail('history reconciliation unavailable'); return this.assertReconcile(OWNER,input); }
   assertVaultReconcile(input: SchedulerAdmission) { return this.assertReconcile(VAULT_OWNER,input); }
   assertIssuerReconcile(input: SchedulerAdmission) { return this.assertReconcile(ISSUER_OWNER,input); }
   private async lookup(owner: string, input: { id: string; kind: string; capability: string }): Promise<{state: 'absent'} | {state: 'active' | 'completed' | 'cancelled'; epoch: number}> {
+    input=snapshot(input);
     if (!input || !ident(input.id) || !ownerKindValid(owner, input.kind) || typeof input.capability !== 'string' || !capabilityPattern.test(input.capability)) fail('invalid admission');
     const state = this.read(); if (!state) fail('not bootstrapped'); const admissions=await this.stable(state);
     const row = this.admitted(admissions,input.id);
@@ -386,6 +392,7 @@ export class V2OperationsControl {
     return fail('invalid admission');
   }
   private async cancel(owner: string, input: { id: string; kind: string; capability: string }, restore?: {id:string;epoch:number}): Promise<{state:'cancelled'; epoch:number}> {
+    input=snapshot(input);
     if (!input || !ident(input.id) || !ownerKindValid(owner, input.kind) || typeof input.capability !== 'string' || !capabilityPattern.test(input.capability)) fail('invalid admission');
     const before = this.read(); if (!before || (!before.maintenance && owner !== VAULT_OWNER && owner !== OWNER)) fail('cancellation unavailable');
     if (before.pending && (before.pending.kind !== 'cancel' || before.pending.id !== input.id || before.pending.owner !== owner || before.pending.admissionKind !== input.kind)) fail('cancellation unavailable');
@@ -408,6 +415,7 @@ export class V2OperationsControl {
   }
   /** Reconcile only the caller's already-journaled admission event; never begin new work. */
   private async reconcile(owner:string, input:{id:string;kind:string;capability:string;restoreId?:string;restoreEpoch?:number}): Promise<{state:'absent'} | {state:'active'|'completed'|'cancelled';epoch:number}> {
+    input=snapshot(input);
     if (!input || !ident(input.id) || !ownerKindValid(owner,input.kind) || typeof input.capability !== 'string' || !capabilityPattern.test(input.capability)) fail('invalid admission');
     const state=this.read(); if (!state) fail('not bootstrapped');
     if (input.restoreId !== undefined || input.restoreEpoch !== undefined) {
@@ -427,11 +435,11 @@ export class V2OperationsControl {
   reconcileIssuer(input: {id:string;kind:string;capability:string;restoreId?:string;restoreEpoch?:number}) { return this.reconcile(ISSUER_OWNER,input); }
   lookupVault(input: {id:string;kind:string;capability:string}) { return this.lookup(VAULT_OWNER, input); }
   cancelVault(input: {id:string;kind:string;capability:string}) { return this.cancel(VAULT_OWNER, input); }
-  cancelVaultUnderRestore(input: {id:string;kind:string;capability:string;restoreId:string;restoreEpoch:number}) { return this.cancel(VAULT_OWNER, input, {id:input.restoreId,epoch:input.restoreEpoch}); }
+  cancelVaultUnderRestore(input: {id:string;kind:string;capability:string;restoreId:string;restoreEpoch:number}) { input=snapshot(input); return this.cancel(VAULT_OWNER, input, {id:input.restoreId,epoch:input.restoreEpoch}); }
   lookupScheduler(input: {id:string;kind:string;capability:string}) { return this.lookup(OWNER, input); }
   cancelScheduler(input: {id:string;kind:string;capability:string}) { return this.cancel(OWNER, input); }
-  cancelSchedulerUnderRestore(input: {id:string;kind:string;capability:string;restoreId:string;restoreEpoch:number}) { return this.cancel(OWNER, input, {id:input.restoreId,epoch:input.restoreEpoch}); }
-  cancelIssuerUnderRestore(input: {id:string;kind:string;capability:string;restoreId:string;restoreEpoch:number}) { return this.cancel(ISSUER_OWNER, input, {id:input.restoreId,epoch:input.restoreEpoch}); }
+  cancelSchedulerUnderRestore(input: {id:string;kind:string;capability:string;restoreId:string;restoreEpoch:number}) { input=snapshot(input); return this.cancel(OWNER, input, {id:input.restoreId,epoch:input.restoreEpoch}); }
+  cancelIssuerUnderRestore(input: {id:string;kind:string;capability:string;restoreId:string;restoreEpoch:number}) { input=snapshot(input); return this.cancel(ISSUER_OWNER, input, {id:input.restoreId,epoch:input.restoreEpoch}); }
   lookupIssuer(input: {id:string;kind:string;capability:string}) { return this.lookup(ISSUER_OWNER, input); }
   cancelIssuer(input: {id:string;kind:string;capability:string}) { return this.cancel(ISSUER_OWNER, input); }
   beginScheduler(input: { id: string; kind: string; capability: string; expectedEpoch:number }): Promise<SchedulerAdmission> { return this.begin(OWNER, input); }
@@ -449,18 +457,22 @@ export class V2OperationsControl {
   assertIssuer(input: SchedulerAdmission): Promise<void> { return this.assert(ISSUER_OWNER, input); }
   finishIssuer(input: SchedulerAdmission): Promise<void> { return this.finish(ISSUER_OWNER, input); }
   async assertHistory(input: SchedulerAdmission): Promise<void> {
+    input=snapshot(input);
     if (!input || input.kind !== 'scheduler-v2-history-drain') fail('history admission unavailable');
     await this.assertScheduler(input);
   }
   async assertAuditRead(input: SchedulerAdmission): Promise<void> {
+    input=snapshot(input);
     if (!input || input.kind !== 'scheduler-v2-read') fail('audit read admission unavailable');
     await this.assertScheduler(input);
   }
   async assertAuditDelivery(input: SchedulerAdmission): Promise<void> {
+    input=snapshot(input);
     if (!input || input.kind !== 'scheduler-v2-audit-drain') fail('audit delivery admission unavailable');
     await this.assertScheduler(input);
   }
   private async finish(owner: string, input: SchedulerAdmission): Promise<void> {
+    input=snapshot(input);
     if (!this.validInput(owner, input)) fail('invalid admission');
     const state = this.read(); if (!state) fail('not bootstrapped');
     const admissions=state.pending ? await this.verifyCurrent(state) : await this.stable(state);
@@ -477,6 +489,7 @@ export class V2OperationsControl {
     return { epoch: state.epoch, maintenance: true, outstanding: this.outstanding() };
   }
   async acquireMigration(input:{id:string;capability:string;contextDigest:string}):Promise<{id:string;epoch:number}> {
+    input=snapshot(input);
     if (!input || !ident(input.id) || typeof input.capability !== 'string' || !capabilityPattern.test(input.capability) || typeof input.contextDigest !== 'string' || !tagged(input.contextDigest)) fail('invalid migration lease');
     const before=this.read(); if(!before || !before.maintenance || this.outstanding()!==0) fail('migration lease unavailable');
     if(before.lease) return this.assertMigration(input);
@@ -488,6 +501,7 @@ export class V2OperationsControl {
     this.same(state); return this.assertMigration(input);
   }
   async assertMigration(input:{id:string;capability:string;contextDigest:string;epoch?:number}):Promise<{id:string;epoch:number}> {
+    input=snapshot(input);
     if(!input || !ident(input.id) || typeof input.capability !== 'string' || !capabilityPattern.test(input.capability) || typeof input.contextDigest !== 'string' || !tagged(input.contextDigest)) fail('invalid migration lease');
     const state=this.read(); if(!state) fail('migration lease unavailable'); const admissions=await this.stable(state);
     const lease=state.lease;
@@ -499,6 +513,7 @@ export class V2OperationsControl {
     this.sameRows(state,admissions); return {id:lease.id,epoch:lease.epoch};
   }
   async bindMigrationEvidence(input:{id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}):Promise<void> {
+    input=snapshot(input);
     if(!input || typeof input.evidenceDigest !== 'string' || !tagged(input.evidenceDigest)) fail('invalid migration evidence');
     let before=this.read(); if(!before || !before.lease || before.lease.kind!=='migration') fail('migration lease unavailable');
     if(before.pending) {
@@ -519,12 +534,14 @@ export class V2OperationsControl {
   }
 
   async reconcileMigrationEvidence(input:{id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}):Promise<void> {
+    input=snapshot(input);
     const state=this.read(); if(!state) fail('migration lease unavailable');
     if(!state.pending) { await this.assertMigration(input); return; }
     await this.bindMigrationEvidence(input);
   }
 
   async assertMigrationEvidence(input:{id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}):Promise<void> {
+    input=snapshot(input);
     await this.assertMigration(input); const state=this.read();
     if(!state || state.lease?.kind!=='migration' || state.lease.evidenceDigest!==input.evidenceDigest) fail('migration evidence unavailable');
     this.same(state);
@@ -532,6 +549,7 @@ export class V2OperationsControl {
 
   /** Read-only proof permits an exact pending legacy event to be reconciled. */
   async assertRetirementEvidence(input:{id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}):Promise<void> {
+    input=snapshot(input);
     const state=this.read();if(!state) fail('migration evidence unavailable');
     if(!state.pending) return this.assertMigrationEvidence(input);
     if(state.pending.kind!=='legacy-import' || !state.maintenance || state.outstanding!==0 || state.lease?.kind!=='migration' || state.lease.id!==input.id || state.lease.epoch!==input.epoch || state.lease.contextDigest!==input.contextDigest || state.lease.evidenceDigest!==input.evidenceDigest || !capabilityPattern.test(input.capability)) fail('migration evidence unavailable');
@@ -545,7 +563,7 @@ export class V2OperationsControl {
   /** Stages legacy IDs as permanently unusable rows under the held gate.
    * The unresolved owner is not a statement that the v1 request stopped. */
   async importLegacyAdmissions(input:LegacyInput):Promise<{nextOffset:number;total:number;unresolved:number;complete:boolean;quiescenceVerified:false;activationAuthorized:false}> {
-    try {input=structuredClone(input);} catch {return fail('legacy import unavailable');}
+    try {input=snapshot(input);} catch {return fail('legacy import unavailable');}
     if(!this.legacy || !input || !input.lease || !ident(input.lease.id) || !Number.isSafeInteger(input.lease.epoch) || input.lease.epoch<1 || !capabilityPattern.test(input.lease.capability) || typeof input.retirementId!=='string' || !/^[0-9a-f-]{36}$/i.test(input.retirementId) || !Number.isSafeInteger(input.offset) || input.offset<0 || !input.bundle || typeof input.bundle.operationsSnapshot!=='string' || encoder.encode(input.bundle.operationsSnapshot).byteLength>2_000_000 || !/^sha256:[0-9a-f]{64}$/.test(input.bundle.fields?.operationsDigest)) fail('legacy import unavailable');
     const proof={lease:input.lease,bundle:input.bundle};
     const assertProof=async()=>{
@@ -575,6 +593,7 @@ export class V2OperationsControl {
   }
 
   async acquireRestore(input: { id: string; expectedRevision: number; expectedDigest: string }): Promise<Lease> {
+    input=snapshot(input);
     if (!input || !ident(input.id) || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1 || !tagged(input.expectedDigest)) fail('invalid restore request');
     const before = this.read(); if (!before || !before.maintenance || this.outstanding() !== 0) fail('restore lease unavailable');
     if (before.lease) {
@@ -591,6 +610,7 @@ export class V2OperationsControl {
     return state.lease!;
   }
   async assertRestore(input: { id: string; epoch: number }): Promise<Lease> {
+    input=snapshot(input);
     if (!input || !ident(input.id) || !Number.isSafeInteger(input.epoch) || input.epoch < 1) fail('invalid restore request');
     const state = this.read(); if (!state) fail('not bootstrapped'); const admissions=await this.stable(state);
     if (!state.maintenance || !state.lease || state.lease.kind !== undefined || state.lease.id !== input.id || state.lease.epoch !== input.epoch || this.outstanding() !== 0) fail('restore lease unavailable');
