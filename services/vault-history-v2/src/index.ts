@@ -23,3 +23,8 @@ export class VaultHistoryWriter extends WorkerEntrypoint<Env> {
   record(input: { revision:number; previousDigest:string; stateDigest:string; admission:VaultAdmission }) { return this.#state().record(input); }
   recordReconcile(input: {revision:number;previousDigest:string;stateDigest:string;admission:VaultAdmission;proof:string}) { return this.#state().recordReconcile(input); }
 }
+
+/** Read-only observer; it cannot record, bootstrap or reconcile history. */
+export class VaultHistoryReader extends WorkerEntrypoint<Env> {
+  current() { return this.env.VAULT_HISTORY.getByName('default').current(); }
+}

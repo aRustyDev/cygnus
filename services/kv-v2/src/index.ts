@@ -914,3 +914,15 @@ export class VaultLedgerRecovery extends WorkerEntrypoint<ProofEnv> {
   fenceAbsentIssuerReceipt(input: {admission:Admission;path:string;jobId:string;version:number;digest:string}) { return this.env.VAULT.getByName('default').fenceAbsentIssuerReceipt(input); }
   inspectIssuerReceiptRecovery(input: {admission:Admission;path:string;jobId:string;version:number;digest:string}) { return this.env.VAULT.getByName('default').inspectIssuerReceiptRecovery(input); }
 }
+
+/** Pins observer reads to one separately configured replacement and job. */
+export class ReplacementVaultReader extends WorkerEntrypoint<ProofEnv & {REPLACEMENT_PATH:string;REPLACEMENT_JOB_ID:string}> {
+  read(input: {path:string}) {
+    if (!input || !this.env.REPLACEMENT_PATH || input.path!==this.env.REPLACEMENT_PATH) throw new Error('forbidden: replacement path differs');
+    return this.env.VAULT.getByName('default').readValue(input);
+  }
+  getReceipt(input: {path:string;jobId:string;version:number}) {
+    if (!input || !this.env.REPLACEMENT_PATH || !this.env.REPLACEMENT_JOB_ID || input.path!==this.env.REPLACEMENT_PATH || input.jobId!==this.env.REPLACEMENT_JOB_ID) throw new Error('forbidden: replacement receipt differs');
+    return this.env.VAULT.getByName('default').readReceipt(input);
+  }
+}

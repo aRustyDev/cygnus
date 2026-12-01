@@ -30,3 +30,8 @@ export class V2HistoryAuthorityAdmin extends WorkerEntrypoint<Env> {
   current() { return this.env.AUTHORITY.getByName('authority').current(); }
 }
 export default { fetch(): Response { return new Response('Not Found', { status: 404 }); } };
+
+/** Read-only observer; it cannot record or bootstrap history. */
+export class V2HistoryReader extends WorkerEntrypoint<Env> {
+  current() { return this.env.AUTHORITY.getByName('authority').current(); }
+}

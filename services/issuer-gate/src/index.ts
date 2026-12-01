@@ -434,3 +434,11 @@ export class GuardedIssuerV2 extends WorkerEntrypoint<Env> {
 }
 
 export default { fetch(): Response { return new Response('Not Found', { status: 404 }); } };
+
+/** Private read-only gate observations; cannot pause, acquire or claim. */
+export class IssuanceGateObservation extends WorkerEntrypoint<Env> {
+  #gate() { return this.env.GATE.getByName('issuance'); }
+  status() { return this.#gate().status(); }
+  lease(input: {id:string}) { return this.#gate().restoreLease(input); }
+  claim(input: {id:string}) { return this.#gate().restoreClaim(input); }
+}

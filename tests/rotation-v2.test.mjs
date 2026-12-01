@@ -16,7 +16,7 @@ const baseUrl = url(base);
 const code = (await load('../services/rotation-v2/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';", 'const WorkerEntrypoint = globalThis.V2TestBase;')
   .replace("'../../rotation/src/index'", `'${baseUrl}'`).replace("'../../shared/scheduler-history-receipt'", `'${receiptUrl}'`)
   .replace("'../../shared/scheduler-history-v2'", `'${codecUrl}'`).replace("'../../shared/scheduler-history-target'", `'${targetUrl}'`);
-const { RotationSchedulerV2 } = await import(url(code));
+const { RotationSchedulerV2, SchedulerV2ReplacementEvidence } = await import(url(code));
 const { createSchedulerHistorySegment } = await import(codecUrl);
 const encoder = new TextEncoder(), hex = input => Buffer.from(input).toString('hex');
 const key = Buffer.alloc(32, 71).toString('base64');
@@ -453,4 +453,24 @@ test('bootstrap rejects altered archive, authority drift and nonempty target bef
   await assert.rejects(f.scheduler.bootstrapVerifyNext(), /authority changed/);
   assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM schedules').get().n, 0);
   f.db.close();
+});
+
+test('replacement evidence reads job and adoption under a current v2 authority admission',async()=>{
+ const f=await readyFixture();const id='11111111-1111-4111-8111-111111111111',job={...config,jobId:id,state:'complete',createdAt:1,previousExpiresAt:1};
+ try{
+  f.storage.sql.exec('UPDATE v2_scheduler_control SET ready=0');
+  f.storage.sql.exec('INSERT INTO jobs VALUES (?,?,?,?)',id,config.path,'complete',JSON.stringify(job));
+  f.storage.sql.exec('INSERT INTO adoption VALUES (?,?,?,?,?,?)',config.path,1,id,1000,JSON.stringify(config.consumers),JSON.stringify(config.consumers));
+  f.storage.sql.exec('UPDATE v2_scheduler_control SET ready=1');
+  const result=await f.scheduler.replacementEvidence({jobId:id});assert.equal(result.job.jobId,id);assert.equal(result.adoption.jobId,id);assert.equal(result.adoption.acknowledgements.length,1);assert.equal(result.revision,2);assert.equal(result.digest,f.evidence.genesis);
+  f.env.DELTA_AUTHORITY.current=async()=>({revision:3,digest:f.evidence.genesis,anchorId:'anchor-one',restoreAuthorized:false});
+  await assert.rejects(f.scheduler.replacementEvidence({jobId:id}),/authority diverged/);
+ }finally{f.db.close();}
+});
+
+test('replacement observer binding is pinned to its configured job and exposes no mutations',async()=>{
+ const id='11111111-1111-4111-8111-111111111111';let calls=0;
+ const entry=new SchedulerV2ReplacementEvidence({}, {REPLACEMENT_EVIDENCE_JOB_ID:id,SCHEDULER_V2:{getByName(){return {replacementEvidence(input){calls++;return input;}}}}});
+ assert.throws(()=>entry.observe({jobId:'22222222-2222-4222-8222-222222222222'}),/job differs/);
+ assert.deepEqual(await entry.observe({jobId:id}),{jobId:id});assert.equal(calls,1);assert.equal(entry.applyRestore,undefined);
 });

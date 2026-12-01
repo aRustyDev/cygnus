@@ -6,8 +6,9 @@ import { bindings, defineConfig, exports } from 'cf/config';
 export default defineConfig({ worker: {
   name: 'cygnus-rotation-v2', entrypoint: './src/index.ts', compatibilityDate: '2026-11-30',
   workersDev: false, previewUrls: false, observability: { enabled: true, redactQueryString: true, traces: { enabled: true } },
-  exports: { RotationSchedulerV2: exports.durableObject({ storage: 'sqlite' }), SchedulerV2Recovery: exports.worker(), SchedulerV2IssuerProof: exports.worker(), SchedulerV2Bootstrap: exports.worker() },
+  exports: { RotationSchedulerV2: exports.durableObject({ storage: 'sqlite' }), SchedulerV2Recovery: exports.worker(), SchedulerV2IssuerProof: exports.worker(), SchedulerV2Bootstrap: exports.worker(), SchedulerV2ReplacementEvidence: exports.worker(), SchedulerV2Bookmark: exports.worker() },
   env: {
+    REPLACEMENT_EVIDENCE_JOB_ID: bindings.text(''),
     SCHEDULER: bindings.durableObject({ worker: 'cygnus-rotation-v2', exportName: 'RotationSchedulerV2' }),
     SCHEDULER_V2: bindings.durableObject({ worker: 'cygnus-rotation-v2', exportName: 'RotationSchedulerV2' }),
     ISSUER_RESERVATION_PROOF: bindings.worker({ worker: 'cygnus-v2-vault-fence-unconfigured', exportName: 'IssuerReservationProof' }),

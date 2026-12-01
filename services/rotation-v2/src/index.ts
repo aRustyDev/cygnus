@@ -10,6 +10,7 @@ import { parseSnapshot, SchedulerHistoryTarget } from '../../shared/scheduler-hi
 type BaseEnv = ConstructorParameters<typeof RotationScheduler>[1];
 type SchedulerAdmission = { id: string; kind: string; epoch: number; capability: string };
 type V2Env = BaseEnv & {
+  REPLACEMENT_EVIDENCE_JOB_ID: string;
   V2_ISSUER_PROOF: { assertEpoch(input: SchedulerAdmission): Promise<void> };
   ISSUER_RESERVATION_PROOF: { assertReservation(input: { admission: SchedulerAdmission; path: string; operationId: string; version: number }): Promise<void> };
   V2_OPERATIONS: {
@@ -604,6 +605,22 @@ export class RotationSchedulerV2 extends RotationScheduler {
     });
   }
 
+  /** Narrow read-only replacement facts, bound to the current independent head. */
+  async replacementEvidence(input: { jobId: string }) {
+    if (!input || !RESTORE_ID.test(input.jobId)) throw new Error('invalid replacement job');
+    return this.#readCurrent(() => {
+      const sql=this.ctx.storage.sql;
+      const row=sql.exec<{job:string}>('SELECT job FROM jobs WHERE id=?',input.jobId).toArray()[0];
+      if (!row) throw new Error('conflict: replacement job unavailable');
+      const job=JSON.parse(row.job) as {jobId:string;path:string};
+      if (job.jobId!==input.jobId || typeof job.path!=='string' || !job.path) throw new Error('conflict: replacement job differs');
+      const a=sql.exec<{version:number;job_id:string;deadline:number;consumers:string;acknowledgements:string}>('SELECT version,job_id,deadline,consumers,acknowledgements FROM adoption WHERE path=?',job.path).toArray()[0];
+      const h=sql.exec<{revision:number;acknowledged_revision:number;acknowledged_digest:string}>('SELECT h.revision,c.acknowledged_revision,c.acknowledged_digest FROM history_revision h JOIN v2_scheduler_control c ON h.id=c.id WHERE h.id=1').toArray()[0];
+      if (!h || h.revision!==h.acknowledged_revision || !h.acknowledged_digest) throw new Error('conflict: replacement history unavailable');
+      return {job,adoption:a ? {version:a.version,jobId:a.job_id,deadline:a.deadline,consumers:JSON.parse(a.consumers),acknowledgements:JSON.parse(a.acknowledgements)} : null,revision:h.revision,digest:h.acknowledged_digest};
+    });
+  }
+
   protected override audit = (requestId: string, path: string, phase: string, jobId?: string, historyChanged = true): void => {
     const sql = this.ctx.storage.sql;
     const size = sql.exec<{ count: number; bytes: number }>(`SELECT COUNT(*) AS count, COALESCE(SUM(length(CAST(item_key AS BLOB)) + COALESCE(length(CAST(row_json AS BLOB)), 0)), 0) AS bytes
@@ -819,3 +836,13 @@ export class SchedulerV2Bootstrap extends WorkerEntrypoint<V2Env> {
 }
 
 export default { fetch(): Response { return new Response('Not Found', { status: 404 }); } };
+
+/** Read-only, separately bound replacement observer. */
+export class SchedulerV2ReplacementEvidence extends WorkerEntrypoint<V2Env> {
+  observe(input: {jobId:string}) { if (!input || !this.env.REPLACEMENT_EVIDENCE_JOB_ID || input.jobId!==this.env.REPLACEMENT_EVIDENCE_JOB_ID) throw new Error('forbidden: replacement job differs'); return this.env.SCHEDULER_V2.getByName('rotation-scheduler').replacementEvidence(input); }
+}
+
+/** Read-only bookmark observation; no restore RPCs. */
+export class SchedulerV2Bookmark extends WorkerEntrypoint<V2Env> {
+  currentBookmark() { return this.env.SCHEDULER_V2.getByName('rotation-scheduler').currentBookmark(); }
+}

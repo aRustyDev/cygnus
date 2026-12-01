@@ -15,7 +15,7 @@ const v2 = toUrl((await readFile(new URL('../services/kv-v2/src/index.ts', impor
   .replace("import { WorkerEntrypoint } from 'cloudflare:workers';", 'const WorkerEntrypoint=globalThis.TestWorkerEntrypoint;')
   .replace("'../../kv/src/index'", JSON.stringify(base))
   .replace("'../../shared/integrity'", JSON.stringify(integrity)));
-const { VaultV2, KVReadV2, default: KVWorkerV2, RotationKVV2, IssuerKVV2, AuditKVV2 } = await import(v2);
+const { VaultV2, KVReadV2, default: KVWorkerV2, RotationKVV2, IssuerKVV2, AuditKVV2, ReplacementVaultReader } = await import(v2);
 const { signSecret } = await import(integrity);
 const authoritySource=await readFile(new URL('../services/shared/v2-vault-authority.ts', import.meta.url),'utf8');
 const { V2VaultAuthority }=await import(toUrl(authoritySource));
@@ -975,4 +975,10 @@ test('ledger intent deletion during history recovery cannot release the admissio
   const restarted=new VaultV2(f.context,f.env);await Promise.all(f.startups);const recovery=restarted.reconcileCompletedV2Mutation();await ready;
   f.db.prepare('DELETE FROM v2_ledger_intents').run();release();await assert.rejects(recovery,/recovered history differs/);
   assert.equal((await control.status()).outstanding,1);assert.equal(f.db.prepare('SELECT dirty FROM v2_vault_head').get().dirty,1);
+});
+
+test('replacement Vault reader is pinned to a single path and job',async()=>{
+ let reads=0;const r=new ReplacementVaultReader({}, {REPLACEMENT_PATH:'target/path',REPLACEMENT_JOB_ID:'job',VAULT:{getByName(){return {readValue(i){reads++;return i;},readReceipt(i){reads++;return i;}}}}});
+ assert.throws(()=>r.read({path:'other'}),/path differs/);assert.throws(()=>r.getReceipt({path:'target/path',jobId:'other',version:1}),/receipt differs/);
+ assert.deepEqual(await r.read({path:'target/path'}),{path:'target/path'});assert.deepEqual(await r.getReceipt({path:'target/path',jobId:'job',version:1}),{path:'target/path',jobId:'job',version:1});assert.equal(reads,2);assert.equal(r.recordIssuerReceipt,undefined);
 });

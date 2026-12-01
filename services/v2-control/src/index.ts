@@ -117,3 +117,8 @@ export class V2OperationsBootstrap extends WorkerEntrypoint<Env> {
   bootstrap() { return this.env.CONTROL.getByName('control').bootstrap(); }
 }
 export default { fetch(): Response { return new Response('Not Found', { status: 404 }); } };
+
+/** Private read-only restore-fence verification. */
+export class V2RestoreObservation extends WorkerEntrypoint<Env> {
+  assertRestore(input: {id:string;epoch:number}) { return this.env.CONTROL.getByName('control').assertRestore(input); }
+}
