@@ -1033,3 +1033,35 @@ test('lost index completion journal acknowledgement reconciles only the exact pr
  await assert.rejects(f.instance.completeSchedulerIndex({...done,indexPostDigest:'hmac-sha256:v2:'+'f'.repeat(64)}),/pending differs/);
  assert.deepEqual(await f.instance.completeSchedulerIndex(done),{completed:true,activationAuthorized:false});f.storage.db.close();
 });
+
+
+test('a restored control observation cannot release a held migration lease while an older journal write is in flight', async () => {
+  const f = controlFixture();
+  let release, binding;
+  try {
+    await f.instance.bootstrap();
+    const request = { id: 'migration-race', capability: 'cap:v1:' + 'a'.repeat(64), contextDigest: 'hmac-sha256:v2:' + 'b'.repeat(64) };
+    const lease = await f.instance.acquireMigration(request);
+    const before = f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+    const put = f.archive.put;
+    let entered;
+    const started = new Promise(resolve => { entered = resolve; });
+    const delayed = new Promise(resolve => { release = resolve; });
+    f.archive.put = async (key, ...args) => {
+      if (key.endsWith('0000000000000002.json')) { entered(); await delayed; }
+      return put(key, ...args);
+    };
+    binding = f.instance.bindMigrationEvidence({ ...request, epoch: lease.epoch, evidenceDigest: 'hmac-sha256:v2:' + 'c'.repeat(64) });
+    await started;
+    // Simulate a control-DO snapshot restore. This is not a real Cloudflare PITR test.
+    f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1', before);
+    const observed = await f.instance.status();
+    assert.equal(observed.outstanding, 0);
+    assert.equal(observed.migrationActive, true);
+    assert.equal(observed.quiescenceVerified, false);
+    await assert.rejects(f.instance.acquireRestore({ id: 'restore-race', expectedRevision: f.current.revision, expectedDigest: f.current.digest }), /restore lease unavailable/);
+    release();
+    await assert.rejects(binding);
+    await assert.rejects(f.instance.status(), /rollback/);
+  } finally { release?.(); if (binding) await binding.catch(() => {}); f.storage.db.close(); }
+});
