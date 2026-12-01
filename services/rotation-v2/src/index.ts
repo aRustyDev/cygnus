@@ -34,6 +34,7 @@ type V2Env = BaseEnv & {
   };
   MIGRATION_ARCHIVE: R2Bucket;
   RESTORE_HISTORY_ARCHIVE: R2Bucket;
+  RESTORE_OBSERVATION_KEY: string;
   MIGRATION_SOURCE_EVIDENCE: { observe():Promise<MigrationFence> };
   MIGRATION_SOURCE: string; MIGRATION_TARGET: string; MIGRATION_ID: string; MIGRATION_EPOCH: string; MIGRATION_KEY_ID: string;
   MIGRATION_ANCHOR_ID: string; MIGRATION_ANCHOR_KEY_ID: string; MIGRATION_ANCHOR_PUBLIC_KEY: string;
@@ -913,14 +914,8 @@ export class RotationSchedulerV2 extends RotationScheduler {
     finally { this.ctx.abort('V2 Scheduler restore scheduled; independent fence remains held'); }
   }
 
-  /** Compare the restored business rows to an authenticated historical revision.
-   * This neither reconciles external provider state nor authorizes release. */
-  async #verifyRestoredHistory(input:{id:string}):Promise<void> {
-    const env=this.env as V2Env,sql=this.ctx.storage.sql,control=env.RESTORE_CONTROL;
-    if(this.#admissionInFlight || this.#historyPageInFlight) throw new Error('conflict: restore Scheduler invocation in flight');
-    const state=this.#bootstrapState();
-    if(!state || Object.keys(state).sort().join(',')!=='anchor,authorityDigest,cursor,evidence,phase,previous,receipt,revision,snapshot' || state.phase!=='imported' || state.historyGuard || typeof state.snapshot!=='string') throw new Error('conflict: restore bootstrap unavailable');
-    const readLocal=()=>{
+  #readRestoreLocal(includeMarkers:boolean) {
+      const sql=this.ctx.storage.sql;
       const schema=sql.exec<{name:string;type:string;sql:string|null}>("SELECT name,type,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY name").toArray();
       const names=new Set(['schedules','pending_schedules','jobs','adoption','audit_outbox','audit_identities','history_revision','history_outbox','v2_scheduler_control','v2_scheduler_dirty','v2_scheduler_outbox','v2_scheduler_bootstrap','v2_scheduler_admission','v2_scheduler_dispatch','one_active_job','cygnus_v2_restore_markers','scheduler_target_import','scheduler_target_jobs','scheduler_target_lookup','__cf_kv','_cf_METADATA',...Object.keys(triggerDefinitions())]);
       if(schema.some(item=>!names.has(item.name))) throw new Error('conflict: restore unsupported schema');
@@ -943,11 +938,12 @@ export class RotationSchedulerV2 extends RotationScheduler {
         scheduler_target_jobs:'CREATE TABLE scheduler_target_jobs (job_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, ordinal INTEGER NOT NULL, identity_tag TEXT NOT NULL, payload_tag TEXT NOT NULL, segment_commitment TEXT NOT NULL, previous_commitment TEXT)',
         scheduler_target_lookup:'CREATE TABLE scheduler_target_lookup (id INTEGER PRIMARY KEY CHECK (id=1), state TEXT NOT NULL, mac TEXT NOT NULL)',
         cygnus_v2_restore_markers:'CREATE TABLE cygnus_v2_restore_markers (id TEXT PRIMARY KEY)',
-      };
+    }
       for(const item of schema) if(Object.hasOwn(ddl,item.name) && (item.type!=='table' || item.sql!==ddl[item.name])) throw new Error('conflict: restore schema differs');
       for(const table of ['scheduler_target_import','scheduler_target_jobs','scheduler_target_lookup']) if(!schema.some(item=>item.name===table)) throw new Error('conflict: restore historical index unavailable');
       if(sql.exec('SELECT 1 FROM scheduler_target_lookup LIMIT 1').toArray().length) throw new Error('conflict: restore historical lookup requires reconciliation');
-      if(schema.some(item=>item.name==='cygnus_v2_restore_markers') && sql.exec('SELECT 1 FROM cygnus_v2_restore_markers LIMIT 1').toArray().length) throw new Error('conflict: restore marker state requires reconciliation');
+      const markers=schema.some(item=>item.name==='cygnus_v2_restore_markers') ? sql.exec<{id:string}>('SELECT id FROM cygnus_v2_restore_markers ORDER BY id LIMIT 33').toArray() : [];
+      if(markers.length>32 || markers.some(row=>!RESTORE_ID.test(row.id)) || (!includeMarkers && markers.length)) throw new Error('conflict: restore marker state requires reconciliation');
       for(const table of ['history_revision','v2_scheduler_control','v2_scheduler_bootstrap','scheduler_target_import']) if(sql.exec(`SELECT 1 FROM ${table} LIMIT 2`).toArray().length!==1) throw new Error('conflict: restore singleton state differs');
       const indexSize=sql.exec<{count:number;bytes:number}>(`SELECT count(*) count,COALESCE(sum(length(CAST(job_id AS BLOB))+length(CAST(revision AS BLOB))+length(CAST(ordinal AS BLOB))+length(CAST(identity_tag AS BLOB))+length(CAST(payload_tag AS BLOB))+length(CAST(segment_commitment AS BLOB))+COALESCE(length(CAST(previous_commitment AS BLOB)),0)),0) bytes FROM (SELECT * FROM scheduler_target_jobs LIMIT ${MAX_RESTORE_HISTORICAL_ROWS+1})`).toArray()[0];
       const indexStateSize=sql.exec<{bytes:number}>('SELECT length(CAST(state AS BLOB)) bytes FROM scheduler_target_import WHERE id=1').toArray()[0];
@@ -970,10 +966,19 @@ export class RotationSchedulerV2 extends RotationScheduler {
       bootstrapRows(snapshot);
       const audit=Object.fromEntries(auditTables.map(table=>[table.name,sql.exec<{id:string;event:string}>(`SELECT id,event FROM ${table.name} ORDER BY id LIMIT 2049`).toArray()]));
       if(new TextEncoder().encode(JSON.stringify(audit)).byteLength>MAX_BOOTSTRAP_SNAPSHOT) throw new Error('conflict: restore audit state exceeds bound');
-      return {head,snapshot,audit,schema,index,indexState,bootstrap:JSON.stringify(this.#bootstrapState())};
-    };
+      return {head,snapshot,audit,schema,index,indexState,bootstrap:JSON.stringify(this.#bootstrapState()),markers};
+  }
+
+  /** Compare the restored business rows to an authenticated historical revision.
+   * This neither reconciles external provider state nor authorizes release. */
+  async #verifyRestoredHistory(input:{id:string}):Promise<void> {
+    const env=this.env as V2Env,sql=this.ctx.storage.sql,control=env.RESTORE_CONTROL;
+    if(this.#admissionInFlight || this.#historyPageInFlight) throw new Error('conflict: restore Scheduler invocation in flight');
+    const state=this.#bootstrapState();
+    if(!state || Object.keys(state).sort().join(',')!=='anchor,authorityDigest,cursor,evidence,phase,previous,receipt,revision,snapshot' || state.phase!=='imported' || state.historyGuard || typeof state.snapshot!=='string') throw new Error('conflict: restore bootstrap unavailable');
     const auxiliary=async()=>{if((await this.ctx.storage.list({limit:1})).size || await this.ctx.storage.getAlarm()!==null)throw new Error('conflict: restore KV or alarm state requires reconciliation');};
     await auxiliary();await preflightSchema(this.ctx.storage);
+    const readLocal=()=>this.#readRestoreLocal(false);
     const local=readLocal(),expected=this.#evidenceConfig(),verified=await verifyMigrationEvidence(state.anchor,state.receipt,expected);
     if(JSON.stringify(verified)!==JSON.stringify(state.evidence) || verified.end>MAX_RESTORE_MIGRATION_REVISIONS || state.revision!==verified.end || state.previous!==verified.finalCommitment || state.cursor!==bootstrapRows(state.snapshot).length || verified.end>local.head.revision || !await verifyAuthorityDigest(env.MIGRATION_HISTORY_KEY,state.authorityDigest,genesisFields(verified,state.anchor,state.receipt))) throw new Error('conflict: restore migration evidence differs or exceeds bound');
     await control.authorizeRestoreVerification(input);
@@ -1057,6 +1062,30 @@ export class RotationSchedulerV2 extends RotationScheduler {
     if(this.#admissionInFlight || this.#historyPageInFlight || JSON.stringify(after)!==JSON.stringify(high) || JSON.stringify(readLocal())!==JSON.stringify(local)) throw new Error('conflict: restore verification changed');
   }
 
+  /** Bounded, operation-fenced observation; never a restore or release receipt. */
+  async observeRestorePage(input:{id:string;offset:number;commitment:string|null}):Promise<{id:string;objectId:string;revision:number;commitment:string;total:number;offset:number;next:number|null;data:string;restoreAuthorized:false}> {
+    if(!input || !RESTORE_ID.test(input.id) || !Number.isSafeInteger(input.offset) || input.offset<0 || (input.offset===0 ? input.commitment!==null : typeof input.commitment!=='string' || !DIGEST.test(input.commitment))) throw new Error('invalid restore observation request');
+    const control=(this.env as V2Env).RESTORE_CONTROL;
+    await control.authorizeRestoreVerification({id:input.id});
+    if(this.#admissionInFlight || this.#historyPageInFlight) throw new Error('conflict: restore Scheduler invocation in flight');
+    const auxiliary=async()=>{if((await this.ctx.storage.list({limit:1})).size || await this.ctx.storage.getAlarm()!==null)throw new Error('conflict: restore KV or alarm state requires reconciliation');};
+    await auxiliary();await preflightSchema(this.ctx.storage);
+    const local=this.#readRestoreLocal(true);
+    const objectId=this.ctx.id.toString();
+    const body=JSON.stringify(['cygnus.scheduler.restore-observation.v1',input.id,objectId,local]);
+    const bytes=new TextEncoder().encode(body);
+    if(bytes.length<1 || bytes.length>2*1024*1024 || input.offset>=bytes.length || input.offset%8192!==0) throw new Error('conflict: restore observation bounds invalid');
+    const digest=await dispatchCommitment((this.env as V2Env).RESTORE_OBSERVATION_KEY,['cygnus.scheduler.restore-observation.commitment.v1',body]);
+    if(input.commitment!==null && input.commitment!==digest) throw new Error('conflict: restore observation changed');
+    await control.authorizeRestoreVerification({id:input.id});
+    await auxiliary();await preflightSchema(this.ctx.storage);
+    if(this.#admissionInFlight || this.#historyPageInFlight || JSON.stringify(['cygnus.scheduler.restore-observation.v1',input.id,this.ctx.id.toString(),this.#readRestoreLocal(true)])!==body) throw new Error('conflict: restore observation changed');
+    await control.authorizeRestoreVerification({id:input.id});
+    if(this.#admissionInFlight || this.#historyPageInFlight || JSON.stringify(['cygnus.scheduler.restore-observation.v1',input.id,this.ctx.id.toString(),this.#readRestoreLocal(true)])!==body) throw new Error('conflict: restore observation changed');
+    const end=Math.min(input.offset+8192,bytes.length);
+    return {id:input.id,objectId,revision:local.head.revision,commitment:digest,total:bytes.length,offset:input.offset,next:end<bytes.length?end:null,data:btoa(String.fromCharCode(...bytes.subarray(input.offset,end))),restoreAuthorized:false};
+  }
+
   // Identity only: neither an independent state proof nor release authority.
   async observeRestoreIdentity(input: { id: string }): Promise<string> {
     if (!input || !RESTORE_ID.test(input.id)) throw new Error('invalid v2 restore id');
@@ -1117,6 +1146,11 @@ export class SchedulerV2Recovery extends WorkerEntrypoint<V2Env> {
   applyRestore(input: { id: string }) { return this.#scheduler().applyFencedRestore(input); }
   observeRestoreIdentity(input: { id: string }) { return this.#scheduler().observeRestoreIdentity(input); }
   verifyRestore(input: { id: string }) { return this.#scheduler().verifyFencedRestore(input); }
+}
+
+/** Read-only observation entrypoint for a separately scoped verifier. */
+export class SchedulerV2RestoreSource extends WorkerEntrypoint<V2Env> {
+  observePage(input:{id:string;offset:number;commitment:string|null}) { return this.env.SCHEDULER_V2.getByName('rotation-scheduler').observeRestorePage(input); }
 }
 
 /** Private migration binding; completed import never authorizes activation. */

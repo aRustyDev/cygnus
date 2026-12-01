@@ -16,7 +16,7 @@ const baseUrl = url(base);
 const code = (await load('../services/rotation-v2/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';", 'const WorkerEntrypoint = globalThis.V2TestBase;')
   .replace("'../../rotation/src/index'", `'${baseUrl}'`).replace("'../../shared/scheduler-history-receipt'", `'${receiptUrl}'`)
   .replace("'../../shared/scheduler-history-v2'", `'${codecUrl}'`).replace("'../../shared/scheduler-history-target'", `'${targetUrl}'`);
-const { RotationSchedulerV2, SchedulerV2ReplacementEvidence, SchedulerV2Issue } = await import(url(code));
+const { RotationSchedulerV2, SchedulerV2ReplacementEvidence, SchedulerV2Issue, SchedulerV2RestoreSource } = await import(url(code));
 const authorityCode=(await load('../services/shared/v2-history-authority.ts')).replaceAll("'./scheduler-history-receipt'",`'${receiptUrl}'`).replaceAll("'./scheduler-history-v2'",`'${codecUrl}'`);
 const {V2HistoryAuthority}=await import(url(authorityCode));
 const { createSchedulerHistorySegment } = await import(codecUrl);
@@ -835,4 +835,58 @@ test('concurrent duplicate page attempts fail before altering the live guard',as
   assert.equal((await f.scheduler.bootstrapHistoricalLookupStatus(input)).nextRevision,2);
   assert.equal(JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state).historyGuard,undefined);
   f.db.close();
+});
+
+test('restore source pages cover a stable operation-bound observation and reject changed or stale state',async()=>{
+ const f=await restoreHistoryFixture();
+ try {
+  f.scheduler.ctx.id={toString(){return 'c'.repeat(64);}};f.env.RESTORE_OBSERVATION_KEY=key;
+  f.env.RESTORE_CONTROL.authorizeRestoreVerification=async input=>{if(input.id!==f.id)throw Error('stale restore operation');};
+  f.db.exec('CREATE TABLE cygnus_v2_restore_markers (id TEXT PRIMARY KEY)');
+  f.db.prepare('INSERT INTO cygnus_v2_restore_markers VALUES (?)').run(f.id);
+  f.db.exec('UPDATE v2_scheduler_control SET ready=0');
+  f.db.prepare('INSERT INTO audit_identities(id,event) VALUES (?,?)').run('event-large',JSON.stringify({value:'x'.repeat(20000)}));
+  f.db.exec('UPDATE v2_scheduler_control SET ready=1');
+  const pages=[];let offset=0,commitment=null;
+  do {
+   const page=await f.scheduler.observeRestorePage({id:f.id,offset,commitment});
+   assert.equal(page.id,f.id);assert.equal(page.objectId,'c'.repeat(64));assert.equal(page.offset,offset);assert.equal(page.restoreAuthorized,false);
+   if(commitment!==null)assert.equal(page.commitment,commitment);else commitment=page.commitment;
+   pages.push(page);offset=page.next;
+  } while(offset!==null);
+  assert.ok(pages.length>1);
+  const bytes=Buffer.concat(pages.map(page=>Buffer.from(page.data,'base64')));
+  const macKey=await crypto.subtle.importKey('raw',Buffer.from(key,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+  const mac=async data=>'hmac-sha256:v2:'+hex(await crypto.subtle.sign('HMAC',macKey,encoder.encode(JSON.stringify(['cygnus.scheduler.restore-observation.commitment.v1',data.toString()]))));
+  assert.equal(bytes.length,pages[0].total);assert.equal(await mac(bytes),commitment);
+  const observation=JSON.parse(bytes.toString());assert.equal(observation[1],f.id);assert.equal(observation[2],'c'.repeat(64));assert.equal(observation[3].audit.audit_identities[0].id,'event-large');assert.deepEqual(observation[3].markers,[{id:f.id}]);
+  const omitted=Buffer.concat(pages.slice(1).map(page=>Buffer.from(page.data,'base64')));
+  assert.notEqual(await mac(omitted),commitment);
+  const tampered=Buffer.from(bytes);tampered[10]^=1;assert.notEqual(await mac(tampered),commitment);
+  await assert.rejects(f.scheduler.observeRestorePage({id:f.id,offset:8192,commitment:'hmac-sha256:v2:'+'0'.repeat(64)}),/observation changed/);
+  f.db.exec('UPDATE v2_scheduler_control SET ready=0');f.db.prepare('UPDATE audit_identities SET event=? WHERE id=?').run(JSON.stringify({value:'y'.repeat(20000)}),'event-large');f.db.exec('UPDATE v2_scheduler_control SET ready=1');
+  await assert.rejects(f.scheduler.observeRestorePage({id:f.id,offset:8192,commitment}),/observation changed/);
+  await assert.rejects(f.scheduler.observeRestorePage({id:'22222222-2222-4222-8222-222222222222',offset:0,commitment:null}),/stale restore operation/);
+  let checks=0;f.env.RESTORE_CONTROL.authorizeRestoreVerification=async()=>{if(++checks===2)throw Error('restore fence changed');};
+  await assert.rejects(f.scheduler.observeRestorePage({id:f.id,offset:0,commitment:null}),/restore fence changed/);
+  f.env.RESTORE_CONTROL.authorizeRestoreVerification=async()=>{};
+  f.db.exec('CREATE TABLE unexpected_restore_state(id TEXT)');
+  await assert.rejects(f.scheduler.observeRestorePage({id:f.id,offset:0,commitment:null}),/unsupported schema/);
+ }finally{f.db.close();}
+});
+
+test('restore observation rejects an in-flight Scheduler admission',async()=>{
+ const f=await restoreHistoryFixture();let release;
+ try {
+  f.scheduler.ctx.id={toString(){return 'c'.repeat(64);}};f.env.RESTORE_OBSERVATION_KEY=key;
+  const begin=f.env.V2_OPERATIONS.begin;let entered;const started=new Promise(resolve=>{entered=resolve;}), barrier=new Promise(resolve=>{release=resolve;});
+  f.env.V2_OPERATIONS.begin=async input=>{entered();await barrier;return begin(input);};
+  const pending=f.scheduler.configure(config,'delayed-page-admission');await started;
+  await assert.rejects(f.scheduler.observeRestorePage({id:f.id,offset:0,commitment:null}),/invocation in flight/);
+  release();await pending;release=null;
+ }finally{if(release)release();f.db.close();}
+});
+
+test('restore observation entrypoint exposes only read-only page RPC',()=>{
+ assert.deepEqual(Object.getOwnPropertyNames(SchedulerV2RestoreSource.prototype).sort(),['constructor','observePage']);
 });
