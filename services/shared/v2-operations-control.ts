@@ -7,6 +7,7 @@ const APPLY_DOMAIN = 'cygnus.v2-operations.control-event.v4';
 const COMPLETE_DOMAIN = 'cygnus.v2-operations.control-event.v5';
 // Older binaries do not understand non-v2 IDs in legacy quarantine rows.
 const RAW_QUARANTINE_DOMAIN = 'cygnus.v2-operations.control-event.v6-raw-quarantine';
+const RETIRED_CHECKPOINT_DOMAIN = 'cygnus.v2-operations.control-event.v7-retired-checkpoint';
 const MAX_ADMISSION_ROWS = 4096, MAX_ADMISSION_BYTES = 1024 * 1024;
 type AdmissionRow = { id: string; epoch: number; kind: string; owner: string; verifier: string; completed: number };
 const encoder = new TextEncoder();
@@ -14,8 +15,8 @@ const tag = /^hmac-sha256:v2:[0-9a-f]{64}$/;
 const tagged=(value:unknown):value is string=>typeof value==='string' && tag.test(value);
 export type SchedulerAdmission = { id: string; epoch: number; kind: string; capability: string };
 type Lease = { id: string; epoch: number; revision: number; digest: string; anchorId: string; kind?: 'migration'; contextDigest?: string; migrationVerifier?: string; evidenceDigest?: string; indexClaim?:{id:string;guardTag:string;postDigest?:string;claimSeq?:number;claimHead?:string} };
-type Action = { kind: 'initialize' | 'begin' | 'finish' | 'cancel' | 'pause' | 'restore' | 'migration' | 'migration-evidence' | 'legacy-import' | 'index-enable' | 'compact' | 'scheduler-index-claim' | 'scheduler-index-complete'; id?: string; admissionKind?: string; owner?: string; admissionEpoch?: number; verifier?: string; restoreId?: string; restoreEpoch?: number; revision?: number; digest?: string; anchorId?: string; contextDigest?: string; evidenceDigest?: string; legacyRows?:AdmissionRow[]; compactRow?:AdmissionRow; indexRoot?:string; indexKeyId?:string; baseHead?:string; baseSeq?:number; baseRoot?:string|null; indexClaimId?:string; indexGuardTag?:string; indexPostDigest?:string; indexClaimSeq?:number; indexClaimHead?:string; priorIndexClaimId?:string; priorIndexPostDigest?:string };
-type State = { seq: number; epoch: number; maintenance: boolean; outstanding: number; totalAdmissions: number; admissionSet: string; indexRoot?:string|null; indexKeyId?:string; indexClaimProtocol?:1; indexCompletionProtocol?:1; rawQuarantineProtocol?:1; head: string; lastBody: string; pending: Action | null; lease: Lease | null };
+type Action = { kind: 'initialize' | 'begin' | 'finish' | 'cancel' | 'pause' | 'restore' | 'migration' | 'migration-evidence' | 'legacy-import' | 'index-enable' | 'compact' | 'scheduler-index-claim' | 'scheduler-index-complete' | 'retired-prepare' | 'retired-complete'; id?: string; admissionKind?: string; owner?: string; admissionEpoch?: number; verifier?: string; restoreId?: string; restoreEpoch?: number; revision?: number; digest?: string; anchorId?: string; contextDigest?: string; evidenceDigest?: string; legacyRows?:AdmissionRow[]; compactRow?:AdmissionRow; indexRoot?:string; indexKeyId?:string; baseHead?:string; baseSeq?:number; baseRoot?:string|null; indexClaimId?:string; indexGuardTag?:string; indexPostDigest?:string; indexClaimSeq?:number; indexClaimHead?:string; priorIndexClaimId?:string; priorIndexPostDigest?:string; checkpointProof?:string; checkpointAdmissionSet?:string };
+type State = { seq: number; epoch: number; maintenance: boolean; outstanding: number; totalAdmissions: number; admissionSet: string; indexRoot?:string|null; indexKeyId?:string; indexClaimProtocol?:1; indexCompletionProtocol?:1; rawQuarantineProtocol?:1; retiredCheckpoint?:{proof:string;phase:'prepared'|'completed';preparedSeq?:number;preparedHead?:string}; head: string; lastBody: string; pending: Action | null; lease: Lease | null };
 interface History { current(): Promise<{ revision: number; digest: string; anchorId: string; restoreAuthorized: false }> }
 interface Config { controlId: string; targetNamespace: string; historyKey: string; admissionKey: string; indexKey?: string }
 type LegacyBundle=SignedMigrationBundle;
@@ -24,6 +25,9 @@ export type QuarantineInput={lease:{id:string;epoch:number;capability:string;con
 type QuarantineObservation={retained:true;provisional:true;sourceNamespace:string;retirementId:string;commitment:string;unresolvedAdmissions:Array<{id:string;epoch:number;kind:string}>;quiescenceVerified:false;externalWriterFenceVerified:false;credentialFenceVerified:false;currentSourceVerified:false;restoreAuthorized:false;importAuthorized:false;activationAuthorized:false};
 interface QuarantineProof {sourceNamespace:string;read(input:{retirementId:string}):Promise<QuarantineObservation>}
 interface LegacyProofs {assertRetiredBound(input:{lease:LegacyInput['lease'];bundle:LegacyBundle}):Promise<void>; observe(input:{retirementId:string;bundle:LegacyBundle}):Promise<{observed:true;unresolvedAdmissions:number;topologyVerified:false;quiescenceVerified:false;externalWriterFenceVerified:false;credentialFenceVerified:false;currentSourceVerified:false;restoreAuthorized:false;importAuthorized:false;activationAuthorized:false}>}
+export type RetiredExportStart={cursor:string;end:number;sourceNamespace:string;retirementId:string;bookmark:string;epoch:number;quarantineCommitment:string;manifestTag:string;unresolvedAdmissions:Array<{id:string;epoch:number;kind:string}>;provisional:true;quiescenceVerified:false;currentSourceVerified:false;topologyVerified:false;archiveInventoryComplete:false;restoreAuthorized:false;activationAuthorized:false};
+interface RetiredCheckpointSource {schedulerObjectId():string;readStart(input:{exportId:string}):Promise<RetiredExportStart>;publicKey?():string;observe?(input:{exportId:string}):Promise<{proof:string;objectId:string;exportId:string;projection:string;importHead:string;preparedSeq:number;preparedHead:string;activationAuthorized:false;restoreAuthorized:false}>}
+export type RetiredCheckpointContext={controlId:string;targetNamespace:string;schedulerObjectId:string;leaseId:string;leaseEpoch:number;contextDigest:string;evidenceDigest:string;seq:number;head:string;admissionSet:string;totalAdmissions:number;sourceNamespace:string;retirementId:string;sourceBookmark:string;sourceEpoch:number;quarantineCommitment:string;manifestTag:string;exportId:string;exportEnd:number;quiescenceVerified:false;activationAuthorized:false};
 function fail(message: string): never { throw new Error(`v2 operations control: ${message}`); }
 function snapshot<T>(input:T):T { try { return structuredClone(input); } catch { return fail('invalid request'); } }
 const ident = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value);
@@ -100,7 +104,7 @@ class V2AdmissionIndex {
  * Its R2 bucket, binding and signing key must be protected independently.
  */
 export class V2OperationsControl {
-  constructor(private storage: AuthorityStorage, private archive: AuthorityArchive, private history: History, private config: Config, private legacy?:LegacyProofs, private quarantine?:QuarantineProof) {
+  constructor(private storage: AuthorityStorage, private archive: AuthorityArchive, private history: History, private config: Config, private legacy?:LegacyProofs, private quarantine?:QuarantineProof, private retiredCheckpoint?:RetiredCheckpointSource) {
     if (!ident(config.controlId) || typeof config.targetNamespace !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(config.targetNamespace)) fail('invalid configuration');
     const historyBytes = decodeKey(config.historyKey), admissionBytes = decodeKey(config.admissionKey);
     if (historyBytes.every((byte, index) => byte === admissionBytes[index])) fail('admission key must be distinct');
@@ -122,7 +126,8 @@ export class V2OperationsControl {
     try { state = JSON.parse(row.state) as State; } catch { return fail('invalid state'); }
     if (!state || !Number.isSafeInteger(state.seq) || state.seq < 0 || !Number.isSafeInteger(state.epoch) || state.epoch < 1 ||
         typeof state.maintenance !== 'boolean' || !Number.isSafeInteger(state.outstanding) || state.outstanding < 0 || !Number.isSafeInteger(state.totalAdmissions) || state.totalAdmissions < state.outstanding || !tagged(state.admissionSet) || (state.indexRoot!==undefined && state.indexRoot!==null && !tagged(state.indexRoot)) || (state.indexRoot===undefined ? state.indexKeyId!==undefined : !tagged(state.indexKeyId)) || (state.indexClaimProtocol!==undefined && state.indexClaimProtocol!==1) || (state.indexCompletionProtocol!==undefined && (state.indexCompletionProtocol!==1 || state.indexClaimProtocol!==1)) || (state.rawQuarantineProtocol!==undefined && state.rawQuarantineProtocol!==1) || !tagged(state.head) || typeof state.lastBody !== 'string' || state.lastBody.length > 32768 ||
-        (state.pending !== null && (!state.pending || !['initialize', 'begin', 'finish', 'cancel', 'pause', 'restore', 'migration', 'migration-evidence', 'legacy-import', 'index-enable', 'compact', 'scheduler-index-claim', 'scheduler-index-complete'].includes(state.pending.kind))) ||
+        (state.retiredCheckpoint!==undefined && (!state.retiredCheckpoint || !['prepared','completed'].includes(state.retiredCheckpoint.phase) || typeof state.retiredCheckpoint.proof!=='string' || state.retiredCheckpoint.proof.length>8192 || (state.retiredCheckpoint.phase==='prepared' ? state.retiredCheckpoint.preparedSeq!==undefined||state.retiredCheckpoint.preparedHead!==undefined : !Number.isSafeInteger(state.retiredCheckpoint.preparedSeq)||!tagged(state.retiredCheckpoint.preparedHead)))) ||
+        (state.pending !== null && (!state.pending || !['initialize', 'begin', 'finish', 'cancel', 'pause', 'restore', 'migration', 'migration-evidence', 'legacy-import', 'index-enable', 'compact', 'scheduler-index-claim', 'scheduler-index-complete','retired-prepare','retired-complete'].includes(state.pending.kind))) ||
         (state.lease !== null && (!state.lease || !ident(state.lease.id) || !Number.isSafeInteger(state.lease.epoch) || state.lease.epoch !== state.epoch ||
           !Number.isSafeInteger(state.lease.revision) || state.lease.revision < 1 || !tagged(state.lease.digest) || !ident(state.lease.anchorId) || (state.lease.kind !== undefined && (state.lease.kind !== 'migration' || !tagged(state.lease.contextDigest ?? '') || !tagged(state.lease.migrationVerifier ?? '') || (state.lease.evidenceDigest !== undefined && !tagged(state.lease.evidenceDigest)) || (state.lease.indexClaim!==undefined && (!state.indexClaimProtocol || !ident(state.lease.indexClaim.id) || !tagged(state.lease.indexClaim.guardTag) || (state.lease.indexClaim.postDigest!==undefined && (!state.indexCompletionProtocol || !tagged(state.lease.indexClaim.postDigest) || !Number.isSafeInteger(state.lease.indexClaim.claimSeq) || state.lease.indexClaim.claimSeq!<1 || !tagged(state.lease.indexClaim.claimHead ?? ''))))))) || !state.maintenance || state.outstanding !== 0))) fail('invalid state');
     return state;
@@ -142,7 +147,7 @@ export class V2OperationsControl {
     this.same(state);
     let fields: unknown;
     try { fields = JSON.parse(state.lastBody); } catch { return fail('invalid current event'); }
-    if (!Array.isArray(fields) || fields.length !== 9 || JSON.stringify(fields) !== state.lastBody || fields[0] !== (state.rawQuarantineProtocol===1?RAW_QUARANTINE_DOMAIN:state.indexCompletionProtocol===1?COMPLETE_DOMAIN:state.indexClaimProtocol===1?APPLY_DOMAIN:state.indexRoot===undefined?DOMAIN:INDEX_DOMAIN) || fields[1] !== this.config.controlId ||
+    if (!Array.isArray(fields) || fields.length !== 9 || JSON.stringify(fields) !== state.lastBody || fields[0] !== (state.retiredCheckpoint?RETIRED_CHECKPOINT_DOMAIN:state.rawQuarantineProtocol===1?RAW_QUARANTINE_DOMAIN:state.indexCompletionProtocol===1?COMPLETE_DOMAIN:state.indexClaimProtocol===1?APPLY_DOMAIN:state.indexRoot===undefined?DOMAIN:INDEX_DOMAIN) || fields[1] !== this.config.controlId ||
         fields[2] !== this.config.targetNamespace || fields[3] !== state.seq || JSON.stringify(fields[7]) !== JSON.stringify(this.summary(state)) ||
         fields[8] !== state.head || await hmac(this.config.historyKey, fields.slice(0, 8)) !== state.head || this.outstanding() !== state.outstanding || this.totalAdmissions() !== state.totalAdmissions) fail('current event differs');
     if (!await this.readExact(this.key(state.seq), state.lastBody)) fail('journal rollback or missing event');
@@ -192,7 +197,7 @@ export class V2OperationsControl {
     if(next.length>MAX_ADMISSION_ROWS || encoder.encode(JSON.stringify(next)).byteLength>MAX_ADMISSION_BYTES) fail('admission set exceeds bound');
     return next;
   }
-  private summary(state: State): unknown[] { return [state.epoch, state.maintenance, state.outstanding, state.totalAdmissions, state.lease, state.admissionSet,...(state.indexRoot===undefined?[]:[state.indexRoot,state.indexKeyId]),...(state.indexClaimProtocol===1?[1]:[]),...(state.indexCompletionProtocol===1?[1]:[]),...(state.rawQuarantineProtocol===1?[1]:[])]; }
+  private summary(state: State): unknown[] { return [state.epoch, state.maintenance, state.outstanding, state.totalAdmissions, state.lease, state.admissionSet,...(state.indexRoot===undefined?[]:[state.indexRoot,state.indexKeyId]),...(state.indexClaimProtocol===1?[1]:[]),...(state.indexCompletionProtocol===1?[1]:[]),...(state.rawQuarantineProtocol===1?[1]:[]),...(state.retiredCheckpoint?[state.retiredCheckpoint]:[])]; }
   private async verifier(owner: string, input: SchedulerAdmission): Promise<string> {
     return hmac(this.config.admissionKey, ['cygnus.v2-operations.admission-verifier.v1', this.config.controlId, owner, input.kind, input.id, input.epoch, input.capability]);
   }
@@ -219,6 +224,8 @@ export class V2OperationsControl {
     else if (action.kind === 'migration-evidence') next.lease = { ...next.lease!, evidenceDigest:action.evidenceDigest! };
     else if(action.kind==='scheduler-index-claim'){next.indexClaimProtocol=1;next.lease={...next.lease!,indexClaim:{id:action.indexClaimId!,guardTag:action.indexGuardTag!}};}
     else if(action.kind==='scheduler-index-complete'){next.indexCompletionProtocol=1;next.lease={...next.lease!,indexClaim:{...next.lease!.indexClaim!,postDigest:action.indexPostDigest!,claimSeq:action.indexClaimSeq!,claimHead:action.indexClaimHead!}};}
+    else if(action.kind==='retired-prepare')next.retiredCheckpoint={proof:action.checkpointProof!,phase:'prepared'};
+    else if(action.kind==='retired-complete')next.retiredCheckpoint={proof:action.checkpointProof!,phase:'completed',preparedSeq:action.baseSeq!,preparedHead:action.baseHead!};
     return next;
   }
   private async createExact(key: string, body: string): Promise<void> {
@@ -262,7 +269,12 @@ export class V2OperationsControl {
     this.storage.transactionSync(() => { this.same(state!); this.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1', JSON.stringify({ ...state!, pending: null })); });
   }
   private validateAction(state: State, action: Action): void {
-    if (action.kind === 'begin') {
+    if(state.retiredCheckpoint && action.kind!=='retired-complete')fail('retired checkpoint fenced');
+    if(action.kind==='retired-prepare') {
+      if(state.retiredCheckpoint || !state.maintenance || state.outstanding!==0 || state.lease?.kind!=='migration' || state.lease.indexClaim!==undefined || state.lease.id!==action.id || state.lease.epoch!==action.admissionEpoch || state.lease.contextDigest!==action.contextDigest || state.lease.evidenceDigest!==action.evidenceDigest || state.seq!==action.baseSeq || state.head!==action.baseHead || state.admissionSet!==action.checkpointAdmissionSet || typeof action.checkpointProof!=='string' || action.checkpointProof.length>8192)fail('retired prepare unavailable');
+    } else if(action.kind==='retired-complete') {
+      if(state.retiredCheckpoint?.phase!=='prepared' || state.retiredCheckpoint.proof!==action.checkpointProof || !state.maintenance || state.outstanding!==0 || state.lease?.kind!=='migration' || state.lease.id!==action.id || state.lease.epoch!==action.admissionEpoch || state.lease.contextDigest!==action.contextDigest || state.lease.evidenceDigest!==action.evidenceDigest || state.seq!==action.baseSeq || state.head!==action.baseHead || state.admissionSet!==action.checkpointAdmissionSet)fail('retired completion unavailable');
+    } else if (action.kind === 'begin') {
       if (state.maintenance || state.lease || state.outstanding !== 0 || this.outstanding() !== 0 || !Number.isSafeInteger(state.outstanding + 1) || !Number.isSafeInteger(state.totalAdmissions + 1) ||
           !ident(action.id) || !ownerKindValid(action.owner, action.admissionKind) || action.admissionEpoch !== state.epoch || !tagged(action.verifier ?? '') ||
           this.storage.sql.exec('SELECT id FROM v2_control_admissions WHERE id=?', action.id).toArray().length) fail('admission unavailable');
@@ -341,7 +353,7 @@ export class V2OperationsControl {
     projected.admissionSet = await this.admissionCommitment(nextRows);
     this.same(state);
     if (JSON.stringify(this.admissionRows()) !== JSON.stringify(rows)) fail('admission set changed');
-    const fields = [projected.rawQuarantineProtocol===1?RAW_QUARANTINE_DOMAIN:projected.indexCompletionProtocol===1?COMPLETE_DOMAIN:projected.indexClaimProtocol===1?APPLY_DOMAIN:projected.indexRoot===undefined?DOMAIN:INDEX_DOMAIN, this.config.controlId, this.config.targetNamespace, state.seq + 1, state.head, action.kind, action, this.summary(projected)];
+    const fields = [projected.retiredCheckpoint?RETIRED_CHECKPOINT_DOMAIN:projected.rawQuarantineProtocol===1?RAW_QUARANTINE_DOMAIN:projected.indexCompletionProtocol===1?COMPLETE_DOMAIN:projected.indexClaimProtocol===1?APPLY_DOMAIN:projected.indexRoot===undefined?DOMAIN:INDEX_DOMAIN, this.config.controlId, this.config.targetNamespace, state.seq + 1, state.head, action.kind, action, this.summary(projected)];
     const digest = await hmac(this.config.historyKey, fields), body = JSON.stringify([...fields, digest]);
     await this.createExact(this.key(state.seq + 1), body);
     if (await this.archive.head(this.key(state.seq + 2))) fail('control rollback detected');
@@ -783,6 +795,103 @@ export class V2OperationsControl {
     return {matched:true,quiescenceVerified:false,activationAuthorized:false};
   }
 
+  /** Read-only checkpoint context. This is not a source-drain or release proof. */
+  async captureRetiredCheckpointContext(source:{lease:QuarantineInput['lease'];exportId:string}):Promise<RetiredCheckpointContext> {
+    const input=snapshot(source),binding=this.retiredCheckpoint;
+    if(!binding || !input || !input.lease || !ident(input.lease.id) || !Number.isSafeInteger(input.lease.epoch) || input.lease.epoch<1 || !capabilityPattern.test(input.lease.capability) || !tagged(input.lease.contextDigest) || !tagged(input.lease.evidenceDigest) || typeof input.exportId!=='string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(input.exportId)) fail('retired checkpoint unavailable');
+    const schedulerObjectId=binding.schedulerObjectId();if(typeof schedulerObjectId!=='string'||!/^[0-9a-f]{64}$/.test(schedulerObjectId))fail('retired checkpoint unavailable');
+    const read=async()=>{
+      const item=snapshot(await binding.readStart({exportId:input.exportId}));
+      if(!item || typeof item.cursor!=='string' || !item.cursor || !Number.isSafeInteger(item.end) || item.end<0 || item.end>4096 || !this.quarantine || item.sourceNamespace!==this.quarantine.sourceNamespace || typeof item.retirementId!=='string' || !/^[0-9a-f-]{36}$/i.test(item.retirementId) || typeof item.bookmark!=='string' || !item.bookmark || item.bookmark.length>1024 || !Number.isSafeInteger(item.epoch) || item.epoch<1 || !tagged(item.quarantineCommitment) || !tagged(item.manifestTag) || !Array.isArray(item.unresolvedAdmissions) || item.unresolvedAdmissions.length<1 || item.unresolvedAdmissions.length>100 || item.provisional!==true || item.quiescenceVerified!==false || item.currentSourceVerified!==false || item.topologyVerified!==false || item.archiveInventoryComplete!==false || item.restoreAuthorized!==false || item.activationAuthorized!==false) fail('retired checkpoint export unavailable');
+      return item;
+    };
+    // readStart authenticates a retained sealed export. This is one sampled
+    // observation; prepare later competes on its exact journal head. Export
+    // immutability and old-binary/PITR fencing are independent prerequisites.
+    const first=await read();
+    const state=this.read();if(!state || state.pending || state.lease?.kind!=='migration' || state.lease.id!==input.lease.id || state.lease.epoch!==input.lease.epoch || state.lease.contextDigest!==input.lease.contextDigest || state.lease.evidenceDigest!==input.lease.evidenceDigest) fail('retired checkpoint lease unavailable');
+    const rows=await this.stable(state);
+    await this.assertQuarantineImported({lease:input.lease,retirementId:first.retirementId,sourceNamespace:first.sourceNamespace,targetNamespace:this.config.targetNamespace,commitment:first.quarantineCommitment,unresolvedAdmissions:first.unresolvedAdmissions});
+    this.sameRows(state,rows);
+    if(binding.schedulerObjectId()!==schedulerObjectId)fail('retired checkpoint export changed');
+    return {controlId:this.config.controlId,targetNamespace:this.config.targetNamespace,schedulerObjectId,leaseId:state.lease.id,leaseEpoch:state.lease.epoch,contextDigest:state.lease.contextDigest!,evidenceDigest:state.lease.evidenceDigest!,seq:state.seq,head:state.head,admissionSet:state.admissionSet,totalAdmissions:state.totalAdmissions,sourceNamespace:first.sourceNamespace,retirementId:first.retirementId,sourceBookmark:first.bookmark,sourceEpoch:first.epoch,quarantineCommitment:first.quarantineCommitment,manifestTag:first.manifestTag,exportId:input.exportId,exportEnd:first.end,quiescenceVerified:false,activationAuthorized:false};
+  }
+
+  private async retiredProof(proof:string):Promise<unknown[]> {
+    if(typeof proof!=='string'||proof.length>8192||!this.retiredCheckpoint?.publicKey)fail('retired proof unavailable');
+    let fields:unknown;try{fields=JSON.parse(proof);}catch{return fail('retired proof invalid');}
+    if(!Array.isArray(fields)||fields.length!==9||JSON.stringify(fields)!==proof||fields[0]!=='cygnus.retired-scheduler.checkpoint.v1'||typeof fields[1]!=='string'||fields[1]!==this.retiredCheckpoint.schedulerObjectId()||typeof fields[2]!=='string'||!fields[3]||typeof fields[3]!=='object'||!tagged(fields[4])||!tagged(fields[5])||typeof fields[6]!=='string'||!Number.isSafeInteger(fields[7])||typeof fields[8]!=='string'||!/^ecdsa-p256-sha256:[0-9a-f]{128}$/.test(fields[8]))fail('retired proof invalid');
+    try {const encoded=this.retiredCheckpoint.publicKey(),raw=atob(encoded);if(btoa(raw)!==encoded)fail('retired proof key invalid');const key=await crypto.subtle.importKey('spki',Uint8Array.from(raw,c=>c.charCodeAt(0)),{name:'ECDSA',namedCurve:'P-256'},false,['verify']);const sig=Uint8Array.from(fields[8].slice(18).match(/../g)!,x=>parseInt(x,16));if(!await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},key,sig,encoder.encode(JSON.stringify(fields.slice(0,8)))))fail('retired proof invalid');} catch{return fail('retired proof unavailable');}
+    return fields;
+  }
+  private async assertPendingRetired(state:State,lease:QuarantineInput['lease']):Promise<void> {
+    if(!state.maintenance||state.outstanding!==0||state.lease?.kind!=='migration'||state.lease.id!==lease.id||state.lease.epoch!==lease.epoch||state.lease.contextDigest!==lease.contextDigest||state.lease.evidenceDigest!==lease.evidenceDigest)fail('retired lease unavailable');
+    const fields=['cygnus.v2-operations.migration-lease.v1',this.config.controlId,this.config.targetNamespace,lease.id,lease.epoch,lease.capability,lease.contextDigest];
+    if(!await verifyHmac(this.config.admissionKey,fields,state.lease.migrationVerifier!))fail('retired lease unavailable');
+    const rows=await this.verifyCurrent(state),history=await this.history.current();
+    if(!history||history.restoreAuthorized!==false||history.revision!==state.lease.revision||history.digest!==state.lease.digest||history.anchorId!==state.lease.anchorId)fail('history changed');this.sameRows(state,rows);
+  }
+  async assertRetiredPrepared(input:{lease:QuarantineInput['lease'];proof:string}):Promise<{prepared:true;seq:number;head:string;proof:string;activationAuthorized:false;restoreAuthorized:false}> {
+    input=snapshot(input);if(!input||!input.lease)fail('retired prepare unavailable');await this.retiredProof(input.proof);await this.assertMigrationEvidence(input.lease);const state=this.read();
+    if(!state||state.pending||state.retiredCheckpoint?.phase!=='prepared'||state.retiredCheckpoint.proof!==input.proof)fail('retired prepare unavailable');this.same(state);
+    return {prepared:true,seq:state.seq,head:state.head,proof:input.proof,activationAuthorized:false,restoreAuthorized:false};
+  }
+  async prepareRetiredCheckpoint(input:{lease:QuarantineInput['lease'];proof:string}):Promise<{prepared:true;seq:number;head:string;proof:string;activationAuthorized:false;restoreAuthorized:false}> {
+    input=snapshot(input);if(!input||!input.lease)fail('retired prepare unavailable');const proof=await this.retiredProof(input.proof),context=proof[3] as RetiredCheckpointContext;
+    if(proof[2]!==context.exportId||proof[1]!==context.schedulerObjectId)fail('retired proof differs');
+    let state=this.read();if(!state)fail('retired prepare unavailable');
+    if(state.retiredCheckpoint?.phase==='prepared')return this.assertRetiredPrepared(input);
+    const action:Action={kind:'retired-prepare',id:input.lease.id,admissionEpoch:input.lease.epoch,contextDigest:input.lease.contextDigest,evidenceDigest:input.lease.evidenceDigest,baseSeq:context.seq,baseHead:context.head,checkpointAdmissionSet:context.admissionSet,checkpointProof:input.proof};
+    if(state.pending){if(JSON.stringify(state.pending)!==JSON.stringify(action))fail('retired prepare pending differs');await this.assertPendingRetired(state,input.lease);}
+    else {const actual=await this.captureRetiredCheckpointContext({lease:input.lease,exportId:context.exportId});if(JSON.stringify(actual)!==JSON.stringify(context))fail('retired context differs');}
+    state=await this.advance(action);this.same(state);return this.assertRetiredPrepared(input);
+  }
+  async completeRetiredCheckpoint(input:{lease:QuarantineInput['lease'];exportId:string}):Promise<{completed:true;seq:number;head:string;activationAuthorized:false;restoreAuthorized:false}> {
+    input=snapshot(input);if(!input||!input.lease||!this.retiredCheckpoint?.observe)fail('retired completion unavailable');let state=this.read();if(!state||!state.retiredCheckpoint)fail('retired completion unavailable');const proof=state.retiredCheckpoint.proof,fields=await this.retiredProof(proof);
+    if(fields[2]!==input.exportId)fail('retired completion unavailable');
+    const preparedSeq=state.retiredCheckpoint.phase==='prepared'?state.seq:state.retiredCheckpoint.preparedSeq,preparedHead=state.retiredCheckpoint.phase==='prepared'?state.head:state.retiredCheckpoint.preparedHead;
+    const seal=await this.retiredCheckpoint.observe({exportId:input.exportId});if(!seal||seal.proof!==proof||seal.objectId!==fields[1]||seal.exportId!==fields[2]||seal.projection!==fields[4]||seal.importHead!==fields[5]||seal.preparedSeq!==preparedSeq||seal.preparedHead!==preparedHead||seal.activationAuthorized!==false||seal.restoreAuthorized!==false)fail('retired seal differs');
+    if(state.pending)await this.assertPendingRetired(state,input.lease);else await this.assertMigrationEvidence(input.lease);this.same(state);
+    if(state.retiredCheckpoint.phase==='completed'){
+      await this.assertRetiredPrepareEvent(state,input.lease,fields[3] as RetiredCheckpointContext);
+      this.same(state);
+      return {completed:true,seq:state.seq,head:state.head,activationAuthorized:false,restoreAuthorized:false};
+    }
+    const action:Action={kind:'retired-complete',id:input.lease.id,admissionEpoch:input.lease.epoch,contextDigest:input.lease.contextDigest,evidenceDigest:input.lease.evidenceDigest,baseSeq:state.seq,baseHead:state.head,checkpointAdmissionSet:state.admissionSet,checkpointProof:proof};
+    if(state.pending&&JSON.stringify(state.pending)!==JSON.stringify(action))fail('retired completion pending differs');
+    state=await this.advance(action);const again=await this.retiredCheckpoint.observe({exportId:input.exportId});if(JSON.stringify(again)!==JSON.stringify(seal))fail('retired seal changed');await this.assertMigrationEvidence(input.lease);await this.assertRetiredPrepareEvent(state,input.lease,fields[3] as RetiredCheckpointContext);this.same(state);
+    return {completed:true,seq:state.seq,head:state.head,activationAuthorized:false,restoreAuthorized:false};
+  }
+  /** Check the independently retained predecessor, not just its digest in the final event. */
+  private async assertRetiredPrepareEvent(state:State,lease:QuarantineInput['lease'],context:RetiredCheckpointContext):Promise<void> {
+    const checkpoint=state.retiredCheckpoint;
+    if(!checkpoint || checkpoint.phase!=='completed' || !Number.isSafeInteger(checkpoint.preparedSeq) || !tagged(checkpoint.preparedHead) || context.seq+1!==checkpoint.preparedSeq) fail('retired prepared event unavailable');
+    const object=await this.archive.get(this.key(checkpoint.preparedSeq!));
+    if(!object || !Number.isSafeInteger(object.size) || object.size<1 || object.size>32768) fail('retired prepared event unavailable');
+    const body=await object.text();if(encoder.encode(body).byteLength!==object.size)fail('retired prepared event invalid');
+    let prepared:unknown;try{prepared=JSON.parse(body);}catch{return fail('retired prepared event invalid');}
+    const action:Action={kind:'retired-prepare',id:lease.id,admissionEpoch:lease.epoch,contextDigest:lease.contextDigest,evidenceDigest:lease.evidenceDigest,baseSeq:context.seq,baseHead:context.head,checkpointAdmissionSet:context.admissionSet,checkpointProof:checkpoint.proof};
+    const projected:State={...state,retiredCheckpoint:{proof:checkpoint.proof,phase:'prepared'}};
+    if(!Array.isArray(prepared)||prepared.length!==9||JSON.stringify(prepared)!==body||prepared[0]!==RETIRED_CHECKPOINT_DOMAIN||prepared[1]!==this.config.controlId||prepared[2]!==this.config.targetNamespace||prepared[3]!==checkpoint.preparedSeq||prepared[4]!==context.head||prepared[5]!=='retired-prepare'||JSON.stringify(prepared[6])!==JSON.stringify(action)||JSON.stringify(prepared[7])!==JSON.stringify(this.summary(projected))||prepared[8]!==checkpoint.preparedHead||!await verifyHmac(this.config.historyKey,prepared.slice(0,8),checkpoint.preparedHead!))fail('retired prepared event differs');
+    this.same(state);
+  }
+  /** Independent read-only observation; never releases or activates the gate. */
+  async observeRetiredCheckpointFinal(source:{lease:QuarantineInput['lease'];exportId:string}):Promise<{completed:true;seq:number;head:string;proof:string;objectId:string;exportId:string;projection:string;importHead:string;preparedSeq:number;preparedHead:string;activationAuthorized:false;restoreAuthorized:false}> {
+    const input=snapshot(source),binding=this.retiredCheckpoint;
+    if(!input||!input.lease||!binding?.observe||typeof input.exportId!=='string')fail('retired final unavailable');
+    const state=this.read(),checkpoint=state?.retiredCheckpoint;
+    if(!state||state.pending||checkpoint?.phase!=='completed'||!Number.isSafeInteger(checkpoint.preparedSeq)||!tagged(checkpoint.preparedHead)||state.seq!==checkpoint.preparedSeq!+1)fail('retired final unavailable');
+    const receipt=await this.retiredProof(checkpoint.proof),context=receipt[3] as RetiredCheckpointContext;
+    if(receipt[2]!==input.exportId||receipt[1]!==context.schedulerObjectId||context.exportId!==input.exportId||context.seq+1!==checkpoint.preparedSeq||context.controlId!==this.config.controlId||context.targetNamespace!==this.config.targetNamespace||context.leaseId!==input.lease.id||context.leaseEpoch!==input.lease.epoch||context.contextDigest!==input.lease.contextDigest||context.evidenceDigest!==input.lease.evidenceDigest||context.admissionSet!==state.admissionSet||context.totalAdmissions!==state.totalAdmissions||context.quiescenceVerified!==false||context.activationAuthorized!==false)fail('retired final proof differs');
+    let event:unknown;try{event=JSON.parse(state.lastBody);}catch{return fail('retired final event invalid');}
+    if(!Array.isArray(event)||event[0]!==RETIRED_CHECKPOINT_DOMAIN||event[5]!=='retired-complete'||!event[6]||event[6].kind!=='retired-complete'||event[6].checkpointProof!==checkpoint.proof||event[6].id!==input.lease.id||event[6].admissionEpoch!==input.lease.epoch||event[6].contextDigest!==input.lease.contextDigest||event[6].evidenceDigest!==input.lease.evidenceDigest||event[6].checkpointAdmissionSet!==state.admissionSet||event[6].baseSeq!==checkpoint.preparedSeq||event[6].baseHead!==checkpoint.preparedHead||event[4]!==checkpoint.preparedHead)fail('retired final event differs');
+    await this.assertRetiredPrepareEvent(state,input.lease,context);
+    const seal=snapshot(await binding.observe({exportId:input.exportId}));
+    if(!seal||seal.proof!==checkpoint.proof||seal.objectId!==receipt[1]||seal.exportId!==receipt[2]||seal.projection!==receipt[4]||seal.importHead!==receipt[5]||seal.preparedSeq!==checkpoint.preparedSeq||seal.preparedHead!==checkpoint.preparedHead||seal.activationAuthorized!==false||seal.restoreAuthorized!==false)fail('retired final seal differs');
+    await this.assertMigrationEvidence(input.lease);await this.assertRetiredPrepareEvent(state,input.lease,context);this.same(state);
+    if(binding.schedulerObjectId()!==receipt[1])fail('retired final target changed');
+    return {completed:true,seq:state.seq,head:state.head,proof:checkpoint.proof,objectId:seal.objectId,exportId:seal.exportId,projection:seal.projection,importHead:seal.importHead,preparedSeq:seal.preparedSeq,preparedHead:seal.preparedHead,activationAuthorized:false,restoreAuthorized:false};
+  }
   async acquireRestore(input: { id: string; expectedRevision: number; expectedDigest: string }): Promise<Lease> {
     input=snapshot(input);
     if (!input || !ident(input.id) || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1 || !tagged(input.expectedDigest)) fail('invalid restore request');

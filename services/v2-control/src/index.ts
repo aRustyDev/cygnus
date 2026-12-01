@@ -1,5 +1,5 @@
 import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
-import { V2OperationsControl, type SchedulerAdmission, type QuarantineInput } from '../../shared/v2-operations-control';
+import { V2OperationsControl, type SchedulerAdmission, type QuarantineInput, type RetiredExportStart } from '../../shared/v2-operations-control';
 import type { SignedMigrationBundle } from '../../ledger-v2/src/migration-signer';
 type LegacyInput={lease:{id:string;epoch:number;capability:string};bundle:SignedMigrationBundle;retirementId:string;offset:number};
 
@@ -7,6 +7,7 @@ interface Env {
   CONTROL: DurableObjectNamespace<ControlState>; CONTROL_ARCHIVE: R2Bucket; CONTROL_ID: string; TARGET_NAMESPACE: string; HISTORY_KEY: string; ADMISSION_KEY: string; ADMISSION_INDEX_KEY:string; ADMISSION_COMPACTION_ENABLED:string;
   QUARANTINE_IMPORT_ENABLED:string; QUARANTINE_SOURCE_NAMESPACE:string; QUARANTINE_WITNESS:{read(input:{retirementId:string}):Promise<{retained:true;provisional:true;sourceNamespace:string;retirementId:string;commitment:string;unresolvedAdmissions:Array<{id:string;epoch:number;kind:string}>;quiescenceVerified:false;externalWriterFenceVerified:false;credentialFenceVerified:false;currentSourceVerified:false;restoreAuthorized:false;importAuthorized:false;activationAuthorized:false}>};
   HISTORY: { current(): Promise<{ revision: number; digest: string; anchorId: string; restoreAuthorized: false }> };
+  RETIRED_CHECKPOINT_ENABLED:string; RETIRED_CHECKPOINT_SCHEDULER_ID:string; RETIRED_CHECKPOINT_PUBLIC_KEY:string; RETIRED_CHECKPOINT_EXPORT:{readStart(input:{exportId:string}):Promise<RetiredExportStart>}; RETIRED_CHECKPOINT_SEAL:{observe(input:{exportId:string}):Promise<{proof:string;objectId:string;exportId:string;projection:string;importHead:string;preparedSeq:number;preparedHead:string;activationAuthorized:false;restoreAuthorized:false}>};
   RETIRED_PROOF:{assertRetiredBound(input:{lease:LegacyInput['lease'];bundle:SignedMigrationBundle}):Promise<void>};
   RETIREMENT_WITNESS:{observe(input:{retirementId:string;bundle:SignedMigrationBundle}):Promise<{observed:true;unresolvedAdmissions:number;topologyVerified:false;quiescenceVerified:false;externalWriterFenceVerified:false;credentialFenceVerified:false;currentSourceVerified:false;restoreAuthorized:false;importAuthorized:false;activationAuthorized:false}>};
 }
@@ -17,7 +18,8 @@ export class ControlState extends DurableObject<Env> {
     this.#control = new V2OperationsControl(ctx.storage, env.CONTROL_ARCHIVE, env.HISTORY,
       { controlId: env.CONTROL_ID, targetNamespace: env.TARGET_NAMESPACE, historyKey: env.HISTORY_KEY, admissionKey: env.ADMISSION_KEY, indexKey: env.ADMISSION_INDEX_KEY },
       {assertRetiredBound:input=>env.RETIRED_PROOF.assertRetiredBound(input),observe:input=>env.RETIREMENT_WITNESS.observe(input)},
-      {sourceNamespace:env.QUARANTINE_SOURCE_NAMESPACE,read:input=>env.QUARANTINE_WITNESS.read(input)});
+      {sourceNamespace:env.QUARANTINE_SOURCE_NAMESPACE,read:input=>env.QUARANTINE_WITNESS.read(input)},
+      {schedulerObjectId:()=>env.RETIRED_CHECKPOINT_SCHEDULER_ID,readStart:input=>env.RETIRED_CHECKPOINT_EXPORT.readStart(input),publicKey:()=>env.RETIRED_CHECKPOINT_PUBLIC_KEY,observe:input=>env.RETIRED_CHECKPOINT_SEAL.observe(input)});
   }
   bootstrap() { return this.#control.bootstrap(); }
   enableAdmissionIndex(){if(this.env.ADMISSION_COMPACTION_ENABLED!=='true')throw Error('admission compaction disabled');return this.#control.enableAdmissionIndex();}
@@ -70,6 +72,11 @@ export class ControlState extends DurableObject<Env> {
   importLegacyAdmissions(input:LegacyInput) { return this.#control.importLegacyAdmissions(input); }
   importQuarantinedAdmissions(input:QuarantineInput){if(this.env.QUARANTINE_IMPORT_ENABLED!=='true')throw Error('quarantine import disabled');return this.#control.importQuarantinedAdmissions(input);}
   assertQuarantineImported(input:Parameters<V2OperationsControl['assertQuarantineImported']>[0]){if(this.env.QUARANTINE_IMPORT_ENABLED!=='true')throw Error('quarantine import disabled');return this.#control.assertQuarantineImported(input);}
+  captureRetiredCheckpointContext(input:Parameters<V2OperationsControl['captureRetiredCheckpointContext']>[0]){if(this.env.RETIRED_CHECKPOINT_ENABLED!=='true')throw Error('retired checkpoint disabled');return this.#control.captureRetiredCheckpointContext(input);}
+  prepareRetiredCheckpoint(input:Parameters<V2OperationsControl['prepareRetiredCheckpoint']>[0]){if(this.env.RETIRED_CHECKPOINT_ENABLED!=='true')throw Error('retired checkpoint disabled');return this.#control.prepareRetiredCheckpoint(input);}
+  assertRetiredPrepared(input:Parameters<V2OperationsControl['assertRetiredPrepared']>[0]){if(this.env.RETIRED_CHECKPOINT_ENABLED!=='true')throw Error('retired checkpoint disabled');return this.#control.assertRetiredPrepared(input);}
+  completeRetiredCheckpoint(input:Parameters<V2OperationsControl['completeRetiredCheckpoint']>[0]){if(this.env.RETIRED_CHECKPOINT_ENABLED!=='true')throw Error('retired checkpoint disabled');return this.#control.completeRetiredCheckpoint(input);}
+  observeRetiredCheckpointFinal(input:Parameters<V2OperationsControl['observeRetiredCheckpointFinal']>[0]){if(this.env.RETIRED_CHECKPOINT_ENABLED!=='true')throw Error('retired checkpoint disabled');return this.#control.observeRetiredCheckpointFinal(input);}
   reconcileMigrationEvidence(input: {id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}) { return this.#control.reconcileMigrationEvidence(input); }
   acquireRestore(input: { id: string; expectedRevision: number; expectedDigest: string }) { return this.#control.acquireRestore(input); }
   assertRestore(input: { id: string; epoch: number }) { return this.#control.assertRestore(input); }
@@ -78,6 +85,20 @@ export class ControlState extends DurableObject<Env> {
 export class V2QuarantineImport extends WorkerEntrypoint<Env>{
   import(input:QuarantineInput){return this.env.CONTROL.getByName('control').importQuarantinedAdmissions(input);}
   assertImported(input:Parameters<V2OperationsControl['assertQuarantineImported']>[0]){return this.env.CONTROL.getByName('control').assertQuarantineImported(input);}
+}
+/** Private verifier-only context; it never releases the migration lease. */
+export class V2RetiredCheckpointContext extends WorkerEntrypoint<Env>{
+  context(input:Parameters<V2OperationsControl['captureRetiredCheckpointContext']>[0]){return this.env.CONTROL.getByName('control').captureRetiredCheckpointContext(input);}
+}
+export class V2RetiredCheckpointPrepared extends WorkerEntrypoint<Env>{
+  assert(input:Parameters<V2OperationsControl['assertRetiredPrepared']>[0]){return this.env.CONTROL.getByName('control').assertRetiredPrepared(input);}
+}
+export class V2RetiredCheckpointFinal extends WorkerEntrypoint<Env>{
+  observe(input:Parameters<V2OperationsControl['observeRetiredCheckpointFinal']>[0]){return this.env.CONTROL.getByName('control').observeRetiredCheckpointFinal(input);}
+}
+export class V2RetiredCheckpointAdmin extends WorkerEntrypoint<Env>{
+  prepare(input:Parameters<V2OperationsControl['prepareRetiredCheckpoint']>[0]){return this.env.CONTROL.getByName('control').prepareRetiredCheckpoint(input);}
+  complete(input:Parameters<V2OperationsControl['completeRetiredCheckpoint']>[0]){return this.env.CONTROL.getByName('control').completeRetiredCheckpoint(input);}
 }
 /** Restricted maintenance capability. It never activates or releases a lease. */
 export class V2AdmissionCompactor extends WorkerEntrypoint<Env>{

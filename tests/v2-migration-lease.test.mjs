@@ -528,6 +528,36 @@ test('held target lease imports thirteen authenticated quarantine tombstones, re
   await assert.rejects(gate.compactAdmission({id:'z'}),/compaction unavailable/);
   const finalControl=JSON.parse(targetStorage.db.prepare('SELECT state FROM v2_control WHERE id=1').get().state);
   assert.equal(finalControl.rawQuarantineProtocol,1);assert.equal(JSON.parse(finalControl.lastBody)[0],'cygnus.v2-operations.control-event.v6-raw-quarantine');
+  // The checkpoint context is a capability-checked observation of the held
+  // lease and complete imported quarantine, not a drain or release proof.
+  const exportId='33333333-3333-4333-8333-333333333333',quarantine=await qproof.read({retirementId});
+  const sourceObservation=await source.observe({id:retirementId});
+  const start={cursor:'sealed-cursor',end:2,sourceNamespace:quarantine.sourceNamespace,retirementId,bookmark:sourceObservation.bookmark,epoch:sourceObservation.epoch,quarantineCommitment:quarantine.commitment,manifestTag:'hmac-sha256:v2:'+'d'.repeat(64),unresolvedAdmissions:quarantine.unresolvedAdmissions,provisional:true,quiescenceVerified:false,currentSourceVerified:false,topologyVerified:false,archiveInventoryComplete:false,restoreAuthorized:false,activationAuthorized:false};
+  let exportValue=start,pin='1'.repeat(64),calls=0;
+  const checkpoint={schedulerObjectId:()=>pin,async readStart(input){assert.equal(input.exportId,exportId);calls++;return exportValue;}};
+  const observer=new V2OperationsControl(targetStorage,targetArchive,history,targetConfig,legacy,qproof,checkpoint);
+  const beforeRead=targetStorage.db.prepare('SELECT state FROM v2_control').get().state,archiveBefore=[...targetArchive.map];
+  const context=await observer.captureRetiredCheckpointContext({lease,exportId});
+  assert.deepEqual(context,{controlId:targetConfig.controlId,targetNamespace:targetConfig.targetNamespace,schedulerObjectId:pin,leaseId:lease.id,leaseEpoch:lease.epoch,contextDigest:lease.contextDigest,evidenceDigest:lease.evidenceDigest,seq:finalControl.seq,head:finalControl.head,admissionSet:finalControl.admissionSet,totalAdmissions:13,sourceNamespace:start.sourceNamespace,retirementId,sourceBookmark:start.bookmark,sourceEpoch:start.epoch,quarantineCommitment:start.quarantineCommitment,manifestTag:start.manifestTag,exportId,exportEnd:2,quiescenceVerified:false,activationAuthorized:false});
+  assert.equal(targetStorage.db.prepare('SELECT state FROM v2_control').get().state,beforeRead);assert.deepEqual([...targetArchive.map],archiveBefore);
+  assert(!JSON.stringify(context).includes(lease.capability));assert(!JSON.stringify(context).includes(legacyIds[0]));
+  await assert.rejects(observer.captureRetiredCheckpointContext({lease:{...lease,capability:'cap:v1:'+'d'.repeat(64)},exportId}));
+  await assert.rejects(observer.captureRetiredCheckpointContext({lease:{...lease,evidenceDigest:'hmac-sha256:v2:'+'d'.repeat(64)},exportId}));
+  exportValue={...start,unresolvedAdmissions:start.unresolvedAdmissions.slice(1)};await assert.rejects(observer.captureRetiredCheckpointContext({lease,exportId}));
+  exportValue={...start,sourceNamespace:'sha256:'+'f'.repeat(64)};await assert.rejects(observer.captureRetiredCheckpointContext({lease,exportId}));
+  exportValue={...start,activationAuthorized:true};await assert.rejects(observer.captureRetiredCheckpointContext({lease,exportId}));
+  exportValue=start;calls=0;await observer.captureRetiredCheckpointContext({lease,exportId});assert.equal(calls,1);
+  // Interrupt the witness read with changes to the independently checked
+  // pin, history and local rows. No mixed observation may be returned.
+  qproof.read=async x=>{const result=await readQuarantine(x);pin='2'.repeat(64);return result;};
+  await assert.rejects(observer.captureRetiredCheckpointContext({lease,exportId}),/export changed/);pin='1'.repeat(64);
+  qproof.read=async x=>{const result=await readQuarantine(x);targetStorage.db.prepare("UPDATE v2_control_admissions SET kind='changed' WHERE id='z'").run();return result;};
+  await assert.rejects(observer.captureRetiredCheckpointContext({lease,exportId}));targetStorage.db.prepare("UPDATE v2_control_admissions SET kind='old-writer' WHERE id='z'").run();
+  const currentHistory=history.current;let historyCalls=0;
+  history.current=async()=>{historyCalls++;const result=await currentHistory();return historyCalls===2?{...result,digest:'hmac-sha256:v2:'+'0'.repeat(64)}:result;};
+  qproof.read=readQuarantine;await assert.rejects(observer.captureRetiredCheckpointContext({lease,exportId}),/history changed/);history.current=currentHistory;
+  pin='invalid';await assert.rejects(observer.captureRetiredCheckpointContext({lease,exportId}));pin='1'.repeat(64);
+  const noExporter=new V2OperationsControl(targetStorage,targetArchive,history,targetConfig,legacy,qproof);await assert.rejects(noExporter.captureRetiredCheckpointContext({lease,exportId}));
   assert.deepEqual(targetStorage.db.prepare("SELECT id,kind FROM v2_control_admissions WHERE owner='legacy-v1-quarantine' ORDER BY id COLLATE BINARY").all().map(r=>({...r})),ids.map(id=>({id,kind:id===f.config.sourceLease.id?'scheduler-history-recovery':id==='\uFEFFleading-id'?'\uFEFFold-writer':'old-writer'})));
   // The immediately previous binary cannot interpret unrestricted legacy rows.
   const previousSource=await loadText('./fixtures/v2-operations-control-before-raw-quarantine.ts'),{V2OperationsControl:PreviousControl}=await import(url(compile(previousSource)));
@@ -543,10 +573,112 @@ test('held target lease imports thirteen authenticated quarantine tombstones, re
   await assert.rejects(read({retirementId},journal,{...qconfig,encryptionKey:Buffer.alloc(32,53).toString('base64')}));
   await assert.rejects(read({retirementId},journal,{...qconfig,sourceNamespace:'sha256:'+'f'.repeat(64)}));
   await assert.rejects(gate.importQuarantinedAdmissions({...request,lease:{...lease,capability:'cap:v1:'+'d'.repeat(64)}}));
+  // An independently signed verifier receipt prepares an exact journal head.
+  // The seal reader below is a unit fixture; end-to-end trust is covered by
+  // the separately deployed Scheduler seal implementation.
+  const verifierKeys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+  checkpoint.publicKey=()=>Buffer.from(cryptoKeySpki).toString('base64');
+  const cryptoKeySpki=await crypto.subtle.exportKey('spki',verifierKeys.publicKey);
+  const captured=await observer.captureRetiredCheckpointContext({lease,exportId}),projection='hmac-sha256:v2:'+'8'.repeat(64),importHead='hmac-sha256:v2:'+'9'.repeat(64);
+  const fields=['cygnus.retired-scheduler.checkpoint.v1',pin,exportId,captured,projection,importHead,'final-cursor',2];
+  const signature='ecdsa-p256-sha256:'+Buffer.from(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},verifierKeys.privateKey,new TextEncoder().encode(JSON.stringify(fields)))).toString('hex');
+  const proof=JSON.stringify([...fields,signature]),altered=JSON.parse(proof);altered[3].seq++;await assert.rejects(observer.prepareRetiredCheckpoint({lease,proof:JSON.stringify(altered)}));
+  // A previously issued index guard can still have a delayed claimant. Even
+  // a freshly signed observation cannot prepare around that live claim.
+  const forkStorage=storage('fork'),forkArchive=archive();for(const [key,value] of targetArchive.map)forkArchive.map.set(key,value);
+  try {
+   const fork=new V2OperationsControl(forkStorage,forkArchive,history,targetConfig,legacy,qproof,checkpoint);
+   forkStorage.db.prepare('INSERT INTO v2_control VALUES (1,?)').run(targetStorage.db.prepare('SELECT state FROM v2_control').get().state);
+   const insert=forkStorage.db.prepare('INSERT INTO v2_control_admissions VALUES (?,?,?,?,?,?)');
+   for(const row of targetStorage.db.prepare('SELECT id,epoch,kind,owner,verifier,completed FROM v2_control_admissions').all())insert.run(row.id,row.epoch,row.kind,row.owner,row.verifier,row.completed);
+   let unblockMarker,signalBlocked;const blockedMarker=new Promise(resolve=>{signalBlocked=resolve;}),markerGate=new Promise(resolve=>{unblockMarker=resolve;}),forkPut=forkArchive.put;
+   forkArchive.put=async (...args)=>{if(String(args[0]).includes('v2-control-index-claims/')){signalBlocked();await markerGate;}return forkPut(...args);};
+   const delayedClaim=fork.claimSchedulerIndex({...lease,indexClaimId:'delayed-claim',indexGuardTag:'hmac-sha256:v2:'+'a'.repeat(64)});await blockedMarker;
+   await assert.rejects(fork.prepareRetiredCheckpoint({lease,proof}),/context differs/);
+   const forkContext=await fork.captureRetiredCheckpointContext({lease,exportId}),forkFields=[...fields];forkFields[3]=forkContext;
+   const forkSignature='ecdsa-p256-sha256:'+Buffer.from(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},verifierKeys.privateKey,new TextEncoder().encode(JSON.stringify(forkFields)))).toString('hex');
+   await assert.rejects(fork.prepareRetiredCheckpoint({lease,proof:JSON.stringify([...forkFields,forkSignature])}),/prepare unavailable/);
+   unblockMarker();assert.equal((await delayedClaim).claimed,true);
+  } finally {forkStorage.db.close();}
+  // A legitimate control event that commits during the witness RPC must
+  // invalidate the initially sampled control state even if its rows match.
+  const raceStorage=storage('race'),raceArchive=archive();for(const [key,value] of targetArchive.map)raceArchive.map.set(key,value);
+  try {
+   let race,invoked=false;const raceWitness={...qproof,async read(input){const result=await qproof.read(input);if(!invoked){invoked=true;await race.claimSchedulerIndex({...lease,indexClaimId:'concurrent-claim',indexGuardTag:'hmac-sha256:v2:'+'a'.repeat(64)});}return result;}};
+   race=new V2OperationsControl(raceStorage,raceArchive,history,targetConfig,legacy,raceWitness,checkpoint);
+   raceStorage.db.prepare('INSERT INTO v2_control VALUES (1,?)').run(targetStorage.db.prepare('SELECT state FROM v2_control').get().state);
+   const insert=raceStorage.db.prepare('INSERT INTO v2_control_admissions VALUES (?,?,?,?,?,?)');
+   for(const row of targetStorage.db.prepare('SELECT id,epoch,kind,owner,verifier,completed FROM v2_control_admissions').all())insert.run(row.id,row.epoch,row.kind,row.owner,row.verifier,row.completed);
+   await assert.rejects(race.captureRetiredCheckpointContext({lease,exportId}),/changed/);assert.equal(invoked,true);
+  } finally {raceStorage.db.close();}
+  // Exact pre-checkpoint v6 source from ab0fb020ce2e71d8878293052a8cbd885c3a2953.
+  const v6Source=await loadText('./fixtures/v2-operations-control-before-retired-checkpoint.ts');
+  assert.equal(createHash('sha256').update(v6Source).digest('hex'),'0d5092281c0a2446cce6bd7350b0ec635659dea98851fd940d7e58738aeeff69');
+  const {V2OperationsControl:V6Control}=await import(url(compile(v6Source)));
+  const v6=new V6Control(targetStorage,targetArchive,history,targetConfig,legacy,qproof,checkpoint);assert.equal((await v6.status()).legacyUnresolved,14);
+  await assert.rejects(observer.prepareRetiredCheckpoint({lease:{...lease,capability:'cap:v1:'+'d'.repeat(64)},proof}));
+  const archivePut=targetArchive.put;let blocked=true;targetArchive.put=async(...args)=>{if(blocked){blocked=false;throw Error('lost before write');}return archivePut(...args);};
+  await assert.rejects(observer.prepareRetiredCheckpoint({lease,proof}),/journal write unavailable/);targetArchive.put=archivePut;
+  const otherFields=[...fields];otherFields[6]='different-final-cursor';const otherSignature='ecdsa-p256-sha256:'+Buffer.from(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},verifierKeys.privateKey,new TextEncoder().encode(JSON.stringify(otherFields)))).toString('hex');
+  await assert.rejects(observer.prepareRetiredCheckpoint({lease,proof:JSON.stringify([...otherFields,otherSignature])}),/pending differs/);
+  await assert.rejects(observer.prepareRetiredCheckpoint({lease:{...lease,capability:'cap:v1:'+'d'.repeat(64)},proof}));
+  const prepared=await observer.prepareRetiredCheckpoint({lease,proof});assert.equal(prepared.prepared,true);assert.equal(prepared.seq,captured.seq+1);assert.equal(prepared.activationAuthorized,false);
+  await assert.rejects(observer.observeRetiredCheckpointFinal({lease,exportId}),/final unavailable/);
+  await assert.rejects(v6.status(),/current event differs/);
+  assert.deepEqual(await observer.assertRetiredPrepared({lease,proof}),prepared);
+  assert.deepEqual(await observer.assertQuarantineImported({lease,retirementId,sourceNamespace:start.sourceNamespace,targetNamespace:targetConfig.targetNamespace,commitment:start.quarantineCommitment,unresolvedAdmissions:start.unresolvedAdmissions}),{matched:true,quiescenceVerified:false,activationAuthorized:false});
+  const afterPrepareBundle={...legacyBundle,operationsSnapshot:JSON.stringify(['cygnus.v1-ledger-inventory.v2',[['admissions',[{id:'after-prepare',epoch:1,kind:'scheduler-history-recovery',completed:0}]]]])};
+  await assert.rejects(observer.importLegacyAdmissions({...legacyRequest,bundle:afterPrepareBundle}),/fenced|unavailable|differs/);
+  await assert.rejects(previous.status());await assert.rejects(old.status());
+  let seal={proof,objectId:pin,exportId,projection,importHead,preparedSeq:prepared.seq,preparedHead:prepared.head,activationAuthorized:false,restoreAuthorized:false};checkpoint.observe=async()=>seal;
+  seal={...seal,projection:'hmac-sha256:v2:'+'1'.repeat(64)};await assert.rejects(observer.completeRetiredCheckpoint({lease,exportId}),/seal differs/);
+  seal={...seal,projection,preparedHead:'hmac-sha256:v2:'+'0'.repeat(64)};await assert.rejects(observer.completeRetiredCheckpoint({lease,exportId}),/seal differs/);
+  seal={...seal,preparedHead:prepared.head};await assert.rejects(observer.completeRetiredCheckpoint({lease:{...lease,capability:'cap:v1:'+'d'.repeat(64)},exportId}));
+  blocked=true;targetArchive.put=async(...args)=>{if(blocked){blocked=false;throw Error('lost before write');}return archivePut(...args);};
+  await assert.rejects(observer.completeRetiredCheckpoint({lease,exportId}),/journal write unavailable/);targetArchive.put=archivePut;
+  targetArchive.put=async(...args)=>{await archivePut(...args);throw Error('acknowledgement lost after durable write');};
+  const completed=await observer.completeRetiredCheckpoint({lease,exportId});assert.equal(completed.completed,true);assert.equal(completed.seq,prepared.seq+1);assert.equal(completed.activationAuthorized,false);
+  targetArchive.put=archivePut;
+  assert.deepEqual(await observer.completeRetiredCheckpoint({lease,exportId}),completed);await assert.rejects(observer.assertRetiredPrepared({lease,proof}));
+  const finalBefore=targetStorage.db.prepare('SELECT state FROM v2_control').get().state,finalArchive=[...targetArchive.map];
+  const observedFinal=await observer.observeRetiredCheckpointFinal({lease,exportId});
+  assert.deepEqual(observedFinal,{completed:true,seq:completed.seq,head:completed.head,proof,objectId:pin,exportId,projection,importHead,preparedSeq:prepared.seq,preparedHead:prepared.head,activationAuthorized:false,restoreAuthorized:false});
+  assert.equal(targetStorage.db.prepare('SELECT state FROM v2_control').get().state,finalBefore);assert.deepEqual([...targetArchive.map],finalArchive);
+  await assert.rejects(observer.observeRetiredCheckpointFinal({lease:{...lease,capability:'cap:v1:'+'d'.repeat(64)},exportId}));
+  await assert.rejects(observer.observeRetiredCheckpointFinal({lease,exportId:'44444444-4444-4444-8444-444444444444'}));
+  for(const change of [{proof:proof+' '},{objectId:'2'.repeat(64)},{projection:'hmac-sha256:v2:'+'0'.repeat(64)},{importHead:'hmac-sha256:v2:'+'0'.repeat(64)},{preparedSeq:prepared.seq+1},{preparedHead:'hmac-sha256:v2:'+'0'.repeat(64)},{activationAuthorized:true}]){
+   const saved=seal;seal={...saved,...change};await assert.rejects(observer.observeRetiredCheckpointFinal({lease,exportId}));seal=saved;
+  }
+  const finalKey=`v2-control/${targetConfig.controlId}/${String(completed.seq).padStart(16,'0')}.json`,savedFinal=targetArchive.map.get(finalKey);
+  targetArchive.map.delete(finalKey);await assert.rejects(observer.observeRetiredCheckpointFinal({lease,exportId}));targetArchive.map.set(finalKey,savedFinal);
+  const preparedKey=`v2-control/${targetConfig.controlId}/${String(prepared.seq).padStart(16,'0')}.json`,savedPrepared=targetArchive.map.get(preparedKey);
+  assert.ok(savedPrepared);
+  const rejectMissingPrepare=async()=>{
+   await assert.rejects(observer.observeRetiredCheckpointFinal({lease,exportId}),/prepared event/);
+   await assert.rejects(observer.completeRetiredCheckpoint({lease,exportId}),/prepared event/);
+  };
+  targetArchive.map.delete(preparedKey);await rejectMissingPrepare();
+  targetArchive.map.set(preparedKey,savedPrepared+' ');await rejectMissingPrepare();
+  targetArchive.map.set(preparedKey,savedFinal);await rejectMissingPrepare();
+  const alteredPrepare=JSON.parse(savedPrepared);alteredPrepare[6].id='different-lease';
+  const historyKey=await crypto.subtle.importKey('raw',Buffer.from(targetConfig.historyKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+  alteredPrepare[8]='hmac-sha256:v2:'+Buffer.from(await crypto.subtle.sign('HMAC',historyKey,new TextEncoder().encode(JSON.stringify(alteredPrepare.slice(0,8))))).toString('hex');
+  targetArchive.map.set(preparedKey,JSON.stringify(alteredPrepare));await rejectMissingPrepare();
+  targetArchive.map.set(preparedKey,savedPrepared);
+  checkpoint.observe=async()=>{targetArchive.map.delete(preparedKey);return seal;};
+  await assert.rejects(observer.observeRetiredCheckpointFinal({lease,exportId}),/prepared event/);
+  targetArchive.map.set(preparedKey,savedPrepared);checkpoint.observe=async()=>seal;
+  targetArchive.map.set(`v2-control/${targetConfig.controlId}/${String(completed.seq+1).padStart(16,'0')}.json`,'unexpected later event');
+  await assert.rejects(observer.observeRetiredCheckpointFinal({lease,exportId}));targetArchive.map.delete(`v2-control/${targetConfig.controlId}/${String(completed.seq+1).padStart(16,'0')}.json`);
+  checkpoint.observe=async()=>{targetStorage.db.prepare("UPDATE v2_control_admissions SET kind='changed' WHERE id='z'").run();return seal;};
+  await assert.rejects(observer.observeRetiredCheckpointFinal({lease,exportId}));targetStorage.db.prepare("UPDATE v2_control_admissions SET kind='old-writer' WHERE id='z'").run();checkpoint.observe=async()=>seal;
+  pin='2'.repeat(64);await assert.rejects(observer.observeRetiredCheckpointFinal({lease,exportId}));pin='1'.repeat(64);
   // Simulate an older target DO snapshot while the independent journal retains the later event.
   targetStorage.db.prepare('UPDATE v2_control SET state=?').run(previousState);
   for(const id of [...ids.slice(8),'separate-legacy'])targetStorage.db.prepare('DELETE FROM v2_control_admissions WHERE id=?').run(id);
   await assert.rejects(gate.importQuarantinedAdmissions({...request,offset:8}),/rollback/);
+  await assert.rejects(observer.captureRetiredCheckpointContext({lease,exportId}));
+  await assert.rejects(observer.observeRetiredCheckpointFinal({lease,exportId}));
  }finally{f.opStore.db.close();f.vaultStore.db.close();targetStorage.db.close();}
 });
 

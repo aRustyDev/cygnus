@@ -20,6 +20,7 @@ function readOnlyArchive(reader:ArchiveReader) {
 }
 type V2Env = BaseEnv & {
   INDEX_APPLY_ENABLED:string; INDEX_COMPLETION_ENABLED:string; INDEX_CLOSURE_ENABLED:string; INDEX_POST_PUBLIC_KEY:string;
+  RETIRED_CHECKPOINT_ENABLED:string; RETIRED_CHECKPOINT_PUBLIC_KEY:string; RETIRED_CHECKPOINT_PREPARED:{assert(input:{lease:Lease;proof:string}):Promise<{prepared:true;seq:number;head:string;proof:string;activationAuthorized:false;restoreAuthorized:false}>};
   RETIRED_IMPORT_ENABLED:string; RETIRED_IMPORT_KEY:string; RETIRED_TARGET_OBJECT_ID:string; RETIRED_SOURCE_NAMESPACE:string; RETIRED_CONTROL_TARGET:string; RETIRED_IMPORT_JOURNAL:R2Bucket; RETIRED_EXPORT:Source; RETIRED_GATE:Gate;
   INDEX_SUCCESSOR_CLAIM:{claim(input:{id:string;objectId:string;operation:string;action:IndexAction;preCommitment:string;guardTag:string;anchor:string;receipt:string;bundle:SignedMigrationBundle;lease:{id:string;epoch:number;capability:string};priorIndexClaimId?:string;priorIndexPostDigest?:string}):Promise<{claimed:true;activationAuthorized:false}>;complete(input:{id:string;objectId:string;operation:string;action:IndexAction;preCommitment:string;guardTag:string;anchor:string;receipt:string;bundle:SignedMigrationBundle;lease:{id:string;epoch:number;capability:string}}):Promise<{completed:true;postDigest:string;postProof:string;activationAuthorized:false}>};
   V2_CLAIM_ENABLED: string;
@@ -275,12 +276,16 @@ export class RotationSchedulerV2 extends RotationScheduler {
     if(env.RETIRED_IMPORT_ENABLED!=='true') throw new Error('conflict: retired import disabled');
     if(!/^[0-9a-f]{64}$/.test(env.RETIRED_TARGET_OBJECT_ID)||id!==env.RETIRED_TARGET_OBJECT_ID) throw new Error('conflict: retired import target differs');
     if ([env.MIGRATION_HISTORY_KEY,env.INDEX_OBSERVATION_KEY,env.RESTORE_OBSERVATION_KEY].some(key=>key && key===env.RETIRED_IMPORT_KEY)) throw new Error('conflict: retired import key must be separate');
-    return new RetiredSchedulerImport(this.ctx.storage,env.RETIRED_IMPORT_JOURNAL,env.RETIRED_EXPORT,env.RETIRED_GATE,env.RETIRED_IMPORT_KEY,id,env.RETIRED_IMPORT_ENABLED,env.RETIRED_SOURCE_NAMESPACE,env.RETIRED_CONTROL_TARGET);
+    if(env.RETIRED_CHECKPOINT_ENABLED==='true' && [env.MIGRATION_ANCHOR_PUBLIC_KEY,env.MIGRATION_RECEIPT_PUBLIC_KEY].some(key=>key && key===env.RETIRED_CHECKPOINT_PUBLIC_KEY)) throw new Error('conflict: checkpoint public key must be separate');
+    return new RetiredSchedulerImport(this.ctx.storage,env.RETIRED_IMPORT_JOURNAL,env.RETIRED_EXPORT,env.RETIRED_GATE,env.RETIRED_IMPORT_KEY,id,env.RETIRED_IMPORT_ENABLED,env.RETIRED_SOURCE_NAMESPACE,env.RETIRED_CONTROL_TARGET,{enabled:env.RETIRED_CHECKPOINT_ENABLED,publicKey:env.RETIRED_CHECKPOINT_PUBLIC_KEY,prepared:env.RETIRED_CHECKPOINT_PREPARED});
   }
   retiredBegin(input:{exportId:string;lease:Lease}) {return this.#retiredImport().begin(input);}
   retiredNext(input:{lease:Lease}) {return this.#retiredImport().next(input);}
   retiredCommit(input:{lease:Lease}) {return this.#retiredImport().commit(input);}
   retiredStatus(input:{lease:Lease}) {return this.#retiredImport().status(input);}
+  retiredProjection(input:{lease:Lease}) {return this.#retiredImport().observeProjection(input);}
+  retiredSeal(input:{lease:Lease;proof:string}) {return this.#retiredImport().seal(input);}
+  retiredSealObservation(input:{exportId:string}) {return this.#retiredImport().observeSeal(input);}
   retiredHistoricalJob(input:{lease:Lease;jobId:string}) {return this.#retiredImport().historicalJob(input);}
 
   #requireReady(): void {
@@ -1609,6 +1614,19 @@ export class SchedulerV2RetiredImport extends WorkerEntrypoint<V2Env> {
   historicalJob(input:{lease:Lease;jobId:string}){return this.#target().retiredHistoricalJob(input);}
 }
 
+/** Private projection for the independent retired-history verifier. */
+export class SchedulerV2RetiredProjection extends WorkerEntrypoint<V2Env> {
+  observe(input:{lease:Lease}) {return this.env.SCHEDULER_V2.getByName('rotation-scheduler').retiredProjection(input);}
+}
+
+/** Checkpoint publication and read-only control evidence are separate bindings. */
+export class SchedulerV2RetiredSeal extends WorkerEntrypoint<V2Env> {
+  seal(input:{lease:Lease;proof:string}) {return this.env.SCHEDULER_V2.getByName('rotation-scheduler').retiredSeal(input);}
+}
+export class SchedulerV2RetiredSealObservation extends WorkerEntrypoint<V2Env> {
+  observe(input:{exportId:string}) {return this.env.SCHEDULER_V2.getByName('rotation-scheduler').retiredSealObservation(input);}
+}
+
 /** Private migration binding; completed import never authorizes activation. */
 export class SchedulerV2Bootstrap extends WorkerEntrypoint<V2Env> {
   #scheduler() { return this.env.SCHEDULER_V2.getByName('rotation-scheduler'); }
@@ -1653,7 +1671,7 @@ function bytes(s:string){return enc.encode(s).length;}
 
 /** Provisional history only; no method activates a Scheduler or releases a lease. */
 export class RetiredSchedulerImport {
- constructor(private storage:DurableObjectStorage,private journal:R2Bucket,private source:Source,private gate:Gate,private key:string,private objectId:string,private enabled:string,private sourceNamespace:string,private controlTarget:string){}
+ constructor(private storage:DurableObjectStorage,private journal:R2Bucket,private source:Source,private gate:Gate,private key:string,private objectId:string,private enabled:string,private sourceNamespace:string,private controlTarget:string,private checkpoint?:{enabled:string;publicKey:string;prepared:{assert(input:{lease:Lease;proof:string}):Promise<{prepared:true;seq:number;head:string;proof:string;activationAuthorized:false;restoreAuthorized:false}>}}){}
  private async mac(x:unknown):Promise<string>{
   if(this.enabled!=='true'||!this.journal||!this.source||!this.gate||!/^[0-9a-f]{64}$/.test(this.objectId)||typeof this.key!=='string'||!/^[A-Za-z0-9+/]{43}=$/.test(this.key))fail();
   let raw:string;try{raw=atob(this.key);}catch{return fail();}if(raw.length!==32||btoa(raw)!==this.key)fail();
@@ -1663,9 +1681,9 @@ export class RetiredSchedulerImport {
  private path(seq:number){return `retired-scheduler-import/${this.objectId}/${String(seq).padStart(8,'0')}.json`;}
  private async read(seq:number):Promise<string|null>{const o=await this.journal.get(this.path(seq));if(!o)return null;if(!Number.isSafeInteger(o.size)||o.size<1||o.size>8192)fail();const t=await o.text();if(bytes(t)!==o.size)fail();return t;}
  private async write(seq:number,body:string){try{await this.journal.put(this.path(seq),body,{onlyIf:new Headers({'If-None-Match':'*'})});}catch{/* Readback resolves an ambiguous write. */}if(await this.read(seq)!==body)fail();}
- private freshBase(imported:boolean,snapshot:string|null=null):void {
+ private freshBase(imported:boolean,snapshot:string|null=null,sealed=false):void {
   const sql=this.storage.sql;
-  const allowed=['schedules','pending_schedules','jobs','adoption','audit_outbox','audit_identities','history_revision','history_outbox','v2_scheduler_control','v2_scheduler_dirty','v2_scheduler_outbox','v2_scheduler_bootstrap','v2_scheduler_admission','v2_scheduler_dispatch','one_active_job',...Object.keys(triggerDefinitions()),...(imported?['v2_retired_import','v2_retired_jobs']:[])].sort();
+  const allowed=['schedules','pending_schedules','jobs','adoption','audit_outbox','audit_identities','history_revision','history_outbox','v2_scheduler_control','v2_scheduler_dirty','v2_scheduler_outbox','v2_scheduler_bootstrap','v2_scheduler_admission','v2_scheduler_dispatch','one_active_job',...Object.keys(triggerDefinitions()),...(imported?['v2_retired_import','v2_retired_jobs']:[]),...(sealed?['v2_retired_seal']:[])].sort();
   const objects=sql.exec<{name:string;type:string;sql:string}>("SELECT name,type,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' AND name NOT IN ('__cf_kv','__miniflare_do_name') ORDER BY name").toArray(),actual=objects.map(x=>x.name).sort();if(!equal(actual,allowed))fail();
   const ddl:Record<string,string>={
    schedules:'CREATE TABLE schedules (path TEXT PRIMARY KEY, config TEXT NOT NULL, next_due INTEGER NOT NULL)',
@@ -1684,7 +1702,7 @@ export class RetiredSchedulerImport {
    v2_scheduler_dispatch:'CREATE TABLE v2_scheduler_dispatch (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), admission_id TEXT NOT NULL, epoch INTEGER NOT NULL, revision INTEGER NOT NULL, previous_digest TEXT NOT NULL, delta TEXT NOT NULL, commitment TEXT NOT NULL)',
    one_active_job:"CREATE UNIQUE INDEX one_active_job ON jobs(path) WHERE state NOT IN ('complete', 'superseded')",
    ...(imported?{v2_retired_import:'CREATE TABLE v2_retired_import (id INTEGER PRIMARY KEY CHECK(id=1),state TEXT NOT NULL,pending TEXT)',v2_retired_jobs:'CREATE TABLE v2_retired_jobs (id TEXT PRIMARY KEY,path TEXT NOT NULL,state TEXT NOT NULL,job TEXT NOT NULL,identity TEXT NOT NULL)'}:{}),
-   ...triggerDefinitions()};
+   ...(sealed?{v2_retired_seal:'CREATE TABLE v2_retired_seal (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)'}:{}),...triggerDefinitions()};
   for(const object of objects){const expectedType=object.name==='one_active_job'?'index':object.name.startsWith('v2_')&&object.name.endsWith('_insert')||object.name.startsWith('v2_')&&object.name.endsWith('_update')||object.name.startsWith('v2_')&&object.name.endsWith('_delete')?'trigger':'table';if(object.type!==expectedType||object.sql!==ddl[object.name])fail();}
   const control=sql.exec<{id:number;ready:number;acknowledged_revision:number;acknowledged_digest:string|null}>("SELECT id,ready,acknowledged_revision,acknowledged_digest FROM v2_scheduler_control").toArray();
   const revision=sql.exec<{id:number;revision:number;rebased:number;base_revision:number}>("SELECT id,revision,rebased,base_revision FROM history_revision").toArray();
@@ -1712,14 +1730,14 @@ export class RetiredSchedulerImport {
   const start=await this.source.readStart({exportId:s.exportId});if(!equal(start,s.binding)||!start.provisional||start.quiescenceVerified!==false||start.currentSourceVerified!==false||start.restoreAuthorized!==false||start.activationAuthorized!==false)fail();
   const result=await this.gate.assertImported({lease,retirementId:start.retirementId,sourceNamespace:start.sourceNamespace,targetNamespace:this.controlTarget,commitment:start.quarantineCommitment,unresolvedAdmissions:start.unresolvedAdmissions});if(!result||result.matched!==true||result.quiescenceVerified!==false||result.activationAuthorized!==false)fail();
  }
- private async current(lease:Lease,allowPending=false){
+ private async current(lease:Lease,allowPending=false,allowNext=false){
   const x=this.state();if(!x||(!allowPending&&x.pending))fail();this.freshBase(true,x.state.snapshot);await this.freshStorage();await this.evidence(x.state,lease);
   const rows=this.rows(),p=await this.projection(x.state,rows);
   if(x.state.seq===0){
    const root=['cygnus.retired-scheduler-import.genesis.v1',this.objectId,p];
-   if(x.state.head!==null||await this.read(0)!==JSON.stringify([...root,await this.mac(root)])||(!x.pending&&await this.read(1)))fail();
+   if(x.state.head!==null||await this.read(0)!==JSON.stringify([...root,await this.mac(root)])||(!allowNext&&!x.pending&&await this.read(1)))fail();
   }
-  else{const body=await this.read(x.state.seq);if(!body)fail();let a:unknown;try{a=JSON.parse(body);}catch{return fail();}if(!Array.isArray(a)||a.length!==8||a[0]!=='cygnus.retired-scheduler-import.event.v1'||a[1]!==this.objectId||a[2]!==x.state.seq||a[5]!==p||a[6]!==x.state.head||a[7]!==await this.mac(a.slice(0,7)))fail();if(await this.read(x.state.seq+1) && !x.pending)fail();}
+  else{const body=await this.read(x.state.seq);if(!body)fail();let a:unknown;try{a=JSON.parse(body);}catch{return fail();}if(!Array.isArray(a)||a.length!==8||a[0]!=='cygnus.retired-scheduler-import.event.v1'||a[1]!==this.objectId||a[2]!==x.state.seq||a[5]!==p||a[6]!==x.state.head||a[7]!==await this.mac(a.slice(0,7)))fail();if(!allowNext && await this.read(x.state.seq+1) && !x.pending)fail();}
   this.freshBase(true,x.state.snapshot);await this.freshStorage();if(!equal(this.state(),x)||!equal(this.rows(),rows))fail();return {x,rows,p};
  }
  async begin(input:{exportId:string;lease:Lease}){
@@ -1778,6 +1796,41 @@ export class RetiredSchedulerImport {
    if(pending.after.snapshot!==null){if(x.state.snapshot!==null)fail();for(const row of bootstrapRows(pending.after.snapshot)){const table=tables.find(t=>t.name===row.table);if(!table||table.columns.length!==row.values.length)fail();sql.exec(`INSERT INTO ${table.name} (${table.columns.join(',')}) VALUES (${table.columns.map(()=>'?').join(',')})`,...row.values);}this.freshBase(true,pending.after.snapshot);}
    sql.exec('UPDATE v2_retired_import SET state=?,pending=NULL WHERE id=1',JSON.stringify(pending.after));});
   return {phase:pending.after.revision===pending.after.binding.end?'complete':'importing',revision:pending.after.revision,capturedSnapshotImported:pending.after.snapshot!==null,activationAuthorized:false,restoreAuthorized:false,quiescenceVerified:false};
+ }
+ private async checkpointProof(proof:string,state:State,projection:string):Promise<unknown[]> {
+  if(!this.checkpoint||this.checkpoint.enabled!=='true'||typeof proof!=='string'||bytes(proof)>16384)fail();let a:unknown;try{a=JSON.parse(proof);}catch{return fail();}
+  if(!Array.isArray(a)||a.length!==9||JSON.stringify(a)!==proof||a[0]!=='cygnus.retired-scheduler.checkpoint.v1'||a[1]!==this.objectId||a[2]!==state.exportId||!a[3]||typeof a[3]!=='object'||Array.isArray(a[3])||a[4]!==projection||a[5]!==state.head||a[6]!==state.cursor||a[7]!==state.revision||typeof a[8]!=='string'||!/^ecdsa-p256-sha256:[0-9a-f]{128}$/.test(a[8]))fail();
+  const c=a[3] as Record<string,unknown>,b=state.binding,l=state.lease;
+  if(c.schedulerObjectId!==this.objectId||c.targetNamespace!==this.controlTarget||c.sourceNamespace!==this.sourceNamespace||c.exportId!==state.exportId||c.exportEnd!==state.revision||c.retirementId!==b.retirementId||c.sourceBookmark!==b.bookmark||c.sourceEpoch!==b.epoch||c.quarantineCommitment!==b.quarantineCommitment||c.manifestTag!==b.manifestTag||c.leaseId!==l.id||c.leaseEpoch!==l.epoch||c.contextDigest!==l.contextDigest||c.evidenceDigest!==l.evidenceDigest||!Number.isSafeInteger(c.seq)||(c.seq as number)<0||typeof c.head!=='string'||!tag.test(c.head)||c.quiescenceVerified!==false||c.activationAuthorized!==false)fail();
+  try{const raw=atob(this.checkpoint.publicKey);if(btoa(raw)!==this.checkpoint.publicKey||raw.length!==91)fail();const key=await crypto.subtle.importKey('spki',Uint8Array.from(raw,x=>x.charCodeAt(0)),{name:'ECDSA',namedCurve:'P-256'},false,['verify']);const signature=Uint8Array.from((a[8] as string).slice(18).match(/../g)!,x=>parseInt(x,16));if(!await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},key,signature,enc.encode(JSON.stringify(a.slice(0,8)))))fail();}catch{return fail();}return a;
+ }
+ async seal(input:{lease:Lease;proof:string}){
+  input=structuredClone(input);if(!this.checkpoint||this.checkpoint.enabled!=='true'||!input||typeof input.proof!=='string')fail();
+  const prior=this.storage.sql.exec("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='v2_retired_seal'").toArray();
+  if(prior.length){const observed=await this.observeSeal({exportId:this.state()?.state.exportId||''});if(observed.proof!==input.proof)fail();const marker=this.storage.sql.exec<{body:string}>('SELECT body FROM v2_retired_seal WHERE id=1').toArray()[0];const fields=JSON.parse(marker.body) as unknown[];const prepared=await this.checkpoint.prepared.assert(input);if(!prepared||prepared.prepared!==true||prepared.proof!==input.proof||prepared.seq!==fields[6]||prepared.head!==fields[7]||prepared.activationAuthorized!==false||prepared.restoreAuthorized!==false)fail();return {sealed:true,activationAuthorized:false,restoreAuthorized:false};}
+  const before=await this.checkpoint.prepared.assert(input);if(!before||before.prepared!==true||before.proof!==input.proof||before.activationAuthorized!==false||before.restoreAuthorized!==false||!Number.isSafeInteger(before.seq)||!tag.test(before.head))fail();
+  const {x,rows,p}=await this.current(input.lease,false,true);if(x.state.binding.end<1||x.state.revision!==x.state.binding.end||x.state.snapshot===null||x.pending)fail();const proof=await this.checkpointProof(input.proof,x.state,p),context=proof[3] as {seq:number};if(before.seq!==context.seq+1)fail();
+  const fields=['cygnus.retired-scheduler-import.seal.v1',this.objectId,x.state.seq,x.state.head,p,input.proof,before.seq,before.head],body=JSON.stringify([...fields,await this.mac(fields)]);if(bytes(body)>8192||await this.read(x.state.seq+2))fail();await this.write(x.state.seq+1,body);
+  const after=await this.checkpoint.prepared.assert(input);if(!equal(after,before)||await this.read(x.state.seq+1)!==body||await this.read(x.state.seq+2))fail();await this.freshStorage();
+  this.storage.transactionSync(()=>{this.freshBase(true,x.state.snapshot);if(!equal(this.state(),x)||!equal(this.rows(),rows))fail();this.storage.sql.exec('CREATE TABLE v2_retired_seal (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)');this.storage.sql.exec('INSERT INTO v2_retired_seal VALUES (1,?)',body);});
+  return {sealed:true,activationAuthorized:false,restoreAuthorized:false};
+ }
+ async observeSeal(input:{exportId:string}){
+  input=structuredClone(input);if(!input||!uuid.test(input.exportId))fail();const x=this.state();if(!x||x.pending||x.state.exportId!==input.exportId||x.state.binding.end<1||x.state.revision!==x.state.binding.end||x.state.snapshot===null)fail();
+  this.freshBase(true,x.state.snapshot,true);await this.freshStorage();const ddl=this.storage.sql.exec<{sql:string}>("SELECT sql FROM sqlite_schema WHERE type='table' AND name='v2_retired_seal'").toArray();if(ddl.length!==1||ddl[0].sql!=='CREATE TABLE v2_retired_seal (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)')fail();
+  const seal=this.storage.sql.exec<{body:string}>('SELECT body FROM v2_retired_seal WHERE id=1').toArray();if(seal.length!==1)fail();let a:unknown;try{a=JSON.parse(seal[0].body);}catch{return fail();}const rows=this.rows(),p=await this.projection(x.state,rows);
+  if(!Array.isArray(a)||a.length!==9||JSON.stringify(a)!==seal[0].body||a[0]!=='cygnus.retired-scheduler-import.seal.v1'||a[1]!==this.objectId||a[2]!==x.state.seq||a[3]!==x.state.head||a[4]!==p||typeof a[5]!=='string'||!Number.isSafeInteger(a[6])||typeof a[7]!=='string'||!tag.test(a[7])||a[8]!==await this.mac(a.slice(0,8)))fail();
+  const proof=await this.checkpointProof(a[5],x.state,p);if(a[6]!==((proof[3] as {seq:number}).seq+1))fail();
+  const last=await this.read(x.state.seq);if(!last)fail();let event:unknown;try{event=JSON.parse(last);}catch{return fail();}if(!Array.isArray(event)||event.length!==8||event[0]!=='cygnus.retired-scheduler-import.event.v1'||event[1]!==this.objectId||event[2]!==x.state.seq||event[5]!==p||event[6]!==x.state.head||event[7]!==await this.mac(event.slice(0,7))||await this.read(x.state.seq+1)!==seal[0].body||await this.read(x.state.seq+2))fail();
+  await this.freshStorage();this.freshBase(true,x.state.snapshot,true);if(!equal(this.state(),x)||!equal(this.rows(),rows)||this.storage.sql.exec<{body:string}>('SELECT body FROM v2_retired_seal WHERE id=1').toArray()[0]?.body!==seal[0].body)fail();
+  return {proof:a[5] as string,objectId:this.objectId,exportId:input.exportId,projection:p,importHead:x.state.head,preparedSeq:a[6] as number,preparedHead:a[7] as string,activationAuthorized:false,restoreAuthorized:false};
+ }
+ async observeProjection(input:{lease:Lease}){
+  input=structuredClone(input);const {x,rows,p}=await this.current(input.lease);
+  if(x.state.binding.end<1||x.state.revision!==x.state.binding.end||x.state.snapshot===null)fail();
+  for(const row of rows){let job:unknown;try{job=JSON.parse(row.job);}catch{return fail();}if(!job||typeof job!=='object'||typeof (job as {accountId?:unknown}).accountId!=='string'||typeof (job as {serviceTokenId?:unknown}).serviceTokenId!=='string')fail();const item=job as {accountId:string;serviceTokenId:string};if(row.identity!==await this.mac(['cygnus.retired-scheduler-import.job.v1',row.id,row.path,item.accountId.toLowerCase(),item.serviceTokenId.toLowerCase()]))fail();}
+  await this.freshStorage();this.freshBase(true,x.state.snapshot);if(!equal(this.state(),x)||!equal(this.rows(),rows))fail();
+  return {state:x.state,rows,projection:p,activationAuthorized:false,restoreAuthorized:false};
  }
  async status(input:{lease:Lease}){input=structuredClone(input);const {x,rows}=await this.current(input.lease);return {phase:x.state.binding.end===0?'no_history':x.state.revision===x.state.binding.end?'complete':'importing',revision:x.state.revision,jobs:rows.length,capturedSnapshotImported:x.state.snapshot!==null,activationAuthorized:false,restoreAuthorized:false,quiescenceVerified:false};}
  async historicalJob(input:{lease:Lease;jobId:string}){input=structuredClone(input);if(!input||typeof input.jobId!=='string'||!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(input.jobId))fail();const {x,rows}=await this.current(input.lease);if(x.state.binding.end===0||x.state.revision!==x.state.binding.end)fail();const found=rows.find(r=>r.id===input.jobId);return {job:found?{id:found.id,path:found.path,state:found.state,job:found.job}:null,activationAuthorized:false,restoreAuthorized:false,quiescenceVerified:false};}
