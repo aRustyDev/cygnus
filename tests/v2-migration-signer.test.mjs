@@ -102,6 +102,28 @@ test('the full captured admission table must agree with the source recovery leas
   assert.equal(f.anchorArchive.map.size,0);
  }
 });
+test('signed source capture preserves token registry and fails closed on unresolved token writers',async()=>{
+ const f=await fixture(),id='a'.repeat(64);
+ f.opStore.db.prepare('INSERT INTO token_registry VALUES (?,?)').run(id,7);
+ f.opStore.db.prepare('UPDATE token_replay SET cursor=?,next_generation=? WHERE id=1').run(id,7);
+ const bundle=await f.signer.capture(),tables=JSON.parse(bundle.operationsSnapshot)[1];
+ assert.deepEqual(tables.find(([name])=>name==='token_registry')[1],[{id,generation:7}]);
+ assert.deepEqual(tables.find(([name])=>name==='token_replay')[1],[{id:1,cursor:id,next_generation:7}]);
+ assert.equal(await verifyMigrationBundle(publicKey,f.expected,bundle),true);
+ const {planLegacyLedgerImport}=await import(reconcileUrl);assert.throws(()=>planLegacyLedgerImport(bundle),/unsupported identity token state import/);
+ const second=await fixture();second.opStore.db.prepare('INSERT INTO token_writers VALUES (?,?)').run(id,'unresolved');
+ await assert.rejects(second.signer.capture(),/unsupported unresolved token writers/);assert.equal(second.anchorArchive.map.size,0);
+});
+test('new inventory contract rejects validly signed old format and cannot reuse its anchor',async()=>{
+ const f=await fixture(),bundle=await f.signer.capture(),legacy=structuredClone(bundle),inventory=JSON.parse(legacy.operationsSnapshot);
+ inventory[0]='cygnus.v1-ledger-inventory.v1';inventory[1]=inventory[1].slice(0,-4);legacy.operationsSnapshot=JSON.stringify(inventory);
+ legacy.fields.operationsDigest='sha256:'+createHash('sha256').update(legacy.operationsSnapshot).digest('hex');
+ const x=legacy.fields,n=x.names,payload=['cygnus.v2-vault-ledger-migration.v1',n.migrationId,n.sourceOpsNamespace,n.sourceVaultNamespace,n.targetLedgerNamespace,n.targetVaultNamespace,x.sourceLease.id,x.sourceLease.epoch,x.targetLeaseId,x.targetLeaseEpoch,x.operationsBookmark,x.vaultBookmark,x.operationsDigest,x.archiveDigest,x.vaultDigest];
+ legacy.signature='ecdsa-p256-sha256:'+Buffer.from(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},keyPair.privateKey,new TextEncoder().encode(JSON.stringify(payload)))).toString('hex');
+ assert.equal(await verifyMigrationBundle(publicKey,f.expected,legacy),false);
+ const anchor=JSON.stringify([...payload,legacy.signature]);f.anchorArchive.map.set('v2-migration-anchors/migration.json',anchor);
+ await assert.rejects(f.signer.capture(),/anchor differs/);assert.equal(f.anchorArchive.map.get('v2-migration-anchors/migration.json'),anchor);
+});
 test('a valid signer signature cannot bypass the captured admission consistency check',async()=>{
  const f=await fixture(),bundle=await f.signer.capture(),data=JSON.parse(bundle.operationsSnapshot);
  data[1].find(([name])=>name==='admissions')[1].find(x=>x.id==='source-migration').completed=1;
@@ -154,6 +176,8 @@ test('independent retirement witness compares exact real v1 state and preserves 
    value=>{value.retirementArchive+=' ';},
    value=>{const data=JSON.parse(value.snapshot);data[1].find(([name])=>name==='retirement_admissions')[1][0].kind='issuer';value.snapshot=JSON.stringify(data);},
    value=>{const data=JSON.parse(value.snapshot);data[1].find(([name])=>name==='vault_publications')[1][0].item_id='other';value.snapshot=JSON.stringify(data);},
+   value=>{const data=JSON.parse(value.snapshot);data[1].find(([name])=>name==='token_registry')[1].push({id:'a'.repeat(64),generation:1});value.snapshot=JSON.stringify(data);},
+   value=>{const data=JSON.parse(value.snapshot);data[1].find(([name])=>name==='control')[1][0].epoch++;value.snapshot=JSON.stringify(data);},
  ]) {
    const bad={sourceIdentity:()=>postSource.sourceIdentity(),async observe(x){const value=await postSource.observe(x);alter(value);return value;}},empty=archive();
    await assert.rejects(observeRetirement(input,bad,f.anchorArchive,empty,config));assert.equal(empty.map.size,0);

@@ -12,7 +12,7 @@ function fail():never {throw new Error('retirement witness unavailable');}
 function decode(value:string):Uint8Array<ArrayBuffer> {if(typeof value!=='string'||value.length>4096) fail();let binary:string;try{binary=atob(value);}catch{return fail();}if(!binary||btoa(binary)!==value)fail();return Uint8Array.from(binary,x=>x.charCodeAt(0));}
 function parse(body:string):Array<[string,Array<Record<string,unknown>>]> {
  if(typeof body!=='string'||enc.encode(body).byteLength>2_000_000)fail();let value:unknown;try{value=JSON.parse(body);}catch{return fail();}
- if(!Array.isArray(value)||value.length!==2||value[0]!=='cygnus.v1-ledger-inventory.v1'||JSON.stringify(value)!==body)fail();
+ if(!Array.isArray(value)||value.length!==2||value[0]!=='cygnus.v1-ledger-inventory.v2'||JSON.stringify(value)!==body)fail();
  validateMigrationRows(value[1],operationsMigrationSchema);return value[1];
 }
 function rows(tables:Array<[string,Array<Record<string,unknown>>]>,name:string):Array<Record<string,unknown>> {const row=tables.find(x=>x[0]===name);if(!row)fail();return row[1];}
@@ -38,7 +38,8 @@ export async function observeRetirement(input:{retirementId:string;bundle:Signed
  const first=await source.observe({id:input.retirementId});
  if(!first||typeof first.bookmark!=='string'||!first.bookmark||first.bookmark.length>1024||first.maintenance!==true||first.epoch!==config.expected.sourceLease.epoch+1||first.outstanding!==1)fail();
  const pre=parse(input.bundle.operationsSnapshot),post=parse(first.snapshot);
- for(const [name,data] of pre) if(name!=='retirement'&&name!=='retirement_admissions'&&JSON.stringify(data)!==JSON.stringify(rows(post,name)))fail();
+ for(const [name,data] of pre) if(name!=='retirement'&&name!=='retirement_admissions'&&name!=='control'&&JSON.stringify(data)!==JSON.stringify(rows(post,name)))fail();
+ if(JSON.stringify(rows(pre,'control'))!==JSON.stringify([{id:1,epoch:config.expected.sourceLease.epoch,maintenance:1}])||JSON.stringify(rows(post,'control'))!==JSON.stringify([{id:1,epoch:first.epoch,maintenance:1}]))fail();
  if(rows(pre,'retirement').length||rows(pre,'retirement_admissions').length)fail();
  const admission=rows(pre,'admissions').filter(x=>x.completed===0);
  if(admission.length!==1||admission[0].id!==config.expected.sourceLease.id||admission[0].epoch!==config.expected.sourceLease.epoch||admission[0].kind!=='scheduler-history-recovery')fail();

@@ -548,7 +548,7 @@ export class V2OperationsControl {
     };
     await assertProof();
     let inventory:unknown;try{inventory=JSON.parse(input.bundle.operationsSnapshot);}catch{return fail('legacy inventory unavailable');}
-    if(!Array.isArray(inventory) || inventory.length!==2 || inventory[0]!=='cygnus.v1-ledger-inventory.v1' || JSON.stringify(inventory)!==input.bundle.operationsSnapshot || !Array.isArray(inventory[1])) fail('legacy inventory unavailable');
+    if(!Array.isArray(inventory) || inventory.length!==2 || inventory[0]!=='cygnus.v1-ledger-inventory.v2' || JSON.stringify(inventory)!==input.bundle.operationsSnapshot || !Array.isArray(inventory[1])) fail('legacy inventory unavailable');
     const table=inventory[1].filter((x:unknown)=>Array.isArray(x)&&x[0]==='admissions');
     if(table.length!==1 || !Array.isArray(table[0][1]) || table[0][1].length>1000) fail('legacy inventory unavailable');
     const source=table[0][1] as Array<{id:string;epoch:number;kind:string;completed:number}>;

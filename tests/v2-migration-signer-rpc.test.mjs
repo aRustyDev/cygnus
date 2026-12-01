@@ -18,7 +18,7 @@ const modules = [
 ];
 const names = { migrationId:'migration', sourceOpsNamespace:'sha256:'+'1'.repeat(64), sourceVaultNamespace:'sha256:'+'2'.repeat(64), targetLedgerNamespace:'sha256:'+'3'.repeat(64), targetVaultNamespace:'sha256:'+'4'.repeat(64) };
 const lease = { id:'target', epoch:3, capability:'cap:v1:'+'a'.repeat(64) };
-const operations = JSON.stringify(['cygnus.v1-ledger-inventory.v1', ['vault_publications','vault_deletions','issuer_attempts','quarantined_targets','bootstrap_sessions','admissions','retirement','retirement_admissions','bridge_cutovers','restore_previews','recovery_manifests'].map(name=>[name,name==='admissions'?[{id:'source',epoch:2,kind:'scheduler-history-recovery',completed:0}]:[]])]);
+const operations = JSON.stringify(['cygnus.v1-ledger-inventory.v2', ['vault_publications','vault_deletions','issuer_attempts','quarantined_targets','bootstrap_sessions','admissions','retirement','retirement_admissions','bridge_cutovers','restore_previews','recovery_manifests','control','token_registry','token_writers','token_replay'].map(name=>[name,name==='admissions'?[{id:'source',epoch:2,kind:'scheduler-history-recovery',completed:0}]:name==='control'?[{id:1,epoch:2,maintenance:1}]:name==='token_replay'?[{id:1,cursor:'',next_generation:0}]:[]])]);
 const archive = JSON.stringify(['cygnus.v1-ledger-archive.v1', []]);
 const vault = JSON.stringify(['cygnus.v2-vault-state.v1', ['paths','versions','pending','audit_outbox','operations','stage_attempts','rotation_receipts','publication_outbox','deletion_outbox','quarantined_paths'].map(name=>[name,[]])]);
 const sources = `import {WorkerEntrypoint} from 'cloudflare:workers';

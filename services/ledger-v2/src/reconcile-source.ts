@@ -13,7 +13,7 @@ function parseTables(body: string, domain: string): Tables {
   if (typeof body !== 'string' || new TextEncoder().encode(body).byteLength>2_000_000) fail('invalid inventory');
   let x: unknown; try {x=JSON.parse(body);} catch {return fail('invalid inventory');}
   if (!Array.isArray(x) || x.length!==2 || x[0]!==domain || !Array.isArray(x[1]) || JSON.stringify(x)!==body) fail('invalid inventory');
-  validateMigrationRows(x[1],domain==='cygnus.v1-ledger-inventory.v1' ? operationsMigrationSchema : vaultMigrationSchema);
+  validateMigrationRows(x[1],domain==='cygnus.v1-ledger-inventory.v2' ? operationsMigrationSchema : vaultMigrationSchema);
   const result: Tables=new Map();
   for (const entry of x[1]) {
     if (!Array.isArray(entry) || entry.length!==2 || !text(entry[0]) || !Array.isArray(entry[1]) || entry[1].length>1000 || result.has(entry[0]) || entry[1].some((r:unknown)=>!r || typeof r!=='object' || Array.isArray(r))) fail('invalid table');
@@ -46,13 +46,19 @@ function consume(map:Map<string,string>, key:string, expected:unknown, required=
 function equalVersion(row:Row, version:Row): boolean {
   return row.version===version.version && row.operation_id===version.operationId && row.item_id===version.itemId && row.digest===version.digest;
 }
+function requireEmptyIdentityState(ops:Tables):void {
+  const replay=rows(ops,'token_replay')[0];
+  if(!replay || rows(ops,'token_registry').length || rows(ops,'token_writers').length || replay.next_generation!==0 || replay.cursor!=='') fail('unsupported identity token state import');
+}
 
 /** Check the complete captured admissions against the selected source lease.
  * This authenticates neither source routing nor whether an external writer has
  * stopped, and it does not import legacy admission IDs into the target. */
 export function validateSourceAdmissions(operationsSnapshot:string, lease:{id:string;epoch:number}):void {
   if (!lease || !text(lease.id) || !integer(lease.epoch)) fail('invalid source admission lease');
-  const admissions=unique(rows(parseTables(operationsSnapshot,'cygnus.v1-ledger-inventory.v1'),'admissions'),'id');
+  const tables=parseTables(operationsSnapshot,'cygnus.v1-ledger-inventory.v2');
+  const control=rows(tables,'control');if(control.length!==1 || control[0].id!==1 || control[0].epoch!==lease.epoch || control[0].maintenance!==1) fail('source control fence differs');
+  const admissions=unique(rows(tables,'admissions'),'id');
   let outstanding=0;
   for (const admission of admissions.values()) {
     if (!text(admission.kind) || !integer(admission.epoch) || admission.epoch>lease.epoch || ![0,1].includes(admission.completed as number)) fail('invalid source admission');
@@ -67,9 +73,9 @@ export type ReconciledSource = { operationsSnapshot:string; operationsArchive:st
 /** Validates known formats only; preserve all input bytes as independent evidence. */
 export function reconcileLegacySource(input:{operationsSnapshot:string;operationsArchive:string;vaultSnapshot:string}):ReconciledSource {
   if (!input) fail('invalid source');
-  const ops=parseTables(input.operationsSnapshot,'cygnus.v1-ledger-inventory.v1');
+  const ops=parseTables(input.operationsSnapshot,'cygnus.v1-ledger-inventory.v2');
   const vault=parseTables(input.vaultSnapshot,'cygnus.v2-vault-state.v1');
-  const expectedOps=['vault_publications','vault_deletions','issuer_attempts','quarantined_targets','bootstrap_sessions','admissions','retirement','retirement_admissions','bridge_cutovers','restore_previews','recovery_manifests'];
+  const expectedOps=['vault_publications','vault_deletions','issuer_attempts','quarantined_targets','bootstrap_sessions','admissions','retirement','retirement_admissions','bridge_cutovers','restore_previews','recovery_manifests','control','token_registry','token_writers','token_replay'];
   const expectedVault=['paths','versions','pending','audit_outbox','operations','stage_attempts','rotation_receipts','publication_outbox','deletion_outbox','quarantined_paths'];
   if (JSON.stringify([...ops.keys()])!==JSON.stringify(expectedOps) || JSON.stringify([...vault.keys()])!==JSON.stringify(expectedVault)) fail('inventory schema differs');
   for (const table of ['retirement','retirement_admissions','restore_previews','recovery_manifests','bridge_cutovers']) {
@@ -83,6 +89,10 @@ export function reconcileLegacySource(input:{operationsSnapshot:string;operation
   const publications=unique(rows(ops,'vault_publications'),'operation_id');
   const attempts=unique(rows(ops,'issuer_attempts'),'job_id');
   const admissions=unique(rows(ops,'admissions'),'id');
+  const control=rows(ops,'control'), replay=rows(ops,'token_replay'), registry=unique(rows(ops,'token_registry'),'id');
+  if(control.length!==1 || control[0].id!==1 || !integer(control[0].epoch) || control[0].maintenance!==1 || replay.length!==1 || replay[0].id!==1 || !Number.isSafeInteger(replay[0].next_generation) || (replay[0].next_generation as number)<0 || typeof replay[0].cursor!=='string' || !/^(?:|[0-9a-f]{64})$/.test(replay[0].cursor)) fail('invalid token registry control');
+  if(rows(ops,'token_writers').length) fail('unsupported unresolved token writers');
+  for(const entry of registry.values()) if(typeof entry.id!=='string'||!/^[0-9a-f]{64}$/.test(entry.id)||!Number.isSafeInteger(entry.generation)||(entry.generation as number)<0||(entry.generation as number)>(replay[0].next_generation as number)) fail('invalid token registry generation');
   const receipts=unique(rows(vault,'rotation_receipts'),'operation_id');
   const versions=rows(vault,'versions'), versionKeys=new Set<string>(), itemIds=new Set<string>(), operationVersions=new Map<string,Row>();
   for (const operation of operations.values()) {
@@ -190,7 +200,10 @@ export function reconcileLegacySource(input:{operationsSnapshot:string;operation
  */
 export function planLegacyLedgerImport(input:{operationsSnapshot:string;operationsArchive:string;vaultSnapshot:string}): {publications:Row[];deletions:Row[];attempts:Row[];quarantines:Row[]} {
   reconcileLegacySource(input);
-  const ops=parseTables(input.operationsSnapshot,'cygnus.v1-ledger-inventory.v1');
+  const ops=parseTables(input.operationsSnapshot,'cygnus.v1-ledger-inventory.v2');
+  // Identity v2 cannot yet restore registry generations or its sweep cursor.
+  // Do not silently certify a ledger import as a complete Operations cutover.
+  requireEmptyIdentityState(ops);
   const vault=parseTables(input.vaultSnapshot,'cygnus.v2-vault-state.v1');
   const receipts=unique(rows(vault,'rotation_receipts'),'operation_id');
   return {
@@ -203,7 +216,8 @@ export function planLegacyLedgerImport(input:{operationsSnapshot:string;operatio
 
 /** Reject metadata that the target RPCs cannot address without renaming it. */
 export function validateTargetIdentifiers(input:{operationsSnapshot:string;vaultSnapshot:string}):void {
-  const ops=parseTables(input.operationsSnapshot,'cygnus.v1-ledger-inventory.v1');
+  const ops=parseTables(input.operationsSnapshot,'cygnus.v1-ledger-inventory.v2');
+  requireEmptyIdentityState(ops);
   const vault=parseTables(input.vaultSnapshot,'cygnus.v2-vault-state.v1');
   const path=(value:unknown):boolean=>{
     if(typeof value!=='string' || !value || value.length>512 || value.split('/').some(x=>!x || x==='.' || x==='..' || x.includes('\\') || /[\x00-\x1f]/.test(x))) return false;

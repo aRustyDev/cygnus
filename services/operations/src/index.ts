@@ -741,7 +741,7 @@ export class OperationsState extends DurableObject<Env> {
     if (state.bookmark !== input.bookmark) throw new Error('conflict: ledger migration bookmark changed');
     const capture = () => {
       const data = captureMigrationRows(this.ctx.storage.sql,operationsMigrationSchema);
-      const snapshot = JSON.stringify(['cygnus.v1-ledger-inventory.v1', data]);
+      const snapshot = JSON.stringify(['cygnus.v1-ledger-inventory.v2', data]);
       if (new TextEncoder().encode(snapshot).byteLength > 2_000_000) throw new Error('conflict: ledger migration inventory exceeds bound');
       return snapshot;
     };
@@ -1190,7 +1190,7 @@ export class OperationsState extends DurableObject<Env> {
     const capture=()=>{
       const state=this.status(), retirement=this.retirementStatus();
       if (!retirement || retirement.id!==input.id || retirement.state!=='archived' || !state.maintenance || state.epoch!==retirement.epoch) throw new Error('conflict: retired migration source unavailable');
-      const snapshot=JSON.stringify(['cygnus.v1-ledger-inventory.v1',captureMigrationRows(this.ctx.storage.sql,operationsMigrationSchema)]);
+      const snapshot=JSON.stringify(['cygnus.v1-ledger-inventory.v2',captureMigrationRows(this.ctx.storage.sql,operationsMigrationSchema)]);
       if (new TextEncoder().encode(snapshot).byteLength>2_000_000) throw new Error('conflict: retired migration source unavailable');
       return {epoch:state.epoch,maintenance:true as const,outstanding:state.outstanding,snapshot};
     };

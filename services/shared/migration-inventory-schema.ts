@@ -28,11 +28,15 @@ export const operationsMigrationSchema:Table[]=[
  table('bridge_cutovers','id',[T('id'),I('epoch'),T('operator'),T('request_id'),T('evidence'),T('state'),T('proof',true),T('commit_operator',true),T('commit_request_id',true)]),
  table('restore_previews','id',[T('id'),T('target'),T('bookmark'),T('undo_bookmark'),T('reason'),T('operator'),I('epoch'),T('state'),T('actual_undo_bookmark',true),T('preview_request_id',true),T('claim_operator',true),T('claim_request_id',true),T('cancel_operator',true),T('cancel_request_id',true),T('verify_operator',true),T('verify_request_id',true),T('undo_of',true)]),
  table('recovery_manifests','id',[T('id'),T('path'),T('evidence'),T('operator'),T('request_id'),I('epoch'),T('created_at'),T('state'),T('manifest',true)]),
+ table('control','id',[I('id'),I('epoch'),I('maintenance')]),
+ table('token_registry','id',[T('id'),I('generation')]),
+ table('token_writers','token_id,admission_id',[T('token_id'),T('admission_id')]),
+ table('token_replay','id',[I('id'),T('cursor'),I('next_generation')]),
 ];
 const encoder=new TextEncoder();
 const primaryKeys:Record<string,string[]>={
  paths:['path'],versions:['path','version'],pending:['path'],audit_outbox:['id'],operations:['operation_id'],stage_attempts:['operation_id'],rotation_receipts:['operation_id'],publication_outbox:['operation_id'],deletion_outbox:['operation_id'],quarantined_paths:['path'],
- vault_publications:['operation_id'],vault_deletions:['operation_id'],issuer_attempts:['job_id'],quarantined_targets:['path'],bootstrap_sessions:['id'],admissions:['id'],retirement:['id'],retirement_admissions:['id'],bridge_cutovers:['id'],restore_previews:['id'],recovery_manifests:['id'],
+ vault_publications:['operation_id'],vault_deletions:['operation_id'],issuer_attempts:['job_id'],quarantined_targets:['path'],bootstrap_sessions:['id'],admissions:['id'],retirement:['id'],retirement_admissions:['id'],bridge_cutovers:['id'],restore_previews:['id'],recovery_manifests:['id'],control:['id'],token_registry:['id'],token_writers:['token_id','admission_id'],token_replay:['id'],
 };
 function fail():never { throw new Error('conflict: migration inventory schema differs'); }
 function validateRows(spec:Table, rows:unknown): asserts rows is Array<Record<string,unknown>> {
@@ -65,7 +69,7 @@ export function captureMigrationRows(sql:SqlStorage,schema:Table[]): Array<[stri
    const primary=primaryKeys[spec.name];if (!primary) fail();
    if (columns.length!==spec.columns.length || columns.some((c,i)=>{
      const expected=spec.columns[i], position=primary.indexOf(expected.name)+1;
-     const notnull=expected.nullable || (primary.length===1 && position===1 && expected.type==='TEXT') ? 0 : 1;
+     const notnull=expected.nullable || (primary.length===1 && position===1) ? 0 : 1;
      return c.name!==expected.name || c.type.toUpperCase()!==expected.type || c.hidden!==0 || c.notnull!==notnull || c.pk!==position;
    })) fail();
    const fields=spec.columns.map(c=>c.name).join(',');
