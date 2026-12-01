@@ -1,6 +1,6 @@
 // Verify-only evidence contract. No production high-water anchor issuer or
 // completion-receipt issuer exists yet; these checks cannot create either.
-const ANCHOR_DOMAIN = 'cygnus.scheduler-migration.high-water-anchor.v1';
+const ANCHOR_DOMAIN = 'cygnus.scheduler-migration.high-water-anchor.v2';
 const RECEIPT_DOMAIN = 'cygnus.scheduler-migration.completion-receipt.v1';
 const encoder = new TextEncoder();
 const ident = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value);
@@ -20,7 +20,7 @@ export interface ExpectedMigrationEvidence {
 export interface VerifiedMigrationEvidence {
   sourceNamespace: string; targetNamespace: string; migrationId: string; epoch: number; keyId: string;
   anchorId: string; anchorKeyId: string; receiptKeyId: string; end: number; finalCommitment: string;
-  operationsBookmark: string; schedulerBookmark: string; admissionId: string; anchorPublicKey: string; receiptPublicKey: string; historyKeyCommitment: string;
+  operationsBookmark: string; schedulerBookmark: string; admissionId: string; sourceOperationsIdentity:string; anchorPublicKey: string; receiptPublicKey: string; historyKeyCommitment: string;
 }
 
 function decodeBase64(value: string, min: number, max: number): Uint8Array<ArrayBuffer> {
@@ -63,19 +63,19 @@ export async function verifyMigrationEvidence(anchor: string, receipt: string, e
       !ident(expected.migrationId) || !ident(expected.keyId) || !ident(expected.anchorId) || !ident(expected.anchorKeyId) || !ident(expected.receiptKeyId) ||
       expected.anchorKeyId === expected.receiptKeyId ||
       !Number.isSafeInteger(expected.epoch) || expected.epoch < 1) fail();
-  const a = array(anchor, 14), r = array(receipt, 12);
+  const a = array(anchor, 15), r = array(receipt, 12);
   if (a[0] !== ANCHOR_DOMAIN || a[1] !== expected.anchorId || a[2] !== expected.anchorKeyId || a[3] !== expected.sourceNamespace ||
       a[4] !== expected.targetNamespace || a[5] !== expected.migrationId || a[6] !== expected.epoch || a[7] !== expected.keyId ||
       typeof a[8] !== 'string' || !hmacTag.test(a[8]) || !Number.isSafeInteger(a[9]) || (a[9] as number) < 1 ||
       typeof a[10] !== 'string' || !a[10] || a[10].length > 1024 || typeof a[11] !== 'string' || !a[11] || a[11].length > 1024 ||
-      !ident(a[12]) || typeof a[13] !== 'string' || !signatureTag.test(a[13])) fail();
+      !ident(a[12]) || !topology(a[13]) || typeof a[14] !== 'string' || !signatureTag.test(a[14])) fail();
   if (r[0] !== RECEIPT_DOMAIN || r[1] !== a[1] || r[2] !== a[3] || r[3] !== a[4] || r[4] !== a[5] || r[5] !== a[6] ||
-      r[6] !== a[7] || r[7] !== a[9] || typeof r[8] !== 'string' || !hmacTag.test(r[8]) || r[9] !== a[13] || r[10] !== expected.receiptKeyId ||
+      r[6] !== a[7] || r[7] !== a[9] || typeof r[8] !== 'string' || !hmacTag.test(r[8]) || r[9] !== a[14] || r[10] !== expected.receiptKeyId ||
       typeof r[11] !== 'string' || !signatureTag.test(r[11])) fail();
   try {
     const [anchorKey, receiptKey] = await Promise.all([canonicalPublicKey(expected.anchorPublicKey), canonicalPublicKey(expected.receiptPublicKey)]);
     if (anchorKey.x === receiptKey.x && anchorKey.y === receiptKey.y) fail();
-    if (!await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, anchorKey.key, decodeHex((a[13] as string).slice('ecdsa-p256-sha256:'.length)), encoder.encode(JSON.stringify(a.slice(0, 13))))) fail();
+    if (!await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, anchorKey.key, decodeHex((a[14] as string).slice('ecdsa-p256-sha256:'.length)), encoder.encode(JSON.stringify(a.slice(0, 14))))) fail();
     const historyKey = await crypto.subtle.importKey('raw', decodeBase64(expected.historyKey, 32, 32), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
     const keyDomain = ['cygnus.scheduler-migration.history-key-commitment.v1', expected.sourceNamespace, expected.targetNamespace, expected.migrationId, expected.keyId];
     if (!await crypto.subtle.verify('HMAC', historyKey, decodeHex((a[8] as string).slice('hmac-sha256:v2:'.length)), encoder.encode(JSON.stringify(keyDomain)))) fail();
@@ -83,6 +83,6 @@ export async function verifyMigrationEvidence(anchor: string, receipt: string, e
   } catch { return fail(); }
   return { sourceNamespace: a[3] as string, targetNamespace: a[4] as string, migrationId: a[5] as string, epoch: a[6] as number,
     keyId: a[7] as string, anchorId: a[1] as string, anchorKeyId: a[2] as string, receiptKeyId: r[10] as string, end: a[9] as number, finalCommitment: r[8] as string,
-    operationsBookmark: a[10] as string, schedulerBookmark: a[11] as string, admissionId: a[12] as string,
+    operationsBookmark: a[10] as string, schedulerBookmark: a[11] as string, admissionId: a[12] as string, sourceOperationsIdentity:a[13] as string,
     anchorPublicKey: expected.anchorPublicKey, receiptPublicKey: expected.receiptPublicKey, historyKeyCommitment: a[8] as string };
 }

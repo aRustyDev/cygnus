@@ -29,13 +29,13 @@ export class SchedulerCompletionSigner {
   }
   private marker(): string { return `scheduler-completion-signer/${this.config.sourceNamespace}.json`; }
   private fence(value: MigrationFence): MigrationFence {
-    if (!value || value.sourceNamespace !== this.config.sourceNamespace || value.targetNamespace !== this.config.targetNamespace || value.epoch !== this.config.epoch ||
+    if (!value || !/^sha256:[0-9a-f]{64}$/.test(value.sourceOperationsIdentity) || value.sourceNamespace !== this.config.sourceNamespace || value.targetNamespace !== this.config.targetNamespace || value.epoch !== this.config.epoch ||
         typeof value.admissionId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value.admissionId) || !Number.isSafeInteger(value.end) || value.end < 1 || value.end > 1_000_000 ||
         typeof value.operationsBookmark !== 'string' || !value.operationsBookmark || value.operationsBookmark.length > 1024 ||
         typeof value.schedulerBookmark !== 'string' || !value.schedulerBookmark || value.schedulerBookmark.length > 1024 ||
         value.maintenance !== true || value.outstanding !== 1 || value.schedulerPending !== 0 || value.schedulerAuditPending !== 0 ||
         value.schedulerRebased !== false || value.schedulerMatchesLedger !== true) fail('source not fenced');
-    return { sourceNamespace: value.sourceNamespace, targetNamespace: value.targetNamespace, admissionId: value.admissionId, epoch: value.epoch,
+    return { sourceOperationsIdentity:value.sourceOperationsIdentity, sourceNamespace: value.sourceNamespace, targetNamespace: value.targetNamespace, admissionId: value.admissionId, epoch: value.epoch,
       operationsBookmark: value.operationsBookmark, schedulerBookmark: value.schedulerBookmark, end: value.end, maintenance: true, outstanding: 1,
       schedulerPending: 0, schedulerAuditPending: 0, schedulerRebased: false, schedulerMatchesLedger: true };
   }
@@ -43,11 +43,11 @@ export class SchedulerCompletionSigner {
     if (typeof anchor !== 'string' || anchor.length > 8192) fail('invalid anchor');
     let fields: unknown;
     try { fields = JSON.parse(anchor); } catch { return fail('invalid anchor'); }
-    if (!Array.isArray(fields) || fields.length !== 14 || JSON.stringify(fields) !== anchor || fields[0] !== 'cygnus.scheduler-migration.high-water-anchor.v1' ||
+    if (!Array.isArray(fields) || fields.length !== 15 || JSON.stringify(fields) !== anchor || fields[0] !== 'cygnus.scheduler-migration.high-water-anchor.v2' ||
         fields[1] !== this.config.anchorId || fields[2] !== this.config.anchorKeyId || fields[3] !== this.config.sourceNamespace || fields[4] !== this.config.targetNamespace ||
         fields[5] !== this.config.migrationId || fields[6] !== this.config.epoch || fields[7] !== this.config.keyId || !validTag(fields[8]) || fields[9] !== fence.end ||
-        fields[10] !== fence.operationsBookmark || fields[11] !== fence.schedulerBookmark || fields[12] !== fence.admissionId ||
-        typeof fields[13] !== 'string' || !/^ecdsa-p256-sha256:[0-9a-f]{128}$/.test(fields[13])) fail('anchor differs');
+        fields[10] !== fence.operationsBookmark || fields[11] !== fence.schedulerBookmark || fields[12] !== fence.admissionId || fields[13] !== fence.sourceOperationsIdentity ||
+        typeof fields[14] !== 'string' || !/^ecdsa-p256-sha256:[0-9a-f]{128}$/.test(fields[14])) fail('anchor differs');
     return fields;
   }
   private state(): State | null {
@@ -92,7 +92,7 @@ export class SchedulerCompletionSigner {
     const revision = state.revision + 1;
     const page = await this.source.historyPage({ id: state.fence.admissionId, epoch: state.fence.epoch, after: revision - 1, limit: 1,
       bookmark: state.fence.operationsBookmark, end: state.fence.end });
-    if (!page || page.epoch !== state.fence.epoch || page.bookmark !== state.fence.operationsBookmark || page.end !== state.fence.end ||
+    if (!page || page.sourceOperationsIdentity!==state.fence.sourceOperationsIdentity || page.epoch !== state.fence.epoch || page.bookmark !== state.fence.operationsBookmark || page.end !== state.fence.end ||
         !Array.isArray(page.records) || page.records.length !== 1 || page.records[0]?.revision !== revision || typeof page.records[0].snapshot !== 'string' ||
         page.nextAfter !== (revision < state.fence.end ? revision : null)) fail('source page differs');
     const key = `scheduler-history-v2/${this.config.targetNamespace}/${this.config.migrationId}/${revision}.json`;
@@ -113,7 +113,7 @@ export class SchedulerCompletionSigner {
     if (state.phase === 'verify') {
       const anchor = this.anchorFields(state.anchor, state.fence);
       const fields = [DOMAIN, this.config.anchorId, this.config.sourceNamespace, this.config.targetNamespace, this.config.migrationId,
-        this.config.epoch, this.config.keyId, state.fence.end, state.previous, anchor[13], this.config.receiptKeyId];
+        this.config.epoch, this.config.keyId, state.fence.end, state.previous, anchor[14], this.config.receiptKeyId];
       const privateKey = await crypto.subtle.importKey('pkcs8', decode(this.config.receiptPrivateKey, 256), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
       const signature = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, privateKey, encoder.encode(JSON.stringify(fields)));
       const receipt = JSON.stringify([...fields, 'ecdsa-p256-sha256:' + hex(signature)]);

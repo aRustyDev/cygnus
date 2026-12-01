@@ -1,11 +1,17 @@
 import {DurableObject,WorkerEntrypoint} from 'cloudflare:workers';
-interface Env {SUCCESSOR:DurableObjectNamespace<IndexSuccessor>;ARCHIVE_EVIDENCE:{evidence(x:{id:string}):Promise<string>};POST_EVIDENCE:{evidence(x:{id:string}):Promise<string>};POST_PUBLIC_KEY:string;JOURNAL:R2Bucket;EXPECTED_SCHEDULER_OBJECT_ID:string;ARCHIVE_EVIDENCE_PUBLIC_KEY:string;SUCCESSOR_KEY:string;}
+import type {SignedMigrationBundle} from '../../ledger-v2/src/migration-signer';
+type Claim={id:string;objectId:string;operation:string;action:unknown;preCommitment:string;guardTag:string;anchor:string;receipt:string;bundle:SignedMigrationBundle;lease:{id:string;epoch:number;capability:string}};
+interface Env {INDEX_APPLY_ENABLED:string;INDEX_OBSERVATION_KEY:string;LINK:{claim(x:{lease:Claim['lease'];bundle:SignedMigrationBundle;anchor:string;receipt:string;indexClaimId:string;indexGuardTag:string}):Promise<{claimed:true;activationAuthorized:false}>};SUCCESSOR:DurableObjectNamespace<IndexSuccessor>;ARCHIVE_EVIDENCE:{evidence(x:{id:string}):Promise<string>};POST_EVIDENCE:{evidence(x:{id:string}):Promise<string>};POST_PUBLIC_KEY:string;JOURNAL:R2Bucket;EXPECTED_SCHEDULER_OBJECT_ID:string;ARCHIVE_EVIDENCE_PUBLIC_KEY:string;SUCCESSOR_KEY:string;}
 const encoder=new TextEncoder();
 const uuid=(x:unknown):x is string=>typeof x==='string'&&/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(x);
 const tagged=(x:unknown):x is string=>typeof x==='string'&&/^hmac-sha256:v2:[0-9a-f]{64}$/.test(x);
 function fail():never{throw new Error('conflict: index successor unavailable');}
 function b64(x:string):Uint8Array<ArrayBuffer>{if(typeof x!=='string'||x.length>2048||!/^[A-Za-z0-9+/]+={0,2}$/.test(x))fail();let raw:string;try{raw=atob(x);}catch{return fail();}if(btoa(raw)!==x)fail();return Uint8Array.from(raw,c=>c.charCodeAt(0));}
 async function mac(secret:string,fields:unknown[]):Promise<string>{if(typeof secret!=='string'||!/^[A-Za-z0-9+/]{43}=$/.test(secret))fail();const raw=atob(secret);if(raw.length!==32||btoa(raw)!==secret)fail();const key=await crypto.subtle.importKey('raw',Uint8Array.from(raw,c=>c.charCodeAt(0)),{name:'HMAC',hash:'SHA-256'},false,['sign']);return 'hmac-sha256:v2:'+Array.from(new Uint8Array(await crypto.subtle.sign('HMAC',key,encoder.encode(JSON.stringify(fields)))),x=>x.toString(16).padStart(2,'0')).join('');}
+async function verifyMac(secret:string,fields:unknown[],signature:string):Promise<boolean>{
+ if(typeof secret!=='string'||!/^[A-Za-z0-9+/]{43}=$/.test(secret)||!tagged(signature))return false;
+ try{const raw=atob(secret);if(raw.length!==32||btoa(raw)!==secret)return false;const key=await crypto.subtle.importKey('raw',Uint8Array.from(raw,c=>c.charCodeAt(0)),{name:'HMAC',hash:'SHA-256'},false,['verify']);const bytes=Uint8Array.from(signature.slice('hmac-sha256:v2:'.length).match(/../g)!,x=>parseInt(x,16));return await crypto.subtle.verify('HMAC',key,bytes,encoder.encode(JSON.stringify(fields)));}catch{return false;}
+}
 const p256Prefix=Uint8Array.from('3059301306072a8648ce3d020106082a8648ce3d03010703420004'.match(/../g)!,x=>parseInt(x,16));
 function publicBytes(value:string):Uint8Array<ArrayBuffer>{const raw=b64(value);if(raw.length!==91||!p256Prefix.every((byte,index)=>raw[index]===byte))fail();return raw;}
 async function verify(publicKey:string,fields:unknown[],signature:unknown):Promise<boolean>{if(typeof signature!=='string'||!/^ecdsa-p256-sha256:[0-9a-f]{128}$/.test(signature))return false;try{const key=await crypto.subtle.importKey('spki',publicBytes(publicKey),{name:'ECDSA',namedCurve:'P-256'},false,['verify']),tag=Uint8Array.from(signature.slice('ecdsa-p256-sha256:'.length).match(/../g)!,x=>parseInt(x,16));return crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},key,tag,encoder.encode(JSON.stringify(fields)));}catch{return false;}}
@@ -22,6 +28,23 @@ export class IndexSuccessor extends DurableObject<Env>{
    if(selected.length!==18||selected[0]!=='cygnus.index-successor.prepared.v1'||selected[1]!==object||selected[2]!==genesis||!uuid(selected[3])||typeof selected[4]!=='string'||!/^[0-9a-f]{64}$/.test(selected[4])||selected[15]!==false||selected[16]!==false)fail();
    if(selected[3]===input.id){if(selected[4]!==op[4])fail();return {state:'selected',quiescenceProven:false,applyAuthorized:false,activationAuthorized:false};}
    return {state:'orphaned',quiescenceProven:false,applyAuthorized:false,activationAuthorized:false};
+  }finally{this.#busy=false;}
+ }
+ /** The only claim path is bound to the target Scheduler, never to an operator. */
+ async claim(source:Claim):Promise<{claimed:true;activationAuthorized:false}>{
+  let input:Claim;try{input=structuredClone(source);}catch{return fail();}
+  if(this.env.INDEX_APPLY_ENABLED!=='true'||this.env.INDEX_OBSERVATION_KEY===this.env.SUCCESSOR_KEY||!input||!uuid(input.id)||input.objectId!==this.env.EXPECTED_SCHEDULER_OBJECT_ID||!tagged(input.preCommitment)||!tagged(input.guardTag)||typeof input.anchor!=='string'||typeof input.receipt!=='string'||!input.bundle||!input.lease)fail();
+  if(!await verifyMac(this.env.INDEX_OBSERVATION_KEY,['cygnus.scheduler.index-guard.v2',input.objectId,input.id,input.operation,input.action,input.preCommitment],input.guardTag))fail();
+  const status=await this.status({id:input.id});if(status.state!=='selected')fail();if(this.#busy)fail();this.#busy=true;
+  try{
+   const object=this.env.EXPECTED_SCHEDULER_OBJECT_ID,genesis=await mac(this.env.SUCCESSOR_KEY,['cygnus.index-successor.genesis.v1',object,this.env.ARCHIVE_EVIDENCE_PUBLIC_KEY]);
+   const item=await this.env.JOURNAL.get(`v2-index-successor/${object}/successor-${genesis.slice('hmac-sha256:v2:'.length)}.json`);
+   if(!item||!Number.isSafeInteger(item.size)||item.size<1||item.size>32768)fail();const body=await item.text();if(encoder.encode(body).length!==item.size)fail();let selected:unknown;try{selected=JSON.parse(body);}catch{return fail();}
+   if(!Array.isArray(selected)||selected.length!==18||JSON.stringify(selected)!==body||selected[0]!=='cygnus.index-successor.prepared.v1'||selected[1]!==object||selected[2]!==genesis||selected[3]!==input.id||selected[6]!==input.operation||JSON.stringify(selected[7])!==JSON.stringify(input.action)||selected[8]!==input.preCommitment||selected[15]!==false||selected[16]!==false||await mac(this.env.SUCCESSOR_KEY,selected.slice(0,-1))!==selected.at(-1))fail();
+   const anchor=JSON.parse(input.anchor),receipt=JSON.parse(input.receipt);
+   if(!Array.isArray(anchor)||!Array.isArray(receipt)||anchor[1]!==selected[9]||anchor[9]!==selected[10]||receipt[8]!==selected[11])fail();
+   const claim=await this.env.LINK.claim({lease:input.lease,bundle:input.bundle,anchor:input.anchor,receipt:input.receipt,indexClaimId:input.id,indexGuardTag:input.guardTag});
+   if(!claim||claim.claimed!==true||claim.activationAuthorized!==false)fail();return claim;
   }finally{this.#busy=false;}
  }
  /** Record signed observed poststate without authorizing the next successor. */
@@ -56,5 +79,6 @@ export class IndexSuccessor extends DurableObject<Env>{
   }finally{this.#busy=false;}
  }
 }
+export class IndexSuccessorClaim extends WorkerEntrypoint<Env>{claim(x:Claim){return this.env.SUCCESSOR.getByName('successor').claim(x);}}
 export class IndexSuccessorAdmin extends WorkerEntrypoint<Env>{#state(){return this.env.SUCCESSOR.getByName('successor');}reserve(x:{id:string}){return this.#state().reserve(x);}status(x:{id:string}){return this.#state().status(x);}recordPoststate(x:{id:string}){return this.#state().recordPoststate(x);}}
 export default {fetch(){return new Response('Not Found',{status:404});}};

@@ -3,15 +3,16 @@ import type { SignedMigrationBundle } from '../ledger-v2/src/migration-signer';
 
 const DOMAIN = 'cygnus.v2-operations.control-event.v2';
 const INDEX_DOMAIN = 'cygnus.v2-operations.control-event.v3';
+const APPLY_DOMAIN = 'cygnus.v2-operations.control-event.v4';
 const MAX_ADMISSION_ROWS = 4096, MAX_ADMISSION_BYTES = 1024 * 1024;
 type AdmissionRow = { id: string; epoch: number; kind: string; owner: string; verifier: string; completed: number };
 const encoder = new TextEncoder();
 const tag = /^hmac-sha256:v2:[0-9a-f]{64}$/;
 const tagged=(value:unknown):value is string=>typeof value==='string' && tag.test(value);
 export type SchedulerAdmission = { id: string; epoch: number; kind: string; capability: string };
-type Lease = { id: string; epoch: number; revision: number; digest: string; anchorId: string; kind?: 'migration'; contextDigest?: string; migrationVerifier?: string; evidenceDigest?: string };
-type Action = { kind: 'initialize' | 'begin' | 'finish' | 'cancel' | 'pause' | 'restore' | 'migration' | 'migration-evidence' | 'legacy-import' | 'index-enable' | 'compact'; id?: string; admissionKind?: string; owner?: string; admissionEpoch?: number; verifier?: string; restoreId?: string; restoreEpoch?: number; revision?: number; digest?: string; anchorId?: string; contextDigest?: string; evidenceDigest?: string; legacyRows?:AdmissionRow[]; compactRow?:AdmissionRow; indexRoot?:string; indexKeyId?:string; baseHead?:string; baseSeq?:number; baseRoot?:string|null };
-type State = { seq: number; epoch: number; maintenance: boolean; outstanding: number; totalAdmissions: number; admissionSet: string; indexRoot?:string|null; indexKeyId?:string; head: string; lastBody: string; pending: Action | null; lease: Lease | null };
+type Lease = { id: string; epoch: number; revision: number; digest: string; anchorId: string; kind?: 'migration'; contextDigest?: string; migrationVerifier?: string; evidenceDigest?: string; indexClaim?:{id:string;guardTag:string} };
+type Action = { kind: 'initialize' | 'begin' | 'finish' | 'cancel' | 'pause' | 'restore' | 'migration' | 'migration-evidence' | 'legacy-import' | 'index-enable' | 'compact' | 'scheduler-index-claim'; id?: string; admissionKind?: string; owner?: string; admissionEpoch?: number; verifier?: string; restoreId?: string; restoreEpoch?: number; revision?: number; digest?: string; anchorId?: string; contextDigest?: string; evidenceDigest?: string; legacyRows?:AdmissionRow[]; compactRow?:AdmissionRow; indexRoot?:string; indexKeyId?:string; baseHead?:string; baseSeq?:number; baseRoot?:string|null; indexClaimId?:string; indexGuardTag?:string };
+type State = { seq: number; epoch: number; maintenance: boolean; outstanding: number; totalAdmissions: number; admissionSet: string; indexRoot?:string|null; indexKeyId?:string; indexClaimProtocol?:1; head: string; lastBody: string; pending: Action | null; lease: Lease | null };
 interface History { current(): Promise<{ revision: number; digest: string; anchorId: string; restoreAuthorized: false }> }
 interface Config { controlId: string; targetNamespace: string; historyKey: string; admissionKey: string; indexKey?: string }
 type LegacyBundle=SignedMigrationBundle;
@@ -112,10 +113,10 @@ export class V2OperationsControl {
     let state: State;
     try { state = JSON.parse(row.state) as State; } catch { return fail('invalid state'); }
     if (!state || !Number.isSafeInteger(state.seq) || state.seq < 0 || !Number.isSafeInteger(state.epoch) || state.epoch < 1 ||
-        typeof state.maintenance !== 'boolean' || !Number.isSafeInteger(state.outstanding) || state.outstanding < 0 || !Number.isSafeInteger(state.totalAdmissions) || state.totalAdmissions < state.outstanding || !tagged(state.admissionSet) || (state.indexRoot!==undefined && state.indexRoot!==null && !tagged(state.indexRoot)) || (state.indexRoot===undefined ? state.indexKeyId!==undefined : !tagged(state.indexKeyId)) || !tagged(state.head) || typeof state.lastBody !== 'string' || state.lastBody.length > 32768 ||
-        (state.pending !== null && (!state.pending || !['initialize', 'begin', 'finish', 'cancel', 'pause', 'restore', 'migration', 'migration-evidence', 'legacy-import', 'index-enable', 'compact'].includes(state.pending.kind))) ||
+        typeof state.maintenance !== 'boolean' || !Number.isSafeInteger(state.outstanding) || state.outstanding < 0 || !Number.isSafeInteger(state.totalAdmissions) || state.totalAdmissions < state.outstanding || !tagged(state.admissionSet) || (state.indexRoot!==undefined && state.indexRoot!==null && !tagged(state.indexRoot)) || (state.indexRoot===undefined ? state.indexKeyId!==undefined : !tagged(state.indexKeyId)) || (state.indexClaimProtocol!==undefined && state.indexClaimProtocol!==1) || !tagged(state.head) || typeof state.lastBody !== 'string' || state.lastBody.length > 32768 ||
+        (state.pending !== null && (!state.pending || !['initialize', 'begin', 'finish', 'cancel', 'pause', 'restore', 'migration', 'migration-evidence', 'legacy-import', 'index-enable', 'compact', 'scheduler-index-claim'].includes(state.pending.kind))) ||
         (state.lease !== null && (!state.lease || !ident(state.lease.id) || !Number.isSafeInteger(state.lease.epoch) || state.lease.epoch !== state.epoch ||
-          !Number.isSafeInteger(state.lease.revision) || state.lease.revision < 1 || !tagged(state.lease.digest) || !ident(state.lease.anchorId) || (state.lease.kind !== undefined && (state.lease.kind !== 'migration' || !tagged(state.lease.contextDigest ?? '') || !tagged(state.lease.migrationVerifier ?? '') || (state.lease.evidenceDigest !== undefined && !tagged(state.lease.evidenceDigest)))) || !state.maintenance || state.outstanding !== 0))) fail('invalid state');
+          !Number.isSafeInteger(state.lease.revision) || state.lease.revision < 1 || !tagged(state.lease.digest) || !ident(state.lease.anchorId) || (state.lease.kind !== undefined && (state.lease.kind !== 'migration' || !tagged(state.lease.contextDigest ?? '') || !tagged(state.lease.migrationVerifier ?? '') || (state.lease.evidenceDigest !== undefined && !tagged(state.lease.evidenceDigest)) || (state.lease.indexClaim!==undefined && (!state.indexClaimProtocol || !ident(state.lease.indexClaim.id) || !tagged(state.lease.indexClaim.guardTag))))) || !state.maintenance || state.outstanding !== 0))) fail('invalid state');
     return state;
   }
   private same(state: State): void { if (JSON.stringify(this.read()) !== JSON.stringify(state)) fail('state changed'); }
@@ -133,7 +134,7 @@ export class V2OperationsControl {
     this.same(state);
     let fields: unknown;
     try { fields = JSON.parse(state.lastBody); } catch { return fail('invalid current event'); }
-    if (!Array.isArray(fields) || fields.length !== 9 || JSON.stringify(fields) !== state.lastBody || fields[0] !== (state.indexRoot===undefined?DOMAIN:INDEX_DOMAIN) || fields[1] !== this.config.controlId ||
+    if (!Array.isArray(fields) || fields.length !== 9 || JSON.stringify(fields) !== state.lastBody || fields[0] !== (state.indexClaimProtocol===1?APPLY_DOMAIN:state.indexRoot===undefined?DOMAIN:INDEX_DOMAIN) || fields[1] !== this.config.controlId ||
         fields[2] !== this.config.targetNamespace || fields[3] !== state.seq || JSON.stringify(fields[7]) !== JSON.stringify(this.summary(state)) ||
         fields[8] !== state.head || await hmac(this.config.historyKey, fields.slice(0, 8)) !== state.head || this.outstanding() !== state.outstanding || this.totalAdmissions() !== state.totalAdmissions) fail('current event differs');
     if (!await this.readExact(this.key(state.seq), state.lastBody)) fail('journal rollback or missing event');
@@ -183,7 +184,7 @@ export class V2OperationsControl {
     if(next.length>MAX_ADMISSION_ROWS || encoder.encode(JSON.stringify(next)).byteLength>MAX_ADMISSION_BYTES) fail('admission set exceeds bound');
     return next;
   }
-  private summary(state: State): unknown[] { return [state.epoch, state.maintenance, state.outstanding, state.totalAdmissions, state.lease, state.admissionSet,...(state.indexRoot===undefined?[]:[state.indexRoot,state.indexKeyId])]; }
+  private summary(state: State): unknown[] { return [state.epoch, state.maintenance, state.outstanding, state.totalAdmissions, state.lease, state.admissionSet,...(state.indexRoot===undefined?[]:[state.indexRoot,state.indexKeyId]),...(state.indexClaimProtocol===1?[1]:[])]; }
   private async verifier(owner: string, input: SchedulerAdmission): Promise<string> {
     return hmac(this.config.admissionKey, ['cygnus.v2-operations.admission-verifier.v1', this.config.controlId, owner, input.kind, input.id, input.epoch, input.capability]);
   }
@@ -208,6 +209,7 @@ export class V2OperationsControl {
     else if (action.kind === 'restore') next.lease = { id: action.id!, epoch: state.epoch, revision: action.revision!, digest: action.digest!, anchorId: action.anchorId! };
     else if (action.kind === 'migration') next.lease = { id:action.id!, epoch:state.epoch, revision:action.revision!, digest:action.digest!, anchorId:action.anchorId!, kind:'migration', contextDigest:action.contextDigest!, migrationVerifier:action.verifier! };
     else if (action.kind === 'migration-evidence') next.lease = { ...next.lease!, evidenceDigest:action.evidenceDigest! };
+    else if(action.kind==='scheduler-index-claim'){next.indexClaimProtocol=1;next.lease={...next.lease!,indexClaim:{id:action.indexClaimId!,guardTag:action.indexGuardTag!}};}
     return next;
   }
   private async createExact(key: string, body: string): Promise<void> {
@@ -274,6 +276,8 @@ export class V2OperationsControl {
       if (!state.maintenance || state.lease || state.outstanding !== 0 || this.outstanding() !== 0 || !ident(action.id) || !Number.isSafeInteger(action.revision) || !tagged(action.digest ?? '') || !ident(action.anchorId) || !tagged(action.contextDigest ?? '') || !tagged(action.verifier ?? '')) fail('migration lease unavailable');
     } else if (action.kind === 'migration-evidence') {
       if (!state.maintenance || state.outstanding !== 0 || state.lease?.kind !== 'migration' || state.lease.id !== action.id || state.lease.evidenceDigest !== undefined || !tagged(action.evidenceDigest ?? '')) fail('migration evidence unavailable');
+    } else if (action.kind==='scheduler-index-claim') {
+      if(!state.maintenance || state.outstanding!==0 || state.lease?.kind!=='migration' || state.lease.id!==action.id || state.lease.epoch!==action.admissionEpoch || state.lease.contextDigest!==action.contextDigest || !tagged(state.lease.evidenceDigest) || state.lease.evidenceDigest!==action.evidenceDigest || state.lease.indexClaim || !ident(action.indexClaimId) || !tagged(action.indexGuardTag ?? '')) fail('index claim unavailable');
     } else if (action.kind==='index-enable') {
       if(!state.maintenance || state.lease || state.outstanding!==0 || state.indexRoot!==undefined || !tagged(action.indexKeyId))fail('index upgrade unavailable');this.index();
     } else if (action.kind==='compact') {
@@ -281,7 +285,7 @@ export class V2OperationsControl {
       const actual=this.admissionRows().find(candidate=>candidate.id===row.id);if(!actual||JSON.stringify(actual)!==JSON.stringify(row))fail('compaction row changed');
     } else if (action.kind==='legacy-import') {
       const batch=action.legacyRows;
-      if(!state.maintenance || state.outstanding!==0 || state.lease?.kind!=='migration' || !state.lease.evidenceDigest || state.lease.id!==action.id || !Array.isArray(batch) || !batch.length || batch.length>8 ||
+      if(!state.maintenance || state.outstanding!==0 || state.lease?.kind!=='migration' || !state.lease.evidenceDigest || state.lease.indexClaim || state.lease.id!==action.id || !Array.isArray(batch) || !batch.length || batch.length>8 ||
         batch.some(row=>!ident(row.id)||!Number.isSafeInteger(row.epoch)||row.epoch<1||typeof row.kind!=='string'||!row.kind||row.kind.length>256||![LEGACY_DONE,LEGACY_UNRESOLVED,LEGACY_QUARANTINE].includes(row.owner)||row.completed!==2||!tagged(row.verifier)) ||
         new Set(batch.map(row=>row.id)).size!==batch.length || batch.some(row=>this.storage.sql.exec('SELECT id FROM v2_control_admissions WHERE id=?',row.id).toArray().length) || !Number.isSafeInteger(state.totalAdmissions+batch.length)) fail('legacy import unavailable');
     } else fail('invalid control event');
@@ -321,7 +325,7 @@ export class V2OperationsControl {
     projected.admissionSet = await this.admissionCommitment(nextRows);
     this.same(state);
     if (JSON.stringify(this.admissionRows()) !== JSON.stringify(rows)) fail('admission set changed');
-    const fields = [projected.indexRoot===undefined?DOMAIN:INDEX_DOMAIN, this.config.controlId, this.config.targetNamespace, state.seq + 1, state.head, action.kind, action, this.summary(projected)];
+    const fields = [projected.indexClaimProtocol===1?APPLY_DOMAIN:projected.indexRoot===undefined?DOMAIN:INDEX_DOMAIN, this.config.controlId, this.config.targetNamespace, state.seq + 1, state.head, action.kind, action, this.summary(projected)];
     const digest = await hmac(this.config.historyKey, fields), body = JSON.stringify([...fields, digest]);
     await this.createExact(this.key(state.seq + 1), body);
     if (await this.archive.head(this.key(state.seq + 2))) fail('control rollback detected');
@@ -352,7 +356,7 @@ export class V2OperationsControl {
   async status(): Promise<{ epoch: number; maintenance: boolean; outstanding: number; restoreLease: Lease | null; migrationActive?:true; legacyUnresolved?:number; quiescenceVerified?:false }> {
     const state = this.read(); if (!state) fail('not bootstrapped'); await this.stable(state);
     const unresolved=this.admissionRows().filter(row=>(row.owner===LEGACY_UNRESOLVED || row.owner===LEGACY_QUARANTINE)).length;
-    return { epoch: state.epoch, maintenance: state.maintenance, outstanding: this.outstanding(), restoreLease: state.lease?.kind === 'migration' ? null : state.lease,...(state.lease?.kind==='migration'?{migrationActive:true as const,legacyUnresolved:unresolved,quiescenceVerified:false as const}:unresolved?{legacyUnresolved:unresolved,quiescenceVerified:false as const}:{}) };
+    return { epoch: state.epoch, maintenance: state.maintenance, outstanding: this.outstanding(), restoreLease: state.lease?.kind === 'migration' ? null : state.lease,...(state.lease?.kind==='migration'?{migrationActive:true as const,legacyUnresolved:unresolved,...(state.lease.indexClaim?{indexClaimPending:true as const}:{}),quiescenceVerified:false as const}:unresolved?{legacyUnresolved:unresolved,quiescenceVerified:false as const}:{}) };
   }
   private async begin(owner: string, input: { id: string; kind: string; capability: string; expectedEpoch:number }): Promise<SchedulerAdmission> {
     input=snapshot(input);
@@ -616,9 +620,29 @@ export class V2OperationsControl {
 
   async assertMigrationEvidence(input:{id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}):Promise<void> {
     input=snapshot(input);
+    if(!input||!tagged(input.evidenceDigest)) fail('migration evidence unavailable');
     await this.assertMigration(input); const state=this.read();
     if(!state || state.lease?.kind!=='migration' || state.lease.evidenceDigest!==input.evidenceDigest) fail('migration evidence unavailable');
     this.same(state);
+  }
+
+  /** Consume a unique Scheduler guard while the exact migration evidence and lease remain held.
+   * A lost marker acknowledgement is not replayed; the claim remains quarantined. */
+  async claimSchedulerIndex(input:{id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string;indexClaimId:string;indexGuardTag:string}):Promise<{claimed:true;activationAuthorized:false}> {
+    input=snapshot(input);
+    if(!input || !ident(input.indexClaimId) || !tagged(input.indexGuardTag)) fail('index claim unavailable');
+    await this.assertMigrationEvidence(input);
+    let state=this.read();if(!state||state.lease?.kind!=='migration')fail('migration lease unavailable');
+    const action:Action={kind:'scheduler-index-claim',id:input.id,admissionEpoch:input.epoch,contextDigest:input.contextDigest,evidenceDigest:input.evidenceDigest,indexClaimId:input.indexClaimId,indexGuardTag:input.indexGuardTag};
+    if(!state.lease.indexClaim) state=await this.advance(action);
+    if(state.lease?.indexClaim?.id!==input.indexClaimId || state.lease.indexClaim.guardTag!==input.indexGuardTag)fail('index claim differs');
+    const fields=['cygnus.v2-operations.index-claim.v1',this.config.controlId,this.config.targetNamespace,input.id,input.epoch,input.evidenceDigest,input.indexClaimId,input.indexGuardTag,state.seq,state.head];
+    const body=JSON.stringify([...fields,await hmac(this.config.historyKey,fields)]), path=`v2-control-index-claims/${this.config.controlId}/${encodeURIComponent(input.indexClaimId)}.json`;
+    let result:unknown;try{result=await this.archive.put(path,body,{onlyIf:new Headers({'If-None-Match':'*'})});}catch{return fail('index claim response unavailable');}
+    if(!result || !await this.readExact(path,body))fail('index claim already consumed or unavailable');
+    await this.assertMigrationEvidence(input);
+    const after=this.read();if(!after || JSON.stringify(after)!==JSON.stringify(state))fail('index claim state changed');
+    return {claimed:true,activationAuthorized:false};
   }
 
   /** Read-only proof permits an exact pending legacy event to be reconciled. */

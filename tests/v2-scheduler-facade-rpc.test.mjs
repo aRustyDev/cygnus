@@ -19,7 +19,7 @@ test('real Rotation facade configures and acknowledges via the v2 Scheduler', as
   const rkey=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
   const sign=async(key,fields)=>'ecdsa-p256-sha256:'+hex(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},key.privateKey,enc.encode(JSON.stringify(fields))));
   const keyCommitment=await mac(['cygnus.scheduler-migration.history-key-commitment.v1',base.sourceNamespace,base.targetNamespace,base.migrationId,base.keyId]);
-  const anchorFields=['cygnus.scheduler-migration.high-water-anchor.v1','anchor-one','anchor-key',base.sourceNamespace,base.targetNamespace,base.migrationId,base.epoch,base.keyId,keyCommitment,2,'ops-bookmark','scheduler-bookmark','admission'];
+  const anchorFields=['cygnus.scheduler-migration.high-water-anchor.v2','anchor-one','anchor-key',base.sourceNamespace,base.targetNamespace,base.migrationId,base.epoch,base.keyId,keyCommitment,2,'ops-bookmark','scheduler-bookmark','admission','sha256:'+'f'.repeat(64)];
   const anchorSig=await sign(akey,anchorFields), finalCommitment='hmac-sha256:v2:'+'d'.repeat(64);
   const receiptFields=['cygnus.scheduler-migration.completion-receipt.v1','anchor-one',base.sourceNamespace,base.targetNamespace,base.migrationId,base.epoch,base.keyId,2,finalCommitment,anchorSig,'receipt-key'];
   const anchor=JSON.stringify([...anchorFields,anchorSig]),receipt=JSON.stringify([...receiptFields,await sign(rkey,receiptFields)]);

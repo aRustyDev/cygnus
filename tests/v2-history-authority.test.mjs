@@ -50,7 +50,7 @@ async function signing() {
 async function evidence(end, pair) {
   const key = await crypto.subtle.importKey('raw', Buffer.from(historyKey, 'base64'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const commitment = 'hmac-sha256:v2:' + hex(await crypto.subtle.sign('HMAC', key, enc.encode(JSON.stringify(['cygnus.scheduler-migration.history-key-commitment.v1', base.sourceNamespace, base.targetNamespace, base.migrationId, base.keyId]))));
-  const anchorFields = ['cygnus.scheduler-migration.high-water-anchor.v1', base.anchorId, base.anchorKeyId, base.sourceNamespace, base.targetNamespace, base.migrationId, base.epoch, base.keyId, commitment, end, 'ops-bookmark', 'scheduler-bookmark', 'migration-admission'];
+  const anchorFields = ['cygnus.scheduler-migration.high-water-anchor.v2', base.anchorId, base.anchorKeyId, base.sourceNamespace, base.targetNamespace, base.migrationId, base.epoch, base.keyId, commitment, end, 'ops-bookmark', 'scheduler-bookmark', 'migration-admission', 'sha256:'+'f'.repeat(64)];
   const anchorSig = 'ecdsa-p256-sha256:' + hex(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, pair.anchor.privateKey, enc.encode(JSON.stringify(anchorFields))));
   const receiptFields = ['cygnus.scheduler-migration.completion-receipt.v1', base.anchorId, base.sourceNamespace, base.targetNamespace, base.migrationId, base.epoch, base.keyId, end, 'hmac-sha256:v2:' + 'c'.repeat(64), anchorSig, base.receiptKeyId];
   const receiptSig = 'ecdsa-p256-sha256:' + hex(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, pair.receipt.privateKey, enc.encode(JSON.stringify(receiptFields))));
@@ -192,9 +192,9 @@ test('delta validator rejects forged schemas, structural bombs and mismatched re
 
 async function witnessFixture(count = 12) {
   const pair = await signing(), config = { ...base, anchorPublicKey: pair.anchorPublicKey, receiptPublicKey: pair.receiptPublicKey, anchorPrivateKey: pair.anchorPrivateKey };
-  const fence = { sourceNamespace: base.sourceNamespace, targetNamespace: base.targetNamespace, admissionId: 'migration-admission', epoch: base.epoch, operationsBookmark: 'ops-bookmark', schedulerBookmark: 'scheduler-bookmark', end: count, maintenance: true, outstanding: 1, schedulerPending: 0, schedulerAuditPending: 0, schedulerRebased: false, schedulerMatchesLedger: true };
+  const fence = { sourceOperationsIdentity:'sha256:'+'f'.repeat(64), sourceNamespace: base.sourceNamespace, targetNamespace: base.targetNamespace, admissionId: 'migration-admission', epoch: base.epoch, operationsBookmark: 'ops-bookmark', schedulerBookmark: 'scheduler-bookmark', end: count, maintenance: true, outstanding: 1, schedulerPending: 0, schedulerAuditPending: 0, schedulerRebased: false, schedulerMatchesLedger: true };
   const sourceArchive = fixtureArchive(Array.from({ length: count }, (_, i) => { const revision = i + 1; return [`scheduler-history/${revision}.json`, JSON.stringify({ revision, snapshot: JSON.stringify({ n: revision }) })]; }));
-  const source = { async observe() { return { ...fence }; }, async historyPage({ after }) { const revision = after + 1; return { records: [{ revision, snapshot: JSON.stringify({ n: revision }) }], nextAfter: revision < count ? revision : null, end: count, epoch: fence.epoch, bookmark: fence.operationsBookmark }; } };
+  const source = { async observe() { return { ...fence }; }, async historyPage({ after }) { const revision = after + 1; return { sourceOperationsIdentity:fence.sourceOperationsIdentity, records: [{ revision, snapshot: JSON.stringify({ n: revision }) }], nextAfter: revision < count ? revision : null, end: count, epoch: fence.epoch, bookmark: fence.operationsBookmark }; } };
   const witnessArchive = fixtureArchive(), storage = fixtureStorage(), instance = new SchedulerHighWaterWitness(storage, source, sourceArchive, witnessArchive, config);
   return { pair, config, fence, source, sourceArchive, witnessArchive, storage, instance };
 }
@@ -940,4 +940,69 @@ test('the previous control implementation rejects the upgraded journal and resto
  await assert.rejects(old.status(),/rollback|missing event/);
  f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',upgraded);
  await f.instance.status();f.storage.db.close();
+});
+
+test('scheduler index claim is single-use and fenced across control rollback and old binaries',async()=>{
+ const f=controlFixture();await f.instance.bootstrap();
+ const lease={id:'migration',epoch:1,capability:'cap:v1:'+'a'.repeat(64),contextDigest:'hmac-sha256:v2:'+'b'.repeat(64),evidenceDigest:'hmac-sha256:v2:'+'c'.repeat(64)};
+ await f.instance.acquireMigration(lease);await f.instance.bindMigrationEvidence(lease);
+ const pre=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+ const input={...lease,indexClaimId:'operation-one',indexGuardTag:'hmac-sha256:v2:'+'d'.repeat(64)};
+ assert.deepEqual(await f.instance.claimSchedulerIndex(input),{claimed:true,activationAuthorized:false});
+ const after=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+ assert.equal(JSON.parse(after).lease.indexClaim.id,input.indexClaimId);
+ await assert.rejects(f.instance.claimSchedulerIndex(input),/already consumed/);
+ await assert.rejects(f.instance.claimSchedulerIndex({...input,indexClaimId:'operation-two'}),/claim differs/);
+ await assert.rejects(f.instance.acquireRestore({id:'restore',expectedRevision:f.current.revision,expectedDigest:f.current.digest}),/lease unavailable/);
+ const oldSource=await readFile(new URL('./fixtures/v2-operations-control-before-index-claim.ts',import.meta.url),'utf8');
+ const {V2OperationsControl:Old}=await import('data:text/javascript;base64,'+Buffer.from(ts.transpileModule(oldSource,options).outputText).toString('base64'));
+ const previous=new Old(f.storage,f.archive,f.history,f.config);
+ await assert.rejects(previous.status(),/current event differs/);
+ f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',pre);
+ await assert.rejects(previous.status(),/rollback|missing event/);
+ await assert.rejects(f.instance.claimSchedulerIndex(input),/rollback|missing event/);
+ f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',after);await f.instance.assertMigrationEvidence(lease);f.storage.db.close();
+});
+
+test('scheduler index claim lost acknowledgement remains consumed and cannot be retried',async()=>{
+ const f=controlFixture();await f.instance.bootstrap();
+ const lease={id:'migration',epoch:1,capability:'cap:v1:'+'a'.repeat(64),contextDigest:'hmac-sha256:v2:'+'b'.repeat(64),evidenceDigest:'hmac-sha256:v2:'+'c'.repeat(64)};
+ await f.instance.acquireMigration(lease);await f.instance.bindMigrationEvidence(lease);
+ const put=f.archive.put;f.archive.put=async (key,body,options)=>{const result=await put(key,body,options);if(key.startsWith('v2-control-index-claims/'))throw Error('lost acknowledgement');return result;};
+ const input={...lease,indexClaimId:'operation-lost',indexGuardTag:'hmac-sha256:v2:'+'d'.repeat(64)};
+ await assert.rejects(f.instance.claimSchedulerIndex(input),/response unavailable/);f.archive.put=put;
+ await assert.rejects(f.instance.claimSchedulerIndex(input),/already consumed/);
+ const status=await f.instance.status();assert.equal(status.migrationActive,true);assert.equal(status.indexClaimPending,true);assert.equal(status.quiescenceVerified,false);
+ await assert.rejects(f.instance.acquireRestore({id:'restore',expectedRevision:f.current.revision,expectedDigest:f.current.digest}),/lease unavailable/);f.storage.db.close();
+});
+
+test('concurrent Scheduler index claims grant at most once',async()=>{
+ for(const different of [false,true]){
+  const f=controlFixture();await f.instance.bootstrap();const lease={id:'migration',epoch:1,capability:'cap:v1:'+'a'.repeat(64),contextDigest:'hmac-sha256:v2:'+'b'.repeat(64),evidenceDigest:'hmac-sha256:v2:'+'c'.repeat(64)};
+  await f.instance.acquireMigration(lease);await f.instance.bindMigrationEvidence(lease);
+  const input={...lease,indexClaimId:'operation-one',indexGuardTag:'hmac-sha256:v2:'+'d'.repeat(64)};
+  const calls=await Promise.allSettled([f.instance.claimSchedulerIndex(input),f.instance.claimSchedulerIndex(different?{...input,indexClaimId:'operation-two'}:input)]);
+  assert.equal(calls.filter(x=>x.status==='fulfilled').length,1);assert.equal(calls.filter(x=>x.status==='rejected').length,1);f.storage.db.close();
+ }
+});
+
+test('lost Scheduler index journal acknowledgement cannot create a second claim',async()=>{
+ const f=controlFixture();await f.instance.bootstrap();const lease={id:'migration',epoch:1,capability:'cap:v1:'+'a'.repeat(64),contextDigest:'hmac-sha256:v2:'+'b'.repeat(64),evidenceDigest:'hmac-sha256:v2:'+'c'.repeat(64)};
+ await f.instance.acquireMigration(lease);await f.instance.bindMigrationEvidence(lease);
+ const before=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state),target=`v2-control/${f.config.controlId}/${String(before.seq+1).padStart(16,'0')}.json`,get=f.archive.get;let lost=true;
+ f.archive.get=async k=>{if(k===target&&lost){lost=false;return null;}return get(k);};
+ const input={...lease,indexClaimId:'operation-one',indexGuardTag:'hmac-sha256:v2:'+'d'.repeat(64)};
+ await assert.rejects(f.instance.claimSchedulerIndex(input),/journal write unavailable/);f.archive.get=get;
+ const pending=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state);assert.equal(pending.pending.kind,'scheduler-index-claim');
+ await assert.rejects(f.instance.claimSchedulerIndex(input),/pending control event/);
+ await assert.rejects(f.instance.acquireRestore({id:'restore',expectedRevision:f.current.revision,expectedDigest:f.current.digest}),/pending control event|lease unavailable/);f.storage.db.close();
+});
+
+test('Scheduler index claims require an actually bound evidence digest',async()=>{
+ const f=controlFixture();await f.instance.bootstrap();const lease={id:'migration',epoch:1,capability:'cap:v1:'+'a'.repeat(64),contextDigest:'hmac-sha256:v2:'+'b'.repeat(64)};
+ await f.instance.acquireMigration(lease);
+ const input={...lease,indexClaimId:'operation-one',indexGuardTag:'hmac-sha256:v2:'+'d'.repeat(64)};
+ await assert.rejects(f.instance.claimSchedulerIndex(input),/migration evidence unavailable/);
+ await assert.rejects(f.instance.claimSchedulerIndex({...input,evidenceDigest:'hmac-sha256:v2:'+'c'.repeat(64)}),/migration evidence unavailable/);
+ assert.equal([...f.archive.objects.keys()].some(k=>k.startsWith('v2-control-index-claims/')),false);f.storage.db.close();
 });

@@ -19,7 +19,7 @@ const rawCode = (await load('../services/rotation-v2/src/index.ts')).replace("im
 // Synthetic legacy execution is test-only; production index mutation stays disabled.
 const code=rawCode.replace('#legacyIndexMutationAllowed() { return false; }','#legacyIndexMutationAllowed() { return true; }');
 const { RotationSchedulerV2, SchedulerV2ReplacementEvidence, SchedulerV2Issue, SchedulerV2RestoreSource, SchedulerV2IndexObservation } = await import(url(code));
-const { RotationSchedulerV2:ClosedRotationSchedulerV2, SchedulerV2Bootstrap:ClosedBootstrap } = await import(url(rawCode));
+const { RotationSchedulerV2:ClosedRotationSchedulerV2, SchedulerV2Bootstrap:ClosedBootstrap, SchedulerV2IndexApply } = await import(url(rawCode));
 const restoreValidationCode=(await load('../services/shared/scheduler-restore-validation.ts')).replace("'./scheduler-history-receipt'",`'${receiptUrl}'`).replace("'./scheduler-history-v2'",`'${codecUrl}'`).replace("'./scheduler-history-target'",`'${targetUrl}'`);
 const {verifyRestoreHistory}=await import(url(restoreValidationCode));
 const successorHistoryCode=(await load('../services/v2-successor-history/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.V2TestBase;').replace("import {WorkerEntrypoint} from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.V2TestBase;').replace("'../../shared/scheduler-restore-validation'",`'${url(restoreValidationCode)}'`);
@@ -52,7 +52,7 @@ async function proof(end, finalCommitment) {
   const macKey = await crypto.subtle.importKey('raw', Buffer.from(key, 'base64'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const mac = async fields => 'hmac-sha256:v2:' + hex(await crypto.subtle.sign('HMAC', macKey, encoder.encode(JSON.stringify(fields))));
   const keyCommitment = await mac(['cygnus.scheduler-migration.history-key-commitment.v1', baseId.sourceNamespace, baseId.targetNamespace, baseId.migrationId, baseId.keyId]);
-  const fields = ['cygnus.scheduler-migration.high-water-anchor.v1', 'anchor-one', 'anchor-key', baseId.sourceNamespace, baseId.targetNamespace, baseId.migrationId, baseId.epoch, baseId.keyId, keyCommitment, end, 'ops-bookmark', 'scheduler-bookmark', 'admission'];
+  const fields = ['cygnus.scheduler-migration.high-water-anchor.v2', 'anchor-one', 'anchor-key', baseId.sourceNamespace, baseId.targetNamespace, baseId.migrationId, baseId.epoch, baseId.keyId, keyCommitment, end, 'ops-bookmark', 'scheduler-bookmark', 'admission', 'sha256:'+'f'.repeat(64)];
   const sign = async (pair, input) => 'ecdsa-p256-sha256:' + hex(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, pair.privateKey, encoder.encode(JSON.stringify(input))));
   const anchorSignature = await sign(anchorPair, fields);
   const receiptFields = ['cygnus.scheduler-migration.completion-receipt.v1', 'anchor-one', baseId.sourceNamespace, baseId.targetNamespace, baseId.migrationId, baseId.epoch, baseId.keyId, end, finalCommitment, anchorSignature, 'receipt-key'];
@@ -508,7 +508,7 @@ async function bootstrapFixture(extraRevisions=0,twoJobs=false,extraPadding=0,jo
     MIGRATION_EPOCH: '3', MIGRATION_KEY_ID: baseId.keyId, MIGRATION_ANCHOR_ID: 'anchor-one', MIGRATION_ANCHOR_KEY_ID: 'anchor-key',
     MIGRATION_ANCHOR_PUBLIC_KEY: evidence.anchorPublic, MIGRATION_RECEIPT_KEY_ID: 'receipt-key', MIGRATION_RECEIPT_PUBLIC_KEY: evidence.receiptPublic,
     MIGRATION_HISTORY_KEY: key, MIGRATION_ARCHIVE: { async get(name) { const value = objects.get(name); return value === undefined ? null : { size: Buffer.byteLength(value), body: value }; }, async list({prefix,limit}) {const keys=[...objects.keys()].filter(x=>x.startsWith(prefix)).sort();return {objects:keys.slice(0,limit).map(key=>({key})),truncated:keys.length>limit};} } });
-  f.env.MIGRATION_SOURCE_EVIDENCE = { async observe() { return {sourceNamespace:baseId.sourceNamespace,targetNamespace:baseId.targetNamespace,admissionId:'admission',epoch:baseId.epoch,operationsBookmark:'ops-bookmark',schedulerBookmark:'scheduler-bookmark',end:snapshots.length,maintenance:true,outstanding:1,schedulerPending:0,schedulerAuditPending:0,schedulerRebased:false,schedulerMatchesLedger:true}; } };
+  f.env.MIGRATION_SOURCE_EVIDENCE = { async observe() { return {sourceOperationsIdentity:'sha256:'+'f'.repeat(64),sourceNamespace:baseId.sourceNamespace,targetNamespace:baseId.targetNamespace,admissionId:'admission',epoch:baseId.epoch,operationsBookmark:'ops-bookmark',schedulerBookmark:'scheduler-bookmark',end:snapshots.length,maintenance:true,outstanding:1,schedulerPending:0,schedulerAuditPending:0,schedulerRebased:false,schedulerMatchesLedger:true}; } };
   f.env.DELTA_AUTHORITY.current = async () => ({ revision: snapshots.length, digest: evidence.genesis, anchorId: 'anchor-one', restoreAuthorized: false });
   return { ...f, evidence, objects, snapshots };
 }
@@ -1264,7 +1264,15 @@ test('independent target lock survives lost acknowledgment and source rollback',
       const badDb=new DatabaseSync(':memory:'),badObjects=new Map(),badStorage={sql:{exec(query,...args){const stmt=badDb.prepare(query),rows=stmt.columns().length?stmt.all(...args):(stmt.run(...args),[]);return {toArray:()=>rows};}},transactionSync(fn){badDb.exec('BEGIN');try{const value=fn();badDb.exec('COMMIT');return value;}catch(e){badDb.exec('ROLLBACK');throw e;}}},badJournal={async get(k){const body=badObjects.get(k);return body===undefined?null:{size:Buffer.byteLength(body),text:async()=>body};},async list({prefix}){return {objects:[...badObjects.keys()].filter(k=>k.startsWith(prefix)).map(key=>({key})),truncated:false};},async put(k,body){if(!badObjects.has(k))badObjects.set(k,body);return {};}};
       try{const bad=()=>new IndexPoststate({storage:badStorage},{...postEnv,JOURNAL:badJournal});await bad().begin({id:first.id});await bad().bind({id:first.id});await bad().pre({id:first.id});let p,offset=0,commitment=null;do{p=await bad().page({id:first.id,expectedOffset:offset,commitment});offset=p.next;commitment=p.commitment;}while(offset!==null);let a;offset=0;do{a=await bad().audit({id:first.id,expectedOffset:offset});offset=a.offset;}while(!a.complete);await assert.rejects(bad().compare({id:first.id}),/index poststate unavailable/);}finally{badDb.close();}
       const config={sourceNamespace:f.env.MIGRATION_SOURCE,targetNamespace:f.env.MIGRATION_TARGET,migrationId:f.env.MIGRATION_ID,keyId:f.env.MIGRATION_KEY_ID,epoch:Number(f.env.MIGRATION_EPOCH),anchorId:f.env.MIGRATION_ANCHOR_ID,anchorKeyId:f.env.MIGRATION_ANCHOR_KEY_ID,anchorPublicKey:f.env.MIGRATION_ANCHOR_PUBLIC_KEY,receiptKeyId:f.env.MIGRATION_RECEIPT_KEY_ID,receiptPublicKey:f.env.MIGRATION_RECEIPT_PUBLIC_KEY,anchor:f.evidence.anchor,receipt:f.evidence.receipt,key:f.env.MIGRATION_HISTORY_KEY},target=new SchedulerHistoryTarget(f.storage,{async get(k){const item=await f.env.MIGRATION_ARCHIVE.get(k);return item?{size:item.size,text:async()=>item.body}:null;}},config,false);
-      target.initializeSchema();await target.begin();await post().begin({id:first.id});await post().bind({id:first.id});await post().pre({id:first.id});
+      // Exercise the actual guarded Scheduler apply and selected successor.
+      let claims=0;successorEnv.INDEX_APPLY_ENABLED='true';successorEnv.INDEX_OBSERVATION_KEY=f.env.INDEX_OBSERVATION_KEY;successorEnv.LINK={async claim(){if(++claims!==1)throw Error('claim already consumed');return {claimed:true,activationAuthorized:false};}};
+      f.env.INDEX_APPLY_ENABLED='true';f.env.INDEX_SUCCESSOR_CLAIM={claim:x=>successor().claim(x)};
+      const apply={id:first.id,lease:{id:'lease',epoch:1,capability:'cap:v1:'+'a'.repeat(64)},bundle:{}};
+      await assert.rejects(successor().claim({id:first.id,objectId:'c'.repeat(64),operation:observedGuard.operation,action:observedGuard.action,preCommitment:observedGuard.preCommitment,guardTag:'hmac-sha256:v2:'+'0'.repeat(64),anchor:f.evidence.anchor,receipt:f.evidence.receipt,lease:apply.lease,bundle:{}}),/index successor unavailable/);assert.equal(claims,0);
+      assert.deepEqual(await actual.applyPreparedIndex(apply),{applied:true,activationAuthorized:false});
+      assert.equal(claims,1);assert.equal(JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state).historyGuard.id,first.id);
+      await assert.rejects(actual.applyPreparedIndex(apply),/prestate changed/);
+      await post().begin({id:first.id});await post().bind({id:first.id});await post().pre({id:first.id});
       let offset=0,commitment=null;do{const input={id:first.id,expectedOffset:offset,commitment},page=await post().page(input);assert.deepEqual(await post().page(input),page);offset=page.next;commitment=page.commitment;}while(offset!==null);
       let audited;offset=0;do{const input={id:first.id,expectedOffset:offset};audited=await post().audit(input);assert.deepEqual(await post().audit(input),audited);offset=audited.offset;}while(!audited.complete);
       const missing=`v2-index-poststate/${'c'.repeat(64)}/${first.id}/audit-00000000.json`,saved=postObjects.get(missing);postObjects.delete(missing);await assert.rejects(post().compare({id:first.id}),/index poststate unavailable/);postObjects.set(missing,saved);
@@ -1554,4 +1562,22 @@ test('historical lookup snapshots identifiers before source fence checks', async
     const result=await pending;
     assert.equal(result.nextRevision,1);
   } finally { f.db.close(); }
+});
+
+
+test('Scheduler index apply entrypoint targets the same object as guard preparation',async()=>{
+ const calls=[],expected={id:'guard',lease:{id:'lease',epoch:1,capability:'cap:v1:'+'a'.repeat(64)},bundle:{}};
+ const endpoint=new SchedulerV2IndexApply({}, {SCHEDULER_V2:{getByName(name){calls.push(name);return {applyPreparedIndex(input){assert.deepEqual(input,expected);return {applied:true,activationAuthorized:false};}};}}});
+ assert.deepEqual(await endpoint.apply(expected),{applied:true,activationAuthorized:false});assert.deepEqual(calls,['rotation-scheduler']);
+});
+
+test('guarded lookup never reports an intervening matching lookup as its own apply',async()=>{
+ const f=await readyFixture(true);try{
+  f.db.prepare('UPDATE v2_scheduler_control SET ready=0 WHERE id=1').run();const actual=new ClosedRotationSchedulerV2(f.scheduler.ctx,f.env),guard=await actual.prepareIndexGuard({operation:'lookup-begin',id:'lookup-one',jobId:'job-old'});
+  const config={sourceNamespace:f.env.MIGRATION_SOURCE,targetNamespace:f.env.MIGRATION_TARGET,migrationId:f.env.MIGRATION_ID,keyId:f.env.MIGRATION_KEY_ID,epoch:Number(f.env.MIGRATION_EPOCH),anchorId:f.env.MIGRATION_ANCHOR_ID,anchorKeyId:f.env.MIGRATION_ANCHOR_KEY_ID,anchorPublicKey:f.env.MIGRATION_ANCHOR_PUBLIC_KEY,receiptKeyId:f.env.MIGRATION_RECEIPT_KEY_ID,receiptPublicKey:f.env.MIGRATION_RECEIPT_PUBLIC_KEY,anchor:f.evidence.anchor,receipt:f.evidence.receipt,key:f.env.MIGRATION_HISTORY_KEY};
+  const target=new SchedulerHistoryTarget(f.storage,{async get(k){const item=await f.env.MIGRATION_ARCHIVE.get(k);return item?{size:item.size,text:async()=>item.body}:null;}},config,false);
+  f.env.INDEX_APPLY_ENABLED='true';f.env.INDEX_SUCCESSOR_CLAIM={async claim(){await target.beginLookup({id:'lookup-one',jobId:'job-old'});return {claimed:true,activationAuthorized:false};}};
+  await assert.rejects(actual.applyPreparedIndex({id:guard.id,lease:{id:'lease',epoch:1,capability:'cap:v1:'+'a'.repeat(64)},bundle:{}}),/guarded lookup no longer requires mutation/);
+  assert.equal(JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state).historyGuard.id,guard.id);
+ }finally{f.db.close();}
 });

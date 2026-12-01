@@ -2,14 +2,14 @@ import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
 import { SchedulerHistoryMigration, type MigrationFence, type MigrationSource } from '../../shared/scheduler-history-migration';
 
 type SourceState = { epoch: number; bookmark: string; end: number; maintenance: boolean; outstanding: number };
-type SourcePage = { records: Array<{ revision: number; snapshot: string }>; nextAfter: number | null; end: number; bookmark: string; epoch: number };
+type SourcePage = { sourceOperationsIdentity:string; records: Array<{ revision: number; snapshot: string }>; nextAfter: number | null; end: number; bookmark: string; epoch: number };
 type SchedulerState = { revision: number; snapshot: string; pending: number; rebased: boolean; auditPending: number };
 interface Env {
   MIGRATION: DurableObjectNamespace<MigrationState>;
   DESTINATION: R2Bucket;
   SOURCE_OPERATIONS: {
     sourceState(input: { id: string; epoch: number }): Promise<SourceState>;
-    sourceStateWithLatest(input: { id: string; epoch: number }): Promise<{state:SourceState;latest:SourcePage}>;
+    sourceStateWithLatest(input: { id: string; epoch: number }): Promise<{state:SourceState;latest:Omit<SourcePage,'sourceOperationsIdentity'>;sourceOperationsIdentity:string}>;
     historyPage(input: { id: string; epoch: number; after: number; limit: number; bookmark: string; end: number }): Promise<SourcePage>;
   };
   SOURCE_SCHEDULER: { currentBookmark(): Promise<string>; migrationCutoverObservation(): Promise<{bookmark:string;state:SchedulerState}> };
@@ -51,8 +51,8 @@ class SourceObserver implements MigrationSource {
   async observe(): Promise<MigrationFence> {
     const id = this.env.SOURCE_ADMISSION_ID, sourceEpoch = epoch(this.env);
     if (typeof id !== 'string' || !id || id.length > 128) throw new Error('invalid source admission');
-    const {state:ops,latest} = await this.env.SOURCE_OPERATIONS.sourceStateWithLatest({ id, epoch: sourceEpoch });
-    if (!ops || ops.epoch !== sourceEpoch || ops.maintenance !== true || ops.outstanding !== 1 ||
+    const {state:ops,latest,sourceOperationsIdentity} = await this.env.SOURCE_OPERATIONS.sourceStateWithLatest({ id, epoch: sourceEpoch });
+    if (!/^sha256:[0-9a-f]{64}$/.test(sourceOperationsIdentity) || !ops || ops.epoch !== sourceEpoch || ops.maintenance !== true || ops.outstanding !== 1 ||
         !Number.isSafeInteger(ops.end) || ops.end < 1 || typeof ops.bookmark !== 'string' || !ops.bookmark) throw new Error('source maintenance unavailable');
     const observed=await this.env.SOURCE_SCHEDULER.migrationCutoverObservation(), beforeBookmark=observed?.bookmark, scheduler=observed?.state;
     if (!beforeBookmark || !scheduler || scheduler.revision !== ops.end || scheduler.pending !== 0 ||
@@ -65,7 +65,7 @@ class SourceObserver implements MigrationSource {
     ]);
     if (!opsAfter || opsAfter.epoch !== ops.epoch || opsAfter.bookmark !== ops.bookmark || opsAfter.end !== ops.end ||
         opsAfter.maintenance !== true || opsAfter.outstanding !== 1 || schedulerAfter !== beforeBookmark) throw new Error('source fence changed');
-    return { sourceNamespace: this.namespaces.source, targetNamespace: this.namespaces.target, admissionId: id,
+    return { sourceOperationsIdentity, sourceNamespace: this.namespaces.source, targetNamespace: this.namespaces.target, admissionId: id,
       epoch: sourceEpoch, operationsBookmark: ops.bookmark, schedulerBookmark: beforeBookmark, end: ops.end,
       maintenance: true, outstanding: 1, schedulerPending: 0, schedulerAuditPending: 0, schedulerRebased: false, schedulerMatchesLedger: true };
   }

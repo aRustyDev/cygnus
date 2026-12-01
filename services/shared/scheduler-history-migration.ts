@@ -4,6 +4,7 @@ import { createSchedulerHistorySegment, verifySchedulerHistorySegment, type Sche
 // The caller must provide a trusted, independently fenced source adapter. This
 // coordinator cannot prove Cloudflare routing, bucket locks or provider state.
 export interface MigrationFence {
+  sourceOperationsIdentity: string;
   sourceNamespace: string;
   targetNamespace: string;
   admissionId: string;
@@ -23,7 +24,7 @@ export interface MigrationSource {
   // source objects; caller-supplied claims alone are not a fence.
   observe(): Promise<MigrationFence>;
   historyPage(input: { id: string; epoch: number; after: number; limit: number; bookmark: string; end: number }): Promise<{
-    records: Array<{ revision: number; snapshot: string }>;
+    sourceOperationsIdentity:string; records: Array<{ revision: number; snapshot: string }>;
     nextAfter: number | null; end: number; bookmark: string; epoch: number;
   }>;
 }
@@ -65,7 +66,7 @@ export class SchedulerHistoryMigration {
 
   private validateFence(fence: MigrationFence): MigrationFence {
     const config = this.trustedConfig();
-    if (!fence || fence.sourceNamespace !== config.sourceNamespace || fence.targetNamespace !== config.targetNamespace ||
+    if (!fence || !/^sha256:[0-9a-f]{64}$/.test(fence.sourceOperationsIdentity) || fence.sourceNamespace !== config.sourceNamespace || fence.targetNamespace !== config.targetNamespace ||
         typeof fence.admissionId !== 'string' || !fence.admissionId || fence.admissionId.length > 128 ||
         !Number.isSafeInteger(fence.epoch) || fence.epoch < 1 || !Number.isSafeInteger(fence.end) || fence.end < 1 ||
         typeof fence.operationsBookmark !== 'string' || !fence.operationsBookmark || fence.operationsBookmark.length > 1024 ||
@@ -74,7 +75,7 @@ export class SchedulerHistoryMigration {
         fence.schedulerRebased !== false || fence.schedulerMatchesLedger !== true) {
       throw new Error('migration source is not fenced');
     }
-    return { sourceNamespace: fence.sourceNamespace, targetNamespace: fence.targetNamespace, admissionId: fence.admissionId,
+    return { sourceOperationsIdentity:fence.sourceOperationsIdentity, sourceNamespace: fence.sourceNamespace, targetNamespace: fence.targetNamespace, admissionId: fence.admissionId,
       epoch: fence.epoch, operationsBookmark: fence.operationsBookmark, schedulerBookmark: fence.schedulerBookmark,
       end: fence.end, maintenance: true, outstanding: 1, schedulerPending: 0, schedulerAuditPending: 0,
       schedulerRebased: false, schedulerMatchesLedger: true };
@@ -115,7 +116,7 @@ export class SchedulerHistoryMigration {
   private async record(state: State): Promise<{ revision: number; snapshot: string }> {
     const page = await this.source.historyPage({ id: state.fence.admissionId, epoch: state.fence.epoch,
       after: state.nextRevision - 1, limit: 1, bookmark: state.fence.operationsBookmark, end: state.fence.end });
-    if (!page || page.epoch !== state.fence.epoch || page.bookmark !== state.fence.operationsBookmark || page.end !== state.fence.end ||
+    if (!page || page.sourceOperationsIdentity!==state.fence.sourceOperationsIdentity || page.epoch !== state.fence.epoch || page.bookmark !== state.fence.operationsBookmark || page.end !== state.fence.end ||
         !Array.isArray(page.records) || page.records.length !== 1 || page.records[0]?.revision !== state.nextRevision ||
         typeof page.records[0].snapshot !== 'string' ||
         page.nextAfter !== (state.nextRevision < state.fence.end ? state.nextRevision : null)) throw new Error('migration source page differs');

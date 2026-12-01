@@ -1607,8 +1607,16 @@ export class OperationsMigration extends WorkerEntrypoint<Env> {
     return 'sha256:'+Array.from(new Uint8Array(digest),x=>x.toString(16).padStart(2,'0')).join('');
   }
   sourceState(input: { id: string; epoch: number }) { return this.env.OPERATIONS.getByName('control').schedulerMigrationState(input); }
-  sourceStateWithLatest(input: {id:string;epoch:number}) { return this.env.OPERATIONS.getByName('control').schedulerMigrationStateWithLatest(input); }
-  historyPage(input: SchedulerMigrationPage) { return this.env.OPERATIONS.getByName('control').schedulerMigrationPage(input); }
+  async sourceStateWithLatest(input: {id:string;epoch:number}) {
+    const sourceOperationsIdentity=await this.sourceIdentity();
+    const observed=await this.env.OPERATIONS.getByName('control').schedulerMigrationStateWithLatest(input);
+    return {...observed,sourceOperationsIdentity};
+  }
+  async historyPage(input: SchedulerMigrationPage) {
+    const sourceOperationsIdentity=await this.sourceIdentity();
+    const page=await this.env.OPERATIONS.getByName('control').schedulerMigrationPage(input);
+    return {...page,sourceOperationsIdentity};
+  }
   vaultLedgerSnapshot(input: { id: string; epoch: number; bookmark: string }) { return this.env.OPERATIONS.getByName('control').vaultLedgerMigrationSnapshot(input); }
   vaultLedgerArchive(input: { id: string; epoch: number; bookmark: string }) { return this.env.OPERATIONS.getByName('control').vaultLedgerMigrationArchive(input); }
 }

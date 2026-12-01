@@ -1,7 +1,7 @@
 import type { MigrationFence, MigrationSource } from './scheduler-history-migration';
 import type { ExpectedMigrationEvidence } from './scheduler-history-receipt';
 
-const DOMAIN = 'cygnus.scheduler-migration.high-water-anchor.v1';
+const DOMAIN = 'cygnus.scheduler-migration.high-water-anchor.v2';
 const KEY_DOMAIN = 'cygnus.scheduler-migration.history-key-commitment.v1';
 const encoder = new TextEncoder();
 const hex = (value: ArrayBuffer): string => Array.from(new Uint8Array(value), b => b.toString(16).padStart(2, '0')).join('');
@@ -66,13 +66,13 @@ export class SchedulerHighWaterWitness {
   }
   private fence(value: MigrationFence): MigrationFence {
     const c = this.config;
-    if (!value || value.sourceNamespace !== c.sourceNamespace || value.targetNamespace !== c.targetNamespace || value.epoch !== c.epoch ||
+    if (!value || !/^sha256:[0-9a-f]{64}$/.test(value.sourceOperationsIdentity) || value.sourceNamespace !== c.sourceNamespace || value.targetNamespace !== c.targetNamespace || value.epoch !== c.epoch ||
         !ident(value.admissionId) || !Number.isSafeInteger(value.end) || value.end < 1 || value.end > 1_000_000 ||
         typeof value.operationsBookmark !== 'string' || !value.operationsBookmark || value.operationsBookmark.length > 1024 ||
         typeof value.schedulerBookmark !== 'string' || !value.schedulerBookmark || value.schedulerBookmark.length > 1024 ||
         value.maintenance !== true || value.outstanding !== 1 || value.schedulerPending !== 0 || value.schedulerAuditPending !== 0 ||
         value.schedulerRebased !== false || value.schedulerMatchesLedger !== true) fail('source not fenced');
-    return { sourceNamespace: value.sourceNamespace, targetNamespace: value.targetNamespace, admissionId: value.admissionId, epoch: value.epoch,
+    return { sourceOperationsIdentity:value.sourceOperationsIdentity, sourceNamespace: value.sourceNamespace, targetNamespace: value.targetNamespace, admissionId: value.admissionId, epoch: value.epoch,
       operationsBookmark: value.operationsBookmark, schedulerBookmark: value.schedulerBookmark, end: value.end, maintenance: true, outstanding: 1,
       schedulerPending: 0, schedulerAuditPending: 0, schedulerRebased: false, schedulerMatchesLedger: true };
   }
@@ -144,7 +144,7 @@ export class SchedulerHighWaterWitness {
     const revision = state.revision + 1;
     const page = await this.source.historyPage({ id: state.fence.admissionId, epoch: state.fence.epoch, after: revision - 1, limit: 1,
       bookmark: state.fence.operationsBookmark, end: state.fence.end });
-    if (!page || page.epoch !== state.fence.epoch || page.bookmark !== state.fence.operationsBookmark || page.end !== state.fence.end ||
+    if (!page || page.sourceOperationsIdentity!==state.fence.sourceOperationsIdentity || page.epoch !== state.fence.epoch || page.bookmark !== state.fence.operationsBookmark || page.end !== state.fence.end ||
         !Array.isArray(page.records) || page.records.length !== 1 || page.records[0]?.revision !== revision || typeof page.records[0].snapshot !== 'string' ||
         page.nextAfter !== (revision < state.fence.end ? revision : null)) fail('source page differs');
     const object = await this.sourceArchive.get(`scheduler-history/${revision}.json`);
@@ -162,7 +162,7 @@ export class SchedulerHighWaterWitness {
       await this.guard(state);
       const commitment = await hmac(this.config.historyKey, [KEY_DOMAIN, this.config.sourceNamespace, this.config.targetNamespace, this.config.migrationId, this.config.keyId]);
       const fields = [DOMAIN, this.config.anchorId, this.config.anchorKeyId, this.config.sourceNamespace, this.config.targetNamespace, this.config.migrationId,
-        this.config.epoch, this.config.keyId, commitment, state.fence.end, state.fence.operationsBookmark, state.fence.schedulerBookmark, state.fence.admissionId];
+        this.config.epoch, this.config.keyId, commitment, state.fence.end, state.fence.operationsBookmark, state.fence.schedulerBookmark, state.fence.admissionId, state.fence.sourceOperationsIdentity];
       const signing = await keys(this.config), data = encoder.encode(JSON.stringify(fields));
       const signature = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, signing.privateKey, data);
       if (!await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, signing.publicKey, signature, data)) fail('signing key differs');
@@ -174,13 +174,13 @@ export class SchedulerHighWaterWitness {
     if (!state.anchor) fail('anchor unavailable');
     const expectedCommitment = await hmac(this.config.historyKey, [KEY_DOMAIN, this.config.sourceNamespace, this.config.targetNamespace, this.config.migrationId, this.config.keyId]);
     const expectedFields = [DOMAIN, this.config.anchorId, this.config.anchorKeyId, this.config.sourceNamespace, this.config.targetNamespace, this.config.migrationId,
-      this.config.epoch, this.config.keyId, expectedCommitment, state.fence.end, state.fence.operationsBookmark, state.fence.schedulerBookmark, state.fence.admissionId];
+      this.config.epoch, this.config.keyId, expectedCommitment, state.fence.end, state.fence.operationsBookmark, state.fence.schedulerBookmark, state.fence.admissionId, state.fence.sourceOperationsIdentity];
     let decoded: unknown;
     try { decoded = JSON.parse(state.anchor); } catch { return fail('invalid signed anchor'); }
-    if (!Array.isArray(decoded) || decoded.length !== 14 || JSON.stringify(decoded) !== state.anchor || JSON.stringify(decoded.slice(0, 13)) !== JSON.stringify(expectedFields) ||
-        typeof decoded[13] !== 'string' || !/^ecdsa-p256-sha256:[0-9a-f]{128}$/.test(decoded[13])) fail('invalid signed anchor');
+    if (!Array.isArray(decoded) || decoded.length !== 15 || JSON.stringify(decoded) !== state.anchor || JSON.stringify(decoded.slice(0, 14)) !== JSON.stringify(expectedFields) ||
+        typeof decoded[14] !== 'string' || !/^ecdsa-p256-sha256:[0-9a-f]{128}$/.test(decoded[14])) fail('invalid signed anchor');
     const signing = await keys(this.config);
-    const rawSignature = Uint8Array.from(decoded[13].slice('ecdsa-p256-sha256:'.length).match(/../g)!, part => parseInt(part, 16));
+    const rawSignature = Uint8Array.from(decoded[14].slice('ecdsa-p256-sha256:'.length).match(/../g)!, part => parseInt(part, 16));
     if (!await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, signing.publicKey, rawSignature, encoder.encode(JSON.stringify(expectedFields)))) fail('invalid signed anchor');
     if (state.phase === 'signed_pending') {
       try { await this.witnessArchive.put(this.marker(), state.anchor, { onlyIf: new Headers({ 'If-None-Match': '*' }) }); } catch { /* Reconcile uncertain write by readback. */ }

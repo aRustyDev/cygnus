@@ -1,15 +1,18 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { verifyMigrationBundle, type SignedMigrationBundle } from '../../ledger-v2/src/migration-signer';
 import { assertMigrationRpcFits } from '../../shared/v2-migration-rpc';
+import { authorityConfig, type AuthorityEnvironment } from '../../shared/v2-authority-config';
+import { verifyMigrationEvidence } from '../../shared/scheduler-history-receipt';
 
 type Names = {migrationId:string;sourceOpsNamespace:string;sourceVaultNamespace:string;targetLedgerNamespace:string;targetVaultNamespace:string};
 type Lease = {id:string;epoch:number;capability:string};
 type SourceLease = {id:string;epoch:number};
 type SourceState = {epoch:number;bookmark:string;end:number;maintenance:true;outstanding:1};
 type GateInput = Lease & {contextDigest:string};
-interface Env {
+interface Env extends AuthorityEnvironment {
   MIGRATION_NAMES:string; SOURCE_LEASE_ID:string; SOURCE_LEASE_EPOCH:string; CONTEXT_KEY:string; SIGNER_KEY_ID:string; SIGNER_PUBLIC_KEY:string; TARGET_LEDGER_PUBLIC_KEY:string; TARGET_VAULT_PUBLIC_KEY:string;
   GATE: {acquire(input:{id:string;capability:string;contextDigest:string}):Promise<{id:string;epoch:number}>; assert(input:GateInput):Promise<{id:string;epoch:number}>; bindEvidence(input:GateInput & {evidenceDigest:string}):Promise<void>; reconcileEvidence(input:GateInput & {evidenceDigest:string}):Promise<void>; assertEvidence(input:GateInput & {evidenceDigest:string}):Promise<void>; assertRetirementEvidence(input:GateInput & {evidenceDigest:string}):Promise<void>};
+  INDEX_GATE:{claimSchedulerIndex(input:GateInput & {evidenceDigest:string;indexClaimId:string;indexGuardTag:string}):Promise<{claimed:true;activationAuthorized:false}>};
   SOURCE_OPS: {sourceIdentity():Promise<string>;sourceState(input:SourceLease):Promise<SourceState>;vaultLedgerSnapshot(input:SourceLease & {bookmark:string}):Promise<string>;vaultLedgerArchive(input:SourceLease & {bookmark:string}):Promise<string>};
   SOURCE_VAULT: {sourceIdentity():Promise<string>;capture(input:SourceLease & {operationsBookmark:string}):Promise<{bookmark:string;snapshot:string}>};
   TARGET_LEDGER_IDENTITY: {targetIdentity():Promise<string>}; TARGET_VAULT_IDENTITY:{targetIdentity():Promise<string>};
@@ -130,6 +133,19 @@ class MigrationLeaseService {
     const evidenceDigest=await commit(this.env.CONTEXT_KEY,['cygnus.v2-migration.bound-bundle.v1',input.bundle]);
     await this.env.GATE.assertRetirementEvidence({...input.lease,contextDigest:ctx.digest,evidenceDigest});
   }
+  /** Exact bound-bundle link and one-shot dispatch claim. Does not authorize activation. */
+  async claimSchedulerIndex(source:{lease:Lease;bundle:SignedMigrationBundle;anchor:string;receipt:string;indexClaimId:string;indexGuardTag:string}):Promise<{claimed:true;activationAuthorized:false}> {
+    let input:typeof source;try{input=structuredClone(source);}catch{return fail();}
+    if(!input||!input.bundle||!ident(input.indexClaimId)||!/^hmac-sha256:v2:[0-9a-f]{64}$/.test(input.indexGuardTag))fail();validLease(input.lease);assertMigrationRpcFits(input);
+    const ctx=await this.#context(),expected=authorityConfig(this.env),scheduler=await verifyMigrationEvidence(input.anchor,input.receipt,expected);
+    if(scheduler.sourceOperationsIdentity!==ctx.names.sourceOpsNamespace||scheduler.migrationId!==ctx.names.migrationId||scheduler.epoch!==ctx.sourceLease.epoch||scheduler.admissionId!==ctx.sourceLease.id||scheduler.operationsBookmark!==input.bundle.fields?.operationsBookmark)fail();
+    const signerKeys=await Promise.all([this.env.ANCHOR_PUBLIC_KEY,this.env.RECEIPT_PUBLIC_KEY].map(signerFingerprint));
+    if(new Set([...ctx.fingerprints,...signerKeys]).size!==5)fail();
+    if(!await verifyMigrationBundle(this.env.SIGNER_PUBLIC_KEY,{names:ctx.names,sourceLease:ctx.sourceLease,targetLeaseId:input.lease.id,targetLeaseEpoch:input.lease.epoch},input.bundle))fail();
+    const gate={...input.lease,contextDigest:ctx.digest},evidenceDigest=await commit(this.env.CONTEXT_KEY,['cygnus.v2-migration.bound-bundle.v1',input.bundle]);
+    const result=await this.env.INDEX_GATE.claimSchedulerIndex({...gate,evidenceDigest,indexClaimId:input.indexClaimId,indexGuardTag:input.indexGuardTag});
+    if(!result||result.claimed!==true||result.activationAuthorized!==false)fail();return result;
+  }
   async assertTargetKey(input:{lease:Lease;bundle:SignedMigrationBundle;kind:'ledger'|'vault';publicKey:string}):Promise<void> {
     if(input?.kind!=='ledger' && input?.kind!=='vault') fail();
     const ctx=await this.#context();
@@ -150,6 +166,10 @@ export class V2MigrationImportProof extends WorkerEntrypoint<Env> {
 /** Proves only the previously bound signed bundle and still-held target gate. */
 export class V2RetiredMigrationProof extends WorkerEntrypoint<Env> {
   assertRetiredBound(input:{lease:Lease;bundle:SignedMigrationBundle}) { return new MigrationLeaseService(this.env).assertRetiredBound(input); }
+}
+/** Private one-shot claim binding only; no release or activation capability. */
+export class V2SchedulerIndexClaim extends WorkerEntrypoint<Env> {
+  claim(input:{lease:Lease;bundle:SignedMigrationBundle;anchor:string;receipt:string;indexClaimId:string;indexGuardTag:string}) {return new MigrationLeaseService(this.env).claimSchedulerIndex(input);}
 }
 /** Private operator service. It cannot release a lease or activate a target. */
 export class V2MigrationAdmin extends WorkerEntrypoint<Env> {

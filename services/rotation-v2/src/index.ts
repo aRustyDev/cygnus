@@ -5,6 +5,7 @@ import { verifyMigrationEvidence, type ExpectedMigrationEvidence, type VerifiedM
 import { verifySchedulerHistorySegment, validateSchedulerDelta } from '../../shared/scheduler-history-v2';
 import { parseSnapshot, SchedulerHistoryTarget } from '../../shared/scheduler-history-target';
 import type { MigrationFence } from '../../shared/scheduler-history-migration';
+import type { SignedMigrationBundle } from '../../ledger-v2/src/migration-signer';
 
 // This is a separate DO class, never bind it to a v1 Scheduler namespace.
 // Activation and the signed checkpoint importer are intentionally absent.
@@ -16,6 +17,8 @@ function readOnlyArchive(reader:ArchiveReader) {
     list(input:{prefix:string;limit:number}) {return reader.list(input);} };
 }
 type V2Env = BaseEnv & {
+  INDEX_APPLY_ENABLED:string;
+  INDEX_SUCCESSOR_CLAIM:{claim(input:{id:string;objectId:string;operation:string;action:IndexAction;preCommitment:string;guardTag:string;anchor:string;receipt:string;bundle:SignedMigrationBundle;lease:{id:string;epoch:number;capability:string}}):Promise<{claimed:true;activationAuthorized:false}>};
   V2_CLAIM_ENABLED: string;
   V2_ISSUE_ENABLED: string;
   V2_SUCCESSOR_OBSERVATION_ENABLED:string;
@@ -280,7 +283,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
 
   async #assertSourceFence(evidence:VerifiedMigrationEvidence):Promise<void> {
     const source=await (this.env as V2Env).MIGRATION_SOURCE_EVIDENCE.observe();
-    if(!source || source.sourceNamespace!==evidence.sourceNamespace || source.targetNamespace!==evidence.targetNamespace || source.admissionId!==evidence.admissionId || source.epoch!==evidence.epoch || source.operationsBookmark!==evidence.operationsBookmark || source.schedulerBookmark!==evidence.schedulerBookmark || source.end!==evidence.end || source.maintenance!==true || source.outstanding!==1 || source.schedulerPending!==0 || source.schedulerAuditPending!==0 || source.schedulerRebased!==false || source.schedulerMatchesLedger!==true) throw new Error('conflict: v2 migration source fence changed');
+    if(!source || source.sourceOperationsIdentity!==evidence.sourceOperationsIdentity || source.sourceNamespace!==evidence.sourceNamespace || source.targetNamespace!==evidence.targetNamespace || source.admissionId!==evidence.admissionId || source.epoch!==evidence.epoch || source.operationsBookmark!==evidence.operationsBookmark || source.schedulerBookmark!==evidence.schedulerBookmark || source.end!==evidence.end || source.maintenance!==true || source.outstanding!==1 || source.schedulerPending!==0 || source.schedulerAuditPending!==0 || source.schedulerRebased!==false || source.schedulerMatchesLedger!==true) throw new Error('conflict: v2 migration source fence changed');
   }
 
   async #checkBootstrap(state: Bootstrap, permittedGuard?:string): Promise<void> {
@@ -529,6 +532,37 @@ export class RotationSchedulerV2 extends RotationScheduler {
     else if(input.operation==='lookup-next' && keys==='expectedRevision,id,jobId,operation') id=await this.#lookupNext({id:input.id!,jobId:input.jobId!,expectedRevision:input.expectedRevision!},false);
     else throw new Error('invalid index guard request');
     return {id,activationAuthorized:false};
+  }
+  /** Execute one independently claimed history action, retaining the guard for reconciliation. */
+  async applyPreparedIndex(source:{id:string;lease:{id:string;epoch:number;capability:string};bundle:SignedMigrationBundle}):Promise<{applied:true;activationAuthorized:false}> {
+    let input:typeof source;try{input=structuredClone(source);}catch{throw new Error('conflict: index apply unavailable');}
+    const env=this.env as V2Env;
+    if(env.INDEX_APPLY_ENABLED!=='true'||!input||!RESTORE_ID.test(input.id)||!input.lease||!input.bundle||new TextEncoder().encode(JSON.stringify(input)).length>65536)throw new Error('conflict: index apply unavailable');
+    if(this.#historyPageInFlight)throw new Error('conflict: v2 history page in flight');this.#historyPageInFlight=true;
+    try{
+      const state=this.#bootstrapState(),guard=state?.historyGuard,objectId=this.ctx.id.toString();
+      if(!state||!guard||guard.id!==input.id)throw new Error('conflict: index guard unavailable');
+      await this.#checkBootstrap(state,guard.id);
+      const checkBefore=()=>{
+        if(JSON.stringify(this.#bootstrapState())!==JSON.stringify(state))throw new Error('conflict: index guard changed');
+        const projection=JSON.parse(this.#indexProjection(state,objectId,guard.id,guard.operation==='history-begin'));
+        delete projection[3].historyGuard;
+        if(JSON.stringify(projection)!==guard.preProjection)throw new Error('conflict: index prestate changed');
+      };
+      checkBefore();
+      const claim=await env.INDEX_SUCCESSOR_CLAIM.claim({id:guard.id,objectId,operation:guard.operation,action:guard.action,preCommitment:guard.preCommitment,guardTag:guard.tag,anchor:state.anchor,receipt:state.receipt,bundle:input.bundle,lease:input.lease});
+      if(!claim||claim.claimed!==true||claim.activationAuthorized!==false)throw new Error('conflict: index claim unavailable');
+      const target=this.#historicalTarget(state),after=()=>{if(JSON.stringify(this.#bootstrapState())!==JSON.stringify(state))throw new Error('conflict: index guard changed');},a=guard.action;
+      if(a.kind==='history-begin')await target.beginWithSchema(checkBefore,after);
+      else if(a.kind==='segment')await target.importRevision(a.revision,after,checkBefore);
+      else if(a.kind==='index')await target.indexBatch(a.revision,a.limit,{rows:MAX_RESTORE_HISTORICAL_ROWS,bytes:MAX_BOOTSTRAP_SNAPSHOT},after,checkBefore);
+      else if(a.kind==='lookup-begin')await target.beginLookup({id:a.id,jobId:a.jobId},after,checkBefore);
+      else if(a.kind==='lookup-next')await target.lookupNext({id:a.id,jobId:a.jobId,expectedRevision:a.expectedRevision},after,checkBefore);
+      else throw new Error('conflict: index action invalid');
+      await this.#checkBootstrap(state,guard.id);
+      this.#indexProjection(state,objectId,guard.id,guard.operation==='history-begin');
+      return {applied:true,activationAuthorized:false};
+    } finally {this.#historyPageInFlight=false;}
   }
   async bootstrapHistoricalLookupStatus(input:{id:string;jobId:string}) {
     if (input) input = structuredClone(input);
@@ -1343,6 +1377,8 @@ export class SchedulerV2RestoreSource extends WorkerEntrypoint<V2Env> {
 }
 
 /** Preparation only: no index mutation or guard release. */
+/** Private apply endpoint; never bound to consumers or the public gateway. */
+export class SchedulerV2IndexApply extends WorkerEntrypoint<V2Env>{apply(input:{id:string;lease:{id:string;epoch:number;capability:string};bundle:SignedMigrationBundle}){return this.env.SCHEDULER_V2.getByName('rotation-scheduler').applyPreparedIndex(input);}}
 export class SchedulerV2IndexGuardPrepare extends WorkerEntrypoint<V2Env> {
  prepare(input:{operation:string;id?:string;jobId?:string;expectedRevision?:number}) {return this.env.SCHEDULER_V2.getByName('rotation-scheduler').prepareIndexGuard(input);}
 }

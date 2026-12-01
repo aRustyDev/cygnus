@@ -71,8 +71,10 @@ const controlUrl=url(compile(await loadText('../services/shared/v2-operations-co
 const {V2OperationsControl: NativeControl}=await import(controlUrl);
 // Synthetic fixture defaults; production requires an explicit persisted epoch.
 class V2OperationsControl extends NativeControl { beginScheduler(x){return super.beginScheduler({...x,expectedEpoch:x.expectedEpoch??2});} beginVault(x){return super.beginVault({...x,expectedEpoch:x.expectedEpoch??2});} beginIssuer(x){return super.beginIssuer({...x,expectedEpoch:x.expectedEpoch??2});} }
-const leaseSource=(await loadText('../services/v2-migration-lease/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.MigrationDOBase;').replace("'../../ledger-v2/src/migration-signer'",`'${url(signerJs)}'`).replace("'../../shared/v2-migration-rpc'",`'${migrationRpcUrl}'`);
-const {V2MigrationAdmin,V2MigrationProof,V2MigrationImportProof,V2RetiredMigrationProof}=await import(url(compile(leaseSource)));
+const schedReceiptUrl=url(compile(await loadText('../services/shared/scheduler-history-receipt.ts')));
+const authorityConfigUrl=url(compile(await loadText('../services/shared/v2-authority-config.ts')));
+const leaseSource=(await loadText('../services/v2-migration-lease/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.MigrationDOBase;').replace("'../../ledger-v2/src/migration-signer'",`'${url(signerJs)}'`).replace("'../../shared/v2-migration-rpc'",`'${migrationRpcUrl}'`).replace("'../../shared/scheduler-history-receipt'",`'${schedReceiptUrl}'`).replace("'../../shared/v2-authority-config'",`'${authorityConfigUrl}'`);
+const {V2MigrationAdmin,V2MigrationProof,V2MigrationImportProof,V2RetiredMigrationProof,V2SchedulerIndexClaim}=await import(url(compile(leaseSource)));
 const targetUrl=url(compile(await loadText('../services/shared/v2-migration-target.ts')));
 const observationUrl=url(compile(await loadText('../services/shared/v2-migration-observation.ts')));
 const crossSource=(await loadText('../services/v2-cross-target-observation/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.MigrationDOBase;').replace("'../../shared/v2-migration-target'",`'${targetUrl}'`).replace("'../../shared/v2-migration-observation'",`'${observationUrl}'`);
@@ -95,7 +97,7 @@ test('nonempty signer uses a separately journaled target migration gate and exac
  const history={async current(){return {revision:1,digest:'hmac-sha256:v2:'+'e'.repeat(64),anchorId:'anchor',restoreAuthorized:false};}};
  let gate=new V2OperationsControl(targetStorage,targetArchive,history,controlConfig); await gate.bootstrap();await gate.enableAdmissionIndex();
  const gateBinding={acquire:x=>gate.acquireMigration(x),assert:x=>gate.assertMigration(x),bindEvidence:x=>gate.bindMigrationEvidence(x),reconcileEvidence:x=>gate.reconcileMigrationEvidence(x),assertEvidence:x=>gate.assertMigrationEvidence(x),assertRetirementEvidence:x=>gate.assertRetirementEvidence(x)};
- const env={MIGRATION_NAMES:JSON.stringify(names),SOURCE_LEASE_ID:source.config.sourceLease.id,SOURCE_LEASE_EPOCH:String(source.config.sourceLease.epoch),CONTEXT_KEY:Buffer.alloc(32,33).toString('base64'),SIGNER_KEY_ID:'signer-key-one',SIGNER_PUBLIC_KEY:publicKey,TARGET_LEDGER_PUBLIC_KEY:targetPublicKeys[0],TARGET_VAULT_PUBLIC_KEY:targetPublicKeys[1],GATE:gateBinding,SOURCE_OPS:source.operationsMigration,SOURCE_VAULT:source.vaultSource,TARGET_LEDGER_IDENTITY:{async targetIdentity(){return names.targetLedgerNamespace;}},TARGET_VAULT_IDENTITY:{async targetIdentity(){return names.targetVaultNamespace;}}};
+ const env={MIGRATION_NAMES:JSON.stringify(names),SOURCE_LEASE_ID:source.config.sourceLease.id,SOURCE_LEASE_EPOCH:String(source.config.sourceLease.epoch),CONTEXT_KEY:Buffer.alloc(32,33).toString('base64'),SIGNER_KEY_ID:'signer-key-one',SIGNER_PUBLIC_KEY:publicKey,TARGET_LEDGER_PUBLIC_KEY:targetPublicKeys[0],TARGET_VAULT_PUBLIC_KEY:targetPublicKeys[1],GATE:gateBinding,INDEX_GATE:gateBinding,SOURCE_OPS:source.operationsMigration,SOURCE_VAULT:source.vaultSource,TARGET_LEDGER_IDENTITY:{async targetIdentity(){return names.targetLedgerNamespace;}},TARGET_VAULT_IDENTITY:{async targetIdentity(){return names.targetVaultNamespace;}}};
  const admin=new V2MigrationAdmin({},env),proof=new V2MigrationProof({},env),importProof=new V2MigrationImportProof({},env);
  const initialJournalSize=targetArchive.map.size;
  const asString=value=>({toString(){return value;}});
@@ -526,4 +528,36 @@ test('held target lease imports thirteen authenticated quarantine tombstones, re
   for(const id of [...ids.slice(8),'separate-legacy'])targetStorage.db.prepare('DELETE FROM v2_control_admissions WHERE id=?').run(id);
   await assert.rejects(gate.importQuarantinedAdmissions({...request,offset:8}),/rollback/);
  }finally{f.opStore.db.close();f.vaultStore.db.close();targetStorage.db.close();}
+});
+
+test('Scheduler index claim binds signed history to the exact bound Vault and Ledger source',async()=>{
+ const source=await fixture(),targetStorage=storage('target'),targetArchive=archive();
+ const controlConfig={controlId:'identity-link-control',targetNamespace:names.targetLedgerNamespace,historyKey:Buffer.alloc(32,31).toString('base64'),admissionKey:Buffer.alloc(32,32).toString('base64')};
+ const history={async current(){return {revision:1,digest:'hmac-sha256:v2:'+'e'.repeat(64),anchorId:'anchor-one',restoreAuthorized:false};}};
+ const gate=new V2OperationsControl(targetStorage,targetArchive,history,controlConfig);await gate.bootstrap();
+ const gateBinding={acquire:x=>gate.acquireMigration(x),assert:x=>gate.assertMigration(x),bindEvidence:x=>gate.bindMigrationEvidence(x),reconcileEvidence:x=>gate.reconcileMigrationEvidence(x),assertEvidence:x=>gate.assertMigrationEvidence(x),assertRetirementEvidence:x=>gate.assertRetirementEvidence(x),claimSchedulerIndex:x=>gate.claimSchedulerIndex(x)};
+ const env={MIGRATION_NAMES:JSON.stringify(names),SOURCE_LEASE_ID:source.config.sourceLease.id,SOURCE_LEASE_EPOCH:String(source.config.sourceLease.epoch),CONTEXT_KEY:Buffer.alloc(32,33).toString('base64'),SIGNER_KEY_ID:'signer-key-one',SIGNER_PUBLIC_KEY:publicKey,TARGET_LEDGER_PUBLIC_KEY:targetPublicKeys[0],TARGET_VAULT_PUBLIC_KEY:targetPublicKeys[1],GATE:gateBinding,INDEX_GATE:gateBinding,SOURCE_OPS:source.operationsMigration,SOURCE_VAULT:source.vaultSource,TARGET_LEDGER_IDENTITY:{async targetIdentity(){return names.targetLedgerNamespace;}},TARGET_VAULT_IDENTITY:{async targetIdentity(){return names.targetVaultNamespace;}}};
+ const admin=new V2MigrationAdmin({},env), proof=new V2MigrationProof({},env), capability='cap:v1:'+'a'.repeat(64),opened=await admin.acquire({id:'target-migration',capability}),lease={id:opened.id,epoch:opened.epoch,capability};
+ const signer=new V2MigrationSigner(source.operationsMigration,source.vaultSource,proof,archive(),{...source.config,targetLease:lease}),bundle=await signer.capture();await admin.bindEvidence({lease,bundle});
+ const anchorPair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']),receiptPair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+ const spki=async pair=>Buffer.from(await crypto.subtle.exportKey('spki',pair.publicKey)).toString('base64'), historyKey=Buffer.alloc(32,55).toString('base64');
+ Object.assign(env,{SOURCE_NAMESPACE:'sha256:'+'a'.repeat(64),TARGET_NAMESPACE:'sha256:'+'b'.repeat(64),MIGRATION_ID:names.migrationId,SOURCE_EPOCH:String(source.config.sourceLease.epoch),HISTORY_KEY_ID:'scheduler-key',HISTORY_KEY:historyKey,ANCHOR_ID:'anchor-one',ANCHOR_KEY_ID:'anchor-key',ANCHOR_PUBLIC_KEY:await spki(anchorPair),RECEIPT_KEY_ID:'receipt-key',RECEIPT_PUBLIC_KEY:await spki(receiptPair)});
+ const enc=new TextEncoder(),sign=async (pair,fields)=>'ecdsa-p256-sha256:'+Buffer.from(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},pair.privateKey,enc.encode(JSON.stringify(fields)))).toString('hex');
+ const macKey=await crypto.subtle.importKey('raw',Buffer.from(historyKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+ const mac=async fields=>'hmac-sha256:v2:'+Buffer.from(await crypto.subtle.sign('HMAC',macKey,enc.encode(JSON.stringify(fields)))).toString('hex');
+ const keyCommitment=await mac(['cygnus.scheduler-migration.history-key-commitment.v1',env.SOURCE_NAMESPACE,env.TARGET_NAMESPACE,env.MIGRATION_ID,env.HISTORY_KEY_ID]);
+ async function evidence(identity=names.sourceOpsNamespace,bookmark=bundle.fields.operationsBookmark){
+  const a=['cygnus.scheduler-migration.high-water-anchor.v2',env.ANCHOR_ID,env.ANCHOR_KEY_ID,env.SOURCE_NAMESPACE,env.TARGET_NAMESPACE,env.MIGRATION_ID,Number(env.SOURCE_EPOCH),env.HISTORY_KEY_ID,keyCommitment,1,bookmark,'scheduler-bookmark',source.config.sourceLease.id,identity],as=await sign(anchorPair,a);
+  const r=['cygnus.scheduler-migration.completion-receipt.v1',env.ANCHOR_ID,env.SOURCE_NAMESPACE,env.TARGET_NAMESPACE,env.MIGRATION_ID,Number(env.SOURCE_EPOCH),env.HISTORY_KEY_ID,1,'hmac-sha256:v2:'+'d'.repeat(64),as,env.RECEIPT_KEY_ID];
+  return {anchor:JSON.stringify([...a,as]),receipt:JSON.stringify([...r,await sign(receiptPair,r)])};
+ }
+ const claim=new V2SchedulerIndexClaim({},env),good=await evidence(),input={lease,bundle,...good,indexClaimId:'operation-one',indexGuardTag:'hmac-sha256:v2:'+'d'.repeat(64)};
+ await assert.rejects(claim.claim({...input,...await evidence('sha256:'+'f'.repeat(64))}),/unavailable/);
+ await assert.rejects(claim.claim({...input,...await evidence(names.sourceOpsNamespace,'wrong-bookmark')}),/unavailable/);
+ await assert.rejects(claim.claim({...input,bundle:{...bundle,vaultSnapshot:bundle.vaultSnapshot+' '}}),/unavailable/);
+ await assert.rejects(claim.claim({...input,lease:{...lease,capability:'cap:v1:'+'b'.repeat(64)}}),/unavailable/);
+ const old=JSON.parse(good.anchor);old[0]='cygnus.scheduler-migration.high-water-anchor.v1';old.splice(13,1);await assert.rejects(claim.claim({...input,anchor:JSON.stringify(old)}),/evidence invalid/);
+ assert.deepEqual(await claim.claim(input),{claimed:true,activationAuthorized:false});
+ await assert.rejects(claim.claim(input),/already consumed/);
+ targetStorage.db.close();source.opStore.db.close();source.vaultStore.db.close();
 });

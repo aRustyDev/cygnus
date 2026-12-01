@@ -23,8 +23,8 @@ async function proof(end, finalCommitment, pair, receiptPair, proofAnchorId = an
   const macKey = await crypto.subtle.importKey('raw', Buffer.from(key, 'base64'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const mac = async fields => 'hmac-sha256:v2:' + hex(await crypto.subtle.sign('HMAC', macKey, encoder.encode(JSON.stringify(fields))));
   const keyCommitment = await mac(['cygnus.scheduler-migration.history-key-commitment.v1', base.sourceNamespace, base.targetNamespace, base.migrationId, base.keyId]);
-  const anchorFields = ['cygnus.scheduler-migration.high-water-anchor.v1', proofAnchorId, anchorKeyId, base.sourceNamespace, base.targetNamespace,
-    base.migrationId, base.epoch, base.keyId, keyCommitment, end, 'operations-bookmark', 'scheduler-bookmark', 'recovery-admission'];
+  const anchorFields = ['cygnus.scheduler-migration.high-water-anchor.v2', proofAnchorId, anchorKeyId, base.sourceNamespace, base.targetNamespace,
+    base.migrationId, base.epoch, base.keyId, keyCommitment, end, 'operations-bookmark', 'scheduler-bookmark', 'recovery-admission', 'sha256:'+'f'.repeat(64)];
   const signature = 'ecdsa-p256-sha256:' + hex(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, pair.privateKey, encoder.encode(JSON.stringify(anchorFields))));
   const signReceipt = async fields => 'ecdsa-p256-sha256:' + hex(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, receiptPair.privateKey, encoder.encode(JSON.stringify(fields))));
   const receiptFields = ['cygnus.scheduler-migration.completion-receipt.v1', proofAnchorId, base.sourceNamespace, base.targetNamespace,
@@ -180,7 +180,7 @@ test('anchor and receipt keys must be distinct canonical P-256 identities', asyn
   const anchor = JSON.parse(sameKeyProof.anchor), receipt = JSON.parse(sameKeyProof.receipt);
   const algorithm = { name: 'ECDSA', hash: 'SHA-256' };
   assert.equal(await crypto.subtle.verify(algorithm, f.pair.publicKey,
-    Buffer.from(anchor[13].slice('ecdsa-p256-sha256:'.length), 'hex'), encoder.encode(JSON.stringify(anchor.slice(0, 13)))), true);
+    Buffer.from(anchor[14].slice('ecdsa-p256-sha256:'.length), 'hex'), encoder.encode(JSON.stringify(anchor.slice(0, 14)))), true);
   assert.equal(await crypto.subtle.verify(algorithm, f.pair.publicKey,
     Buffer.from(receipt[11].slice('ecdsa-p256-sha256:'.length), 'hex'), encoder.encode(JSON.stringify(receipt.slice(0, 11)))), true);
   const shared = { ...f.config, anchor: sameKeyProof.anchor, receipt: sameKeyProof.receipt };

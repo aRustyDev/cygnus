@@ -17,12 +17,12 @@ function fixture() {
     const rows = statement.columns().length ? statement.all(...params) : (statement.run(...params), []);
     return { toArray: () => rows };
   } }, transactionSync(fn) { db.exec('BEGIN'); try { const value = fn(); db.exec('COMMIT'); return value; } catch (e) { db.exec('ROLLBACK'); throw e; } } };
-  const fence = { sourceNamespace: 'source', targetNamespace: 'target', admissionId: 'recovery-one', epoch: 7,
+  const fence = { sourceOperationsIdentity:'sha256:'+'f'.repeat(64), sourceNamespace: 'source', targetNamespace: 'target', admissionId: 'recovery-one', epoch: 7,
     operationsBookmark: 'ops-one', schedulerBookmark: 'sched-one', end: 2, maintenance: true, outstanding: 1,
     schedulerPending: 0, schedulerAuditPending: 0, schedulerRebased: false, schedulerMatchesLedger: true };
   const records = ['first snapshot', 'second snapshot'];
   const source = { observe: async () => ({ ...fence }), async historyPage({ after, end, bookmark, epoch }) {
-    return { records: [{ revision: after + 1, snapshot: records[after] }], nextAfter: after + 1 < end ? after + 1 : null, end, bookmark, epoch };
+    return { sourceOperationsIdentity:fence.sourceOperationsIdentity, records: [{ revision: after + 1, snapshot: records[after] }], nextAfter: after + 1 < end ? after + 1 : null, end, bookmark, epoch };
   } };
   const objects = new Map();
   const archive = { async put(key, value, options) { assert.equal(options.onlyIf.get('If-None-Match'), '*'); if (objects.has(key)) return null; objects.set(key, value); return {}; },
