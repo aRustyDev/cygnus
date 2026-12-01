@@ -80,9 +80,18 @@ export class V2VaultAuthority {
     await this.control.assertEpoch(input.admission);
   }
   /** Trusted only when called by the isolated Vault for its verified empty genesis. */
-  async bootstrap(input: { stateDigest: string; admission: VaultAdmission }): Promise<{ revision: number; digest: string; stateDigest: string }> {
+  async bootstrap(input: { stateDigest: string; admission: VaultAdmission; proof:string }): Promise<{ revision: number; digest: string; stateDigest: string }> {
+    return this.bootstrapExact(input,false);
+  }
+  async bootstrapReconcile(input: { stateDigest: string; admission: VaultAdmission; proof:string }): Promise<{ revision: number; digest: string; stateDigest: string }> {
+    return this.bootstrapExact(input,true);
+  }
+  private async bootstrapExact(input: { stateDigest: string; admission: VaultAdmission; proof:string }, recovery:boolean): Promise<{ revision: number; digest: string; stateDigest: string }> {
     if (!input || !tag.test(input.stateDigest) || input.admission?.kind !== 'vault-v2-mutation') fail('invalid bootstrap');
-    await this.control.assertEpoch(input.admission);
+    const assertAdmission=()=>recovery ? this.control.assertReconcile?.(input.admission) ?? Promise.reject(new Error('reconciliation proof unavailable')) : this.control.assertEpoch(input.admission);
+    await assertAdmission();
+    await this.verifyProof(['cygnus.v2-vault-empty-genesis.v1',this.namespace,input.admission.id,input.admission.kind,input.admission.epoch,input.admission.capability,input.stateDigest],input.proof);
+    await assertAdmission();
     let s = this.state();
     if (s) {
       let fields: unknown; try { fields = JSON.parse(s.body); } catch { return fail('invalid genesis'); }
@@ -94,7 +103,7 @@ export class V2VaultAuthority {
       await assertGenesisPrefix(this.archive,this.prefix(),{key:this.path(0),body:s.body},true);
       await this.createExact(0, s.body);
       await assertGenesisPrefix(this.archive,this.prefix(),{key:this.path(0),body:s.body},false);
-      await this.control.assertEpoch(input.admission);
+      await assertAdmission();
       await this.stable(s);
       return {revision:s.revision,digest:s.digest,stateDigest:s.stateDigest};
     }
@@ -105,10 +114,11 @@ export class V2VaultAuthority {
     // precedes the conditional object write and can only be retried exactly.
     s = { revision:0,digest,stateDigest:input.stateDigest,body,pending:null };
     await assertGenesisPrefix(this.archive,this.prefix(),null,true);
+    await assertAdmission();
     this.storage.transactionSync(() => { if (this.state()) fail('state changed'); this.storage.sql.exec('INSERT INTO v2_vault_authority VALUES (1,?)', JSON.stringify(s)); });
     await this.createExact(0, body);
     await assertGenesisPrefix(this.archive,this.prefix(),{key:this.path(0),body},false);
-    await this.control.assertEpoch(input.admission);
+    await assertAdmission();
     await this.stable(s);
     return {revision:0,digest,stateDigest:input.stateDigest};
   }

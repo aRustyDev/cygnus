@@ -1,0 +1,27 @@
+import { bindings, defineConfig, exports } from 'cf/config';
+// Prototype only: all cross-service resources are deliberately unresolved.
+export default defineConfig({ worker: {
+  name: 'cygnus-v2-vault-unconfigured', entrypoint: './src/index.ts', compatibilityDate: '2026-11-30', workersDev: false, previewUrls: false,
+  exports: {
+    VaultV2: exports.durableObject({ storage: 'sqlite' }), VaultIdentityV2: exports.worker(), VaultMigrationTargetV2: exports.worker(),
+    IssuerReservationProof: exports.worker(), KVReadV2: exports.worker(), RotationKVV2: exports.worker(), IssuerKVV2: exports.worker(),
+    AuditKVV2: exports.worker(), VaultLedgerRecovery: exports.worker(), ReplacementVaultReader: exports.worker(),
+  },
+  env: {
+    VAULT: bindings.durableObject({ worker: 'cygnus-v2-vault-unconfigured', exportName: 'VaultV2' }),
+    ADAPTER: bindings.worker({ worker: 'cygnus-v2-adapter-unconfigured' }),
+    OPERATIONS: bindings.worker({ worker: 'cygnus-v2-legacy-operations-unconfigured' }),
+    RECOVERY_OPERATIONS: bindings.worker({ worker: 'cygnus-v2-recovery-operations-unconfigured' }),
+    // No live ledger RPC implementation exists yet. This placeholder must not be deployed as an operational ledger.
+    V2_LEDGER: bindings.worker({ worker: 'cygnus-v2-live-ledger-unconfigured' }),
+    V2_VAULT_HISTORY: bindings.worker({ worker: 'cygnus-v2-vault-history-unconfigured', exportName: 'VaultHistoryWriter' }),
+    V2_VAULT_ADMISSIONS: bindings.worker({ worker: 'cygnus-v2-control-unconfigured', exportName: 'V2VaultAdmissions' }),
+    V2_VAULT_RECONCILE_PROOF: bindings.worker({ worker: 'cygnus-v2-control-unconfigured', exportName: 'V2VaultProof' }),
+    V2_ISSUER_PROOF: bindings.worker({ worker: 'cygnus-v2-control-unconfigured', exportName: 'V2IssuerProof' }),
+    V2_ISSUER_RECONCILE_PROOF: bindings.worker({ worker: 'cygnus-v2-control-unconfigured', exportName: 'V2IssuerProof' }),
+    V2_MIGRATION_PROOF: bindings.worker({ worker: 'cygnus-v2-migration-lease-unconfigured', exportName: 'V2MigrationImportProof' }),
+    V2_VAULT_MIGRATION_ARCHIVE: bindings.r2({ name: 'cygnus-v2-vault-migration-unconfigured' }),
+    INTEGRITY_KEY: bindings.secret(), V2_VAULT_STATE_KEY: bindings.secret(), V2_VAULT_RECEIPT_SIGNING_KEY: bindings.secret(),
+    V2_VAULT_NAMESPACE: bindings.text(''), REPLACEMENT_PATH: bindings.text(''), REPLACEMENT_JOB_ID: bindings.text(''),
+  },
+} });

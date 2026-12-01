@@ -495,7 +495,7 @@ test('uncertain ledger tombstone retains the Vault admission, pending rotation a
 });
 
 
-async function actualLedgerFixture(realVaultHistory=false) {
+async function actualLedgerFixture(realVaultHistory=false,skipVaultBootstrap=false) {
   const f=await fixture();if(!realVaultHistory) await f.vault.bootstrapEmpty();
   const storageFactory=()=>{const db=new DatabaseSync(':memory:');return {db,async list(){return new Map();},async getAlarm(){return null;},sql:{exec(q,...p){const s=db.prepare(q), rows=s.columns().length?s.all(...p):(s.run(...p),[]);return {toArray:()=>rows,one:()=>{if(rows.length!==1)throw Error('not one');return rows[0];}};}},transactionSync(fn){db.exec('BEGIN');try{const x=fn();db.exec('COMMIT');return x;}catch(e){db.exec('ROLLBACK');throw e;}}};};
   const archiveFactory=()=>{const objects=new Map();return {objects,async head(k){return objects.has(k)?{}:null;},async get(k){const v=objects.get(k);return v===undefined?null:{size:Buffer.byteLength(v),async text(){return v;}};},async put(k,v){if(!objects.has(k))objects.set(k,v);},async list({prefix}){return {objects:[...objects.keys()].filter(k=>k.startsWith(prefix)).map(key=>({key})),truncated:false};}};};
@@ -517,15 +517,16 @@ async function actualLedgerFixture(realVaultHistory=false) {
   const ledger=new V2Ledger(ledgerStore,gate,ledgerHistory,ledgerArchive,namespace,Buffer.alloc(32,1).toString('base64'),privateKey);
   const setup=await control.beginVault({id:'ledger-bootstrap',kind:'vault-v2-mutation',capability:'cap:v1:'+'c'.repeat(64)});await ledger.bootstrapEmpty(setup);await control.finishVault(setup);
   f.env.V2_VAULT_ADMISSIONS=admissionApi;f.env.V2_VAULT_RECONCILE_PROOF={assertReconcile:control.assertVaultReconcile.bind(control)};f.env.V2_ISSUER_PROOF=issuerProof;f.env.V2_ISSUER_RECONCILE_PROOF={assertReconcile:control.assertIssuerReconcile.bind(control)};f.env.V2_LEDGER=ledger;
-  let loseVaultAck=null;
+  let loseVaultAck=null, vaultArchive;
   if (realVaultHistory) {
     const pair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
     f.env.V2_VAULT_RECEIPT_SIGNING_KEY=Buffer.from(await crypto.subtle.exportKey('pkcs8',pair.privateKey)).toString('base64');
-    const vaultAuthority=new V2VaultAuthority(storageFactory(),archiveFactory(),gate,f.env.V2_VAULT_NAMESPACE,Buffer.alloc(32,5).toString('base64'),Buffer.from(await crypto.subtle.exportKey('spki',pair.publicKey)).toString('base64'));
-    f.env.V2_VAULT_HISTORY={assertEmptyReady:vaultAuthority.assertEmptyReady.bind(vaultAuthority),assertRecoveryReady:vaultAuthority.assertRecoveryReady.bind(vaultAuthority),current:vaultAuthority.current.bind(vaultAuthority),bootstrap:vaultAuthority.bootstrap.bind(vaultAuthority),recordReconcile:vaultAuthority.recordReconcile.bind(vaultAuthority),async record(input){if(loseVaultAck==='before'){loseVaultAck=null;throw Error('lost Vault receipt acknowledgement');}const result=await vaultAuthority.record(input);if(loseVaultAck==='after'){loseVaultAck=null;throw Error('lost Vault receipt acknowledgement');}return result;}};
-    await f.vault.bootstrapEmpty();
+    vaultArchive=archiveFactory();
+    const vaultAuthority=new V2VaultAuthority(storageFactory(),vaultArchive,gate,f.env.V2_VAULT_NAMESPACE,Buffer.alloc(32,5).toString('base64'),Buffer.from(await crypto.subtle.exportKey('spki',pair.publicKey)).toString('base64'));
+    f.env.V2_VAULT_HISTORY={assertEmptyReady:vaultAuthority.assertEmptyReady.bind(vaultAuthority),assertRecoveryReady:vaultAuthority.assertRecoveryReady.bind(vaultAuthority),current:vaultAuthority.current.bind(vaultAuthority),bootstrap:vaultAuthority.bootstrap.bind(vaultAuthority),bootstrapReconcile:vaultAuthority.bootstrapReconcile.bind(vaultAuthority),recordReconcile:vaultAuthority.recordReconcile.bind(vaultAuthority),async record(input){if(loseVaultAck==='before'){loseVaultAck=null;throw Error('lost Vault receipt acknowledgement');}const result=await vaultAuthority.record(input);if(loseVaultAck==='after'){loseVaultAck=null;throw Error('lost Vault receipt acknowledgement');}return result;}};
+    if (!skipVaultBootstrap) await f.vault.bootstrapEmpty();
   }
-  return {f,control,ledger,controlStore,ledgerStore,loseLedgerAck(revision){loseAck=revision ?? 'any';},loseVaultAck(mode='after'){loseVaultAck=mode;}};
+  return {f,control,ledger,controlStore,ledgerStore,vaultArchive,loseLedgerAck(revision){loseAck=revision ?? 'any';},loseVaultAck(mode='after'){loseVaultAck=mode;}};
 }
 
 test('real Vault, ledger and Ops persist cancellation tombstone against delayed issuer claim', async () => {
@@ -1055,4 +1056,50 @@ test('vault releases its admission when the second read-only genesis readiness c
  assert.equal(f.state(),null);assert.equal(f.db.prepare('SELECT count(*) n FROM v2_vault_admission').get().n,0);
  assert.equal(f.db.prepare('SELECT count(*) n FROM v2_vault_head').get().n,0);
  await f.vault.bootstrapEmpty();
+});
+
+for (const mode of ['before','after']) test(`exact empty genesis recovery reconciles a lost ${mode} authority acknowledgement`,async()=>{
+ const {f,control}=await actualLedgerFixture(true,true),history=f.env.V2_VAULT_HISTORY,original=history.bootstrap;let captured;
+ history.bootstrap=async input=>{captured=input;if(mode==='after')await original(input);throw Error('lost genesis acknowledgement');};
+ await assert.rejects(f.vault.bootstrapEmpty(),/lost genesis acknowledgement/);
+ assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_vault_genesis_intent').get().n,1);assert.equal((await control.status()).outstanding,1);
+ await control.pause();const restarted=new VaultV2(f.context,f.env);await Promise.all(f.startups);
+ assert.deepEqual(await restarted.reconcileEmptyGenesis(),{revision:0});assert.equal((await control.status()).outstanding,0);
+ assert.equal(f.db.prepare('SELECT revision FROM v2_vault_head').get().revision,0);assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_vault_genesis_intent').get().n,0);
+ await assert.rejects(original(captured),/fenced|admission|maintenance/);
+});
+
+test('empty genesis recovery rejects changed proof and state without releasing admission',async()=>{
+ for(const tamper of ['proof','metadata']) {
+  const {f,control}=await actualLedgerFixture(true,true),history=f.env.V2_VAULT_HISTORY;
+  history.bootstrap=async()=>{throw Error('lost genesis acknowledgement');};
+  await assert.rejects(f.vault.bootstrapEmpty(),/lost genesis acknowledgement/);await control.pause();
+  if(tamper==='proof')f.db.prepare("UPDATE v2_vault_genesis_intent SET proof='bad'").run();
+  else f.db.prepare("INSERT INTO paths(path) VALUES ('other')").run();
+  const restarted=new VaultV2(f.context,f.env);await Promise.all(f.startups);
+  await assert.rejects(restarted.reconcileEmptyGenesis(),/proof|intent unavailable|state differs/);assert.equal((await control.status()).outstanding,1);
+ }
+});
+
+test('recovered genesis fences a delayed original authority call after it has entered the authority',async()=>{
+ const {f,control,vaultArchive}=await actualLedgerFixture(true,true),history=f.env.V2_VAULT_HISTORY,bootstrap=history.bootstrap,list=vaultArchive.list;let phase=false,park=true,entered,release;
+ const ready=new Promise(resolve=>entered=resolve),barrier=new Promise(resolve=>release=resolve);
+ history.bootstrap=async input=>{phase=true;return bootstrap(input);};
+ vaultArchive.list=async input=>{if(phase&&park){park=false;entered();await barrier;}return list(input);};
+ const pending=f.vault.bootstrapEmpty();await ready;await control.pause();
+ const restarted=new VaultV2(f.context,f.env);await Promise.all(f.startups);
+ assert.deepEqual(await restarted.reconcileEmptyGenesis(),{revision:0});
+ release();await assert.rejects(pending,/fenced|admission|maintenance|state changed|archive prefix/);
+ assert.equal((await control.status()).outstanding,0);assert.equal(f.db.prepare('SELECT revision FROM v2_vault_head').get().revision,0);
+ assert.equal(vaultArchive.objects.size,1);
+});
+
+test('genesis recovery survives lost admission release acknowledgement without another genesis',async()=>{
+ const {f,control,vaultArchive}=await actualLedgerFixture(true,true),history=f.env.V2_VAULT_HISTORY,finish=f.env.V2_VAULT_ADMISSIONS.finish;
+ history.bootstrap=async()=>{throw Error('lost genesis acknowledgement');};await assert.rejects(f.vault.bootstrapEmpty(),/lost genesis acknowledgement/);await control.pause();
+ f.env.V2_VAULT_ADMISSIONS.finish=async input=>{await finish(input);throw Error('lost finish acknowledgement');};
+ let restarted=new VaultV2(f.context,f.env);await Promise.all(f.startups);await assert.rejects(restarted.reconcileEmptyGenesis(),/lost finish acknowledgement/);
+ assert.equal(f.db.prepare('SELECT phase FROM v2_vault_admission').get().phase,'finishing');assert.equal((await control.status()).outstanding,0);
+ f.env.V2_VAULT_ADMISSIONS.finish=finish;restarted=new VaultV2(f.context,f.env);await Promise.all(f.startups);await restarted.reconcileV2Admission();
+ assert.equal(vaultArchive.objects.size,1);assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_vault_admission').get().n,0);
 });

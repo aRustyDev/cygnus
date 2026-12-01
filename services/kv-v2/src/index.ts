@@ -25,7 +25,8 @@ type ExtraEnv = { V2_VAULT_RECEIPT_SIGNING_KEY: string; V2_ISSUER_RECONCILE_PROO
     assertEmptyReady(input:{proof:string}):Promise<void>;
     current(): Promise<{ revision:number; digest:string; stateDigest:string }>;
     assertRecoveryReady(input:{admission:Admission;proof:string}):Promise<void>;
-    bootstrap(input: { stateDigest:string; admission:Admission }): Promise<{revision:number;digest:string;stateDigest:string}>;
+    bootstrap(input: { stateDigest:string; admission:Admission;proof:string }): Promise<{revision:number;digest:string;stateDigest:string}>;
+    bootstrapReconcile(input: {stateDigest:string;admission:Admission;proof:string}): Promise<{revision:number;digest:string;stateDigest:string}>;
     record(input: { revision:number; previousDigest:string; stateDigest:string; admission:Admission }): Promise<{revision:number;digest:string;stateDigest:string}>;
     recordReconcile(input: {revision:number;previousDigest:string;stateDigest:string;admission:Admission;proof:string}): Promise<{revision:number;digest:string;stateDigest:string}>;
     assertMigrationReady?(input:MigrationInput & {proof:string;stateDigest:string|null}):Promise<void>;
@@ -87,6 +88,7 @@ export class VaultV2 extends Vault {
       const objects=sql.exec<{name:string;type:string;sql:string | null}>("SELECT name,type,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name <> '_cf_METADATA' ORDER BY name").toArray();
       if ((await ctx.storage.list({limit:1})).size || await ctx.storage.getAlarm() !== null) fail('legacy storage requires an authenticated migration');
       const v2Schema=[
+        'CREATE TABLE v2_vault_genesis_intent (singleton INTEGER PRIMARY KEY CHECK(singleton=1), admission_id TEXT NOT NULL, admission_epoch INTEGER NOT NULL, state_digest TEXT NOT NULL, proof TEXT NOT NULL)',
         'CREATE TABLE v2_vault_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), namespace TEXT NOT NULL)',
         'CREATE TABLE v2_vault_admission (singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL, kind TEXT NOT NULL, capability TEXT NOT NULL, epoch INTEGER, phase TEXT NOT NULL)',
         'CREATE TABLE v2_write_intents (singleton INTEGER PRIMARY KEY CHECK(singleton=1), admission_id TEXT NOT NULL, path TEXT NOT NULL, operation_id TEXT NOT NULL, cas INTEGER, digest TEXT NOT NULL, previous_revision INTEGER NOT NULL, previous_digest TEXT NOT NULL, tag TEXT NOT NULL)',
@@ -180,7 +182,8 @@ export class VaultV2 extends Vault {
     const sig=await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(payload));
     return 'hmac-sha256:v2:'+Array.from(new Uint8Array(sig),x=>x.toString(16).padStart(2,'0')).join('');
   }
-  #empty(): boolean {
+  #empty(allowGenesisIntent=false): boolean {
+    if (!allowGenesisIntent && this.ctx.storage.sql.exec('SELECT 1 FROM v2_vault_genesis_intent LIMIT 1').toArray().length) return false;
     for (const table of ['paths','versions','pending','audit_outbox','operations','stage_attempts','rotation_receipts','publication_outbox','deletion_outbox','quarantined_paths','v2_capacity_reservations','v2_cancel_intents','v2_ledger_intents','v2_issuer_receipt_intents','v2_issuer_receipt_absences','v2_vault_commit_intents','v2_write_intents','v2_migration_intent']) {
       if (this.ctx.storage.sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).toArray().length) return false;
     }
@@ -475,11 +478,26 @@ export class VaultV2 extends Vault {
           await this.#env().V2_VAULT_ADMISSIONS.assertEpoch(admission);
           stateDigest=await this.#stateDigest();
         } catch (error) { await this.#finish(admission); throw error; }
-        const genesis=await history.bootstrap({stateDigest,admission});
+        let genesisProof:string;
+        try {
+          genesisProof=await this.#signRecoveryProof(['cygnus.v2-vault-empty-genesis.v1',this.#env().V2_VAULT_NAMESPACE,admission.id,admission.kind,admission.epoch,admission.capability,stateDigest]);
+          await this.#env().V2_VAULT_ADMISSIONS.assertEpoch(admission);
+        } catch (error) { await this.#finish(admission); throw error; }
+        this.ctx.storage.transactionSync(()=>{
+          if (this.#head() || !this.#empty() || this.#local()?.id!==admission.id) fail('bootstrap changed');
+          this.ctx.storage.sql.exec('INSERT INTO v2_vault_genesis_intent VALUES (1,?,?,?,?)',admission.id,admission.epoch,stateDigest,genesisProof);
+        });
+        const genesis=await history.bootstrap({stateDigest,admission,proof:genesisProof});
         if (!genesis || genesis.revision!==0 || genesis.stateDigest!==stateDigest || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(genesis.digest)) fail('genesis differs');
         await this.#env().V2_VAULT_ADMISSIONS.assertEpoch(admission);
         if (stateDigest!==await this.#stateDigest()) fail('bootstrap changed');
-        this.ctx.storage.sql.exec('INSERT INTO v2_vault_head VALUES (1,?,?,?,0)',genesis.revision,genesis.digest,stateDigest);
+        this.ctx.storage.transactionSync(()=>{
+          const intent=this.ctx.storage.sql.exec<{admission_id:string;admission_epoch:number;state_digest:string;proof:string}>('SELECT admission_id,admission_epoch,state_digest,proof FROM v2_vault_genesis_intent').toArray();
+          if (this.#head() || !this.#empty(true) || this.#local()?.id!==admission.id || intent.length!==1 || intent[0].admission_id!==admission.id || intent[0].admission_epoch!==admission.epoch || intent[0].state_digest!==stateDigest || intent[0].proof!==genesisProof) fail('bootstrap changed');
+          this.ctx.storage.sql.exec('INSERT INTO v2_vault_head VALUES (1,?,?,?,0)',genesis.revision,genesis.digest,stateDigest);
+          this.ctx.storage.sql.exec('DELETE FROM v2_vault_genesis_intent WHERE singleton=1 AND admission_id=?',admission.id);
+          this.ctx.storage.sql.exec("UPDATE v2_vault_admission SET phase='finishing' WHERE singleton=1");
+        });
         await this.#finish(admission);
         return undefined as T;
       }
@@ -566,6 +584,33 @@ export class VaultV2 extends Vault {
       return result;
     } finally { if (this.#flightToken===token) { this.#activeAdmission=null; this.#flightToken=null; this.#inFlight=false; } }
   };
+
+  /** Complete only the exact previously signed empty genesis while paused.
+   * This never calls a provider or releases any other admission. */
+  async reconcileEmptyGenesis():Promise<{revision:0}> {
+    if (this.#inFlight || this.#issuerInFlight) fail('admission in flight');
+    this.#inFlight=true;
+    try {
+      const local=this.#local();
+      const rows=this.ctx.storage.sql.exec<{admission_id:string;admission_epoch:number;state_digest:string;proof:string}>('SELECT admission_id,admission_epoch,state_digest,proof FROM v2_vault_genesis_intent').toArray();
+      const row=rows[0];
+      if (!local || local.phase!=='active' || !local.epoch || this.#head() || !this.#empty(true) || rows.length!==1 || row.admission_id!==local.id || row.admission_epoch!==local.epoch || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(row.state_digest)) fail('empty genesis intent unavailable');
+      const admission:Admission={id:local.id,kind:local.kind,epoch:local.epoch,capability:local.capability}, proof=this.#env().V2_VAULT_RECONCILE_PROOF;
+      await proof.assertReconcile(admission);
+      if (await this.#stateDigest()!==row.state_digest) fail('empty genesis state differs');
+      const genesis=await this.#env().V2_VAULT_HISTORY.bootstrapReconcile({stateDigest:row.state_digest,admission,proof:row.proof});
+      await proof.assertReconcile(admission);
+      if (!genesis || genesis.revision!==0 || genesis.stateDigest!==row.state_digest || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(genesis.digest) || await this.#stateDigest()!==row.state_digest) fail('genesis acknowledgement differs');
+      this.ctx.storage.transactionSync(()=>{
+        if (this.#head() || !this.#empty(true) || JSON.stringify(this.#local())!==JSON.stringify(local) || JSON.stringify(this.ctx.storage.sql.exec('SELECT admission_id,admission_epoch,state_digest,proof FROM v2_vault_genesis_intent').toArray())!==JSON.stringify(rows)) fail('empty genesis changed');
+        this.ctx.storage.sql.exec('INSERT INTO v2_vault_head VALUES (1,?,?,?,0)',0,genesis.digest,row.state_digest);
+        this.ctx.storage.sql.exec('DELETE FROM v2_vault_genesis_intent WHERE singleton=1');
+        this.ctx.storage.sql.exec("UPDATE v2_vault_admission SET phase='finishing' WHERE singleton=1");
+      });
+      await this.#finish(admission);
+      return {revision:0};
+    } finally {this.#inFlight=false;}
+  }
 
   /** No replay or automatic release of an uncertain active mutation. */
   async reconcileV2Admission(restore?: { restoreId: string; restoreEpoch: number }): Promise<void> {
@@ -1075,6 +1120,7 @@ export class AuditKVV2 extends WorkerEntrypoint<ProofEnv> {
 /** Bind only to the maintenance recovery coordinator. */
 export class VaultLedgerRecovery extends WorkerEntrypoint<ProofEnv> {
   reconcileLedgerIntent() { return this.env.VAULT.getByName('default').reconcileV2LedgerIntent(); }
+  reconcileEmptyGenesis() { return this.env.VAULT.getByName('default').reconcileEmptyGenesis(); }
   inspectInterruptedWrite() { return this.env.VAULT.getByName('default').inspectInterruptedWrite(); }
   reconcileCompletedMutation() { return this.env.VAULT.getByName('default').reconcileCompletedV2Mutation(); }
   reconcileIssuerReceipt(input: {admission:Admission;path:string;jobId:string;version:number;digest:string}) { return this.env.VAULT.getByName('default').reconcileV2IssuerReceipt(input); }

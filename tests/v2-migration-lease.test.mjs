@@ -240,7 +240,8 @@ test('nonempty signer uses a separately journaled target migration gate and exac
  let ready;const ctx={id:{toString:()=> '4'.repeat(64)},storage:vaultStore,blockConcurrencyWhile(fn){ready=fn();}};
  let vault=new VaultV2(ctx,envV);await ready;
  const foreignVaultAuthority=new V2VaultAuthority(vaultHistoryStore,vaultHistoryArchive,allowGate,names.targetVaultNamespace,Buffer.alloc(32,71).toString('base64'),targetPublicKeys[1],importProof);
- await foreignVaultAuthority.bootstrap({stateDigest:'hmac-sha256:v2:'+'1'.repeat(64),admission});
+ const fakeDigest='hmac-sha256:v2:'+'1'.repeat(64),fakeFields=['cygnus.v2-vault-empty-genesis.v1',names.targetVaultNamespace,admission.id,admission.kind,admission.epoch,admission.capability,fakeDigest],fakeProof='ecdsa-p256-sha256:'+Buffer.from(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},targetPairs[1].privateKey,new TextEncoder().encode(JSON.stringify(fakeFields)))).toString('hex');
+ await foreignVaultAuthority.bootstrap({stateDigest:fakeDigest,admission,proof:fakeProof});
  const originalVault=Buffer.from(vaultStore.db.serialize());
  await assert.rejects(vault.bootstrapMigration({lease,bundle}),/authority already contains history/);
  assert.deepEqual(Buffer.from(vaultStore.db.serialize()),originalVault);
@@ -260,7 +261,7 @@ test('nonempty signer uses a separately journaled target migration gate and exac
  assert.equal(vaultStore.db.prepare('SELECT count(*) n FROM v2_vault_head').get().n,0);
  vaultArchive.map.delete(`v2-vault-migration/${encodeURIComponent(names.migrationId)}/later.json`);
  const installedVault=Buffer.from(vaultStore.db.serialize());
- await foreignVaultAuthority.bootstrap({stateDigest:'hmac-sha256:v2:'+'1'.repeat(64),admission});
+ await foreignVaultAuthority.bootstrap({stateDigest:fakeDigest,admission,proof:fakeProof});
  vault=new VaultV2(ctx,envV);await ready;
  await assert.rejects(vault.bootstrapMigration({lease,bundle}),/authority genesis differs/);
  assert.deepEqual(Buffer.from(vaultStore.db.serialize()),installedVault);

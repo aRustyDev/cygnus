@@ -9,7 +9,7 @@ type HistoryEnv = {
   HISTORY_KEY:string; HISTORY_ARCHIVE:R2Bucket; GATE:Gate; MIGRATION_PROOF:BoundMigrationProof;
 };
 type LedgerEnv = {
-  LEDGER:DurableObjectNamespace<LedgerStateV2>; LEDGER_HISTORY:DurableObjectNamespace<LedgerHistoryV2>;
+  LEDGER:DurableObjectNamespace<LedgerStateV2>; LEDGER_HISTORY:ConstructorParameters<typeof V2Ledger>[2];
   NAMESPACE:string; STATE_KEY:string; PROOF_PRIVATE_KEY:string; ARCHIVE:R2Bucket; GATE:Gate; MIGRATION_PROOF:BoundMigrationProof;
 };
 
@@ -46,7 +46,7 @@ export class LedgerStateV2 extends DurableObject<LedgerEnv> {
   #ledger:V2Ledger;
   constructor(ctx:DurableObjectState,env:LedgerEnv){
     super(ctx,env);
-    this.#ledger=new V2Ledger(ctx.storage,env.GATE,env.LEDGER_HISTORY.getByName('default'),env.ARCHIVE,env.NAMESPACE,env.STATE_KEY,env.PROOF_PRIVATE_KEY,{proof:env.MIGRATION_PROOF,actualTargetIdentity:()=>targetIdentity('ledger',ctx.id.toString())});
+    this.#ledger=new V2Ledger(ctx.storage,env.GATE,env.LEDGER_HISTORY,env.ARCHIVE,env.NAMESPACE,env.STATE_KEY,env.PROOF_PRIVATE_KEY,{proof:env.MIGRATION_PROOF,actualTargetIdentity:()=>targetIdentity('ledger',ctx.id.toString())});
   }
   bootstrapMigration(input:MigrationInput){return this.#ledger.bootstrapMigration(input);}
 }

@@ -12,7 +12,8 @@ export class VaultHistory extends DurableObject<Env> {
   current() { return this.#authority.current(); }
   assertEmptyReady(input:{proof:string}) { return this.#authority.assertEmptyReady(input); }
   assertRecoveryReady(input: {admission:VaultAdmission;proof:string}) { return this.#authority.assertRecoveryReady(input); }
-  bootstrap(input: { stateDigest:string; admission:VaultAdmission }) { return this.#authority.bootstrap(input); }
+  bootstrap(input: { stateDigest:string; admission:VaultAdmission;proof:string }) { return this.#authority.bootstrap(input); }
+  bootstrapReconcile(input: {stateDigest:string;admission:VaultAdmission;proof:string}) { return this.#authority.bootstrapReconcile(input); }
   assertMigrationReady(input:MigrationInput & {proof:string;stateDigest:string|null}) { return this.#authority.assertMigrationReady(input); }
   bootstrapMigration(input:MigrationInput & {stateDigest:string;proof:string}) { return this.#authority.bootstrapMigration(input); }
   record(input: { revision:number; previousDigest:string; stateDigest:string; admission:VaultAdmission }) { return this.#authority.record(input); }
@@ -24,7 +25,8 @@ export class VaultHistoryWriter extends WorkerEntrypoint<Env> {
   current() { return this.#state().current(); }
   assertEmptyReady(input:{proof:string}) { return this.#state().assertEmptyReady(input); }
   assertRecoveryReady(input: {admission:VaultAdmission;proof:string}) { return this.#state().assertRecoveryReady(input); }
-  bootstrap(input: { stateDigest:string; admission:VaultAdmission }) { return this.#state().bootstrap(input); }
+  bootstrap(input: { stateDigest:string; admission:VaultAdmission;proof:string }) { return this.#state().bootstrap(input); }
+  bootstrapReconcile(input: {stateDigest:string;admission:VaultAdmission;proof:string}) { return this.#state().bootstrapReconcile(input); }
   assertMigrationReady(input:MigrationInput & {proof:string;stateDigest:string|null}) { return this.#state().assertMigrationReady(input); }
   bootstrapMigration(input:MigrationInput & {stateDigest:string;proof:string}) { return this.#state().bootstrapMigration(input); }
   record(input: { revision:number; previousDigest:string; stateDigest:string; admission:VaultAdmission }) { return this.#state().record(input); }
