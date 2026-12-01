@@ -1525,6 +1525,11 @@ export class OperationsMigration extends WorkerEntrypoint<Env> {
   vaultLedgerArchive(input: { id: string; epoch: number; bookmark: string }) { return this.env.OPERATIONS.getByName('control').vaultLedgerMigrationArchive(input); }
 }
 
+/** Vault's read-only fence proof: it cannot read inventories or alter the lease. */
+export class OperationsMigrationFence extends WorkerEntrypoint<Env> {
+  sourceState(input: { id: string; epoch: number }) { return this.env.OPERATIONS.getByName('control').schedulerMigrationState(input); }
+}
+
 /** Only an authenticated administrative entrypoint should be bound to this service. */
 export class OperationsAdmin extends WorkerEntrypoint<Env> {
   #state() { return this.env.OPERATIONS.getByName('control'); }
