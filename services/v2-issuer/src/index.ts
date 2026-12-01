@@ -58,6 +58,11 @@ function probeAllowed(url: string, allowedHosts: string): boolean {
 export class V2Issuer extends WorkerEntrypoint<Env> {
   fetch(): Response { return new Response(null, { status: 404 }); }
 
+  // The composed issuer graph exceeds Cloudflare's request invocation limit.
+  // This is deliberately not an environment flag: never rotate until a
+  // separately staged and independently verified dispatch path exists.
+  #dispatchGraphVerified():boolean{return false;}
+
   async #ledgerMutation<T>(admission: IssuerAdmission, jobId: string, step: LedgerStep, fields: Array<string | number>, mutate: (expectedRevision: number, intentDigest: string) => Promise<T>): Promise<T> {
     const revision = await this.env.V2_LEDGER.nextRevision({ admission });
     if (!Number.isSafeInteger(revision) || revision < 1) throw new Error('conflict: issuer ledger revision unavailable');
@@ -89,6 +94,7 @@ export class V2Issuer extends WorkerEntrypoint<Env> {
 
   async issue(request: { issuance: Issuance; admission: IssuerAdmission; gateProof: GateProof }): Promise<{ itemId: string; digest: string; receiptDigest:string }> {
     if (this.env.ISSUER_ENABLED !== 'true') throw new Error('conflict: v2 issuer disabled');
+    if (!this.#dispatchGraphVerified()) throw new Error('conflict: issuer request graph not verified');
     if (!request || !request.issuance || typeof request.issuance.jobId !== 'string' || !/^[A-Za-z0-9-]{1,121}$/.test(request.issuance.jobId) || !request.admission || request.admission.kind !== 'issuer-v2-dispatch' || request.admission.id !== `issuer:${request.issuance.jobId}`) throw new Error('invalid issuer admission');
     const input=structuredClone(request.issuance),issuerAdmission={...request.admission},gateProof=request.gateProof && {gate:{...request.gateProof.gate},signature:request.gateProof.signature};
     if(!gateProof || !gateProof.gate || typeof gateProof.signature!=='string') throw new Error('invalid issuer gate proof');

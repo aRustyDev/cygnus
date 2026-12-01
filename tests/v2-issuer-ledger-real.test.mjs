@@ -63,7 +63,7 @@ for(const lost of ['committed','archive'])test(`real ledger and Operations recon
  await assert.rejects(new Dispatch({storage:ds},env).reconcileUndispatched({jobId}),/requires recovery/);
 });
 
-test('real issuer and ledger execute capacity, claim, receipt and completion with one held capability',async()=>{
+test('synthetic-open issuer and real ledger execute capacity, claim, receipt and completion',async()=>{
  const cStore=storage(),cArchive=bucket(),schedulerHistory={async current(){return {revision:1,digest:tag,anchorId:'anchor',restoreAuthorized:false};}};
  const control=new V2OperationsControl(cStore,cArchive,schedulerHistory,{controlId:'control',targetNamespace:namespace,historyKey:controlKey,admissionKey});
  await control.bootstrap();await activate(control,cStore,cArchive);
@@ -74,7 +74,7 @@ test('real issuer and ledger execute capacity, claim, receipt and completion wit
  let value,posts=0,stages=0;const ds={async get(){return structuredClone(value);},async put(_k,v){value=structuredClone(v);}};
  const env={DISPATCH_ENABLED:'true',OPERATIONS_RESTORE:control,ADMISSIONS:{runningEpoch:()=>control.runningEpoch(),fencedAbsent:x=>control.fencedAbsentIssuer(x),begin:x=>control.beginIssuer(x),assertEpoch:x=>control.assertIssuer(x),finish:x=>control.finishIssuer(x),reconcile:x=>control.reconcileIssuer(x)},SCHEDULER_PROOF:{async assertIssuance(){}},ISSUER_LEDGER:{async reconcile(x){return ledger.reconcile(x);}}};
  globalThis.RealIssuerBase=class {constructor(ctx,env){this.ctx=ctx;this.env=env;}};
- const issuerRaw=(await readFile(new URL('../services/v2-issuer/src/index.ts',import.meta.url),'utf8')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.RealIssuerBase;').replace("'../../shared/integrity'",JSON.stringify(new URL('../services/shared/integrity.ts',import.meta.url).href)).replace("'../../shared/v2-issuer-ledger-intent'",JSON.stringify(new URL('../services/shared/v2-issuer-ledger-intent.ts',import.meta.url).href));
+ const issuerRaw=(await readFile(new URL('../services/v2-issuer/src/index.ts',import.meta.url),'utf8')).replace('#dispatchGraphVerified():boolean{return false;}','#dispatchGraphVerified():boolean{return true;}').replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.RealIssuerBase;').replace("'../../shared/integrity'",JSON.stringify(new URL('../services/shared/integrity.ts',import.meta.url).href)).replace("'../../shared/v2-issuer-ledger-intent'",JSON.stringify(new URL('../services/shared/v2-issuer-ledger-intent.ts',import.meta.url).href));
  const issuerJs=ts.transpileModule(issuerRaw,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;
  const {V2Issuer}=await import(`data:text/javascript;base64,${Buffer.from(issuerJs).toString('base64')}`);
  let receipt=null;

@@ -9,6 +9,7 @@ export default defineConfig({worker:{
     ARCHIVE:bindings.r2({name:'cygnus-v2-stage-history-unconfigured'}),
     VAULT_CONTROL:bindings.worker({worker:'cygnus-v2-control-unconfigured',exportName:'V2VaultProof'}),
     ISSUER_CONTROL:bindings.worker({worker:'cygnus-v2-control-unconfigured',exportName:'V2IssuerProof'}),
+    ISSUER_WRITER_FENCE:bindings.worker({worker:'cygnus-ledger-writer-fence-unconfigured',exportName:'LedgerWriterFenceMutation'}),
     VAULT_STAGE_PROOF:bindings.worker({worker:'cygnus-v2-vault-unconfigured',exportName:'OrdinaryStageProof'}),
     ISSUER_STAGE_PROOF:bindings.worker({worker:'cygnus-v2-vault-unconfigured',exportName:'IssuerStageProof'}),
     PREPARED_PERMIT:bindings.worker({worker:'cygnus-v2-issuer-permit-unconfigured',exportName:'IssuerPrePostPermit'}),

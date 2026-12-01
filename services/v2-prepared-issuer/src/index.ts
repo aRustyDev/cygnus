@@ -19,8 +19,12 @@ function grace(input:Issuance):void {const deadline=Date.now()+(input.refreshSec
 /** Private one-shot provider response handler. Never accepts caller-supplied credential bytes. */
 export class PreparedIssuerDispatch extends WorkerEntrypoint<Env>{
   fetch():Response{return new Response(null,{status:404});}
+  // The added stage writer checks push this request graph past the Worker
+  // invocation limit. A feature flag must never enable the provider POST.
+  #dispatchGraphVerified():boolean{return false;}
   async issue(source:Request):Promise<{itemId:string;digest:string;promotionAuthorized:false}> {
     if(this.env.PREPARED_ISSUER_ENABLED!=='true')throw Error('prepared issuer disabled');
+    if(!this.#dispatchGraphVerified())throw Error('prepared issuer request graph not verified');
     try {
       const request=structuredClone(source),i=request?.issuance,a=request?.admission;
       if(!i || !a || a.kind!=='issuer-v2-dispatch' || a.id!==`issuer:${i.jobId}` || typeof i.accountId!=='string' || !/^[0-9a-f]{32}$/i.test(i.accountId) || typeof i.serviceTokenId!=='string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(i.serviceTokenId) || !Number.isSafeInteger(i.refreshSeconds) || i.refreshSeconds<1 || !allowed(i.probeUrl,this.env.ALLOWED_PROBE_HOSTS))fail();

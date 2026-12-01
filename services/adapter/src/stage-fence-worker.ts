@@ -12,6 +12,7 @@ type Env={
   STAGE_FENCE:DurableObjectNamespace<StageFenceState>; BRIDGE:DurableObjectNamespace<PasswordBridge>; ARCHIVE:R2Bucket;
   BRIDGE_NAMESPACE:string; BRIDGE_STATE_KEY:string; STAGE_ENABLED:string; VAULT_INTEGRITY_KEY_FINGERPRINT:string; ISSUER_INTEGRITY_KEY_FINGERPRINT:string; VAULT_STATE_KEY_FINGERPRINT:string;
   VAULT_CONTROL:{assertEpoch(input:BridgeAdmission):Promise<void>}; ISSUER_CONTROL:{assertEpoch(input:BridgeAdmission):Promise<void>;assertReconcile(input:BridgeAdmission):Promise<void>};
+  ISSUER_WRITER_FENCE:{begin(input:{admission:BridgeAdmission;writerId:string;writerCapability:string;method:'stageIssuer'}):Promise<void>;complete(input:{admission:BridgeAdmission;writerId:string;writerCapability:string;method:'stageIssuer'}):Promise<void>};
   VAULT_STAGE_PROOF:{assertStage(input:Scope):Promise<void>}; ISSUER_STAGE_PROOF:{assertStage(input:Scope):Promise<void>};
   PREPARED_STAGE_ENABLED:string;
   RECOVERY_INTEGRITY_ENABLED:string; RECOVERY_INTEGRITY_KEY:string;
@@ -54,7 +55,23 @@ export class StageFenceState extends DurableObject<Env> {
     });
   }
   async #run<T>(fn:()=>Promise<T>):Promise<T>{if(this.#busy)throw Error('stage fence busy');this.#busy=true;try{return await fn();}finally{this.#busy=false;}}
-  stage(input:StageInput){if(this.env.STAGE_ENABLED!=='true')throw Error('stage fence disabled');return this.#run(()=>this.#fence.stage(input));}
+  /** Registration encloses the entire bridge call, including the retained
+   * intent and receipt writes. An uncertain return never completes it. */
+  async #issuerStage<T>(admission:BridgeAdmission,fn:()=>Promise<T>):Promise<T>{
+    const bytes=crypto.getRandomValues(new Uint8Array(32));
+    const writer={admission,writerId:crypto.randomUUID(),writerCapability:'cap:v1:'+Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join(''),method:'stageIssuer' as const};
+    await this.env.ISSUER_WRITER_FENCE.begin(writer);
+    const result=await fn();
+    await this.env.ISSUER_WRITER_FENCE.complete(writer);
+    return result;
+  }
+  stage(input:StageInput){
+    if(this.env.STAGE_ENABLED!=='true')throw Error('stage fence disabled');
+    const captured=structuredClone(input);
+    return this.#run(()=>captured?.admission?.kind==='issuer-v2-dispatch'
+      ?this.#issuerStage(captured.admission,()=>this.#fence.stage(captured))
+      :this.#fence.stage(captured));
+  }
   assertIssuerReceipt(input:Parameters<StageFence['assertIssuerReceipt']>[0]){if(this.env.STAGE_ENABLED!=='true')throw Error('stage fence disabled');return this.#run(()=>this.#fence.assertIssuerReceipt(input));}
   observeIssuerStage(input:Parameters<StageFence['observeIssuerStage']>[0]){
     if(this.env.STAGE_ENABLED!=='true'||this.env.RECOVERY_INTEGRITY_ENABLED!=='true')throw Error('stage recovery disabled');
@@ -80,7 +97,7 @@ export class StageFenceState extends DurableObject<Env> {
         await this.env.ISSUER_GATE_PROOF.assertConsumed(request);
       },assertFinal:async()=>this.env.ISSUER_GATE_PROOF.assertConsumed(request)};
       const fence=new StageFence(this.ctx.storage,this.env.ARCHIVE,gate,this.#provider,this.env.BRIDGE_NAMESPACE,this.env.BRIDGE_STATE_KEY);
-      return fence.stagePrepared({admission:a,operationId:i.jobId,path:i.path,version:i.version,data});
+      return this.#issuerStage(a,()=>fence.stagePrepared({admission:a,operationId:i.jobId,path:i.path,version:i.version,data}));
     });
   }
 }

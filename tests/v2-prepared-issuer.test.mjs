@@ -1,7 +1,9 @@
 import {test} from 'node:test';import assert from 'node:assert/strict';import {readFile} from 'node:fs/promises';import ts from 'typescript';
 globalThis.PreparedIssuerBase=class{constructor(ctx,env){this.ctx=ctx;this.env=env;}};
 const source=(await readFile(new URL('../services/v2-prepared-issuer/src/index.ts',import.meta.url),'utf8')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.PreparedIssuerBase;').replace("'../../shared/integrity'",JSON.stringify(new URL('../services/shared/integrity.ts',import.meta.url).href));
-const js=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;const {PreparedIssuerDispatch}=await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+const closedJs=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;const {PreparedIssuerDispatch:ClosedPreparedIssuer}=await import(`data:text/javascript;base64,${Buffer.from(closedJs).toString('base64')}`);
+// Synthetic tests deliberately replace the production hard gate.
+const js=ts.transpileModule(source.replace('#dispatchGraphVerified():boolean{return false;}','#dispatchGraphVerified():boolean{return true;}'),{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;const {PreparedIssuerDispatch}=await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 const jobId='11111111-1111-4111-8111-111111111111',request={issuance:{jobId,path:'stage/test',version:1,accountId:'a'.repeat(32),serviceTokenId:'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',probeUrl:'https://probe.example',previousExpiresAt:Date.now()+3600000,refreshSeconds:300},admission:{id:`issuer:${jobId}`,kind:'issuer-v2-dispatch',epoch:1,capability:'cap:v1:'+'a'.repeat(64)},gateProof:{gate:{jobId,generation:1,epoch:1},signature:'hmac-sha256:v2:'+'f'.repeat(64)}};
 function fixture(){let consumed=false,posts=0,stages=0,paused=false,failStage=false,failPost=false,dropClaim=false;const events=[];
  const env={PREPARED_ISSUER_ENABLED:'true',CLOUDFLARE_API_TOKEN:'synthetic-token',INTEGRITY_KEY:Buffer.alloc(32,8).toString('base64'),ALLOWED_PROBE_HOSTS:'probe.example',
@@ -22,3 +24,5 @@ test('mismatched or missing rotation token identity is quarantined after one POS
   try{await assert.rejects(f.issuer.issue(request));await assert.rejects(f.issuer.issue(request));assert.equal(posts,1);assert.equal(f.stages,0);}finally{globalThis.fetch=before;}
  }
 });
+
+test('enabled prepared issuer still refuses all provider calls until the graph is verified',async()=>{const f=fixture(),before=globalThis.fetch;let calls=0;globalThis.fetch=async()=>{calls++;throw Error('unexpected provider call');};try{await assert.rejects(new ClosedPreparedIssuer({},f.env).issue(request),/graph not verified/);assert.equal(calls,0);assert.deepEqual(f.events,[]);}finally{globalThis.fetch=before;}});

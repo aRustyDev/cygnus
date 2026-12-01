@@ -7,7 +7,10 @@ const source = (await readFile(new URL('../services/v2-issuer/src/index.ts', imp
   .replace("import { WorkerEntrypoint } from 'cloudflare:workers';", 'const WorkerEntrypoint = globalThis.V2IssuerTestBase;')
   .replace("'../../shared/integrity'", JSON.stringify(new URL('../services/shared/integrity.ts', import.meta.url).href))
   .replace("'../../shared/v2-issuer-ledger-intent'", JSON.stringify(new URL('../services/shared/v2-issuer-ledger-intent.ts', import.meta.url).href));
-const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
+const closedJs = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
+const { V2Issuer: ClosedV2Issuer } = await import(`data:text/javascript;base64,${Buffer.from(closedJs).toString('base64')}`);
+// Synthetic tests deliberately replace the production hard gate.
+const js = ts.transpileModule(source.replace('#dispatchGraphVerified():boolean{return false;}','#dispatchGraphVerified():boolean{return true;}'), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
 const { V2Issuer } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 const jobId = '11111111-1111-4111-8111-111111111111';
 const held = { id: `issuer:${jobId}`, kind: 'issuer-v2-dispatch', epoch: 3, capability: 'cap:v1:' + 'a'.repeat(64) };
@@ -152,3 +155,5 @@ test('Operations pause during gate consumption prevents provider POST',async()=>
  f.env.ISSUER_GATE_PROOF.consume=async()=>{f.rejectProof();};
  try{await assert.rejects(f.issuer.issue({issuance:input,admission:held,gateProof}),/admission fenced/);assert.equal(posts,0);}finally{globalThis.fetch=original;}
 });
+
+test('enabled issuer still refuses all provider calls until the graph is verified',async()=>{const f=fixture(),before=globalThis.fetch;let calls=0;globalThis.fetch=async()=>{calls++;throw Error('unexpected provider call');};try{await assert.rejects(new ClosedV2Issuer({},f.env).issue({issuance:input,admission:held,gateProof}),/graph not verified/);assert.equal(calls,0);assert.deepEqual(f.events,[]);}finally{globalThis.fetch=before;}});
