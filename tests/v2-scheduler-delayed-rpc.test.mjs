@@ -91,13 +91,15 @@ let armed=false, releaseDelay=null; globalThis.__testDelay=async key=>{if(armed 
     await sql.exec('CREATE TABLE scheduler_target_import (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL)');
     await sql.exec('CREATE TABLE scheduler_target_jobs (job_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, ordinal INTEGER NOT NULL, identity_tag TEXT NOT NULL, payload_tag TEXT NOT NULL, segment_commitment TEXT NOT NULL, previous_commitment TEXT)');
     await sql.exec('CREATE TABLE scheduler_target_lookup (id INTEGER PRIMARY KEY CHECK (id=1), state TEXT NOT NULL, mac TEXT NOT NULL)');
-    const objectId=(await call('BOOT','schedulerId',{})).body.value,action={kind:'history-begin'};
-    const schema=await sql.exec("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name LIMIT 129");
-    const preProjection=JSON.stringify(['cygnus.scheduler.index-observation.v1',objectId,guardId,state,schema,[],[],[]]);
+    const objectId=(await call('BOOT','schedulerId',{})).body.value,action={kind:'lookup-next',id:'lookup-one',jobId:'missing-job',expectedRevision:2},firstCommitment=JSON.parse(segment1).at(-1);
+    const targetState={config:evidence,phase:'indexed',revision:2,previous:firstCommitment,pending:finalCommitment,jobCount:0,cursor:0};await sql.exec('INSERT INTO scheduler_target_import VALUES (1,?)',JSON.stringify(targetState));
+    const lookupState={config:evidence,id:'lookup-one',jobId:'missing-job',revision:2,previous:firstCommitment,candidate:null,phase:'walking'};const lookupTag=(await mac(['cygnus.scheduler-target.lookup-cursor.v1',lookupState])).slice(15);await sql.exec('INSERT INTO scheduler_target_lookup VALUES (1,?,?)',JSON.stringify(lookupState),lookupTag);
+    const schema=await sql.exec("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name LIMIT 129"),imports=await sql.exec('SELECT id,state FROM scheduler_target_import LIMIT 2'),lookup=await sql.exec('SELECT id,state,mac FROM scheduler_target_lookup LIMIT 2');
+    const preProjection=JSON.stringify(['cygnus.scheduler.index-observation.v1',objectId,guardId,state,schema,imports,[],lookup]);
     const guardKey=await crypto.subtle.importKey('raw',Buffer.alloc(32,31),{name:'HMAC',hash:'SHA-256'},false,['sign']);
     const preCommitment='hmac-sha256:v2:'+hex(await crypto.subtle.sign('HMAC',guardKey,enc.encode(JSON.stringify(['cygnus.scheduler.index-guard.pre-state.v2',preProjection]))));
-    const guardTag='hmac-sha256:v2:'+hex(await crypto.subtle.sign('HMAC',guardKey,enc.encode(JSON.stringify(['cygnus.scheduler.index-guard.v2',objectId,guardId,'history-begin',action,preCommitment]))));
-    await sql.exec('INSERT INTO v2_scheduler_bootstrap VALUES (1,?)',JSON.stringify({...state,historyGuard:{version:'cygnus.scheduler.index-guard.v2',id:guardId,operation:'history-begin',action,preProjection,preCommitment,tag:guardTag}}));
+    const guardTag='hmac-sha256:v2:'+hex(await crypto.subtle.sign('HMAC',guardKey,enc.encode(JSON.stringify(['cygnus.scheduler.index-guard.v2',objectId,guardId,'lookup-next',action,preCommitment]))));
+    await sql.exec('INSERT INTO v2_scheduler_bootstrap VALUES (1,?)',JSON.stringify({...state,historyGuard:{version:'cygnus.scheduler.index-guard.v2',id:guardId,operation:'lookup-next',action,preProjection,preCommitment,tag:guardTag}}));
     const guard=await call('INDEX','guard',{});assert.equal(guard.status,200,JSON.stringify(guard.body));assert.equal(guard.body.value.id,guardId);assert.match(guard.body.value.objectId,/^[0-9a-f]{64}$/);
     const observed=await call('INDEX','page',{id:guardId,offset:0,commitment:null});assert.equal(observed.status,200,JSON.stringify(observed.body));assert.equal(observed.body.value.activationAuthorized,false);
     assert.equal((await call('WITNESS','lock',{})).status,200);assert.equal((await call('WITNESS','confirm',{})).status,200);
@@ -110,7 +112,7 @@ let armed=false, releaseDelay=null; globalThis.__testDelay=async key=>{if(armed 
     const started=await call('ARCHIVE','begin',{id:guardId});assert.equal(started.status,200,JSON.stringify(started.body));
     for(let revision=1;revision<=2;revision++){const step=await call('ARCHIVE','step',{id:guardId,expectedRevision:revision});assert.equal(step.status,200,JSON.stringify(step.body));}
     const inventory=await call('ARCHIVE','inventory',{id:guardId,expectedCount:0,cursor:null});assert.equal(inventory.status,200,JSON.stringify(inventory.body));assert.equal(inventory.body.value.complete,true);
-    const archiveResult=await call('ARCHIVE','compare',{id:guardId});assert.equal(archiveResult.status,200,JSON.stringify(archiveResult.body));assert.equal(archiveResult.body.value.archiveIndexMatches,true);assert.equal(archiveResult.body.value.activationAuthorized,false);
+    const archiveResult=await call('ARCHIVE','compare',{id:guardId});assert.equal(archiveResult.status,200,JSON.stringify(archiveResult.body));assert.equal(archiveResult.body.value.archiveIndexMatches,true);assert.equal(archiveResult.body.value.lookupCursorMatches,true);assert.equal(archiveResult.body.value.activationAuthorized,false);
     assert.equal((await call('INDEX','observeIndexPage',{})).status,409);
     assert.equal((await call('INDEX','page',{id:'22222222-2222-4222-8222-222222222222',offset:0,commitment:null})).status,409);
     await sql.exec('DELETE FROM v2_scheduler_bootstrap');
