@@ -1,3 +1,4 @@
+import {migrationImports} from './migration-test-imports.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
@@ -6,7 +7,7 @@ import {createHash,createHmac} from 'node:crypto';
 import ts from 'typescript';
 
 const source = await readFile(new URL('../services/ledger-v2/src/ledger.ts', import.meta.url), 'utf8');
-const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
+const js = ts.transpileModule(migrationImports(source), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
 const { V2Ledger } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 const proofKeys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
 const privateKey=Buffer.from(await crypto.subtle.exportKey('pkcs8',proofKeys.privateKey)).toString('base64');
@@ -21,10 +22,10 @@ function fixture() {
   const db=new DatabaseSync(':memory:');
   const storage={async getAlarm(){return null;},async list(){return new Map();},sql:{exec(sql,...args) {const s=db.prepare(sql); const rows=s.columns().length?s.all(...args):(s.run(...args),[]); return {toArray:()=>rows,one:()=>{if(rows.length!==1) throw Error('not one');return rows[0];}};}},transactionSync(f){db.exec('BEGIN');try{const r=f();db.exec('COMMIT');return r;}catch(e){db.exec('ROLLBACK');throw e;}}};
   const archive=new Map();
-  const bucket={async put(k,v){if(archive.has(k)) return null;archive.set(k,v);return {};},async get(k){const v=archive.get(k);return v===undefined?null:{size:Buffer.byteLength(v),text:async()=>v};},async head(k){return archive.has(k)?{}:null;}};
+  const bucket={async put(k,v){if(archive.has(k)) return null;archive.set(k,v);return {};},async get(k){const v=archive.get(k);return v===undefined?null:{size:Buffer.byteLength(v),text:async()=>v};},async head(k){return archive.has(k)?{}:null;},async list({prefix,limit}){const keys=[...archive.keys()].filter(key=>key.startsWith(prefix));return {objects:keys.slice(0,limit).map(key=>({key})),truncated:keys.length>limit};}};
   let head=null, failRecord=false, loseAck=false, accepted=vault, paused=false;
   const gate={async assertEpoch(a){if(paused || JSON.stringify(a)!==JSON.stringify(accepted)) throw Error('fenced');},async assertReconcile(a){if(!paused || JSON.stringify(a)!==JSON.stringify(accepted)) throw Error('fenced');}};
-  const history={async current(){if(!head) throw Error('unavailable');return head;},async bootstrap({stateDigest}){if(head) throw Error('exists');return head={revision:0,digest:mac,stateDigest};},async record({revision,previousDigest,stateDigest}){if(failRecord) throw Error('lost');if(head?.revision===revision && head.stateDigest===stateDigest) return head;if(!head || revision!==head.revision+1 || previousDigest!==head.digest) throw Error('history');head={revision,digest:mac,stateDigest};if(loseAck){loseAck=false;throw Error('ack lost');}return head;}};
+  const history={async assertBootstrapReady(){},async current(){if(!head) throw Error('unavailable');return head;},async bootstrap({stateDigest}){if(head) throw Error('exists');return head={revision:0,digest:mac,stateDigest};},async record({revision,previousDigest,stateDigest}){if(failRecord) throw Error('lost');if(head?.revision===revision && head.stateDigest===stateDigest) return head;if(!head || revision!==head.revision+1 || previousDigest!==head.digest) throw Error('history');head={revision,digest:mac,stateDigest};if(loseAck){loseAck=false;throw Error('ack lost');}return head;}};
   history.recordReconcile=async input=>{await gate.assertReconcile(input.admission);return history.record(input);};
   history.bootstrapReconcile=async input=>{await gate.assertReconcile(input.admission);if(head?.revision===0 && head.stateDigest===input.stateDigest)return head;return history.bootstrap(input);};
   const ledger=new V2Ledger(storage,gate,history,bucket,namespace,Buffer.alloc(32,1).toString('base64'),privateKey);

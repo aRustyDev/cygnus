@@ -1,16 +1,17 @@
+import {stubMigrationImports} from './migration-test-imports.mjs';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import ts from 'typescript';
 import {Miniflare,convertV4MiniflareOptions} from 'miniflare';
 const source=await readFile(new URL('../services/ledger-v2/src/ledger.ts',import.meta.url),'utf8');
-const ledgerJs=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;
+const ledgerJs=ts.transpileModule(stubMigrationImports(source),{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;
 const keys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
 const privateKey=Buffer.from(await crypto.subtle.exportKey('pkcs8',keys.privateKey)).toString('base64');
 const worker=`import {DurableObject} from 'cloudflare:workers';import {V2Ledger} from './ledger.js';
 const cap={id:'vault',kind:'vault-v2-mutation',epoch:1,capability:'cap:v1:'+'a'.repeat(64)},tag='hmac-sha256:v2:'+'a'.repeat(64);
 export class Fixture extends DurableObject {
- constructor(ctx,env){super(ctx,env);this.current=null;const gate={async assertEpoch(){},async assertReconcile(){}};const history={bootstrap:async({stateDigest})=>this.current={revision:0,digest:tag,stateDigest},bootstrapReconcile:async()=>{throw Error('unused')},current:async()=>this.current,record:async()=>{throw Error('unused')},recordReconcile:async()=>{throw Error('unused')}};this.ledger=new V2Ledger(ctx.storage,gate,history,env.ARCHIVE,'sha256:'+'b'.repeat(64),env.STATE_KEY,env.PRIVATE_KEY);}
+ constructor(ctx,env){super(ctx,env);this.current=null;const gate={async assertEpoch(){},async assertReconcile(){}};const history={assertBootstrapReady:async()=>{},bootstrap:async({stateDigest})=>this.current={revision:0,digest:tag,stateDigest},bootstrapReconcile:async()=>{throw Error('unused')},current:async()=>this.current,record:async()=>{throw Error('unused')},recordReconcile:async()=>{throw Error('unused')}};this.ledger=new V2Ledger(ctx.storage,gate,history,env.ARCHIVE,'sha256:'+ctx.id.toString(),env.STATE_KEY,env.PRIVATE_KEY);}
  async bootstrap(){await this.ledger.bootstrapEmpty(cap);return true;}
  async alarm(){}
  async seedKV(){await this.ctx.storage.put('foreign','sensitive-placeholder');}

@@ -7,7 +7,7 @@ type SourceLease = {id:string;epoch:number};
 type SourceState = {epoch:number;bookmark:string;end:number;maintenance:true;outstanding:1};
 type GateInput = Lease & {contextDigest:string};
 interface Env {
-  MIGRATION_NAMES:string; SOURCE_LEASE_ID:string; SOURCE_LEASE_EPOCH:string; CONTEXT_KEY:string; SIGNER_KEY_ID:string; SIGNER_PUBLIC_KEY:string;
+  MIGRATION_NAMES:string; SOURCE_LEASE_ID:string; SOURCE_LEASE_EPOCH:string; CONTEXT_KEY:string; SIGNER_KEY_ID:string; SIGNER_PUBLIC_KEY:string; TARGET_LEDGER_PUBLIC_KEY:string; TARGET_VAULT_PUBLIC_KEY:string;
   GATE: {acquire(input:{id:string;capability:string;contextDigest:string}):Promise<{id:string;epoch:number}>; assert(input:GateInput):Promise<{id:string;epoch:number}>; bindEvidence(input:GateInput & {evidenceDigest:string}):Promise<void>; reconcileEvidence(input:GateInput & {evidenceDigest:string}):Promise<void>; assertEvidence(input:GateInput & {evidenceDigest:string}):Promise<void>};
   SOURCE_OPS: {sourceIdentity():Promise<string>;sourceState(input:SourceLease):Promise<SourceState>;vaultLedgerSnapshot(input:SourceLease & {bookmark:string}):Promise<string>;vaultLedgerArchive(input:SourceLease & {bookmark:string}):Promise<string>};
   SOURCE_VAULT: {sourceIdentity():Promise<string>;capture(input:SourceLease & {operationsBookmark:string}):Promise<{bookmark:string;snapshot:string}>};
@@ -54,7 +54,7 @@ function validLease(lease:Lease):void {if(!lease || !ident(lease.id) || !Number.
 // target fence, activate a namespace, import data, or authorize provider calls.
 class MigrationLeaseService {
   constructor(private env:Env) {}
-  async #context() { const value=config(this.env); if(!ident(this.env.SIGNER_KEY_ID)) fail(); const fingerprint=await signerFingerprint(this.env.SIGNER_PUBLIC_KEY); return {...value,digest:await commit(this.env.CONTEXT_KEY,['cygnus.v2-migration.target-context.v1',value.names,value.sourceLease,this.env.SIGNER_KEY_ID,fingerprint])}; }
+  async #context() { const value=config(this.env); if(!ident(this.env.SIGNER_KEY_ID)) fail(); const fingerprints=await Promise.all([this.env.SIGNER_PUBLIC_KEY,this.env.TARGET_LEDGER_PUBLIC_KEY,this.env.TARGET_VAULT_PUBLIC_KEY].map(signerFingerprint)); if(new Set(fingerprints).size!==3) fail(); return {...value,fingerprints,digest:await commit(this.env.CONTEXT_KEY,['cygnus.v2-migration.target-context.v2',value.names,value.sourceLease,this.env.SIGNER_KEY_ID,fingerprints])}; }
   async #identities(names:Names):Promise<void> {
     const values=await Promise.all([this.env.SOURCE_OPS.sourceIdentity(),this.env.SOURCE_VAULT.sourceIdentity(),this.env.TARGET_LEDGER_IDENTITY.targetIdentity(),this.env.TARGET_VAULT_IDENTITY.targetIdentity()]);
     if(JSON.stringify(values)!==JSON.stringify([names.sourceOpsNamespace,names.sourceVaultNamespace,names.targetLedgerNamespace,names.targetVaultNamespace])) fail();
@@ -112,6 +112,12 @@ class MigrationLeaseService {
     const result=await this.#validate(input); await this.env.GATE.assertEvidence({...result.gate,evidenceDigest:result.evidenceDigest});
     await this.assertMigration({...input.lease,names:config(this.env).names});
   }
+  async assertTargetKey(input:{lease:Lease;bundle:SignedMigrationBundle;kind:'ledger'|'vault';publicKey:string}):Promise<void> {
+    if(input?.kind!=='ledger' && input?.kind!=='vault') fail();
+    const ctx=await this.#context();
+    if(await signerFingerprint(input.publicKey)!==ctx.fingerprints[input.kind==='ledger'?1:2]) fail();
+    await this.assertBound({lease:input.lease,bundle:input.bundle});
+  }
 }
 /** Private signer proof: cannot acquire, bind evidence, import, or release. */
 export class V2MigrationProof extends WorkerEntrypoint<Env> {
@@ -120,6 +126,7 @@ export class V2MigrationProof extends WorkerEntrypoint<Env> {
 /** Private import proof: only checks the already bound exact signed bundle. */
 export class V2MigrationImportProof extends WorkerEntrypoint<Env> {
   assertBound(input:{lease:Lease;bundle:SignedMigrationBundle}) { return new MigrationLeaseService(this.env).assertBound(input); }
+  assertTargetKey(input:{lease:Lease;bundle:SignedMigrationBundle;kind:'ledger'|'vault';publicKey:string}) { return new MigrationLeaseService(this.env).assertTargetKey(input); }
 }
 /** Private operator service. It cannot release a lease or activate a target. */
 export class V2MigrationAdmin extends WorkerEntrypoint<Env> {

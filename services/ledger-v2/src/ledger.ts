@@ -1,3 +1,6 @@
+import { planLegacyLedgerImport, validateTargetIdentifiers } from './reconcile-source';
+import { migrationBundleDigest, assertGenesisPrefix, type BoundMigrationProof, type MigrationInput } from '../../shared/v2-migration-target';
+
 /** Isolated publication/issuer metadata; user-controlled text remains sensitive. */
 export type Admission = { id: string; kind: string; epoch: number; capability: string };
 type Publication = { operationId: string; path: string; version: number; itemId: string; digest: string };
@@ -8,17 +11,22 @@ type Head = { revision: number; digest: string; state_digest: string; dirty: num
 type Action = {step:string;intentDigest:string};
 interface Storage { sql: SqlStorage; transactionSync<T>(f: () => T): T; list(options: {limit:number}): Promise<Map<string, unknown>>; getAlarm(): Promise<number | null> }
 interface Authority {
+  assertBootstrapReady(input:{admission:Admission;proof:string}):Promise<void>;
   current(): Promise<{revision: number; digest: string; stateDigest: string}>;
   bootstrap(input: {stateDigest: string; admission: Admission}): Promise<{revision: number; digest: string; stateDigest: string}>;
   bootstrapReconcile(input: {stateDigest: string; admission: Admission; proof: string}): Promise<{revision: number; digest: string; stateDigest: string}>;
   record(input: {revision: number; previousDigest: string; stateDigest: string; admission: Admission}): Promise<{revision: number; digest: string; stateDigest: string}>;
   recordReconcile(input: {revision: number; previousDigest: string; stateDigest: string; admission: Admission; proof: string}): Promise<{revision: number; digest: string; stateDigest: string}>;
+  assertMigrationReady?(input:MigrationInput & {proof:string;stateDigest:string|null}):Promise<void>;
+  bootstrapMigration?(input:MigrationInput & {stateDigest:string;proof:string}):Promise<{revision:number;digest:string;stateDigest:string}>;
 }
+interface MigrationDeps {proof:BoundMigrationProof;actualTargetIdentity():Promise<string>}
 interface Gate { assertEpoch(admission: Admission): Promise<void>; assertReconcile(admission: Admission): Promise<void> }
 interface Archive {
   put(key: string, body: string, options: {onlyIf: Headers}): Promise<unknown | null>;
   get(key: string): Promise<{size: number; text(): Promise<string>} | null>;
   head(key: string): Promise<unknown | null>;
+  list(input:{prefix:string;limit:number}):Promise<{objects:Array<{key:string}>;truncated:boolean}>;
 }
 const tag = /^hmac-sha256:v2:[0-9a-f]{64}$/;
 const enc = new TextEncoder();
@@ -31,7 +39,7 @@ function validateDeletion(x: Deletion): void { if (!x || !name(x.operationId) ||
 /** This class is not an RPC entrypoint. Only expose narrow wrapper methods. */
 export class V2Ledger {
   #busy = false;
-  constructor(private storage: Storage, private gate: Gate, private history: Authority, private archive: Archive, private namespace: string, private key: string, private proofPrivateKey: string) {
+  constructor(private storage: Storage, private gate: Gate, private history: Authority, private archive: Archive, private namespace: string, private key: string, private proofPrivateKey: string, private migration?: MigrationDeps) {
     if (!/^[A-Za-z0-9+/]{43}=$/.test(key) || atob(key).length !== 32 || btoa(atob(key)) !== key) fail('invalid state key');
     if (!/^sha256:[0-9a-f]{64}$/.test(namespace)) fail('invalid namespace');
     try { if (typeof proofPrivateKey !== 'string' || proofPrivateKey.length > 4096 || !atob(proofPrivateKey) || btoa(atob(proofPrivateKey)) !== proofPrivateKey) fail('invalid private proof key'); } catch { fail('invalid private proof key'); }
@@ -43,6 +51,7 @@ export class V2Ledger {
       ['table','ledger_head','CREATE TABLE ledger_head (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, digest TEXT NOT NULL, state_digest TEXT NOT NULL, dirty INTEGER NOT NULL)'],
       ['table','ledger_dirty_admission','CREATE TABLE ledger_dirty_admission (id INTEGER PRIMARY KEY CHECK(id=1), admission_id TEXT NOT NULL, kind TEXT NOT NULL, epoch INTEGER NOT NULL, verifier TEXT NOT NULL, action_step TEXT, intent_digest TEXT, action_phase TEXT NOT NULL)'],
       ['table','ledger_genesis_intent','CREATE TABLE ledger_genesis_intent (id INTEGER PRIMARY KEY CHECK(id=1), admission_id TEXT NOT NULL, kind TEXT NOT NULL, epoch INTEGER NOT NULL, verifier TEXT NOT NULL, state_digest TEXT NOT NULL)'],
+      ['table','ledger_migration_intent','CREATE TABLE ledger_migration_intent (id INTEGER PRIMARY KEY CHECK(id=1), lease_id TEXT NOT NULL, lease_epoch INTEGER NOT NULL, verifier TEXT NOT NULL, bundle_digest TEXT NOT NULL, phase TEXT NOT NULL, state_digest TEXT, authority_digest TEXT)'],
       ['table','ledger_completed_receipts','CREATE TABLE ledger_completed_receipts (admission_id TEXT NOT NULL, kind TEXT NOT NULL, epoch INTEGER NOT NULL, verifier TEXT NOT NULL, revision INTEGER NOT NULL, digest TEXT NOT NULL, state_digest TEXT NOT NULL, phase TEXT NOT NULL, action_step TEXT, intent_digest TEXT, PRIMARY KEY(admission_id,revision))'],
       ['table','ledger_operation_intents','CREATE TABLE ledger_operation_intents (admission_id TEXT NOT NULL, revision INTEGER NOT NULL, action_step TEXT NOT NULL, intent_digest TEXT NOT NULL, PRIMARY KEY(admission_id,revision))'],
       ['table','ledger_absence_fences','CREATE TABLE ledger_absence_fences (admission_id TEXT NOT NULL, revision INTEGER NOT NULL, job_id TEXT NOT NULL, action_step TEXT NOT NULL, intent_digest TEXT NOT NULL, PRIMARY KEY(admission_id,revision))'],
@@ -155,6 +164,79 @@ export class V2Ledger {
     await this.#assert(admission);
     if (JSON.stringify(h) !== JSON.stringify(this.#head()) || h.state_digest !== digest || remote.revision !== h.revision || remote.digest !== h.digest || remote.stateDigest !== digest || await this.#digest() !== digest) fail('history diverged');
     return h;
+  }
+  /** Import only a bound, independently verified bundle; does not release the lease. */
+  async bootstrapMigration(input:MigrationInput):Promise<{imported:true;activationAuthorized:false}> {
+    if (this.#busy) fail('operation in flight');this.#busy=true;
+    try {
+      if (!this.migration || !this.history.assertMigrationReady || !this.history.bootstrapMigration || !input?.lease || !input.bundle || input.bundle.fields?.names?.targetLedgerNamespace!==this.namespace || await this.migration.actualTargetIdentity()!==this.namespace) fail('migration unavailable');
+      const proofService=this.migration.proof,bundleDigest=await migrationBundleDigest(input.bundle), lease=input.lease;
+      await proofService.assertBound(input);
+      const plan=planLegacyLedgerImport(input.bundle);
+      validateTargetIdentifiers(input.bundle);
+      if (plan.quarantines.length || plan.attempts.some(row=>row.settled!==1)) fail('unresolved migration state');
+      const fields=['cygnus.v2-ledger-migration-lease.v1',this.namespace,lease.id,lease.epoch,lease.capability,bundleDigest];
+      const key=await crypto.subtle.importKey('raw',Uint8Array.from(atob(this.key),c=>c.charCodeAt(0)),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+      const signed=await crypto.subtle.sign('HMAC',key,enc.encode(JSON.stringify(fields)));
+      const verifier='hmac-sha256:v2:'+Array.from(new Uint8Array(signed),x=>x.toString(16).padStart(2,'0')).join('');
+      const sql=this.storage.sql;
+      const marker=()=>sql.exec<{lease_id:string;lease_epoch:number;verifier:string;bundle_digest:string;phase:string;state_digest:string|null;authority_digest:string|null}>('SELECT lease_id,lease_epoch,verifier,bundle_digest,phase,state_digest,authority_digest FROM ledger_migration_intent WHERE id=1').toArray()[0];
+      const hasSchema=sql.exec("SELECT name FROM sqlite_schema WHERE type='table' AND name='ledger_migration_intent'").toArray().length!==0;
+      if (hasSchema) await this.#ensureInitialized();
+      let current=hasSchema?marker():undefined;
+      if (current && (current.lease_id!==lease.id || current.lease_epoch!==lease.epoch || current.verifier!==verifier || current.bundle_digest!==bundleDigest || !['installed','complete'].includes(current.phase))) fail('migration intent differs');
+      const expectedDigest=current ? await this.#digest() : null;
+      if (current?.state_digest!==null && current?.state_digest!==undefined && current.state_digest!==expectedDigest) fail('migration state differs');
+      const prefix=`v2-ledger-snapshots/${this.namespace}/`;
+      await assertGenesisPrefix(this.archive,prefix,expectedDigest?{key:this.#archiveKey(0),body:this.#archiveBody(0,expectedDigest)}:null,true);
+      const ready=await this.#proof(['cygnus.v2-ledger-migration-ready.v1',this.namespace,lease.id,lease.epoch,lease.capability,bundleDigest,expectedDigest]);
+      await this.history.assertMigrationReady({...input,proof:ready,stateDigest:expectedDigest});
+      await this.#ensureInitialized();
+      if (!current) {
+        const snapshot=JSON.parse(this.#snapshot()) as [string,Array<[string,unknown[]]>];
+        if (this.#head() || snapshot[1].some(([,rows])=>rows.length) || sql.exec('SELECT id FROM ledger_genesis_intent LIMIT 1').toArray().length || sql.exec('SELECT id FROM ledger_dirty_admission LIMIT 1').toArray().length || sql.exec('SELECT admission_id FROM ledger_completed_receipts LIMIT 1').toArray().length) fail('migration requires fresh target');
+        await proofService.assertBound(input);
+        await assertGenesisPrefix(this.archive,prefix,null,true);
+        this.storage.transactionSync(()=>{
+          const fresh=JSON.parse(this.#snapshot()) as [string,Array<[string,unknown[]]>];
+          if (marker() || this.#head() || fresh[1].some(([,rows])=>rows.length) || sql.exec('SELECT id FROM ledger_genesis_intent LIMIT 1').toArray().length || sql.exec('SELECT id FROM ledger_dirty_admission LIMIT 1').toArray().length || sql.exec('SELECT admission_id FROM ledger_completed_receipts LIMIT 1').toArray().length) fail('migration target changed');
+          const insert=(table:string,columns:string[],rows:Array<Record<string,unknown>>)=>{
+            for(const row of rows) sql.exec(`INSERT INTO ${table} (${columns.join(',')}) VALUES (${columns.map(()=>'?').join(',')})`,...columns.map(column=>row[column] as SqlStorageValue));
+          };
+          insert('ledger_publications',['operation_id','path','version','item_id','digest','completed'],plan.publications);
+          insert('ledger_deletions',['operation_id','path','version','deleted_at','completed'],plan.deletions);
+          insert('ledger_attempts',['job_id','path','version','account_id','token_id','admission_id','receipt','settled'],plan.attempts);
+          insert('ledger_quarantines',['path','job_id','account_id','token_id'],plan.quarantines);
+          this.#checkCapacity(0);
+          sql.exec("INSERT INTO ledger_migration_intent VALUES (1,?,?,?,?, 'installed',NULL,NULL)",lease.id,lease.epoch,verifier,bundleDigest);
+        });
+        current=marker();
+      }
+      if (!current || current.lease_id!==lease.id || current.lease_epoch!==lease.epoch || current.verifier!==verifier || current.bundle_digest!==bundleDigest || !['installed','complete'].includes(current.phase)) fail('migration intent differs');
+      const digest=await this.#digest();
+      if (current.state_digest!==null && current.state_digest!==digest) fail('migration state differs');
+      if (current.phase==='complete') {
+        const h=this.#head(), remote=await this.history.current();
+        if (!h || h.dirty || h.revision!==0 || h.state_digest!==digest || h.digest!==current.authority_digest || !remote || remote.revision!==0 || remote.digest!==h.digest || remote.stateDigest!==digest || !await this.#exact(0,this.#archiveBody(0,digest))) fail('migration genesis differs');
+        await proofService.assertBound(input);
+        return {imported:true,activationAuthorized:false};
+      }
+      if (this.#head()) fail('migration head already exists');
+      sql.exec("UPDATE ledger_migration_intent SET state_digest=? WHERE id=1 AND phase='installed' AND (state_digest IS NULL OR state_digest=?)",digest,digest);
+      const signature=await this.#proof(['cygnus.v2-ledger-migration-genesis.v1',this.namespace,lease.id,lease.epoch,lease.capability,bundleDigest,digest]);
+      await this.#archive(0,digest);
+      await assertGenesisPrefix(this.archive,prefix,{key:this.#archiveKey(0),body:this.#archiveBody(0,digest)},false);
+      const genesis=await this.history.bootstrapMigration({...input,stateDigest:digest,proof:signature});
+      await proofService.assertBound(input);
+      await assertGenesisPrefix(this.archive,prefix,{key:this.#archiveKey(0),body:this.#archiveBody(0,digest)},false);
+      if (!genesis || genesis.revision!==0 || genesis.stateDigest!==digest || !tag.test(genesis.digest) || digest!==await this.#digest()) fail('migration authority differs');
+      this.storage.transactionSync(()=>{
+        const m=marker();if (!m || m.phase!=='installed' || m.state_digest!==digest || m.bundle_digest!==bundleDigest || m.verifier!==verifier || this.#head()) fail('migration intent changed');
+        sql.exec('INSERT INTO ledger_head VALUES (1,0,?,?,0)',genesis.digest,digest);
+        sql.exec("UPDATE ledger_migration_intent SET phase='complete',authority_digest=? WHERE id=1",genesis.digest);
+      });
+      return {imported:true,activationAuthorized:false};
+    } finally {this.#busy=false;}
   }
   async #stablePaused(admission: Admission): Promise<Head> {
     await this.gate.assertReconcile(admission);
@@ -303,13 +385,25 @@ export class V2Ledger {
   async bootstrapEmpty(admission: Admission): Promise<void> {
     if (this.#busy) fail('operation in flight'); this.#busy = true;
     try {
+      await this.#assert(admission);
+      if (admission.kind !== 'vault-v2-mutation') fail('bootstrap unavailable');
+      // Inspect independent archive history before initializing the namespace.
+      // Interrupted or completed genesis must use reconcileGenesis instead.
+      await assertGenesisPrefix(this.archive,`v2-ledger-snapshots/${this.namespace}/`,null,true);
+      await this.#assert(admission);
+      const proof=await this.#proof(['cygnus.v2-ledger-empty-ready.v1',this.namespace,admission.id,admission.kind,admission.epoch,admission.capability]);
+      await this.history.assertBootstrapReady({admission,proof});
+      await this.#assert(admission);
+      await assertGenesisPrefix(this.archive,`v2-ledger-snapshots/${this.namespace}/`,null,true);
       await this.#ensureInitialized();
-      await this.#assert(admission); if (admission.kind !== 'vault-v2-mutation' || this.#head()) fail('bootstrap unavailable');
+      await this.#assert(admission); if (admission.kind !== 'vault-v2-mutation' || this.#head() || this.storage.sql.exec('SELECT id FROM ledger_migration_intent LIMIT 1').toArray().length) fail('bootstrap unavailable');
       const data = JSON.parse(this.#snapshot()) as [string, Array<[string, unknown[]]>];
       if (data[1].some(([,rows])=>rows.length)) fail('bootstrap requires empty ledger');
       await this.#proofKey();
       const digest = await this.#digest();
       const verifier=await this.#admissionVerifier(admission);
+      await this.#assert(admission);
+      await assertGenesisPrefix(this.archive,`v2-ledger-snapshots/${this.namespace}/`,null,true);
       await this.#assert(admission);
       this.storage.transactionSync(()=>{
         if (this.#head() || this.storage.sql.exec('SELECT id FROM ledger_genesis_intent LIMIT 1').toArray().length) fail('bootstrap already in progress');
@@ -324,9 +418,13 @@ export class V2Ledger {
     const data=JSON.parse(this.#snapshot()) as [string, Array<[string, unknown[]]>];
     if (data[1].some(([,rows])=>rows.length)) fail('genesis inventory changed');
     const proof=maintenance ? await this.#proof(['cygnus.v2-ledger-genesis-proof.v1',this.namespace,digest,admission.id,admission.kind,admission.epoch,admission.capability]) : undefined;
+    const prefix=`v2-ledger-snapshots/${this.namespace}/`,expected={key:this.#archiveKey(0),body:this.#archiveBody(0,digest)};
+    await assertGenesisPrefix(this.archive,prefix,expected,true);
     await this.#archive(0,digest);
+    await assertGenesisPrefix(this.archive,prefix,expected,false);
     const genesis=maintenance ? await this.history.bootstrapReconcile({stateDigest:digest,admission,proof:proof!}) : await this.history.bootstrap({stateDigest:digest,admission});
     if (maintenance) await this.gate.assertReconcile(admission); else await this.#assert(admission);
+    await assertGenesisPrefix(this.archive,prefix,expected,false);
     if (!genesis || genesis.revision!==0 || genesis.stateDigest!==digest || !tag.test(genesis.digest) || digest!==await this.#digest() || !matches()) fail('genesis differs');
     this.storage.transactionSync(()=>{
       if (this.#head() || !matches()) fail('genesis changed');
@@ -378,7 +476,10 @@ export class V2Ledger {
     if (action && phase==='absence' && !sql.exec('SELECT admission_id FROM ledger_absence_fences WHERE admission_id=? AND revision=? AND job_id=? AND action_step=? AND intent_digest=?',admission.id,revision,jobId ?? null,action.step,action.intentDigest).toArray().length) fail('absence intent differs');
     const digest=await this.#digest(), body=this.#archiveBody(revision,digest);
     if (digest!==receipt.state_digest || !await this.#exact(revision,body) || await this.archive.head(this.#archiveKey(revision+1))) fail('completed archive differs');
-    const remote=await this.history.current();
+    if (phase==='genesis') await assertGenesisPrefix(this.archive,`v2-ledger-snapshots/${this.namespace}/`,{key:this.#archiveKey(0),body},false);
+    // A completed genesis retry must also revalidate the authority's entire
+    // genesis prefix, not only its ordinary current-head/next-key check.
+    const remote=phase==='genesis' ? await this.history.bootstrapReconcile({stateDigest:digest,admission,proof:await this.#proof(['cygnus.v2-ledger-genesis-proof.v1',this.namespace,digest,admission.id,admission.kind,admission.epoch,admission.capability])}) : await this.history.current();
     await this.gate.assertReconcile(admission);
     if (!remote || remote.revision!==revision || remote.digest!==receipt.digest || remote.stateDigest!==digest || JSON.stringify(head)!==JSON.stringify(this.#head()) || JSON.stringify(receipt)!==JSON.stringify(get()) || digest!==await this.#digest()) fail('completed authority differs');
   }

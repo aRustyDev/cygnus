@@ -1,3 +1,4 @@
+import {migrationImports} from './migration-test-imports.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
@@ -6,7 +7,7 @@ import { readFile } from 'node:fs/promises';
 import ts from 'typescript';
 globalThis.TestDurableObject = class { constructor(ctx, env) { this.ctx = ctx; this.env = env; } };
 globalThis.TestWorkerEntrypoint = class { constructor(ctx, env) { this.ctx = ctx; this.env = env; } };
-const toUrl = source => `data:text/javascript;base64,${Buffer.from(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText).toString('base64')}`;
+const toUrl = source => `data:text/javascript;base64,${Buffer.from(ts.transpileModule(migrationImports(source), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText).toString('base64')}`;
 const integrity = toUrl(await readFile(new URL('../services/shared/integrity.ts', import.meta.url), 'utf8'));
 const base = toUrl((await readFile(new URL('../services/kv/src/index.ts', import.meta.url), 'utf8'))
   .replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject=globalThis.TestDurableObject; const WorkerEntrypoint=globalThis.TestWorkerEntrypoint;')
@@ -59,16 +60,18 @@ async function fixture(legacyState = false, realHistory = false, options = {}) {
   v2Ledger.assertNeverIssued=async ({admission})=>{await gate.assertEpoch(admission);};
   v2Ledger.nextRevision=async ({admission})=>{await gate.assertEpoch(admission);return ledgerRevision+1;};
   v2Ledger.fenceNeverIssued=async ({admission})=>{await gate.assertEpoch(admission);ledgerRevision++;};
-  const env = { V2_VAULT_RECEIPT_SIGNING_KEY:recoveryPrivate, V2_LEDGER:v2Ledger, INTEGRITY_KEY:Buffer.alloc(32,7).toString('base64'), ADAPTER:{ async readVersion() { throw Error('unconfigured adapter'); } }, V2_VAULT_STATE_KEY: Buffer.alloc(32,3).toString('base64'), V2_VAULT_NAMESPACE: 'sha256:' + '1'.repeat(64), OPERATIONS: legacy, RECOVERY_OPERATIONS: {}, V2_VAULT_ADMISSIONS: gate, V2_ISSUER_PROOF: { assertEpoch: gate.assertEpoch.bind(gate) }, V2_VAULT_HISTORY: { head:null, async assertRecoveryReady() {}, async bootstrap({stateDigest}) { return this.head={revision:0,digest:'hmac-sha256:v2:'+'1'.repeat(64),stateDigest}; }, async current() { return this.head; }, async record({revision,stateDigest}) { return this.head={revision,digest:'hmac-sha256:v2:'+(revision%10).toString().repeat(64),stateDigest}; } } };
+  const env = { V2_VAULT_RECEIPT_SIGNING_KEY:recoveryPrivate, V2_LEDGER:v2Ledger, INTEGRITY_KEY:Buffer.alloc(32,7).toString('base64'), ADAPTER:{ async readVersion() { throw Error('unconfigured adapter'); } }, V2_VAULT_STATE_KEY: Buffer.alloc(32,3).toString('base64'), V2_VAULT_NAMESPACE: 'sha256:' + '1'.repeat(64), OPERATIONS: legacy, RECOVERY_OPERATIONS: {}, V2_VAULT_ADMISSIONS: gate, V2_ISSUER_PROOF: { assertEpoch: gate.assertEpoch.bind(gate) }, V2_VAULT_HISTORY: { head:null, async assertEmptyReady() {}, async assertRecoveryReady() {}, async bootstrap({stateDigest}) { return this.head={revision:0,digest:'hmac-sha256:v2:'+'1'.repeat(64),stateDigest}; }, async current() { return this.head; }, async record({revision,stateDigest}) { return this.head={revision,digest:'hmac-sha256:v2:'+(revision%10).toString().repeat(64),stateDigest}; } } };
+  let historyArchive;
   if (realHistory) {
     const journalDb = new DatabaseSync(':memory:'), journal=new Map();
     const journalStorage={sql:{exec(q,...p){const s=journalDb.prepare(q);if(s.columns().length)return {toArray:()=>s.all(...p)};s.run(...p);return {toArray:()=>[]};}},transactionSync(fn){journalDb.exec('BEGIN');try{const x=fn();journalDb.exec('COMMIT');return x;}catch(e){journalDb.exec('ROLLBACK');throw e;}}};
-    const archive={async head(k){return journal.has(k)?{}:null;},async get(k){const v=journal.get(k);return v===undefined?null:{size:Buffer.byteLength(v),async text(){return v;}};},async put(k,v){if(!journal.has(k))journal.set(k,v);}};
+    const archive={async head(k){return journal.has(k)?{}:null;},async get(k){const v=journal.get(k);return v===undefined?null:{size:Buffer.byteLength(v),async text(){return v;}};},async put(k,v){if(!journal.has(k))journal.set(k,v);},async list({prefix,limit}){const keys=[...journal.keys()].filter(key=>key.startsWith(prefix));return {objects:keys.slice(0,limit).map(key=>({key})),truncated:keys.length>limit};}};
+    historyArchive={archive,journal,journalDb};
     env.V2_VAULT_HISTORY = new V2VaultAuthority(journalStorage,archive,{assertEpoch:gate.assertEpoch.bind(gate)},env.V2_VAULT_NAMESPACE,Buffer.alloc(32,8).toString('base64'),recoveryPublic);
   }
   const vault = new VaultV2(context, env);
   try { await Promise.all(startups); } catch (e) { options.onFailure?.(db); throw e; }
-  return { vault, db, gate, legacy, env, startups, context, issuer: async (jobId='job') => gate.begin({ id: `issuer:${jobId}`,  kind: 'issuer-v2-dispatch', capability: 'cap:v1:' + 'a'.repeat(64) }), pause() { paused = true; }, state: () => current };
+  return { vault, db, gate, legacy, env, startups, context, historyArchive, issuer: async (jobId='job') => gate.begin({ id: `issuer:${jobId}`,  kind: 'issuer-v2-dispatch', capability: 'cap:v1:' + 'a'.repeat(64) }), pause() { paused = true; }, state: () => current };
 }
 
 test('exact rotation reservation stays fenced during issuer admission', async () => {
@@ -510,7 +513,7 @@ async function actualLedgerFixture(realVaultHistory=false) {
   const signing=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']),privateKey=Buffer.from(await crypto.subtle.exportKey('pkcs8',signing.privateKey)).toString('base64'),publicKey=Buffer.from(await crypto.subtle.exportKey('spki',signing.publicKey)).toString('base64');
   const gate={async assertEpoch(a){return a.kind==='issuer-v2-dispatch'?control.assertIssuer(a):control.assertVault(a);},async assertReconcile(a){return a.kind==='issuer-v2-dispatch'?control.assertIssuerReconcile(a):control.assertVaultReconcile(a);}};
   const authority=new V2LedgerAuthority(authorityStore,authorityArchive,gate,namespace,Buffer.alloc(32,9).toString('base64'),publicKey);
-  const ledgerHistory={current:authority.current.bind(authority),bootstrap:authority.bootstrap.bind(authority),bootstrapReconcile:authority.bootstrapReconcile.bind(authority),recordReconcile:authority.recordReconcile.bind(authority),async record(input){const result=await authority.record(input);if(loseAck==='any'||loseAck===input.revision){loseAck=null;throw Error('lost ledger acknowledgement');}return result;}};
+  const ledgerHistory={assertBootstrapReady:authority.assertBootstrapReady.bind(authority),current:authority.current.bind(authority),bootstrap:authority.bootstrap.bind(authority),bootstrapReconcile:authority.bootstrapReconcile.bind(authority),recordReconcile:authority.recordReconcile.bind(authority),async record(input){const result=await authority.record(input);if(loseAck==='any'||loseAck===input.revision){loseAck=null;throw Error('lost ledger acknowledgement');}return result;}};
   const ledger=new V2Ledger(ledgerStore,gate,ledgerHistory,ledgerArchive,namespace,Buffer.alloc(32,1).toString('base64'),privateKey);
   const setup=await control.beginVault({id:'ledger-bootstrap',kind:'vault-v2-mutation',capability:'cap:v1:'+'c'.repeat(64)});await ledger.bootstrapEmpty(setup);await control.finishVault(setup);
   f.env.V2_VAULT_ADMISSIONS=admissionApi;f.env.V2_VAULT_RECONCILE_PROOF={assertReconcile:control.assertVaultReconcile.bind(control)};f.env.V2_ISSUER_PROOF=issuerProof;f.env.V2_ISSUER_RECONCILE_PROOF={assertReconcile:control.assertIssuerReconcile.bind(control)};f.env.V2_LEDGER=ledger;
@@ -519,7 +522,7 @@ async function actualLedgerFixture(realVaultHistory=false) {
     const pair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
     f.env.V2_VAULT_RECEIPT_SIGNING_KEY=Buffer.from(await crypto.subtle.exportKey('pkcs8',pair.privateKey)).toString('base64');
     const vaultAuthority=new V2VaultAuthority(storageFactory(),archiveFactory(),gate,f.env.V2_VAULT_NAMESPACE,Buffer.alloc(32,5).toString('base64'),Buffer.from(await crypto.subtle.exportKey('spki',pair.publicKey)).toString('base64'));
-    f.env.V2_VAULT_HISTORY={assertRecoveryReady:vaultAuthority.assertRecoveryReady.bind(vaultAuthority),current:vaultAuthority.current.bind(vaultAuthority),bootstrap:vaultAuthority.bootstrap.bind(vaultAuthority),recordReconcile:vaultAuthority.recordReconcile.bind(vaultAuthority),async record(input){if(loseVaultAck==='before'){loseVaultAck=null;throw Error('lost Vault receipt acknowledgement');}const result=await vaultAuthority.record(input);if(loseVaultAck==='after'){loseVaultAck=null;throw Error('lost Vault receipt acknowledgement');}return result;}};
+    f.env.V2_VAULT_HISTORY={assertEmptyReady:vaultAuthority.assertEmptyReady.bind(vaultAuthority),assertRecoveryReady:vaultAuthority.assertRecoveryReady.bind(vaultAuthority),current:vaultAuthority.current.bind(vaultAuthority),bootstrap:vaultAuthority.bootstrap.bind(vaultAuthority),recordReconcile:vaultAuthority.recordReconcile.bind(vaultAuthority),async record(input){if(loseVaultAck==='before'){loseVaultAck=null;throw Error('lost Vault receipt acknowledgement');}const result=await vaultAuthority.record(input);if(loseVaultAck==='after'){loseVaultAck=null;throw Error('lost Vault receipt acknowledgement');}return result;}};
     await f.vault.bootstrapEmpty();
   }
   return {f,control,ledger,controlStore,ledgerStore,loseLedgerAck(revision){loseAck=revision ?? 'any';},loseVaultAck(mode='after'){loseVaultAck=mode;}};
@@ -1015,4 +1018,41 @@ test('observation cannot overtake a delayed stage request', async () => {
   const api=new KVWorkerV2({}, {VAULT:{getByName:()=>f.vault}}),writing=api.write({path:'key',requestId:'operation',data:{value:'secret'}});
   await started;await control.pause();await assert.rejects(f.vault.inspectInterruptedWrite(),/admission in flight/);release();await assert.rejects(writing,/lost stage/);
   assert.equal(creates,1);assert.equal((await control.status()).outstanding,1);
+});
+
+test('vault empty bootstrap rejects authority conflict before admitting or changing local state',async()=>{
+ const f=await fixture(false,true),{archive,journal}=f.historyArchive,prefix=`v2-vault-history/${f.env.V2_VAULT_NAMESPACE}/`,before=Buffer.from(f.db.serialize()),list=archive.list;
+ for(const suffix of ['0000000000000000.json','0000000000000010.json','malformed']){
+   journal.set(prefix+suffix,'foreign');await assert.rejects(f.vault.bootstrapEmpty(),/archive prefix/);
+   assert.deepEqual(Buffer.from(f.db.serialize()),before);assert.equal(f.state(),null);journal.clear();
+ }
+ archive.list=async()=>({objects:[],truncated:true});await assert.rejects(f.vault.bootstrapEmpty(),/archive prefix/);
+ assert.deepEqual(Buffer.from(f.db.serialize()),before);assert.equal(f.state(),null);archive.list=list;
+ await f.vault.bootstrapEmpty();assert.equal(f.state(),null);
+});
+
+for (const point of ['before','after']) test(`ambiguous Vault genesis ${point} authority write retains admission and fences delayed work`,async()=>{
+ const f=await fixture(false,true),authority=f.env.V2_VAULT_HISTORY;
+ let entered,release;const waiting=new Promise(resolve=>entered=resolve),barrier=new Promise(resolve=>release=resolve);
+ f.env.V2_VAULT_HISTORY=new Proxy(authority,{get(target,name){const fn=target[name];if(name==='bootstrap')return async input=>{
+   entered();await barrier;if(point==='after')await fn.call(target,input);throw Error('lost genesis acknowledgement');
+ };return typeof fn==='function'?fn.bind(target):fn;}});
+ const attempt=f.vault.bootstrapEmpty();await waiting;
+ assert.ok(f.state());assert.equal(f.db.prepare('SELECT count(*) n FROM v2_vault_head').get().n,0);
+ await assert.rejects(f.vault.bootstrapEmpty(),/admission/);
+ await assert.rejects(f.vault.readValue({path:'some-path'}),/admission/);
+ release();await assert.rejects(attempt,/lost genesis acknowledgement/);
+ assert.ok(f.state());assert.equal(f.db.prepare('SELECT count(*) n FROM v2_vault_head').get().n,0);
+ await assert.rejects(f.vault.bootstrapEmpty(),/admission/);
+ const restarted=new VaultV2(f.context,f.env);await Promise.all(f.startups);
+ await assert.rejects(restarted.bootstrapEmpty(),/admission/);
+});
+
+test('vault releases its admission when the second read-only genesis readiness check fails',async()=>{
+ const f=await fixture(false,true),authority=f.env.V2_VAULT_HISTORY;let checks=0;
+ f.env.V2_VAULT_HISTORY=new Proxy(authority,{get(target,name){const fn=target[name];if(name==='assertEmptyReady')return async input=>{if(++checks===2)throw Error('readiness unavailable');return fn.call(target,input);};return typeof fn==='function'?fn.bind(target):fn;}});
+ await assert.rejects(f.vault.bootstrapEmpty(),/readiness unavailable/);
+ assert.equal(f.state(),null);assert.equal(f.db.prepare('SELECT count(*) n FROM v2_vault_admission').get().n,0);
+ assert.equal(f.db.prepare('SELECT count(*) n FROM v2_vault_head').get().n,0);
+ await f.vault.bootstrapEmpty();
 });

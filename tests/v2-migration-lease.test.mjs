@@ -12,6 +12,7 @@ const schemaUrl=url(compile(await loadText('../services/shared/migration-invento
 const reconcileUrl=url(compile((await loadText('../services/ledger-v2/src/reconcile-source.ts')).replace("'../../shared/migration-inventory-schema'",`'${schemaUrl}'`)));
 const signerJs=compile(await loadText('../services/ledger-v2/src/migration-signer.ts')).replace("'./reconcile-source'",`'${reconcileUrl}'`);
 const {V2MigrationSigner,verifyMigrationBundle}=await import(url(signerJs));
+const {validateTargetIdentifiers}=await import(reconcileUrl);
 const integrityUrl=url(compile(await loadText('../services/shared/integrity.ts')));
 globalThis.MigrationDOBase=class{constructor(ctx,env){this.ctx=ctx;this.env=env;}};
 const replaceWorkers=source=>source.replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';",'const DurableObject=globalThis.MigrationDOBase;const WorkerEntrypoint=globalThis.MigrationDOBase;');
@@ -22,10 +23,25 @@ const {Vault,default:KV,VaultMigrationSource}=await import(url(kvJs));
 const keyPair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
 const privateKey=Buffer.from(await crypto.subtle.exportKey('pkcs8',keyPair.privateKey)).toString('base64');
 const publicKey=Buffer.from(await crypto.subtle.exportKey('spki',keyPair.publicKey)).toString('base64');
+const targetPairs=await Promise.all([0,1].map(()=>crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify'])));
+const targetPublicKeys=await Promise.all(targetPairs.map(async pair=>Buffer.from(await crypto.subtle.exportKey('spki',pair.publicKey)).toString('base64')));
 const objectIdentity=(kind,value)=>'sha256:'+createHash('sha256').update(JSON.stringify(['cygnus.v1-migration-source.v1',kind,value])).digest('hex');
-const names={migrationId:'migration',sourceOpsNamespace:objectIdentity('operations','1'.repeat(64)),sourceVaultNamespace:objectIdentity('vault','2'.repeat(64)),targetLedgerNamespace:'sha256:'+'3'.repeat(64),targetVaultNamespace:'sha256:'+'4'.repeat(64)};
-function storage(bookmark){const db=new DatabaseSync(':memory:');let alarm=null;return {db,async getCurrentBookmark(){return bookmark;},async getAlarm(){return alarm;},async setAlarm(x){alarm=x;},sql:{exec(query,...args){const s=db.prepare(query),rows=s.columns().length?s.all(...args):(s.run(...args),[]);return {toArray:()=>rows,one:()=>{if(rows.length!==1)throw Error('not one');return rows[0];}};}},transactionSync(f){db.exec('BEGIN');try{const r=f();db.exec('COMMIT');return r;}catch(e){db.exec('ROLLBACK');throw e;}}};}
+const names={migrationId:'migration',sourceOpsNamespace:objectIdentity('operations','1'.repeat(64)),sourceVaultNamespace:objectIdentity('vault','2'.repeat(64)),targetLedgerNamespace:'sha256:'+createHash('sha256').update(JSON.stringify(['cygnus.v2-migration-target.v1','ledger','3'.repeat(64)])).digest('hex'),targetVaultNamespace:'sha256:'+createHash('sha256').update(JSON.stringify(['cygnus.v2-migration-target.v1','vault','4'.repeat(64)])).digest('hex')};
+function storage(bookmark){const db=new DatabaseSync(':memory:');let alarm=null;return {db,async list(){return new Map();},async getCurrentBookmark(){return bookmark;},async getAlarm(){return alarm;},async setAlarm(x){alarm=x;},sql:{exec(query,...args){const s=db.prepare(query),rows=s.columns().length?s.all(...args):(s.run(...args),[]);return {toArray:()=>rows,one:()=>{if(rows.length!==1)throw Error('not one');return rows[0];}};}},transactionSync(f){db.exec('BEGIN');try{const r=f();db.exec('COMMIT');return r;}catch(e){db.exec('ROLLBACK');throw e;}}};}
 function archive(){const map=new Map();return {map,async put(k,v){if(map.has(k))return null;map.set(k,v);return {};},async get(k){const v=map.get(k);return v===undefined?null:{size:Buffer.byteLength(v),text:async()=>v};},async head(k){return map.has(k)?{}:null;},async list({prefix,limit}){const keys=[...map.keys()].filter(k=>k.startsWith(prefix)).sort();return {objects:keys.slice(0,limit).map(key=>({key,size:Buffer.byteLength(map.get(key))})),truncated:keys.length>limit};}};}
+async function rejectUnexpectedPrefix(archive,prefix,invoke,db) {
+ const before=Buffer.from(db.serialize()), list=archive.list;
+ for(const key of ['0000000000000010.json','malformed']) {
+   archive.map.set(prefix+key,'unexpected');
+   await assert.rejects(invoke(),/archive prefix/);assert.deepEqual(Buffer.from(db.serialize()),before);archive.map.clear();
+ }
+ archive.list=async()=>({objects:[],truncated:true});
+ await assert.rejects(invoke(),/archive prefix/);assert.deepEqual(Buffer.from(db.serialize()),before);
+ archive.list=async()=>({objects:[{}],truncated:false});
+ await assert.rejects(invoke(),/archive prefix/);assert.deepEqual(Buffer.from(db.serialize()),before);
+ archive.list=list;
+}
+
 async function fixture(){
  const opStore=storage('ops-bookmark'),vaultStore=storage('vault-bookmark'),archiveBucket=archive();
  const state=new OperationsState({storage:opStore,blockConcurrencyWhile:fn=>fn()},{OPERATIONS_ARCHIVE:archiveBucket});
@@ -54,6 +70,17 @@ const controlUrl=url(compile(await loadText('../services/shared/v2-operations-co
 const {V2OperationsControl}=await import(controlUrl);
 const leaseSource=(await loadText('../services/v2-migration-lease/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.MigrationDOBase;').replace("'../../ledger-v2/src/migration-signer'",`'${url(signerJs)}'`);
 const {V2MigrationAdmin,V2MigrationProof,V2MigrationImportProof}=await import(url(compile(leaseSource)));
+const targetUrl=url(compile(await loadText('../services/shared/v2-migration-target.ts')));
+const ledgerSource=(await loadText('../services/ledger-v2/src/ledger.ts')).replace("'./reconcile-source'",`'${reconcileUrl}'`).replace("'../../shared/v2-migration-target'",`'${targetUrl}'`);
+const {V2Ledger}=await import(url(compile(ledgerSource)));
+const ledgerAuthoritySource=(await loadText('../services/ledger-v2/src/history-authority.ts')).replace("'../../shared/v2-migration-target'",`'${targetUrl}'`);
+const {V2LedgerAuthority}=await import(url(compile(ledgerAuthoritySource)));
+const vaultAuthoritySource=(await loadText('../services/shared/v2-vault-authority.ts')).replace("'./v2-migration-target'",`'${targetUrl}'`);
+const {V2VaultAuthority}=await import(url(compile(vaultAuthoritySource)));
+const kvV2Source=(await loadText('../services/kv-v2/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.MigrationDOBase;').replace("'../../kv/src/index'",`'${url(kvJs)}'`).replace("'../../shared/integrity'",`'${integrityUrl}'`).replace("'../../shared/v2-migration-target'",`'${targetUrl}'`).replace("'../../shared/migration-inventory-schema'",`'${schemaUrl}'`).replace("'../../ledger-v2/src/reconcile-source'",`'${reconcileUrl}'`);
+const {VaultV2}=await import(url(compile(kvV2Source)));
+const targetPrivateKeys=await Promise.all(targetPairs.map(async pair=>Buffer.from(await crypto.subtle.exportKey('pkcs8',pair.privateKey)).toString('base64')));
+
 
 test('nonempty signer uses a separately journaled target migration gate and exact bound evidence',async()=>{
  const source=await fixture(),targetStorage=storage('target'),targetArchive=archive();
@@ -61,7 +88,7 @@ test('nonempty signer uses a separately journaled target migration gate and exac
  const history={async current(){return {revision:1,digest:'hmac-sha256:v2:'+'e'.repeat(64),anchorId:'anchor',restoreAuthorized:false};}};
  let gate=new V2OperationsControl(targetStorage,targetArchive,history,controlConfig); await gate.bootstrap();
  const gateBinding={acquire:x=>gate.acquireMigration(x),assert:x=>gate.assertMigration(x),bindEvidence:x=>gate.bindMigrationEvidence(x),reconcileEvidence:x=>gate.reconcileMigrationEvidence(x),assertEvidence:x=>gate.assertMigrationEvidence(x)};
- const env={MIGRATION_NAMES:JSON.stringify(names),SOURCE_LEASE_ID:source.config.sourceLease.id,SOURCE_LEASE_EPOCH:String(source.config.sourceLease.epoch),CONTEXT_KEY:Buffer.alloc(32,33).toString('base64'),SIGNER_KEY_ID:'signer-key-one',SIGNER_PUBLIC_KEY:publicKey,GATE:gateBinding,SOURCE_OPS:source.operationsMigration,SOURCE_VAULT:source.vaultSource,TARGET_LEDGER_IDENTITY:{async targetIdentity(){return names.targetLedgerNamespace;}},TARGET_VAULT_IDENTITY:{async targetIdentity(){return names.targetVaultNamespace;}}};
+ const env={MIGRATION_NAMES:JSON.stringify(names),SOURCE_LEASE_ID:source.config.sourceLease.id,SOURCE_LEASE_EPOCH:String(source.config.sourceLease.epoch),CONTEXT_KEY:Buffer.alloc(32,33).toString('base64'),SIGNER_KEY_ID:'signer-key-one',SIGNER_PUBLIC_KEY:publicKey,TARGET_LEDGER_PUBLIC_KEY:targetPublicKeys[0],TARGET_VAULT_PUBLIC_KEY:targetPublicKeys[1],GATE:gateBinding,SOURCE_OPS:source.operationsMigration,SOURCE_VAULT:source.vaultSource,TARGET_LEDGER_IDENTITY:{async targetIdentity(){return names.targetLedgerNamespace;}},TARGET_VAULT_IDENTITY:{async targetIdentity(){return names.targetVaultNamespace;}}};
  const admin=new V2MigrationAdmin({},env),proof=new V2MigrationProof({},env),importProof=new V2MigrationImportProof({},env);
  const initialJournalSize=targetArchive.map.size;
  const asString=value=>({toString(){return value;}});
@@ -150,6 +177,109 @@ test('nonempty signer uses a separately journaled target migration gate and exac
  env.TARGET_VAULT_IDENTITY={async targetIdentity(){return 'sha256:'+'9'.repeat(64);}};
  await assert.rejects(proof.assertMigration({...lease,names}),/unavailable/);
  env.TARGET_VAULT_IDENTITY={async targetIdentity(){return names.targetVaultNamespace;}};
+
+ // Import real nonempty source through the actual bound lease and both actual
+ // independent authorities. An interrupted archive write must retry exactly.
+ await importProof.assertTargetKey({lease,bundle,kind:'ledger',publicKey:targetPublicKeys[0]});
+ await assert.rejects(importProof.assertTargetKey({lease,bundle,kind:'ledger',publicKey:publicKey}),/unavailable/);
+ env.TARGET_LEDGER_PUBLIC_KEY=publicKey;
+ await assert.rejects(importProof.assertBound({lease,bundle}),/unavailable/);
+ env.TARGET_LEDGER_PUBLIC_KEY=targetPublicKeys[0];
+ const deadGate={async assertEpoch(){throw Error('disabled');},async assertReconcile(){throw Error('disabled');}};
+ const ledgerStore=storage('ledger'),ledgerHistoryStore=storage('ledger-history'),ledgerArchive=archive(),ledgerHistoryArchive=archive();
+ const ledgerAuthority=new V2LedgerAuthority(ledgerHistoryStore,ledgerHistoryArchive,deadGate,names.targetLedgerNamespace,Buffer.alloc(32,61).toString('base64'),targetPublicKeys[0],importProof);
+ const {targetIdentity}=await import(targetUrl);
+ const deps={proof:importProof,actualTargetIdentity:()=>targetIdentity('ledger','3'.repeat(64))};
+ let ledgerAckLoss=true; const ledgerHistory=new Proxy(ledgerAuthority,{get(target,name){const fn=target[name];if(name==='bootstrapMigration')return async input=>{const result=await fn.call(target,input);if(ledgerAckLoss){ledgerAckLoss=false;throw Error('lost authority acknowledgement');}return result;};return typeof fn==='function'?fn.bind(target):fn;}});
+ const makeLedger=()=>new V2Ledger(ledgerStore,deadGate,ledgerHistory,ledgerArchive,names.targetLedgerNamespace,Buffer.alloc(32,62).toString('base64'),targetPrivateKeys[0],deps);
+ let ledger=makeLedger();
+ const allowGate={async assertEpoch(){},async assertReconcile(){}};
+ const foreignLedgerAuthority=new V2LedgerAuthority(ledgerHistoryStore,ledgerHistoryArchive,allowGate,names.targetLedgerNamespace,Buffer.alloc(32,61).toString('base64'),targetPublicKeys[0],importProof);
+ const admission={id:'foreign',kind:'vault-v2-mutation',epoch:1,capability:'cap:v1:'+'f'.repeat(64)};
+ await foreignLedgerAuthority.bootstrap({stateDigest:'hmac-sha256:v2:'+'1'.repeat(64),admission});
+ const originalLedger=Buffer.from(ledgerStore.db.serialize());
+ await assert.rejects(ledger.bootstrapMigration({lease,bundle}),/authority already contains history/);
+ assert.deepEqual(Buffer.from(ledgerStore.db.serialize()),originalLedger);
+ ledgerHistoryStore.db.exec('DELETE FROM v2_ledger_authority');ledgerHistoryArchive.map.clear();
+ await rejectUnexpectedPrefix(ledgerHistoryArchive,`v2-ledger-history/${names.targetLedgerNamespace}/`,()=>ledger.bootstrapMigration({lease,bundle}),ledgerStore.db);
+ await rejectUnexpectedPrefix(ledgerArchive,`v2-ledger-snapshots/${names.targetLedgerNamespace}/`,()=>ledger.bootstrapMigration({lease,bundle}),ledgerStore.db);
+ const ledgerSnapshotKey=`v2-ledger-snapshots/${names.targetLedgerNamespace}/0000000000000000.json`;
+ ledgerArchive.map.set(ledgerSnapshotKey,'conflicting snapshot');
+ await assert.rejects(ledger.bootstrapMigration({lease,bundle}),/archive prefix/);
+ assert.deepEqual(Buffer.from(ledgerStore.db.serialize()),originalLedger);ledgerArchive.map.clear();
+ let loss=true, ledgerGet=ledgerArchive.get;
+ ledgerArchive.get=async key=>{if(loss){loss=false;return null;}return ledgerGet.call(ledgerArchive,key);};
+ await assert.rejects(ledger.bootstrapMigration({lease,bundle}),/archive/);
+ const snapshotPut=ledgerArchive.put;let snapshotRace=true;
+ ledgerArchive.put=async(key,body,options)=>{const result=await snapshotPut.call(ledgerArchive,key,body,options);if(snapshotRace){snapshotRace=false;ledgerArchive.map.set(`v2-ledger-snapshots/${names.targetLedgerNamespace}/0000000000000010.json`,'concurrent');}return result;};
+ ledger=makeLedger();await assert.rejects(ledger.bootstrapMigration({lease,bundle}),/archive prefix/);
+ assert.equal(ledgerStore.db.prepare('SELECT count(*) n FROM ledger_head').get().n,0);
+ ledgerArchive.map.delete(`v2-ledger-snapshots/${names.targetLedgerNamespace}/0000000000000010.json`);
+ const installedLedger=Buffer.from(ledgerStore.db.serialize());
+ await foreignLedgerAuthority.bootstrap({stateDigest:'hmac-sha256:v2:'+'1'.repeat(64),admission});
+ ledger=makeLedger();await assert.rejects(ledger.bootstrapMigration({lease,bundle}),/authority genesis differs/);
+ assert.deepEqual(Buffer.from(ledgerStore.db.serialize()),installedLedger);
+ ledgerHistoryStore.db.exec('DELETE FROM v2_ledger_authority');ledgerHistoryArchive.map.clear();
+ ledger=makeLedger();
+ await assert.rejects(ledger.bootstrapMigration({lease:{...lease,capability:'cap:v1:'+'b'.repeat(64)},bundle}),/unavailable/);
+ const ledgerPut=ledgerHistoryArchive.put;let ledgerRace=true;
+ ledgerHistoryArchive.put=async(key,body,options)=>{const result=await ledgerPut.call(ledgerHistoryArchive,key,body,options);if(ledgerRace){ledgerRace=false;ledgerHistoryArchive.map.set(`v2-ledger-history/${names.targetLedgerNamespace}/0000000000000010.json`,'concurrent');}return result;};
+ await assert.rejects(ledger.bootstrapMigration({lease,bundle}),/archive prefix/);
+ assert.equal(ledgerStore.db.prepare('SELECT count(*) n FROM ledger_head').get().n,0);
+ ledgerHistoryArchive.map.delete(`v2-ledger-history/${names.targetLedgerNamespace}/0000000000000010.json`);ledger=makeLedger();
+ await assert.rejects(ledger.bootstrapMigration({lease,bundle}),/lost authority acknowledgement/);
+ ledger=makeLedger();
+ assert.deepEqual(await ledger.bootstrapMigration({lease,bundle}),{imported:true,activationAuthorized:false});
+ ledger=makeLedger();assert.deepEqual(await ledger.bootstrapMigration({lease,bundle}),{imported:true,activationAuthorized:false});
+ assert.equal(ledgerStore.db.prepare('SELECT count(*) n FROM ledger_publications').get().n,1);
+ assert.equal(JSON.stringify([...ledgerArchive.map.values()]).includes('never-return-this-secret'),false);
+ const vaultStore=storage('vault-target'),vaultHistoryStore=storage('vault-history'),vaultArchive=archive(),vaultHistoryArchive=archive();
+ const vaultAuthority=new V2VaultAuthority(vaultHistoryStore,vaultHistoryArchive,deadGate,names.targetVaultNamespace,Buffer.alloc(32,71).toString('base64'),targetPublicKeys[1],importProof);
+ let vaultAckLoss=true;const vaultHistory=new Proxy(vaultAuthority,{get(target,name){const fn=target[name];if(name==='bootstrapMigration')return async input=>{const result=await fn.call(target,input);if(vaultAckLoss){vaultAckLoss=false;throw Error('lost authority acknowledgement');}return result;};return typeof fn==='function'?fn.bind(target):fn;}});
+ const envV={V2_VAULT_NAMESPACE:names.targetVaultNamespace,V2_VAULT_STATE_KEY:Buffer.alloc(32,72).toString('base64'),V2_VAULT_RECEIPT_SIGNING_KEY:targetPrivateKeys[1],V2_MIGRATION_PROOF:importProof,V2_VAULT_MIGRATION_ARCHIVE:vaultArchive,V2_VAULT_HISTORY:vaultHistory,INTEGRITY_KEY:Buffer.alloc(32,7).toString('base64'),ADAPTER:{async readVersion({itemId}){return {data:structuredClone(source.items.get(itemId))};}}};
+ let ready;const ctx={id:{toString:()=> '4'.repeat(64)},storage:vaultStore,blockConcurrencyWhile(fn){ready=fn();}};
+ let vault=new VaultV2(ctx,envV);await ready;
+ const foreignVaultAuthority=new V2VaultAuthority(vaultHistoryStore,vaultHistoryArchive,allowGate,names.targetVaultNamespace,Buffer.alloc(32,71).toString('base64'),targetPublicKeys[1],importProof);
+ await foreignVaultAuthority.bootstrap({stateDigest:'hmac-sha256:v2:'+'1'.repeat(64),admission});
+ const originalVault=Buffer.from(vaultStore.db.serialize());
+ await assert.rejects(vault.bootstrapMigration({lease,bundle}),/authority already contains history/);
+ assert.deepEqual(Buffer.from(vaultStore.db.serialize()),originalVault);
+ vaultHistoryStore.db.exec('DELETE FROM v2_vault_authority');vaultHistoryArchive.map.clear();
+ await rejectUnexpectedPrefix(vaultHistoryArchive,`v2-vault-history/${names.targetVaultNamespace}/`,()=>vault.bootstrapMigration({lease,bundle}),vaultStore.db);
+ await rejectUnexpectedPrefix(vaultArchive,`v2-vault-migration/${encodeURIComponent(names.migrationId)}/`,()=>vault.bootstrapMigration({lease,bundle}),vaultStore.db);
+ const vaultSnapshotKey=`v2-vault-migration/${encodeURIComponent(names.migrationId)}/source.json`;
+ vaultArchive.map.set(vaultSnapshotKey,'conflicting snapshot');
+ await assert.rejects(vault.bootstrapMigration({lease,bundle}),/archive prefix/);
+ assert.deepEqual(Buffer.from(vaultStore.db.serialize()),originalVault);vaultArchive.map.clear();
+ let vaultLoss=true, vaultGet=vaultArchive.get;
+ vaultArchive.get=async key=>{if(vaultLoss){vaultLoss=false;return null;}return vaultGet.call(vaultArchive,key);};
+ await assert.rejects(vault.bootstrapMigration({lease,bundle}),/archive/);
+ const snapshotPutV=vaultArchive.put;let snapshotRaceV=true;
+ vaultArchive.put=async(key,body,options)=>{const result=await snapshotPutV.call(vaultArchive,key,body,options);if(snapshotRaceV){snapshotRaceV=false;vaultArchive.map.set(`v2-vault-migration/${encodeURIComponent(names.migrationId)}/later.json`,'concurrent');}return result;};
+ vault=new VaultV2(ctx,envV);await ready;await assert.rejects(vault.bootstrapMigration({lease,bundle}),/archive prefix/);
+ assert.equal(vaultStore.db.prepare('SELECT count(*) n FROM v2_vault_head').get().n,0);
+ vaultArchive.map.delete(`v2-vault-migration/${encodeURIComponent(names.migrationId)}/later.json`);
+ const installedVault=Buffer.from(vaultStore.db.serialize());
+ await foreignVaultAuthority.bootstrap({stateDigest:'hmac-sha256:v2:'+'1'.repeat(64),admission});
+ vault=new VaultV2(ctx,envV);await ready;
+ await assert.rejects(vault.bootstrapMigration({lease,bundle}),/authority genesis differs/);
+ assert.deepEqual(Buffer.from(vaultStore.db.serialize()),installedVault);
+ vaultHistoryStore.db.exec('DELETE FROM v2_vault_authority');vaultHistoryArchive.map.clear();
+ vault=new VaultV2(ctx,envV);await ready;
+ const vaultPut=vaultHistoryArchive.put;let vaultRace=true;
+ vaultHistoryArchive.put=async(key,body,options)=>{const result=await vaultPut.call(vaultHistoryArchive,key,body,options);if(vaultRace){vaultRace=false;vaultHistoryArchive.map.set(`v2-vault-history/${names.targetVaultNamespace}/0000000000000010.json`,'concurrent');}return result;};
+ await assert.rejects(vault.bootstrapMigration({lease,bundle}),/archive prefix/);
+ assert.equal(vaultStore.db.prepare('SELECT count(*) n FROM v2_vault_head').get().n,0);
+ vaultHistoryArchive.map.delete(`v2-vault-history/${names.targetVaultNamespace}/0000000000000010.json`);
+ vault=new VaultV2(ctx,envV);await ready;
+ await assert.rejects(vault.bootstrapMigration({lease,bundle}),/lost authority acknowledgement/);
+ vault=new VaultV2(ctx,envV);await ready;
+ assert.deepEqual(await vault.bootstrapMigration({lease,bundle}),{imported:true,activationAuthorized:false});
+ vault=new VaultV2(ctx,envV);await ready;
+ assert.deepEqual(await vault.bootstrapMigration({lease,bundle}),{imported:true,activationAuthorized:false});
+ assert.equal(vaultStore.db.prepare('SELECT count(*) n FROM versions').get().n,1);
+ assert.equal(JSON.stringify([...vaultArchive.map.values()]).includes('never-return-this-secret'),false);
+ assert.equal((await gate.status()).maintenance,true);
  source.state.finishRecovery({id:source.config.sourceLease.id});
  await assert.rejects(proof.assertMigration({...lease,names}),/fence|unavailable/);
  assert.equal((await gate.status()).maintenance,true);
@@ -175,4 +305,30 @@ test('signer rejects non-string identities and lease tokens before capture',asyn
  const bundle=await f.signer.capture();
  assert.equal(await verifyMigrationBundle(publicKey,{...f.expected,targetLeaseId:fake(f.expected.targetLeaseId)},bundle),false);
  assert.equal(await verifyMigrationBundle(publicKey,f.expected,{...bundle,signature:fake(bundle.signature)}),false);
+});
+
+
+test('target identifier limits reject inaccessible paths, items and operations',async()=>{
+ const f=await fixture(),bundle=await f.signer.capture();
+ function changed(table,column,value,ops=false) {
+   const key=ops?'operationsSnapshot':'vaultSnapshot',copy=structuredClone(bundle),data=JSON.parse(copy[key]);
+   data[1].find(([name])=>name===table)[1][0][column]=value;copy[key]=JSON.stringify(data);return copy;
+ }
+ for(const [table,column,ops] of [['paths','path',false],['vault_publications','path',true]]) {
+   assert.doesNotThrow(()=>validateTargetIdentifiers(changed(table,column,'a'.repeat(512),ops)));
+   assert.throws(()=>validateTargetIdentifiers(changed(table,column,'a'.repeat(513),ops)),/target path/);
+   for(const bad of ['a//b','../x','a\\b','a/./b',''])assert.throws(()=>validateTargetIdentifiers(changed(table,column,bad,ops)),/target path/);
+ }
+ for(const [table,column,ops] of [['operations','operation_id',false],['vault_publications','operation_id',true]]) {
+   assert.doesNotThrow(()=>validateTargetIdentifiers(changed(table,column,'a'.repeat(128),ops)));
+   assert.throws(()=>validateTargetIdentifiers(changed(table,column,'a'.repeat(129),ops)),/target operation ID/);
+   for(const bad of ['bad_id','bad id',''])assert.throws(()=>validateTargetIdentifiers(changed(table,column,bad,ops)),/target operation ID/);
+ }
+ const withAttempt=job=>{const copy=structuredClone(bundle),data=JSON.parse(copy.operationsSnapshot);data[1].find(([name])=>name==='issuer_attempts')[1].push({job_id:job,path:'managed/example',account_id:'a'.repeat(32),token_id:'b'.repeat(36),admission_id:'issuer',created_at:'2026-01-01T00:00:00.000Z',settled:1,version:1});copy.operationsSnapshot=JSON.stringify(data);return copy;};
+ assert.doesNotThrow(()=>validateTargetIdentifiers(withAttempt('a'.repeat(121))));
+ assert.throws(()=>validateTargetIdentifiers(withAttempt('a'.repeat(122))),/target issuer ID/);
+ for(const [table,ops] of [['versions',false],['vault_publications',true]]) {
+   assert.doesNotThrow(()=>validateTargetIdentifiers(changed(table,'item_id','a'.repeat(512),ops)));
+   assert.throws(()=>validateTargetIdentifiers(changed(table,'item_id','a'.repeat(513),ops)),/target item ID/);
+ }
 });

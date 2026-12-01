@@ -1,3 +1,4 @@
+import {stubMigrationImports} from './migration-test-imports.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile, mkdtemp, rm } from 'node:fs/promises';
@@ -13,7 +14,7 @@ test('real workerd Vault v2 restarts after ordinary reservation and commit witho
     .replace("import { signSecret, verifySecret } from '../../shared/integrity';",'async function signSecret(){return "tag";} async function verifySecret(){return true;}')
     .replace("import { captureMigrationRows, vaultMigrationSchema } from '../../shared/migration-inventory-schema';", 'function captureMigrationRows(){throw Error("unused");} const vaultMigrationSchema=[];')
     .replace('export default class KvWorker','class KvWorker').replaceAll('export class ','class ').replace('export const VAULT_SCHEMA','const VAULT_SCHEMA');
-  const v2=transpile(await readFile(new URL('../services/kv-v2/src/index.ts',import.meta.url),'utf8'))
+  const v2=transpile(stubMigrationImports(await readFile(new URL('../services/kv-v2/src/index.ts',import.meta.url),'utf8')))
     .replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'')
     .replace("import { Vault, VAULT_SCHEMA } from '../../kv/src/index';",'')
     .replace("import { signSecret, verifySecret } from '../../shared/integrity';",'')
@@ -22,7 +23,7 @@ test('real workerd Vault v2 restarts after ordinary reservation and commit witho
   const mock=`import {WorkerEntrypoint,DurableObject} from 'cloudflare:workers';
     export class Admissions extends WorkerEntrypoint {begin(i){return {...i,epoch:1};} assertEpoch(){} assertReconcile(){} finish(){} }
     export class HistoryState extends DurableObject { async bootstrap({stateDigest}){const head={revision:0,digest:'hmac-sha256:v2:'+'1'.repeat(64),stateDigest};await this.ctx.storage.put('head',head);return head;} current(){return this.ctx.storage.get('head');} async record({revision,stateDigest}){const head={revision,digest:'hmac-sha256:v2:'+'2'.repeat(64),stateDigest};await this.ctx.storage.put('head',head);if(await this.ctx.storage.get('fail')){await this.ctx.storage.delete('fail');throw Error('lost history response');}return head;} async recordReconcile({revision,stateDigest}){const head=await this.ctx.storage.get('head');if(head.revision!==revision || head.stateDigest!==stateDigest)throw Error('head differs');return head;} setFail(){return this.ctx.storage.put('fail',true);} }
-    export class History extends WorkerEntrypoint {bootstrap(input){return this.env.HISTORY.getByName('history').bootstrap(input);} current(){return this.env.HISTORY.getByName('history').current();} record(input){return this.env.HISTORY.getByName('history').record(input);} recordReconcile(input){return this.env.HISTORY.getByName('history').recordReconcile(input);} }
+    export class History extends WorkerEntrypoint {assertEmptyReady(){} bootstrap(input){return this.env.HISTORY.getByName('history').bootstrap(input);} current(){return this.env.HISTORY.getByName('history').current();} record(input){return this.env.HISTORY.getByName('history').record(input);} recordReconcile(input){return this.env.HISTORY.getByName('history').recordReconcile(input);} }
     let ledgerRevision=0; export class Ledger extends WorkerEntrypoint {nextRevision(){return ledgerRevision+1;} publicationHighWater(){return 0;} publicationRecord(){return null;} preparePublication(){ledgerRevision++;} completePublication(){ledgerRevision++;} deletionStatus(){return null;} }
     export default {fetch(){return new Response('ok')}};`;
   const client=`export default {async fetch(req,env){const {method,input}=await req.json();try{const target=method==='setFail'?env.HISTORY.getByName('history'):env.VAULT.getByName('default');const value=await target[method](input??{});return Response.json({ok:true,value:value??null});}catch(error){return Response.json({ok:false,error:String(error)});}}}`;

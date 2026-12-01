@@ -1,10 +1,11 @@
+import {migrationImports} from './migration-test-imports.mjs';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import ts from 'typescript';
-async function load(path){const source=await readFile(new URL(path,import.meta.url),'utf8');const js=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;return import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);}
+async function load(path){const source=await readFile(new URL(path,import.meta.url),'utf8');const js=ts.transpileModule(migrationImports(source),{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;return import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);}
 const {V2OperationsControl}=await load('../services/shared/v2-operations-control.ts');
 const {V2LedgerAuthority}=await load('../services/ledger-v2/src/history-authority.ts');
 const {V2Ledger}=await load('../services/ledger-v2/src/ledger.ts');
@@ -242,4 +243,39 @@ test('a no-op issuer retry is still journaled and cannot be mistaken for absence
  const missing={admission:f.issuer,jobId:'job',expectedRevision:retry.expectedRevision,step:'claim',intentDigest:retry.intentDigest};
  await assert.rejects(f.ledger.fenceAbsent(missing),/not fenced absent/);
  await f.ledger.reconcile({admission:f.issuer,expectedRevision:retry.expectedRevision,step:'claim',intentDigest:retry.intentDigest});
+});
+
+test('ordinary ledger and authority genesis reject unexplained or truncated archive prefixes',async()=>{
+ const gate={async assertEpoch(){},async assertReconcile(){}},admission={id:'g',kind:'vault-v2-mutation',epoch:1,capability:'cap:v1:'+'a'.repeat(64)};
+ const aStore=storage(),aArchive=bucket(),authority=new V2LedgerAuthority(aStore,aArchive,gate,namespace,historyKey,publicKey),aPrefix=`v2-ledger-history/${namespace}/`;
+ const lStore=storage(),lArchive=bucket(),ledger=new V2Ledger(lStore,gate,authority,lArchive,namespace,stateKey,privateKey),lPrefix=`v2-ledger-snapshots/${namespace}/`;
+ const initialLedger=Buffer.from(lStore.db.serialize());
+ for(const archive of [aArchive,lArchive]){
+   const prefix=archive===aArchive?aPrefix:lPrefix, invoke=()=>ledger.bootstrapEmpty(admission),list=archive.list;
+   for(const suffix of ['0000000000000010.json','malformed']){
+     archive.objects.set(prefix+suffix,'foreign');await assert.rejects(invoke(),/archive prefix/);assert.deepEqual(Buffer.from(lStore.db.serialize()),initialLedger);archive.objects.clear();
+   }
+   archive.list=async()=>({objects:[],truncated:true});await assert.rejects(invoke(),/archive prefix/);assert.deepEqual(Buffer.from(lStore.db.serialize()),initialLedger);archive.list=list;
+ }
+ assert.equal(lStore.sql.exec("SELECT count(*) AS n FROM sqlite_schema WHERE name='ledger_genesis_intent'").one().n,0);
+ assert.equal(aStore.sql.exec('SELECT count(*) AS n FROM v2_ledger_authority').one().n,0);
+ await authority.bootstrap({stateDigest:tag,admission});
+ await assert.rejects(ledger.bootstrapEmpty(admission),/authority already initialized/);
+ assert.deepEqual(Buffer.from(lStore.db.serialize()),initialLedger);assert.equal(lArchive.objects.size,0);
+ aStore.db.exec('DELETE FROM v2_ledger_authority');aArchive.objects.clear();
+ const put=aArchive.put;let race=true;
+ aArchive.put=async(...args)=>{const result=await put(...args);if(race){race=false;aArchive.objects.set(aPrefix+'0000000000000010.json','concurrent');}return result;};
+ await assert.rejects(ledger.bootstrapEmpty(admission),/archive prefix/);
+ assert.equal(lStore.sql.exec('SELECT count(*) AS n FROM ledger_head').one().n,0);
+ aArchive.objects.delete(aPrefix+'0000000000000010.json');
+ // Only the original durable intent can complete after a lost response.
+ await ledger.reconcileGenesis(admission);
+ lArchive.objects.set(lPrefix+'0000000000000010.json','late');
+ await assert.rejects(ledger.reconcileGenesis(admission),/archive prefix/);
+ lArchive.objects.delete(lPrefix+'0000000000000010.json');await ledger.reconcileGenesis(admission);
+ aArchive.objects.set(aPrefix+'malformed','late');
+ await assert.rejects(ledger.reconcileGenesis(admission),/archive prefix/);
+ const proofFields=['cygnus.v2-ledger-genesis-proof.v1',namespace,(await authority.current()).stateDigest,admission.id,admission.kind,admission.epoch,admission.capability];
+ const proof='ecdsa-p256-sha256:'+Buffer.from(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},pair.privateKey,new TextEncoder().encode(JSON.stringify(proofFields)))).toString('hex');
+ await assert.rejects(authority.bootstrapReconcile({stateDigest:proofFields[2],admission,proof}),/archive prefix/);
 });

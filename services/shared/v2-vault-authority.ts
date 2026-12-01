@@ -1,7 +1,9 @@
+import { migrationBundleDigest, assertGenesisPrefix, type MigrationInput, type BoundMigrationProof } from './v2-migration-target';
+
 /** Independently retained authenticated Vault high-water journal. */
 export type VaultAdmission = { id: string; kind: string; epoch: number; capability: string };
 interface Storage { sql: SqlStorage; transactionSync<T>(fn: () => T): T }
-interface Archive { head(key: string): Promise<unknown>; get(key: string): Promise<{ size: number; text(): Promise<string> } | null>; put(key: string, body: string, options: { onlyIf: Headers }): Promise<unknown> }
+interface Archive { list(input:{prefix:string;limit:number}):Promise<{objects:Array<{key:string}>;truncated:boolean}>; head(key: string): Promise<unknown>; get(key: string): Promise<{ size: number; text(): Promise<string> } | null>; put(key: string, body: string, options: { onlyIf: Headers }): Promise<unknown> }
 interface Control { assertEpoch(input: VaultAdmission): Promise<void>; assertReconcile?(input: VaultAdmission): Promise<void> }
 type AdmissionVerifier = {id:string;kind:string;epoch:number;verifier:string};
 type State = { revision: number; digest: string; stateDigest: string; body: string; pending: { revision: number; stateDigest: string; admission: AdmissionVerifier } | null };
@@ -10,7 +12,7 @@ const hash = /^sha256:[0-9a-f]{64}$/;
 const enc = new TextEncoder();
 function fail(message: string): never { throw new Error(`v2 vault authority: ${message}`); }
 export class V2VaultAuthority {
-  constructor(private storage: Storage, private archive: Archive, private control: Control, private namespace: string, private key: string, private proofPublicKey?: string) {
+  constructor(private storage: Storage, private archive: Archive, private control: Control, private namespace: string, private key: string, private proofPublicKey?: string, private migrationProof?: BoundMigrationProof) {
     if (!hash.test(namespace) || !/^[A-Za-z0-9+/]{43}=$/.test(key) || atob(key).length !== 32 || btoa(atob(key)) !== key) fail('invalid configuration');
     storage.sql.exec('CREATE TABLE IF NOT EXISTS v2_vault_authority (singleton INTEGER PRIMARY KEY CHECK(singleton=1), state TEXT NOT NULL)');
   }
@@ -40,6 +42,14 @@ export class V2VaultAuthority {
     try { key=await crypto.subtle.importKey('spki',Uint8Array.from(atob(this.proofPublicKey),c=>c.charCodeAt(0)),{name:'ECDSA',namedCurve:'P-256'},false,['verify']); } catch { return fail('invalid reconciliation key'); }
     const signature=Uint8Array.from(proof.slice('ecdsa-p256-sha256:'.length).match(/../g)!,x=>parseInt(x,16));
     if (!await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},key,signature,enc.encode(JSON.stringify(fields)))) fail('invalid reconciliation proof');
+  }
+  /** Read-only key-authenticated check; it never acquires an admission. */
+  async assertEmptyReady(input:{proof:string}):Promise<void> {
+    if (!input) fail('invalid empty readiness');
+    await this.verifyProof(['cygnus.v2-vault-empty-ready.v1',this.namespace],input.proof);
+    if (this.state()) fail('bootstrap authority already initialized');
+    await assertGenesisPrefix(this.archive,this.prefix(),null,true);
+    if (this.state()) fail('bootstrap authority changed');
   }
   private async exact(key: string, body: string): Promise<boolean> {
     const object = await this.archive.get(key);
@@ -79,23 +89,77 @@ export class V2VaultAuthority {
       if (s.pending || s.revision !== 0 || s.stateDigest !== input.stateDigest || !Array.isArray(fields) || fields.length !== 7 ||
           JSON.stringify(fields) !== s.body || fields[0] !== 'cygnus.v2-vault-history.v1' || fields[1] !== this.namespace ||
           fields[2] !== 0 || fields[3] !== null || fields[4] !== input.stateDigest || JSON.stringify(fields[5]) !== JSON.stringify(await this.admissionVerifier(input.admission)) ||
-          fields[6] !== s.digest || await this.sign(fields.slice(0,6)) !== s.digest || await this.archive.head(this.path(1))) fail('bootstrap differs');
+          fields[6] !== s.digest || await this.sign(fields.slice(0,6)) !== s.digest) fail('bootstrap differs');
       this.same(s);
+      await assertGenesisPrefix(this.archive,this.prefix(),{key:this.path(0),body:s.body},true);
       await this.createExact(0, s.body);
+      await assertGenesisPrefix(this.archive,this.prefix(),{key:this.path(0),body:s.body},false);
       await this.control.assertEpoch(input.admission);
       await this.stable(s);
       return {revision:s.revision,digest:s.digest,stateDigest:s.stateDigest};
     }
-    if (await this.archive.head(this.path(0)) || await this.archive.head(this.path(1))) fail('journal already exists');
+    await assertGenesisPrefix(this.archive,this.prefix(),null,true);
     const fields = ['cygnus.v2-vault-history.v1', this.namespace, 0, null, input.stateDigest, await this.admissionVerifier(input.admission)];
     const digest = await this.sign(fields), body = JSON.stringify([...fields,digest]);
     // Bootstrap is fail closed after a lost response: a durable genesis intent
     // precedes the conditional object write and can only be retried exactly.
     s = { revision:0,digest,stateDigest:input.stateDigest,body,pending:null };
+    await assertGenesisPrefix(this.archive,this.prefix(),null,true);
     this.storage.transactionSync(() => { if (this.state()) fail('state changed'); this.storage.sql.exec('INSERT INTO v2_vault_authority VALUES (1,?)', JSON.stringify(s)); });
     await this.createExact(0, body);
+    await assertGenesisPrefix(this.archive,this.prefix(),{key:this.path(0),body},false);
     await this.control.assertEpoch(input.admission);
     await this.stable(s);
+    return {revision:0,digest,stateDigest:input.stateDigest};
+  }
+  /** Verifies target key separation and the held bound lease without mutating authority state. */
+  async assertMigrationReady(input: MigrationInput & {proof:string;stateDigest:string|null}):Promise<void> {
+    if (!input || !this.migrationProof || !this.proofPublicKey || input.bundle?.fields?.names?.targetVaultNamespace!==this.namespace || !input.lease || typeof input.lease.id!=='string' || !Number.isSafeInteger(input.lease.epoch) || input.lease.epoch<1 || typeof input.lease.capability!=='string' || !/^cap:v1:[0-9a-f]{64}$/.test(input.lease.capability)) fail('invalid migration readiness');
+    const bound={lease:input.lease,bundle:input.bundle}, bundleDigest=await migrationBundleDigest(input.bundle);
+    await this.migrationProof.assertTargetKey({...bound,kind:'vault',publicKey:this.proofPublicKey});
+    if (input.stateDigest!==null && !tag.test(input.stateDigest)) fail('invalid migration readiness');
+    await this.verifyProof(['cygnus.v2-vault-migration-ready.v1',this.namespace,input.lease.id,input.lease.epoch,input.lease.capability,bundleDigest,input.stateDigest],input.proof);
+    const s=this.state();
+    if (!s) {
+      await assertGenesisPrefix(this.archive,this.prefix(),null,true);
+      if (this.state()) fail('migration authority changed');
+    } else {
+      if (!input.stateDigest) fail('migration authority already contains history');
+      const verifier=await this.sign(['cygnus.v2-vault-migration-lease.v1',this.namespace,input.lease.id,input.lease.epoch,input.lease.capability,bundleDigest]);
+      const identity={kind:'migration',id:input.lease.id,epoch:input.lease.epoch,verifier,bundleDigest};
+      let fields:unknown;try {fields=JSON.parse(s.body);} catch {return fail('invalid migration genesis');}
+      if (s.pending || s.revision!==0 || s.stateDigest!==input.stateDigest || !Array.isArray(fields) || fields.length!==7 || JSON.stringify(fields)!==s.body ||
+          fields[0]!=='cygnus.v2-vault-history.v1' || fields[1]!==this.namespace || fields[2]!==0 || fields[3]!==null || fields[4]!==input.stateDigest ||
+          JSON.stringify(fields[5])!==JSON.stringify(identity) || fields[6]!==s.digest || await this.sign(fields.slice(0,6))!==s.digest) fail('migration authority genesis differs');
+      await assertGenesisPrefix(this.archive,this.prefix(),{key:this.path(0),body:s.body},true);
+      this.same(s);
+    }
+    await this.migrationProof.assertTargetKey({...bound,kind:'vault',publicKey:this.proofPublicKey});
+  }
+  /** One-time, exact genesis under the independently bound migration lease. */
+  async bootstrapMigration(input: MigrationInput & {stateDigest:string;proof:string}):Promise<{revision:number;digest:string;stateDigest:string}> {
+    if (!input || !this.migrationProof || !tag.test(input.stateDigest) || input.bundle?.fields?.names?.targetVaultNamespace!==this.namespace ||
+        !input.lease || typeof input.lease.id!=='string' || !input.lease.id || !Number.isSafeInteger(input.lease.epoch) || input.lease.epoch<1 || typeof input.lease.capability!=='string' || !/^cap:v1:[0-9a-f]{64}$/.test(input.lease.capability)) fail('invalid migration genesis');
+    const bound={lease:input.lease,bundle:input.bundle}, bundleDigest=await migrationBundleDigest(input.bundle);
+    await this.migrationProof.assertTargetKey({...bound,kind:'vault',publicKey:this.proofPublicKey!});
+    await this.verifyProof(['cygnus.v2-vault-migration-genesis.v1',this.namespace,input.lease.id,input.lease.epoch,input.lease.capability,bundleDigest,input.stateDigest],input.proof);
+    const verifier=await this.sign(['cygnus.v2-vault-migration-lease.v1',this.namespace,input.lease.id,input.lease.epoch,input.lease.capability,bundleDigest]);
+    const identity={kind:'migration',id:input.lease.id,epoch:input.lease.epoch,verifier,bundleDigest};
+    let s=this.state();
+    if (s) {
+      let fields:unknown;try {fields=JSON.parse(s.body);} catch {return fail('invalid migration genesis');}
+      if (s.pending || s.revision!==0 || s.stateDigest!==input.stateDigest || !Array.isArray(fields) || fields.length!==7 || JSON.stringify(fields)!==s.body ||
+          fields[0]!=='cygnus.v2-vault-history.v1' || fields[1]!==this.namespace || fields[2]!==0 || fields[3]!==null || fields[4]!==input.stateDigest ||
+          JSON.stringify(fields[5])!==JSON.stringify(identity) || fields[6]!==s.digest || await this.sign(fields.slice(0,6))!==s.digest) fail('migration genesis differs');
+      this.same(s);await assertGenesisPrefix(this.archive,this.prefix(),{key:this.path(0),body:s.body},true);await this.createExact(0,s.body);await assertGenesisPrefix(this.archive,this.prefix(),{key:this.path(0),body:s.body},false);await this.migrationProof.assertBound(bound);await this.stable(s);
+      return {revision:0,digest:s.digest,stateDigest:s.stateDigest};
+    }
+    await assertGenesisPrefix(this.archive,this.prefix(),null,true);
+    const fields=['cygnus.v2-vault-history.v1',this.namespace,0,null,input.stateDigest,identity],digest=await this.sign(fields),body=JSON.stringify([...fields,digest]);
+    s={revision:0,digest,stateDigest:input.stateDigest,body,pending:null};
+    await assertGenesisPrefix(this.archive,this.prefix(),null,true);
+    this.storage.transactionSync(()=>{if(this.state()) fail('migration genesis changed');this.storage.sql.exec('INSERT INTO v2_vault_authority VALUES (1,?)',JSON.stringify(s));});
+    await this.createExact(0,body);await assertGenesisPrefix(this.archive,this.prefix(),{key:this.path(0),body},false);await this.migrationProof.assertBound(bound);await this.stable(s);
     return {revision:0,digest,stateDigest:input.stateDigest};
   }
   // Verifies the current event and detects an immediate successor; this does

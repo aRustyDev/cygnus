@@ -1,3 +1,4 @@
+import {stubMigrationImports} from './migration-test-imports.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -12,7 +13,7 @@ test('real workerd RPC cannot call the v2 Vault mutation guard or private method
     .replace("import { captureMigrationRows, vaultMigrationSchema } from '../../shared/migration-inventory-schema';", 'function captureMigrationRows(){throw Error("unused");} const vaultMigrationSchema=[];')
     .replace('export default class KvWorker', 'class KvWorker')
     .replaceAll('export class ', 'class ').replace('export const VAULT_SCHEMA', 'const VAULT_SCHEMA');
-  const v2 = transpile(await readFile(new URL('../services/kv-v2/src/index.ts', import.meta.url), 'utf8'))
+  const v2 = transpile(stubMigrationImports(await readFile(new URL('../services/kv-v2/src/index.ts', import.meta.url), 'utf8')))
     .replace("import { WorkerEntrypoint } from 'cloudflare:workers';", '')
     .replace("import { Vault, VAULT_SCHEMA } from '../../kv/src/index';", '').replace("import { signSecret, verifySecret } from '../../shared/integrity';", '').replace('export default class KVWorkerV2', 'class KVWorkerV2').replaceAll('fail(', 'failV2(');
   const script = `import {DurableObject, WorkerEntrypoint} from 'cloudflare:workers';\n${base}\n${v2}\nexport default { fetch(){return new Response('ok')} };`;

@@ -1,6 +1,9 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { Vault, VAULT_SCHEMA } from '../../kv/src/index';
 import { signSecret, verifySecret } from '../../shared/integrity';
+import { targetIdentity, migrationBundleDigest, assertGenesisPrefix, type MigrationInput, type BoundMigrationProof } from '../../shared/v2-migration-target';
+import { vaultMigrationSchema, validateMigrationRows } from '../../shared/migration-inventory-schema';
+import { reconcileLegacySource, validateTargetIdentifiers } from '../../ledger-v2/src/reconcile-source';
 
 type Admission = { id: string; kind: string; epoch: number; capability: string };
 type Identity = Omit<Admission, 'epoch'>;
@@ -17,12 +20,16 @@ type MutationKind = 'preparePublication'|'completePublication'|'prepareDeletion'
 type LedgerFn<K extends keyof LegacyLedger> = LegacyLedger[K] extends (input: infer I) => infer R ? (input: I & {admission: Admission} & (K extends MutationKind ? {expectedRevision:number;intentDigest:string} : object)) => R : never;
 type V2Ledger = { [K in Exclude<keyof LegacyLedger,'begin'|'finish'|'status'>]: LedgerFn<K> } & { assertNeverIssued(input: {admission:Admission;path:string;jobId:string;version:number}): Promise<void>; nextRevision(input: {admission:Admission}): Promise<number>; verifyCommittedBatch(input: {admission:Admission;intents:Array<{revision:number;step:string;intentDigest:string}>}): Promise<void>; fenceNeverIssued(input: {admission:Admission;path:string;jobId:string;version:number;expectedRevision:number;intentDigest:string}): Promise<void>; reconcile(input: {admission:Admission;expectedRevision:number;step:string;intentDigest:string}): Promise<void>; fenceAbsent(input: {admission:Admission;expectedRevision:number;step:string;intentDigest:string;jobId:string}): Promise<void> };
 type ExtraEnv = { V2_VAULT_RECEIPT_SIGNING_KEY: string; V2_ISSUER_RECONCILE_PROOF: {assertReconcile(input:Admission):Promise<void>}; V2_VAULT_RECONCILE_PROOF: {assertReconcile(input:Admission):Promise<void>}; V2_LEDGER: V2Ledger; V2_VAULT_NAMESPACE: string; V2_VAULT_STATE_KEY: string; V2_VAULT_ADMISSIONS: VaultAdmissions; V2_ISSUER_PROOF: { assertEpoch(input: Admission): Promise<void> };
+  V2_MIGRATION_PROOF?:BoundMigrationProof; V2_VAULT_MIGRATION_ARCHIVE?:R2Bucket;
   V2_VAULT_HISTORY: {
+    assertEmptyReady(input:{proof:string}):Promise<void>;
     current(): Promise<{ revision:number; digest:string; stateDigest:string }>;
     assertRecoveryReady(input:{admission:Admission;proof:string}):Promise<void>;
     bootstrap(input: { stateDigest:string; admission:Admission }): Promise<{revision:number;digest:string;stateDigest:string}>;
     record(input: { revision:number; previousDigest:string; stateDigest:string; admission:Admission }): Promise<{revision:number;digest:string;stateDigest:string}>;
     recordReconcile(input: {revision:number;previousDigest:string;stateDigest:string;admission:Admission;proof:string}): Promise<{revision:number;digest:string;stateDigest:string}>;
+    assertMigrationReady?(input:MigrationInput & {proof:string;stateDigest:string|null}):Promise<void>;
+    bootstrapMigration?(input:MigrationInput & {stateDigest:string;proof:string}):Promise<{revision:number;digest:string;stateDigest:string}>;
   };
 };
 type LocalAdmission = Identity & { epoch: number | null; phase: 'beginning' | 'active' | 'finishing' };
@@ -85,6 +92,7 @@ export class VaultV2 extends Vault {
         'CREATE TABLE v2_write_intents (singleton INTEGER PRIMARY KEY CHECK(singleton=1), admission_id TEXT NOT NULL, path TEXT NOT NULL, operation_id TEXT NOT NULL, cas INTEGER, digest TEXT NOT NULL, previous_revision INTEGER NOT NULL, previous_digest TEXT NOT NULL, tag TEXT NOT NULL)',
         'CREATE TABLE v2_vault_head (singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL, digest TEXT NOT NULL, state_digest TEXT NOT NULL, dirty INTEGER NOT NULL)',
         'CREATE TABLE v2_vault_commit_intents (singleton INTEGER PRIMARY KEY CHECK(singleton=1), admission_id TEXT NOT NULL, previous_revision INTEGER NOT NULL, previous_digest TEXT NOT NULL, state_digest TEXT NOT NULL, intents_commitment TEXT NOT NULL)',
+        'CREATE TABLE v2_migration_intent (singleton INTEGER PRIMARY KEY CHECK(singleton=1), lease_id TEXT NOT NULL, lease_epoch INTEGER NOT NULL, verifier TEXT NOT NULL, bundle_digest TEXT NOT NULL, phase TEXT NOT NULL, state_digest TEXT, authority_digest TEXT)',
         'CREATE TABLE v2_capacity_reservations (path TEXT PRIMARY KEY, job_id TEXT UNIQUE NOT NULL, version INTEGER NOT NULL, remaining INTEGER NOT NULL)',
         'CREATE TABLE v2_cancel_intents (singleton INTEGER PRIMARY KEY CHECK(singleton=1), path TEXT NOT NULL, job_id TEXT NOT NULL, version INTEGER NOT NULL, ledger_revision INTEGER NOT NULL)',
         'CREATE TABLE v2_ledger_intents (admission_id TEXT NOT NULL, revision INTEGER NOT NULL, step TEXT NOT NULL, operation_id TEXT NOT NULL, intent_digest TEXT NOT NULL, phase TEXT NOT NULL, PRIMARY KEY(admission_id,revision))',
@@ -173,7 +181,7 @@ export class VaultV2 extends Vault {
     return 'hmac-sha256:v2:'+Array.from(new Uint8Array(sig),x=>x.toString(16).padStart(2,'0')).join('');
   }
   #empty(): boolean {
-    for (const table of ['paths','versions','pending','audit_outbox','operations','stage_attempts','rotation_receipts','publication_outbox','deletion_outbox','quarantined_paths','v2_capacity_reservations','v2_cancel_intents','v2_ledger_intents','v2_issuer_receipt_intents','v2_issuer_receipt_absences','v2_vault_commit_intents','v2_write_intents']) {
+    for (const table of ['paths','versions','pending','audit_outbox','operations','stage_attempts','rotation_receipts','publication_outbox','deletion_outbox','quarantined_paths','v2_capacity_reservations','v2_cancel_intents','v2_ledger_intents','v2_issuer_receipt_intents','v2_issuer_receipt_absences','v2_vault_commit_intents','v2_write_intents','v2_migration_intent']) {
       if (this.ctx.storage.sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).toArray().length) return false;
     }
     return true;
@@ -190,7 +198,96 @@ export class VaultV2 extends Vault {
   }
   /** Initializing nonempty legacy state requires a separate authenticated migration. */
   async bootstrapEmpty(): Promise<void> {
+    if (this.#issuerInFlight || this.#inFlight || this.#local()) fail('admission requires reconciliation');
+    const proof=await this.#signRecoveryProof(['cygnus.v2-vault-empty-ready.v1',this.#env().V2_VAULT_NAMESPACE]);
+    await this.#env().V2_VAULT_HISTORY.assertEmptyReady({proof});
     await this.guardMutation('v2-bootstrap', async () => {});
+  }
+  /** Private maintenance-only import. It never releases the migration lease. */
+  async bootstrapMigration(input:MigrationInput):Promise<{imported:true;activationAuthorized:false}> {
+    if (this.#inFlight || this.#issuerInFlight || this.#settling || this.#local()) fail('migration requires a drained target');
+    this.#inFlight=true;
+    try {
+      const env=this.#env(), proofService=env.V2_MIGRATION_PROOF, archive=env.V2_VAULT_MIGRATION_ARCHIVE, history=env.V2_VAULT_HISTORY;
+      if (!proofService || !archive || !history.assertMigrationReady || !history.bootstrapMigration || !input?.lease || !input.bundle || input.bundle.fields?.names?.targetVaultNamespace!==env.V2_VAULT_NAMESPACE || await targetIdentity('vault',this.ctx.id.toString())!==env.V2_VAULT_NAMESPACE) fail('migration unavailable');
+      const bundleDigest=await migrationBundleDigest(input.bundle), lease=input.lease;
+      await proofService.assertBound(input);
+      const reconciled=reconcileLegacySource(input.bundle);
+      validateTargetIdentifiers(input.bundle);
+      if (reconciled.unresolvedAttempts || reconciled.quarantines) fail('unresolved migration state');
+      let parsed:unknown;try{parsed=JSON.parse(input.bundle.vaultSnapshot);}catch{return fail('invalid migration inventory');}
+      if (!Array.isArray(parsed) || parsed.length!==2 || parsed[0]!=='cygnus.v2-vault-state.v1') fail('invalid migration inventory');
+      validateMigrationRows(parsed[1],vaultMigrationSchema);
+      const data=parsed[1] as Array<[string,Array<Record<string,unknown>>]>;
+      if (data.some(([name,rows])=>['pending','audit_outbox','publication_outbox','deletion_outbox','quarantined_paths'].includes(name) && rows.length)) fail('unresolved migration state');
+      const count=data.reduce((sum,[,rows])=>sum+rows.length,0);
+      if (!Number.isSafeInteger(count) || count>10_000 || data.some(([,rows])=>rows.some(row=>new TextEncoder().encode(JSON.stringify(row)).byteLength>16_384))) fail('migration exceeds vault capacity');
+      const table=(name:string)=>data.find(([key])=>key===name)?.[1] ?? [];
+      // Check the destination integrity key and currently visible 1Password
+      // items before changing local state. Values never enter the snapshot.
+      for (const row of table('versions')) {
+        const item=await this.env.ADAPTER.readVersion({itemId:row.item_id as string});
+        if (!await verifySecret(this.env.INTEGRITY_KEY,row.path as string,item.data,row.digest as string,row.version as number,row.item_id as string)) fail('migration item integrity differs');
+        const op=table('operations').find(x=>x.path===row.path && x.version===row.version);
+        const receipt=op && table('rotation_receipts').find(x=>x.operation_id===op.operation_id && x.path===row.path && x.version===row.version);
+        if (receipt && !await verifySecret(this.env.INTEGRITY_KEY,row.path as string,item.data,receipt.digest as string,row.version as number,`rotation-receipt:${receipt.operation_id}`)) fail('migration receipt integrity differs');
+      }
+      const raw=Uint8Array.from(atob(env.V2_VAULT_STATE_KEY),c=>c.charCodeAt(0));
+      const key=await crypto.subtle.importKey('raw',raw,{name:'HMAC',hash:'SHA-256'},false,['sign']);
+      const ver=await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(JSON.stringify(['cygnus.v2-vault-migration-lease.v1',env.V2_VAULT_NAMESPACE,lease.id,lease.epoch,lease.capability,bundleDigest])));
+      const verifier='hmac-sha256:v2:'+Array.from(new Uint8Array(ver),x=>x.toString(16).padStart(2,'0')).join('');
+      const sql=this.ctx.storage.sql;
+      const marker=()=>sql.exec<{lease_id:string;lease_epoch:number;verifier:string;bundle_digest:string;phase:string;state_digest:string|null;authority_digest:string|null}>('SELECT lease_id,lease_epoch,verifier,bundle_digest,phase,state_digest,authority_digest FROM v2_migration_intent WHERE singleton=1').toArray()[0];
+      let current=marker();
+      if (current && (current.lease_id!==lease.id || current.lease_epoch!==lease.epoch || current.verifier!==verifier || current.bundle_digest!==bundleDigest || !['installed','complete'].includes(current.phase))) fail('migration intent differs');
+      const expectedDigest=current ? await this.#stateDigest() : null;
+      if (current?.state_digest!==null && current?.state_digest!==undefined && current.state_digest!==expectedDigest) fail('migration state differs');
+      const archiveKey=`v2-vault-migration/${encodeURIComponent(input.bundle.fields.names.migrationId)}/source.json`;
+      const body=JSON.stringify(['cygnus.v2-vault-migration-source.v1',env.V2_VAULT_NAMESPACE,bundleDigest,input.bundle.vaultSnapshot]);
+      const exact=async()=>{const object=await archive.get(archiveKey);return !!object && object.size===new TextEncoder().encode(body).byteLength && await object.text()===body;};
+      const archivePrefix=`v2-vault-migration/${encodeURIComponent(input.bundle.fields.names.migrationId)}/`;
+      await assertGenesisPrefix(archive,archivePrefix,current?{key:archiveKey,body}:null,true);
+      const ready=await this.#signRecoveryProof(['cygnus.v2-vault-migration-ready.v1',env.V2_VAULT_NAMESPACE,lease.id,lease.epoch,lease.capability,bundleDigest,expectedDigest]);
+      await history.assertMigrationReady({...input,proof:ready,stateDigest:expectedDigest});
+      if (!current) {
+        if (this.#head() || !this.#empty()) fail('migration requires fresh target');
+        await proofService.assertBound(input);
+        await assertGenesisPrefix(archive,archivePrefix,null,true);
+        this.ctx.storage.transactionSync(()=>{
+          if (this.#head() || !this.#empty()) fail('migration target changed');
+          for (let i=0;i<vaultMigrationSchema.length;i++) {
+            const spec=vaultMigrationSchema[i],rows=data[i][1],columns=spec.columns.map(column=>column.name);
+            for (const row of rows) sql.exec(`INSERT INTO ${spec.name} (${columns.join(',')}) VALUES (${columns.map(()=>'?').join(',')})`,...columns.map(column=>row[column] as SqlStorageValue));
+          }
+          sql.exec("INSERT INTO v2_migration_intent VALUES (1,?,?,?,?, 'installed',NULL,NULL)",lease.id,lease.epoch,verifier,bundleDigest);
+        });
+        current=marker();
+      }
+      if (!current || current.lease_id!==lease.id || current.lease_epoch!==lease.epoch || current.verifier!==verifier || current.bundle_digest!==bundleDigest || !['installed','complete'].includes(current.phase)) fail('migration intent differs');
+      const digest=await this.#stateDigest();
+      if (current.state_digest!==null && current.state_digest!==digest) fail('migration state differs');
+      if (current.phase==='complete') {
+        const h=this.#head(),remote=await history.current();
+        if (!h || h.dirty || h.revision!==0 || h.state_digest!==digest || h.digest!==current.authority_digest || !remote || remote.revision!==0 || remote.digest!==h.digest || remote.stateDigest!==digest || !await exact()) fail('migration genesis differs');
+        await proofService.assertBound(input);return {imported:true,activationAuthorized:false};
+      }
+      if (this.#head()) fail('migration head already exists');
+      sql.exec("UPDATE v2_migration_intent SET state_digest=? WHERE singleton=1 AND phase='installed' AND (state_digest IS NULL OR state_digest=?)",digest,digest);
+      try {await archive.put(archiveKey,body,{onlyIf:new Headers({'If-None-Match':'*'})});} catch { /* Require exact readback. */ }
+      if (!await exact()) fail('migration archive unavailable or differs');
+      await assertGenesisPrefix(archive,archivePrefix,{key:archiveKey,body},false);
+      const signature=await this.#signRecoveryProof(['cygnus.v2-vault-migration-genesis.v1',env.V2_VAULT_NAMESPACE,lease.id,lease.epoch,lease.capability,bundleDigest,digest]);
+      const genesis=await history.bootstrapMigration({...input,stateDigest:digest,proof:signature});
+      await proofService.assertBound(input);
+      await assertGenesisPrefix(archive,archivePrefix,{key:archiveKey,body},false);
+      if (!genesis || genesis.revision!==0 || genesis.stateDigest!==digest || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(genesis.digest) || digest!==await this.#stateDigest()) fail('migration authority differs');
+      this.ctx.storage.transactionSync(()=>{
+        const m=marker();if (!m || m.phase!=='installed' || m.state_digest!==digest || m.bundle_digest!==bundleDigest || m.verifier!==verifier || this.#head()) fail('migration intent changed');
+        sql.exec('INSERT INTO v2_vault_head VALUES (1,0,?,?,0)',genesis.digest,digest);
+        sql.exec("UPDATE v2_migration_intent SET phase='complete',authority_digest=? WHERE singleton=1",genesis.digest);
+      });
+      return {imported:true,activationAuthorized:false};
+    } finally {this.#inFlight=false;}
   }
   // Count all metadata before starting any external mutation. Each supported
   // operation reserves a conservative worst-case number of additional rows;
@@ -369,9 +466,15 @@ export class VaultV2 extends Vault {
       await this.#env().V2_VAULT_ADMISSIONS.assertEpoch(admission);
       const history=this.#env().V2_VAULT_HISTORY;
       if (kind==='v2-bootstrap') {
-        if (this.#head()) { await this.#finish(admission); fail('already bootstrapped'); }
-        if (!this.#empty()) fail('bootstrap requires empty vault');
-        const stateDigest=await this.#stateDigest();
+        let stateDigest:string;
+        try {
+          if (this.#head()) fail('already bootstrapped');
+          if (!this.#empty()) fail('bootstrap requires empty vault');
+          const proof=await this.#signRecoveryProof(['cygnus.v2-vault-empty-ready.v1',this.#env().V2_VAULT_NAMESPACE]);
+          await history.assertEmptyReady({proof});
+          await this.#env().V2_VAULT_ADMISSIONS.assertEpoch(admission);
+          stateDigest=await this.#stateDigest();
+        } catch (error) { await this.#finish(admission); throw error; }
         const genesis=await history.bootstrap({stateDigest,admission});
         if (!genesis || genesis.revision!==0 || genesis.stateDigest!==stateDigest || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(genesis.digest)) fail('genesis differs');
         await this.#env().V2_VAULT_ADMISSIONS.assertEpoch(admission);
@@ -919,6 +1022,13 @@ export class VaultV2 extends Vault {
 }
 
 type ProofEnv = { VAULT: DurableObjectNamespace<VaultV2> };
+/** These entrypoints must be bound exclusively to the private migration services. */
+export class VaultIdentityV2 extends WorkerEntrypoint<ProofEnv> {
+  targetIdentity() { return targetIdentity('vault',this.env.VAULT.idFromName('default').toString()); }
+}
+export class VaultMigrationTargetV2 extends WorkerEntrypoint<ProofEnv> {
+  bootstrapMigration(input:MigrationInput) { return this.env.VAULT.getByName('default').bootstrapMigration(input); }
+}
 /** Bind only to the issuer Scheduler proof path, never to clients. */
 export class IssuerReservationProof extends WorkerEntrypoint<ProofEnv> {
   assertReservation(input: { admission: Admission; path: string; operationId: string; version: number }): Promise<void> {

@@ -183,3 +183,30 @@ export function planLegacyLedgerImport(input:{operationsSnapshot:string;operatio
     quarantines: rows(ops,'quarantined_targets').map(x=>({path:x.path,job_id:x.job_id,account_id:x.account_id,token_id:x.token_id})),
   };
 }
+
+/** Reject metadata that the target RPCs cannot address without renaming it. */
+export function validateTargetIdentifiers(input:{operationsSnapshot:string;vaultSnapshot:string}):void {
+  const ops=parseTables(input.operationsSnapshot,'cygnus.v1-ledger-inventory.v1');
+  const vault=parseTables(input.vaultSnapshot,'cygnus.v2-vault-state.v1');
+  const path=(value:unknown):boolean=>{
+    if(typeof value!=='string' || !value || value.length>512 || value.split('/').some(x=>!x || x==='.' || x==='..' || x.includes('\\') || /[\x00-\x1f]/.test(x))) return false;
+    try {encodeURIComponent(value);return true;} catch {return false;}
+  };
+  const id=(value:unknown,max=128):boolean=>typeof value==='string' && value.length<=max && /^[A-Za-z0-9-]+$/.test(value);
+  const text=(value:unknown):boolean=>typeof value==='string' && !!value && value.length<=512;
+  for(const [name,data] of [...vault,...ops]) {
+    // Only these tables are installed. Unrelated source maintenance records
+    // are rejected or authenticated separately by reconcileLegacySource.
+    if(!['paths','versions','operations','stage_attempts','rotation_receipts','vault_publications','vault_deletions','issuer_attempts'].includes(name)) continue;
+    for(const row of data) {
+      if ('path' in row && !path(row.path)) fail('target path unavailable');
+      if ('operation_id' in row && !id(row.operation_id)) fail('target operation ID unavailable');
+      if ('job_id' in row && !id(row.job_id,121)) fail('target issuer ID unavailable');
+      if ('item_id' in row && !text(row.item_id)) fail('target item ID unavailable');
+      if ('admission_id' in row && !text(row.admission_id)) fail('target admission ID unavailable');
+      if ('account_id' in row && (typeof row.account_id!=='string' || !/^[0-9a-f]{32}$/.test(row.account_id))) fail('target issuer account unavailable');
+      if ('token_id' in row && (typeof row.token_id!=='string' || !/^[0-9a-f-]{36}$/.test(row.token_id))) fail('target issuer token unavailable');
+      if (name==='paths' && row.managed===1 && (typeof row.path!=='string' || !/^[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/.test(row.path))) fail('target managed path unavailable');
+    }
+  }
+}

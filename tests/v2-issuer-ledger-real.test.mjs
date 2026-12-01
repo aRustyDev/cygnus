@@ -1,9 +1,10 @@
+import {migrationImports} from './migration-test-imports.mjs';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {readFile} from 'node:fs/promises';
 import ts from 'typescript';
-async function load(path){const source=await readFile(new URL(path,import.meta.url),'utf8');const js=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;return import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);}
+async function load(path){const source=await readFile(new URL(path,import.meta.url),'utf8');const js=ts.transpileModule(migrationImports(source),{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;return import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);}
 const {V2OperationsControl}=await load('../services/shared/v2-operations-control.ts');
 const {V2LedgerAuthority}=await load('../services/ledger-v2/src/history-authority.ts');
 const {V2Ledger}=await load('../services/ledger-v2/src/ledger.ts');
