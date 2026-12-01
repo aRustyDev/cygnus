@@ -152,7 +152,9 @@ export class V2Ledger {
   }
   async #archive(revision: number, digest: string): Promise<void> {
     const body=this.#archiveBody(revision,digest);
-    try { await this.archive.put(this.#archiveKey(revision),body,{onlyIf:new Headers({'If-None-Match':'*'})}); } catch { /* Verify exact write after an ambiguous acknowledgement. */ }
+    // A thrown PUT can still be in flight even if a matching object appears.
+    // Leave the caller's writer registered rather than declaring it drained.
+    try { await this.archive.put(this.#archiveKey(revision),body,{onlyIf:new Headers({'If-None-Match':'*'})}); } catch { fail('snapshot archive write outcome unknown'); }
     if (!await this.#exact(revision,body)) fail('snapshot archive unavailable or differs');
   }
   async #stable(admission: Admission): Promise<Head> {

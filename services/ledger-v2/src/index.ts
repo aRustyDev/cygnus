@@ -35,6 +35,7 @@ type HistoryEnv = {HISTORY_RPC_KEY:string;
 type LedgerEnv = Keys & {
   LEDGER:DurableObjectNamespace<LedgerStateV2>; LEDGER_HISTORY:{invoke(input:Rpc):Promise<unknown>};
   NAMESPACE:string; STATE_KEY:string; PROOF_PRIVATE_KEY:string; ARCHIVE:R2Bucket; VAULT_PROOF:Proof; ISSUER_PROOF:Proof; MIGRATION_PROOF:BoundMigrationProof;
+  ISSUER_WRITER_FENCE:{begin(input:{admission:Admission;writerId:string;writerCapability:string;method:string}):Promise<void>;complete(input:{admission:Admission;writerId:string;writerCapability:string;method:string}):Promise<void>};
 };
 
 /** Independently deployed, separately administered history and archive. */
@@ -45,6 +46,7 @@ export class LedgerHistoryV2 extends DurableObject<HistoryEnv> {
     this.#authority=new V2LedgerAuthority(ctx.storage,env.HISTORY_ARCHIVE,gate(env.VAULT_PROOF,env.ISSUER_PROOF),env.NAMESPACE,env.HISTORY_KEY,env.PROOF_PUBLIC_KEY,env.MIGRATION_PROOF);
   }
   async invoke(rpc:Rpc):Promise<unknown>{
+    rpc=structuredClone(rpc);
     if (!rpc || rpc.role!=='history' || this.env.HISTORY_RPC_KEY===this.env.HISTORY_KEY || !roles.history.includes(rpc.method) || !await verifyMac(this.env.HISTORY_RPC_KEY,rpc)) throw Error('history RPC authentication failed');
     const method=this.#authority[rpc.method as keyof V2LedgerAuthority] as (input:unknown)=>Promise<unknown>;
     return method.call(this.#authority,rpc.input);
@@ -74,6 +76,7 @@ export class LedgerStateV2 extends DurableObject<LedgerEnv> {
     this.#ledger=new V2Ledger(ctx.storage,gate(env.VAULT_PROOF,env.ISSUER_PROOF),historyClient(env),env.ARCHIVE,env.NAMESPACE,env.STATE_KEY,env.PROOF_PRIVATE_KEY,{proof:env.MIGRATION_PROOF,actualTargetIdentity:()=>targetIdentity('ledger',ctx.id.toString())});
   }
   async invoke(rpc:Rpc):Promise<unknown>{
+    rpc=structuredClone(rpc);
     if (!rpc || rpc.role==='history' || !(rpc.role in roles) || !roles[rpc.role].includes(rpc.method)) throw Error('ledger RPC unavailable');
     const keys=Object.values(roleKeys).map(name=>this.env[name]);
     if (keys.some(key=>!validKey(key) || key===this.env.STATE_KEY) || new Set(keys).size!==keys.length || !await verifyMac(this.env[roleKeys[rpc.role]],rpc)) throw Error('ledger RPC authentication failed');
@@ -83,7 +86,17 @@ export class LedgerStateV2 extends DurableObject<LedgerEnv> {
       if (!admission || admission.kind!==(issuer?'issuer-v2-dispatch':'vault-v2-mutation') || (issuer && (!admission.id.startsWith('issuer:') || (value?.jobId!==undefined && admission.id!==`issuer:${value.jobId}`)))) throw Error('ledger RPC admission differs');
     }
     const method=this.#ledger[rpc.method as keyof V2Ledger] as (input:unknown)=>Promise<unknown>;
-    return method.call(this.#ledger,rpc.input);
+    const issuerMutation=rpc.role==='issuer' && ['reserveIssuerCapacity','claimIssue','recordReceipt','completeIssue'].includes(rpc.method);
+    if(!issuerMutation)return method.call(this.#ledger,rpc.input);
+    const a=(rpc.input as {admission:Admission}).admission,writerId=crypto.randomUUID(),random=crypto.getRandomValues(new Uint8Array(32));
+    const writerCapability='cap:v1:'+Array.from(random,v=>v.toString(16).padStart(2,'0')).join('');
+    const request={admission:a,writerId,writerCapability,method:rpc.method};
+    // A lost registration or mutation result stays outstanding. Only a fully
+    // returned ledger mutation may close its registered writer.
+    await this.env.ISSUER_WRITER_FENCE.begin(request);
+    const result=await method.call(this.#ledger,rpc.input);
+    await this.env.ISSUER_WRITER_FENCE.complete(request);
+    return result;
   }
 }
 export class LedgerIdentityV2 extends WorkerEntrypoint<LedgerEnv> {

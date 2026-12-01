@@ -53,7 +53,9 @@ export class V2LedgerAuthority {
     this.same(s);
   }
   private async createExact(revision: number, body: string): Promise<void> {
-    try { await this.archive.put(this.path(revision), body, { onlyIf: new Headers({ 'If-None-Match': '*' }) }); } catch { /* Confirm the exact object below. */ }
+    // Matching readback cannot prove a rejected PUT has stopped.  Keep the
+    // upstream registered writer unresolved until separate reconciliation.
+    try { await this.archive.put(this.path(revision), body, { onlyIf: new Headers({ 'If-None-Match': '*' }) }); } catch { fail('journal write outcome unknown'); }
     if (!await this.exact(this.path(revision), body)) fail('journal write unavailable or differs');
   }
   private async admissionVerifier(admission: LedgerAdmission): Promise<AdmissionVerifier> {

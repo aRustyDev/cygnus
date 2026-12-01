@@ -8,6 +8,7 @@ export default defineConfig({ worker: {
     LEDGER_HISTORY: bindings.worker({ worker: 'cygnus-v2-ledger-history-unconfigured', exportName: 'LedgerHistoryWriterV2' }),
     VAULT_PROOF: bindings.worker({ worker: 'cygnus-v2-control-unconfigured', exportName: 'V2VaultProof' }),
     ISSUER_PROOF: bindings.worker({ worker: 'cygnus-v2-control-unconfigured', exportName: 'V2IssuerProof' }),
+    ISSUER_WRITER_FENCE:bindings.worker({worker:'cygnus-ledger-writer-fence-unconfigured',exportName:'LedgerWriterFenceMutation'}),
     MIGRATION_PROOF: bindings.worker({ worker: 'cygnus-v2-migration-lease-unconfigured', exportName: 'V2MigrationImportProof' }),
     ARCHIVE: bindings.r2({ name: 'cygnus-v2-ledger-migration-unconfigured' }),
     NAMESPACE: bindings.text(''), STATE_KEY: bindings.secret(), PROOF_PRIVATE_KEY: bindings.secret(),

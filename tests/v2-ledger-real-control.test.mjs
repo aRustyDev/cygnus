@@ -291,3 +291,30 @@ test('ordinary ledger and authority genesis reject unexplained or truncated arch
  const proof='ecdsa-p256-sha256:'+Buffer.from(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},pair.privateKey,new TextEncoder().encode(JSON.stringify(proofFields)))).toString('hex');
  await assert.rejects(authority.bootstrapReconcile({stateDigest:proofFields[2],admission,proof}),/archive prefix/);
 });
+
+// Real Ledger and history-authority classes with the same begin/complete order
+// used by LedgerStateV2.invoke. The independent archive deliberately exposes
+// the expected object while the rejected conditional request is still delayed.
+globalThis.LedgerWriterFenceTestBase=class{constructor(ctx,env){this.ctx=ctx;this.env=env;}};
+const fenceSource=(await readFile(new URL('../services/ledger-writer-fence/src/index.ts',import.meta.url),'utf8')).replace("import {DurableObject,WorkerEntrypoint} from 'cloudflare:workers';",'const DurableObject=globalThis.LedgerWriterFenceTestBase,WorkerEntrypoint=globalThis.LedgerWriterFenceTestBase;');
+const fenceJs=ts.transpileModule(fenceSource,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;
+const {LedgerWriterFence}=await import(`data:text/javascript;base64,${Buffer.from(fenceJs).toString('base64')}`);
+for(const targetName of ['ledger snapshot','history event'])test(`rejected ${targetName} PUT remains fenced despite matching readback and a late request`,async()=>{
+ const cStore=storage(),cArchive=bucket(),schedulerHistory={async current(){return {revision:1,digest:tag,anchorId:'anchor',restoreAuthorized:false};}};
+ const control=new V2OperationsControl(cStore,cArchive,schedulerHistory,{controlId:'control',targetNamespace:namespace,historyKey:controlKey,admissionKey});await control.bootstrap();await activate(control,cStore,cArchive);
+ const gate={async assertEpoch(a){return a.kind==='vault-v2-mutation'?control.assertVault(a):control.assertIssuer(a);},async assertReconcile(a){return a.kind==='vault-v2-mutation'?control.assertVaultReconcile(a):control.assertIssuerReconcile(a);}};
+ const authorityStore=storage(),authorityArchive=bucket(),authority=new V2LedgerAuthority(authorityStore,authorityArchive,gate,namespace,historyKey,publicKey),ledgerStore=storage(),ledgerArchive=bucket(),ledger=exactLedger(new V2Ledger(ledgerStore,gate,authority,ledgerArchive,namespace,stateKey,privateKey));
+ const vault=await control.beginVault({id:'v',kind:'vault-v2-mutation',capability:'cap:v1:'+'b'.repeat(64)});await ledger.bootstrapEmpty(vault);await control.finishVault(vault);
+ const issuer=await control.beginIssuer({id:'issuer:job',kind:'issuer-v2-dispatch',capability:'cap:v1:'+'c'.repeat(64)}),base={jobId:'job',path:'path',version:1,accountId:'a'.repeat(32),serviceTokenId:'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',admission:issuer};
+ await reserve(ledger,base);const claim=await claimArgs(ledger,base);
+ let saved;const fenceStorage={async get(){return structuredClone(saved);},async put(_k,v){saved=structuredClone(v);}},fenceArchive=bucket();
+ const fenceEnv={FENCE_ENABLED:'true',FENCE_NAMESPACE:'sha256:'+'d'.repeat(64),FENCE_KEY:Buffer.alloc(32,44).toString('base64'),FENCE_ARCHIVE:fenceArchive,FENCE:{idFromName:()=>({toString:()=> 'fence-id'})},ISSUER_PROOF:{assertEpoch:a=>control.assertIssuer(a)}};
+ const fence=new LedgerWriterFence({id:{toString:()=> 'fence-id'},storage:fenceStorage},fenceEnv),writer={admission:issuer,writerId:'22222222-2222-4222-8222-222222222222',writerCapability:'cap:v1:'+'e'.repeat(64),method:'claimIssue'};
+ const target=targetName==='ledger snapshot'?ledgerArchive:authorityArchive,put=target.put;let release,late;const waiting=new Promise(r=>release=r);
+ target.put=async(k,v,o)=>{if(k.endsWith('0000000000000002.json')){target.objects.set(k,v);late=(async()=>{await waiting;return put(k,v,o);})();throw Error('PUT response unknown');}return put(k,v,o);};
+ const guarded=async()=>{await fence.begin(writer);const value=await ledger.claimIssue(claim);await fence.complete(writer);return value;};
+ await assert.rejects(guarded(),/write outcome unknown/);assert.ok(late);assert.ok([...target.objects.keys()].some(k=>k.endsWith('0000000000000002.json')));
+ await assert.rejects(fence.seal({admission:issuer}));assert.equal(saved.writers.length,1);
+ release();await late;await assert.rejects(fence.seal({admission:issuer}));assert.equal(saved.writers.length,1);
+ assert.equal(ledgerStore.sql.exec('SELECT dirty FROM ledger_head WHERE id=1').one().dirty,1);
+});
