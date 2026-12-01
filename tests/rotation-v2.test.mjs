@@ -10,6 +10,8 @@ const url = code => `data:text/javascript;base64,${Buffer.from(code).toString('b
 const codecUrl = url(await load('../services/shared/scheduler-history-v2.ts'));
 const receiptUrl = url(await load('../services/shared/scheduler-history-receipt.ts'));
 const indexProofUrl=url(await load('../services/shared/scheduler-index-proof.ts'));
+const finalIndexCode=(await load('../services/shared/scheduler-index-closure.ts')).replace("'./scheduler-index-proof'",`'${indexProofUrl}'`).replace("'./scheduler-history-receipt'",`'${receiptUrl}'`);
+const {verifyFinalIndex}=await import(url(finalIndexCode));
 const replayReceiptUrl=url((await load('../services/shared/v2-replay-receipt.ts')).replace("'./scheduler-history-v2'",`'${codecUrl}'`));
 const targetUrl = url((await load('../services/shared/scheduler-history-target.ts')).replace("'./scheduler-history-v2'", `'${codecUrl}'`).replace("'./scheduler-history-receipt'", `'${receiptUrl}'`));
 globalThis.V2TestBase = class { constructor(ctx, env) { this.ctx = ctx; this.env = env; } };
@@ -1291,6 +1293,63 @@ test('independent target lock survives lost acknowledgment and source rollback',
       successorEnv.LINK.complete=async ({postProof})=>{assert.equal(postProof,diagnostic);return {completed:true,postDigest:'hmac-sha256:v2:'+'9'.repeat(64),activationAuthorized:false};};
       assert.deepEqual(await actual.completePreparedIndex(apply),{completed:true,activationAuthorized:false});
       const completed=JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state);assert.equal(completed.historyGuard,undefined);assert.deepEqual(completed.indexPredecessor,{id:first.id,postDigest:'hmac-sha256:v2:'+'9'.repeat(64)});
+      // The historical capture remains readable only with the exact retained signed proof,
+      // after the Scheduler guard has been cleared and the live observation is unavailable.
+      let capturedOffset=0,capturedCommitment=null;const captured=[];
+      do {const page=await post().capturedPage({id:first.id,offset:capturedOffset,commitment:capturedCommitment,proof:diagnostic});captured.push(Buffer.from(page.data,'base64'));capturedOffset=page.next;capturedCommitment=page.commitment;} while(capturedOffset!==null);
+      const capturedBody=Buffer.concat(captured).toString('utf8'),observationKey=await crypto.subtle.importKey('raw',Buffer.from(postEnv.INDEX_OBSERVATION_KEY,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+      const actualCommitment='hmac-sha256:v2:'+Buffer.from(await crypto.subtle.sign('HMAC',observationKey,new TextEncoder().encode(JSON.stringify(['cygnus.scheduler.index-observation.commitment.v1',capturedBody])))).toString('hex');
+      assert.equal(actualCommitment,proof[5]);assert.equal(JSON.parse(capturedBody)[3].historyGuard.id,first.id);
+      const captureInput={id:first.id,offset:0,commitment:null,proof:diagnostic};
+      await assert.rejects(post().capturedPage({...captureInput,proof:diagnostic.replace(first.id,crypto.randomUUID())}),/index poststate unavailable/);
+      await assert.rejects(post().capturedPage({...captureInput,offset:1}),/index poststate unavailable/);
+      const pageKey=`v2-index-poststate/${'c'.repeat(64)}/${first.id}/page-00000000.json`,pageBody=postObjects.get(pageKey);postObjects.delete(pageKey);
+      await assert.rejects(post().capturedPage(captureInput),/index poststate unavailable/);postObjects.set(pageKey,pageBody);
+      const row=pdb.prepare('SELECT page FROM post_pages WHERE offset=0').get().page;pdb.prepare('UPDATE post_pages SET page=? WHERE offset=0').run(row+' ');
+      await assert.rejects(post().capturedPage(captureInput),/index poststate unavailable/);pdb.prepare('UPDATE post_pages SET page=? WHERE offset=0').run(row);
+      assert.ok(await post().capturedPage(captureInput));
+      // Synthetic indexed state exercises the local closure fence only. It is
+      // not a source, archive, retirement, or restore authorization proof.
+      const incompleteIndex=f.db.prepare('SELECT state FROM scheduler_target_import').get().state,indexed=JSON.parse(incompleteIndex);
+      const closeId=crypto.randomUUID();f.env.INDEX_CLOSURE_ENABLED='true';
+      await assert.rejects(actual.prepareIndexClosure({id:closeId}),/closure incomplete/);
+      Object.assign(indexed,{phase:'indexed',revision:indexed.config.end,pending:indexed.config.finalCommitment,previous:indexed.config.end===1?null:'hmac-sha256:v2:'+'7'.repeat(64),jobCount:0,cursor:0});
+      f.db.prepare('UPDATE scheduler_target_import SET state=? WHERE id=1').run(JSON.stringify(indexed));
+      const sourceBefore=f.env.MIGRATION_SOURCE_EVIDENCE.observe;let sourceChecks=0;
+      f.env.MIGRATION_SOURCE_EVIDENCE.observe=async()=>{const result=await sourceBefore();if(++sourceChecks===3)f.db.prepare('UPDATE scheduler_target_import SET state=? WHERE id=1').run(JSON.stringify(indexed)+' ');return result;};
+      await assert.rejects(actual.prepareIndexClosure({id:closeId}),/closure changed/);assert.equal(JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state).indexClosure,undefined);
+      f.env.MIGRATION_SOURCE_EVIDENCE.observe=sourceBefore;f.db.prepare('UPDATE scheduler_target_import SET state=? WHERE id=1').run(JSON.stringify(indexed));
+      const finalState=f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state,closed=await actual.prepareIndexClosure({id:closeId});
+      assert.equal(closed.activationAuthorized,false);assert.equal(closed.restoreAuthorized,false);assert.deepEqual(await actual.prepareIndexClosure({id:closeId}),closed);
+      await assert.rejects(actual.prepareIndexClosure({id:crypto.randomUUID()}),/closure differs/);
+      await assert.rejects(actual.prepareIndexGuard({operation:'history-next'}),/closure held/);
+      let off=0,commit=null;const finalPages=[];do{const page=await actual.observeIndexClosurePage({id:closeId,offset:off,commitment:commit});finalPages.push(Buffer.from(page.data,'base64'));off=page.next;commit=page.commitment;assert.equal(page.restoreAuthorized,false);}while(off!==null);
+      const finalBody=Buffer.concat(finalPages).toString('utf8'),finalMac='hmac-sha256:v2:'+Buffer.from(await crypto.subtle.sign('HMAC',observationKey,new TextEncoder().encode(JSON.stringify(['cygnus.scheduler.index-observation.commitment.v1',finalBody])))).toString('hex');assert.equal(finalMac,closed.commitment);
+      // Independent verifier exercise with deliberately synthetic signed test
+      // evidence. It cannot authorize a real migration or restore.
+      const syntheticPost=JSON.parse(capturedBody);syntheticPost[5][0].state=JSON.stringify(indexed);
+      const syntheticBody=JSON.stringify(syntheticPost),fakeFields=proof.slice(0,-1);
+      fakeFields[5]='hmac-sha256:v2:'+Buffer.from(await crypto.subtle.sign('HMAC',observationKey,new TextEncoder().encode(JSON.stringify(['cygnus.scheduler.index-observation.commitment.v1',syntheticBody])))).toString('hex');
+      const fakeProof=JSON.stringify([...fakeFields,'ecdsa-p256-sha256:'+Buffer.from(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},postKey.privateKey,new TextEncoder().encode(JSON.stringify(fakeFields)))).toString('hex')]);
+      const contextSecret=Buffer.alloc(32,44).toString('base64'),contextKey=await crypto.subtle.importKey('raw',Buffer.from(contextSecret,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+      const fakeDigest='hmac-sha256:v2:'+Buffer.from(await crypto.subtle.sign('HMAC',contextKey,new TextEncoder().encode(JSON.stringify(['cygnus.v2-migration.index-poststate.v1',fakeProof])))).toString('hex');
+      const fakeFinal=JSON.parse(syntheticBody);delete fakeFinal[3].historyGuard;fakeFinal[3].indexPredecessor={id:first.id,postDigest:fakeDigest};const fakeFinalBody=JSON.stringify(fakeFinal);
+      const fakeFinalCommitment='hmac-sha256:v2:'+Buffer.from(await crypto.subtle.sign('HMAC',observationKey,new TextEncoder().encode(JSON.stringify(['cygnus.scheduler.index-observation.commitment.v1',fakeFinalBody])))).toString('hex');
+      const expected={sourceNamespace:f.env.MIGRATION_SOURCE,targetNamespace:f.env.MIGRATION_TARGET,migrationId:f.env.MIGRATION_ID,epoch:Number(f.env.MIGRATION_EPOCH),keyId:f.env.MIGRATION_KEY_ID,anchorId:f.env.MIGRATION_ANCHOR_ID,anchorKeyId:f.env.MIGRATION_ANCHOR_KEY_ID,anchorPublicKey:f.env.MIGRATION_ANCHOR_PUBLIC_KEY,receiptKeyId:f.env.MIGRATION_RECEIPT_KEY_ID,receiptPublicKey:f.env.MIGRATION_RECEIPT_PUBLIC_KEY,historyKey:f.env.MIGRATION_HISTORY_KEY};
+      const finalInput={objectId:'c'.repeat(64),predecessorId:first.id,postDigest:fakeDigest,postProof:fakeProof,capturedBody:syntheticBody,finalBody:fakeFinalBody,finalCommitment:fakeFinalCommitment,observationKey:postEnv.INDEX_OBSERVATION_KEY,contextKey:contextSecret,postPublicKey:postPublic,sourceOperationsIdentity:syntheticPost[3].evidence.sourceOperationsIdentity,expected};
+      assert.deepEqual(await verifyFinalIndex(finalInput),{indexVerified:true,predecessor:{id:first.id,postDigest:fakeDigest},finalCommitment:fakeFinalCommitment,currentSourceVerified:false,quiescenceVerified:false,restoreAuthorized:false,activationAuthorized:false});
+      for(const changed of [{postDigest:'hmac-sha256:v2:'+'0'.repeat(64)},{objectId:'d'.repeat(64)},{sourceOperationsIdentity:'sha256:'+'0'.repeat(64)},{finalBody:fakeFinalBody+' '},{capturedBody:syntheticBody+' '},{postProof:fakeProof+' '},{contextKey:finalInput.observationKey}])await assert.rejects(verifyFinalIndex({...finalInput,...changed}));
+      const notIndexed=JSON.parse(syntheticBody);notIndexed[5][0].state=incompleteIndex;const notIndexedBody=JSON.stringify(notIndexed),notIndexedFields=[...fakeFields];
+      notIndexedFields[5]='hmac-sha256:v2:'+Buffer.from(await crypto.subtle.sign('HMAC',observationKey,new TextEncoder().encode(JSON.stringify(['cygnus.scheduler.index-observation.commitment.v1',notIndexedBody])))).toString('hex');
+      const notIndexedProof=JSON.stringify([...notIndexedFields,'ecdsa-p256-sha256:'+Buffer.from(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},postKey.privateKey,new TextEncoder().encode(JSON.stringify(notIndexedFields)))).toString('hex')]);
+      const notIndexedDigest='hmac-sha256:v2:'+Buffer.from(await crypto.subtle.sign('HMAC',contextKey,new TextEncoder().encode(JSON.stringify(['cygnus.v2-migration.index-poststate.v1',notIndexedProof])))).toString('hex');
+      const notIndexedFinal=JSON.parse(notIndexedBody);delete notIndexedFinal[3].historyGuard;notIndexedFinal[3].indexPredecessor={id:first.id,postDigest:notIndexedDigest};const notIndexedFinalBody=JSON.stringify(notIndexedFinal);
+      const notIndexedFinalCommit='hmac-sha256:v2:'+Buffer.from(await crypto.subtle.sign('HMAC',observationKey,new TextEncoder().encode(JSON.stringify(['cygnus.scheduler.index-observation.commitment.v1',notIndexedFinalBody])))).toString('hex');
+      await assert.rejects(verifyFinalIndex({...finalInput,postProof:notIndexedProof,postDigest:notIndexedDigest,capturedBody:notIndexedBody,finalBody:notIndexedFinalBody,finalCommitment:notIndexedFinalCommit}),/final index evidence unavailable/);
+      const alteredClosure=JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state);alteredClosure.indexClosure.tag='hmac-sha256:v2:'+'0'.repeat(64);f.db.prepare('UPDATE v2_scheduler_bootstrap SET state=? WHERE id=1').run(JSON.stringify(alteredClosure));
+      await assert.rejects(actual.observeIndexClosurePage({id:closeId,offset:0,commitment:null}),/closure changed/);
+      delete alteredClosure.indexClosure.id;f.db.prepare('UPDATE v2_scheduler_bootstrap SET state=? WHERE id=1').run(JSON.stringify(alteredClosure));await assert.rejects(actual.prepareIndexGuard({operation:'history-next'}),/closure held/);
+      f.db.prepare('UPDATE v2_scheduler_bootstrap SET state=? WHERE id=1').run(finalState);f.db.prepare('UPDATE scheduler_target_import SET state=? WHERE id=1').run(incompleteIndex);
       const nextGuard=await actual.prepareIndexGuard({operation:'history-next'});assert.notEqual(nextGuard.id,first.id);
       const nextWdb=new DatabaseSync(':memory:'),nextAdb=new DatabaseSync(':memory:'),nextWobjects=new Map(),nextAobjects=new Map();
       const nextStore=db=>({sql:{exec(query,...args){const stmt=db.prepare(query),rows=stmt.columns().length?stmt.all(...args):(stmt.run(...args),[]);return {toArray:()=>rows};}},transactionSync(fn){db.exec('BEGIN');try{const value=fn();db.exec('COMMIT');return value;}catch(e){db.exec('ROLLBACK');throw e;}}});

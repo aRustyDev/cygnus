@@ -19,7 +19,7 @@ function readOnlyArchive(reader:ArchiveReader) {
     list(input:{prefix:string;limit:number}) {return reader.list(input);} };
 }
 type V2Env = BaseEnv & {
-  INDEX_APPLY_ENABLED:string; INDEX_COMPLETION_ENABLED:string; INDEX_POST_PUBLIC_KEY:string;
+  INDEX_APPLY_ENABLED:string; INDEX_COMPLETION_ENABLED:string; INDEX_CLOSURE_ENABLED:string; INDEX_POST_PUBLIC_KEY:string;
   INDEX_SUCCESSOR_CLAIM:{claim(input:{id:string;objectId:string;operation:string;action:IndexAction;preCommitment:string;guardTag:string;anchor:string;receipt:string;bundle:SignedMigrationBundle;lease:{id:string;epoch:number;capability:string};priorIndexClaimId?:string;priorIndexPostDigest?:string}):Promise<{claimed:true;activationAuthorized:false}>;complete(input:{id:string;objectId:string;operation:string;action:IndexAction;preCommitment:string;guardTag:string;anchor:string;receipt:string;bundle:SignedMigrationBundle;lease:{id:string;epoch:number;capability:string}}):Promise<{completed:true;postDigest:string;postProof:string;activationAuthorized:false}>};
   V2_CLAIM_ENABLED: string;
   V2_ISSUE_ENABLED: string;
@@ -84,7 +84,8 @@ const MAX_INDEX_OBSERVATION = 2 * 1024 * 1024;
 const INDEX_POST_GROWTH_RESERVE = 128 * 1024;
 type IndexAction = {kind:'history-begin'} | {kind:'segment';revision:number} | {kind:'index';revision:number;cursor:number;limit:50} | {kind:'lookup-begin';id:string;jobId:string} | {kind:'lookup-next';id:string;jobId:string;expectedRevision:number};
 type IndexGuard = {version:'cygnus.scheduler.index-guard.v2';id:string;operation:string;action:IndexAction;preProjection:string;preCommitment:string;tag:string};
-type Bootstrap = { anchor: string; receipt: string; evidence: VerifiedMigrationEvidence; authorityDigest: string; phase: 'verifying' | 'importing' | 'imported'; revision: number; previous: string | null; snapshot: string | null; cursor: number; historyGuard?: IndexGuard; indexPredecessor?:{id:string;postDigest:string} };
+type IndexClosure = {version:'cygnus.scheduler.index-closure.v1';id:string;predecessorId:string;postDigest:string;commitment:string;tag:string};
+type Bootstrap = { anchor: string; receipt: string; evidence: VerifiedMigrationEvidence; authorityDigest: string; phase: 'verifying' | 'importing' | 'imported'; revision: number; previous: string | null; snapshot: string | null; cursor: number; historyGuard?: IndexGuard; indexPredecessor?:{id:string;postDigest:string}; indexClosure?:IndexClosure };
 // Only thrown synchronously inside the mutation transaction after detecting
 // an already retained audit ID; the transaction must roll back completely.
 const auditCollisions = new WeakSet<object>();
@@ -267,7 +268,8 @@ export class RotationSchedulerV2 extends RotationScheduler {
   #requireReady(): void {
     const state = this.ctx.storage.sql.exec<{ ready: number }>('SELECT ready FROM v2_scheduler_control WHERE id = 1').toArray();
     if (state.length !== 1 || state[0].ready !== 1) throw new Error('conflict: v2 scheduler is not bootstrapped');
-    if (this.#bootstrapState()?.historyGuard) throw new Error('conflict: v2 history page requires reconciliation');
+    const bootstrap=this.#bootstrapState();
+    if (bootstrap?.historyGuard || bootstrap?.indexClosure) throw new Error('conflict: v2 history page requires reconciliation');
   }
 
   #evidenceConfig(): ExpectedMigrationEvidence {
@@ -291,7 +293,8 @@ export class RotationSchedulerV2 extends RotationScheduler {
     if(!source || source.sourceOperationsIdentity!==evidence.sourceOperationsIdentity || source.sourceNamespace!==evidence.sourceNamespace || source.targetNamespace!==evidence.targetNamespace || source.admissionId!==evidence.admissionId || source.epoch!==evidence.epoch || source.operationsBookmark!==evidence.operationsBookmark || source.schedulerBookmark!==evidence.schedulerBookmark || source.end!==evidence.end || source.maintenance!==true || source.outstanding!==1 || source.schedulerPending!==0 || source.schedulerAuditPending!==0 || source.schedulerRebased!==false || source.schedulerMatchesLedger!==true) throw new Error('conflict: v2 migration source fence changed');
   }
 
-  async #checkBootstrap(state: Bootstrap, permittedGuard?:string): Promise<void> {
+  async #checkBootstrap(state: Bootstrap, permittedGuard?:string, permittedClosure?:string): Promise<void> {
+    if(state.indexClosure && (!permittedClosure || state.indexClosure.id!==permittedClosure)) throw new Error('conflict: v2 index closure held');
     if(state.indexPredecessor && (!RESTORE_ID.test(state.indexPredecessor.id)||!DIGEST.test(state.indexPredecessor.postDigest)||Object.keys(state.indexPredecessor).sort().join(',')!=='id,postDigest')) throw new Error('conflict: invalid index predecessor');
     if (state.historyGuard) {
       const guard=state.historyGuard;
@@ -1375,6 +1378,50 @@ export class RotationSchedulerV2 extends RotationScheduler {
     return {id:input.id,objectId,revision:local.head.revision,commitment:digest,total:bytes.length,offset:input.offset,next:end<bytes.length?end:null,data:btoa(String.fromCharCode(...bytes.subarray(input.offset,end))),restoreAuthorized:false};
   }
 
+  /** Local closing guard only; no control release or source-drain claim. */
+  async prepareIndexClosure(input:{id:string}):Promise<{id:string;predecessor:{id:string;postDigest:string};commitment:string;activationAuthorized:false;restoreAuthorized:false}> {
+    input=structuredClone(input);const env=this.env as V2Env;
+    if(env.INDEX_CLOSURE_ENABLED!=='true'||!input||!RESTORE_ID.test(input.id)||this.#historyPageInFlight||this.#admissionInFlight||this.#restoreReplayInFlight)throw new Error('conflict: index closure unavailable');
+    this.#historyPageInFlight=true;
+    try{
+      const state=this.#bootstrapState(),objectId=this.ctx.id.toString();
+      if(!state||state.phase!=='imported'||state.historyGuard||!state.indexPredecessor||!/^[0-9a-f]{64}$/.test(objectId))throw new Error('conflict: index closure unavailable');
+      const old=state.indexClosure;if(old&&old.id!==input.id)throw new Error('conflict: index closure differs');
+      await this.#checkBootstrap(state,undefined,old?.id);
+      const status=await this.#historicalTarget(state).status();
+      if(status.phase!=='indexed'||status.revision!==state.evidence.end||status.cursor!==0)throw new Error('conflict: index closure incomplete');
+      const lookup=this.ctx.storage.sql.exec<{state:string}>('SELECT state FROM scheduler_target_lookup WHERE id=1').toArray();
+      if(lookup.length>1)throw new Error('conflict: index closure incomplete');
+      if(lookup.length){let value:unknown;try{value=JSON.parse(lookup[0].state);}catch{throw new Error('conflict: index closure incomplete');}if(!value||typeof value!=='object'||(value as {phase?:string}).phase!=='complete')throw new Error('conflict: index closure incomplete');}
+      const plain={...state};delete plain.indexClosure;
+      const snapshot=()=>this.#indexProjection(plain,objectId,state.indexPredecessor!.id,false);
+      const body=snapshot(),key=this.#indexObservationKeys(),commitment=await dispatchCommitment(key,['cygnus.scheduler.index-observation.commitment.v1',body]);
+      const fields=['cygnus.scheduler.index-closure.v1',objectId,input.id,state.indexPredecessor.id,state.indexPredecessor.postDigest,commitment];
+      const tag=await dispatchCommitment(key,fields),closure:IndexClosure={version:'cygnus.scheduler.index-closure.v1',id:input.id,predecessorId:state.indexPredecessor.id,postDigest:state.indexPredecessor.postDigest,commitment,tag};
+      if(old&&JSON.stringify(old)!==JSON.stringify(closure))throw new Error('conflict: index closure changed');
+      await this.#checkBootstrap(state,undefined,old?.id);
+      this.ctx.storage.transactionSync(()=>{
+        if(this.#admissionInFlight||this.#restoreReplayInFlight||JSON.stringify(this.#bootstrapState())!==JSON.stringify(state)||this.ctx.id.toString()!==objectId||snapshot()!==body)throw new Error('conflict: index closure changed');
+        if(!old)this.ctx.storage.sql.exec('UPDATE v2_scheduler_bootstrap SET state=? WHERE id=1',JSON.stringify({...state,indexClosure:closure}));
+      });
+      return {id:input.id,predecessor:state.indexPredecessor,commitment,activationAuthorized:false,restoreAuthorized:false};
+    }finally{this.#historyPageInFlight=false;}
+  }
+
+  /** Historical projection from the held local guard; not a release proof. */
+  async observeIndexClosurePage(input:{id:string;offset:number;commitment:string|null}):Promise<{id:string;objectId:string;commitment:string;total:number;offset:number;next:number|null;data:string;activationAuthorized:false;restoreAuthorized:false}> {
+    input=structuredClone(input);const env=this.env as V2Env;
+    if(env.INDEX_CLOSURE_ENABLED!=='true'||!input||!RESTORE_ID.test(input.id)||!Number.isSafeInteger(input.offset)||input.offset<0||input.offset%8192!==0||(input.offset===0?input.commitment!==null:typeof input.commitment!=='string'||!DIGEST.test(input.commitment))||this.#historyPageInFlight||this.#admissionInFlight||this.#restoreReplayInFlight)throw new Error('conflict: index closure unavailable');
+    const state=this.#bootstrapState(),closure=state?.indexClosure,objectId=this.ctx.id.toString();
+    if(!state||!closure||Object.keys(closure).sort().join(',')!=='commitment,id,postDigest,predecessorId,tag,version'||closure.id!==input.id||closure.version!=='cygnus.scheduler.index-closure.v1'||!state.indexPredecessor||closure.predecessorId!==state.indexPredecessor.id||closure.postDigest!==state.indexPredecessor.postDigest||state.historyGuard||!/^[0-9a-f]{64}$/.test(objectId))throw new Error('conflict: index closure unavailable');
+    const plain={...state};delete plain.indexClosure;const snapshot=()=>this.#indexProjection(plain,objectId,closure.predecessorId,false),body=snapshot(),bytes=new TextEncoder().encode(body),key=this.#indexObservationKeys();
+    if(input.offset>=bytes.length||(input.commitment!==null&&input.commitment!==closure.commitment)||!await verifyAuthorityDigest(key,closure.commitment,['cygnus.scheduler.index-observation.commitment.v1',body])||!await verifyAuthorityDigest(key,closure.tag,['cygnus.scheduler.index-closure.v1',objectId,closure.id,closure.predecessorId,closure.postDigest,closure.commitment]))throw new Error('conflict: index closure changed');
+    await this.#checkBootstrap(state,undefined,closure.id);
+    if(this.#historyPageInFlight||this.#admissionInFlight||this.#restoreReplayInFlight||JSON.stringify(this.#bootstrapState())!==JSON.stringify(state)||this.ctx.id.toString()!==objectId||snapshot()!==body)throw new Error('conflict: index closure changed');
+    const end=Math.min(input.offset+8192,bytes.length);
+    return {id:closure.id,objectId,commitment:closure.commitment,total:bytes.length,offset:input.offset,next:end<bytes.length?end:null,data:btoa(String.fromCharCode(...bytes.subarray(input.offset,end))),activationAuthorized:false,restoreAuthorized:false};
+  }
+
   async observeIndexGuard():Promise<{id:string;objectId:string;operation:string;action:IndexAction;preCommitment:string;tag:string;revision:number;authorityDigest:string;anchorId:string;activationAuthorized:false}> {
     if(this.#historyPageInFlight || this.#admissionInFlight) throw new Error('conflict: index observation invocation in flight');
     const state=this.#bootstrapState(),guard=state?.historyGuard;
@@ -1493,6 +1540,8 @@ export class SchedulerV2RestoreSource extends WorkerEntrypoint<V2Env> {
 /** Preparation only: no index mutation or guard release. */
 /** Private apply endpoint; never bound to consumers or the public gateway. */
 export class SchedulerV2IndexApply extends WorkerEntrypoint<V2Env>{apply(input:{id:string;lease:{id:string;epoch:number;capability:string};bundle:SignedMigrationBundle}){return this.env.SCHEDULER_V2.getByName('rotation-scheduler').applyPreparedIndex(input);}complete(input:{id:string;lease:{id:string;epoch:number;capability:string};bundle:SignedMigrationBundle}){return this.env.SCHEDULER_V2.getByName('rotation-scheduler').completePreparedIndex(input);}}
+/** Dedicated, default-disabled local closure observation. Never releases a lease. */
+export class SchedulerV2IndexClosure extends WorkerEntrypoint<V2Env>{prepare(input:{id:string}){return this.env.SCHEDULER_V2.getByName('rotation-scheduler').prepareIndexClosure(input);}page(input:{id:string;offset:number;commitment:string|null}){return this.env.SCHEDULER_V2.getByName('rotation-scheduler').observeIndexClosurePage(input);}}
 export class SchedulerV2IndexGuardPrepare extends WorkerEntrypoint<V2Env> {
  prepare(input:{operation:string;id?:string;jobId?:string;expectedRevision?:number}) {return this.env.SCHEDULER_V2.getByName('rotation-scheduler').prepareIndexGuard(input);}
 }
