@@ -24,6 +24,7 @@ interface Env {
   VERIFIER_PUBLIC_KEY: string;
   SCHEDULER_HISTORY: { current():Promise<{revision:number;digest:string;anchorId:string;restoreAuthorized:false}> };
   TARGET_NAMESPACE: string;
+  REPLAY_SESSION: {open(input:{rootId:string;operationId:string;target:string}):Promise<void>;check(input:{rootId:string;operationId:string}):Promise<void>;advance(input:{rootId:string;operationId:string;nextOperationId:string}):Promise<void>;freeze(input:{rootId:string;operationId:string;claimId:string}):Promise<void>};
   PITR_EVIDENCE: R2Bucket;
   PITR_EVIDENCE_KEY: string;
 }
@@ -185,6 +186,11 @@ export class RestoreCoordinator extends DurableObject<Env> {
     await this.#held(state);
     if (await this.env.SCHEDULER.currentBookmark() !== state.before) throw new Error('restore source changed');
     await this.#held(state);
+    // An independent session guard owns PITR, undo and replay for this root.
+    // Unknown acknowledgements remain fenced; a failed attempt is not retried.
+    if(state.undoOf===null) await this.env.REPLAY_SESSION.open({rootId:state.rootId,operationId:state.id,target:state.target});
+    else await this.env.REPLAY_SESSION.check({rootId:state.rootId,operationId:state.id});
+    await this.#held(state);
     // An independent one-shot record fences a stale coordinator after rollback.
     // A lost acknowledgement never permits a new PITR dispatch.
     await this.#journal().armDispatch(this.#capture(state));
@@ -275,6 +281,21 @@ export class RestoreCoordinator extends DurableObject<Env> {
     if(JSON.stringify(this.#active())!==JSON.stringify(state) || this.env.EXPECTED_SCHEDULER_OBJECT_ID!==schedulerObjectId || this.env.VERIFIER_PUBLIC_KEY!==verifierPublicKey) throw new Error('restore state changed');
     return {...capture,baseline:state.baseline,undo:state.undo,undoOf:state.undoOf,schedulerObjectId,verifierPublicKey,restoreAuthorized:false,activationAuthorized:false};
   }
+  /** Scoped replay fence. One checked snapshot only; this never authorizes gate release. */
+  async replayCapture(input:{id:string}):Promise<PitrCapture & {baseline:string;undo:string;undoOf:string|null;schedulerObjectId:string;verifierPublicKey:string;restoreAuthorized:false;activationAuthorized:false}> {
+    input=structuredClone(input);const state=this.#active();
+    if(!input || !uuid(input.id) || !state || state.id!==input.id || state.phase!=='undo_recorded' || !state.baseline || !state.undo) throw new Error('restore replay capture unavailable');
+    const schedulerObjectId=this.env.EXPECTED_SCHEDULER_OBJECT_ID,verifierPublicKey=this.env.VERIFIER_PUBLIC_KEY;
+    if(typeof schedulerObjectId!=='string'||!/^[0-9a-f]{64}$/.test(schedulerObjectId)||typeof verifierPublicKey!=='string'||verifierPublicKey.length>2048||!/^[A-Za-z0-9+/]+={0,2}$/.test(verifierPublicKey))throw new Error('restore replay capture unavailable');
+    const capture=this.#capture(state);
+    await this.#journal().assertUndo(capture,state.baseline,state.undo);
+    await this.#held(state);
+    if(JSON.stringify(this.#active())!==JSON.stringify(state)||this.env.EXPECTED_SCHEDULER_OBJECT_ID!==schedulerObjectId||this.env.VERIFIER_PUBLIC_KEY!==verifierPublicKey)throw new Error('restore replay state changed');
+    return {...capture,baseline:state.baseline,undo:state.undo,undoOf:state.undoOf,schedulerObjectId,verifierPublicKey,restoreAuthorized:false,activationAuthorized:false};
+  }
+  async assertReplayCapture(input:{id:string;capture:unknown}):Promise<void>{
+    input=structuredClone(input);if(!input || JSON.stringify(await this.replayCapture({id:input.id}))!==JSON.stringify(input.capture))throw new Error('restore replay capture changed');
+  }
   /** Read a verifier diagnostic for this exact held operation. Never authorizes release. */
   async businessDiagnostic(input:{id:string}):Promise<{diagnostic:string;restoreAuthorized:false;activationAuthorized:false}> {
     input=structuredClone(input);
@@ -326,6 +347,10 @@ export class RestoreCoordinator extends DurableObject<Env> {
     const before = await this.env.SCHEDULER.currentBookmark();
     if (!bookmark(before) || prior.undo >= before) throw new Error('restore undo bookmark unavailable');
     await this.#held(prior);
+    // Advance the independently retained operation first. A lost reply leaves
+    // undo unavailable until the exact session transition is reconciled.
+    await this.env.REPLAY_SESSION.advance({rootId:prior.rootId,operationId:prior.id,nextOperationId:input.id});
+    await this.#held(prior);
     const next:Restore={...prior,id:input.id,selected:prior.undo,before,phase:'ready',baseline:null,undo:null,restored:null,undoOf:prior.id,release:null};
     await this.#journal().recordSuccessor(this.#capture(prior),prior.baseline!,prior.undo,this.#capture(next));
     await this.#held(prior);
@@ -366,6 +391,8 @@ export class RestoreCoordinator extends DurableObject<Env> {
       const release: FrozenClaim = { rootId: state.rootId, claimId: input.claimId, operationId: state.id, target: state.target,
         generation: state.gateGeneration!, epoch: state.gateEpoch!, restored: state.restored!, undo: state.undo!,
         operationsEpoch: ops.epoch, operationsRevision: ops.revision, operationsDigest: ops.digest, anchorId: ops.anchorId };
+      await this.env.REPLAY_SESSION.freeze({rootId:state.rootId,operationId:state.id,claimId:input.claimId});
+      await this.#held(state);
       this.#cas(state, { ...state, phase: 'release_frozen', release });
       state = this.#active()!;
     }
@@ -432,6 +459,13 @@ export default { fetch(): Response { return new Response('Not Found', { status: 
 export class RestoreEvidence extends WorkerEntrypoint<Env> {
   #state() { return this.env.RESTORE.getByName('restore'); }
   frozen(input: { id: string }) { return this.#state().frozenEvidence(input); }
+}
+
+/** Private replay-only held-lease assertions. No PITR, resume, or release authority. */
+export class SchedulerReplayControl extends WorkerEntrypoint<Env> {
+  #state() {return this.env.RESTORE.getByName('restore');}
+  capture(input:{id:string}) {return this.#state().replayCapture(input);}
+  assert(input:{id:string;capture:unknown}) {return this.#state().assertReplayCapture(input);}
 }
 
 /** Separate verifier binding: capture inspection only, no recovery authority. */

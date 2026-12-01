@@ -11,7 +11,7 @@ test('workerd exposes neither v1 internals nor v2 hooks through direct DO RPC', 
   let main = await load('../services/rotation-v2/src/index.ts');
   main = main.replace("'../../rotation/src/index'", "'../../rotation/src/index.js'")
     .replace("'../../shared/scheduler-history-receipt'", "'../../shared/scheduler-history-receipt.js'")
-    .replace("'../../shared/scheduler-history-v2'", "'../../shared/scheduler-history-v2.js'")
+    .replace("'../../shared/scheduler-history-v2'", "'../../shared/scheduler-history-v2.js'").replace("\'../../shared/v2-replay-receipt\'","\'../../shared/v2-replay-receipt.js\'")
     .replace("'../../shared/scheduler-history-target'", "'../../shared/scheduler-history-target.js'")
     .replace("'../../shared/scheduler-index-proof'", "'../../shared/scheduler-index-proof.js'");
   main = main.replace('export class RotationSchedulerV2 extends RotationScheduler {', `export class RotationSchedulerV2 extends RotationScheduler {
@@ -29,7 +29,7 @@ test('workerd exposes neither v1 internals nor v2 hooks through direct DO RPC', 
     { type:'ESModule', path:'services/rotation-v2/src/index.js', contents:main },
     { type:'ESModule', path:'services/shared/scheduler-index-proof.js', contents:await load('../services/shared/scheduler-index-proof.ts') },
     { type:'ESModule', path:'services/rotation/src/index.js', contents:await load('../services/rotation/src/index.ts') },
-    { type:'ESModule', path:'services/shared/scheduler-history-v2.js', contents:await load('../services/shared/scheduler-history-v2.ts') },
+    {type:'ESModule',path:'services/shared/v2-replay-receipt.js',contents:(await load('../services/shared/v2-replay-receipt.ts')).replace("'./scheduler-history-v2'","'./scheduler-history-v2.js'")},{ type:'ESModule', path:'services/shared/scheduler-history-v2.js', contents:await load('../services/shared/scheduler-history-v2.ts') },
     { type:'ESModule', path:'services/shared/scheduler-history-receipt.js', contents:await load('../services/shared/scheduler-history-receipt.ts') },
     { type:'ESModule', path:'services/shared/scheduler-history-target.js', contents:target },
   ];

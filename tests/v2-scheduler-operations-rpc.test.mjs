@@ -12,7 +12,7 @@ test('real Scheduler calls scoped Operations over Workers RPC', async () => {
   const main = (await load('../services/v2-control/src/index.ts')).replace("'../../shared/v2-operations-control'", "'../../shared/v2-operations-control.js'");
   let scheduler = (await load('../services/rotation-v2/src/index.ts')).replace("'../../rotation/src/index'", "'../../rotation/src/index.js'")
     .replace("'../../shared/scheduler-history-receipt'", "'../../shared/scheduler-history-receipt.js'")
-    .replace("'../../shared/scheduler-history-v2'", "'../../shared/scheduler-history-v2.js'")
+    .replace("'../../shared/scheduler-history-v2'", "'../../shared/scheduler-history-v2.js'").replace("\'../../shared/v2-replay-receipt\'","\'../../shared/v2-replay-receipt.js\'")
     .replace("'../../shared/scheduler-history-target'", "'../../shared/scheduler-history-target.js'")
     .replace("'../../shared/scheduler-index-proof'", "'../../shared/scheduler-index-proof.js'");
   scheduler = scheduler.replace("export default { fetch() { return new Response('Not Found', { status: 404 }); } };", `export default {async fetch(req,env) { try { const body=await req.json(); const stub=env.SCHEDULER_V2.getByName('scheduler'); const result=body.action==='reconcile' ? await stub.reconcileAdmission(body.restore) : body.action==='read' ? await stub.getSchedule(body.path) : await stub.configure(body, 'rpc-configure'); return Response.json({result:result??null}); } catch(e) { return Response.json({error:String(e)},{status:409}); } } };`);
@@ -27,7 +27,7 @@ test('real Scheduler calls scoped Operations over Workers RPC', async () => {
     {name:'scheduler', compatibilityDate:'2026-11-30', modules:[
       {type:'ESModule',path:'services/rotation-v2/src/index.js',contents:scheduler},{type:'ESModule',path:'services/shared/scheduler-index-proof.js',contents:await load('../services/shared/scheduler-index-proof.ts')},
       {type:'ESModule',path:'services/rotation/src/index.js',contents:await load('../services/rotation/src/index.ts')},
-      {type:'ESModule',path:'services/shared/scheduler-history-v2.js',contents:await load('../services/shared/scheduler-history-v2.ts')},
+      {type:'ESModule',path:'services/shared/v2-replay-receipt.js',contents:(await load('../services/shared/v2-replay-receipt.ts')).replace("'./scheduler-history-v2'","'./scheduler-history-v2.js'")},{type:'ESModule',path:'services/shared/scheduler-history-v2.js',contents:await load('../services/shared/scheduler-history-v2.ts')},
       {type:'ESModule',path:'services/shared/scheduler-history-receipt.js',contents:await load('../services/shared/scheduler-history-receipt.ts')},
       {type:'ESModule',path:'services/shared/scheduler-history-target.js',contents:target},
     ], durableObjects:{ SCHEDULER_V2:{className:'RotationSchedulerV2',useSQLite:true} },
@@ -115,7 +115,7 @@ test('actual Scheduler reports its object ID only under the operation restore fe
   const load=async file=>ts.transpileModule(await readFile(new URL(file,import.meta.url),'utf8'),opts).outputText;
   const scheduler=(await load('../services/rotation-v2/src/index.ts')).replace("'../../rotation/src/index'","'../../rotation/src/index.js'")
     .replace("'../../shared/scheduler-history-receipt'","'../../shared/scheduler-history-receipt.js'")
-    .replace("'../../shared/scheduler-history-v2'","'../../shared/scheduler-history-v2.js'")
+    .replace("'../../shared/scheduler-history-v2'","'../../shared/scheduler-history-v2.js'").replace("\'../../shared/v2-replay-receipt\'","\'../../shared/v2-replay-receipt.js\'")
     .replace("'../../shared/scheduler-history-target'","'../../shared/scheduler-history-target.js'").replace("'../../shared/scheduler-index-proof'","'../../shared/scheduler-index-proof.js'");
   const target=(await load('../services/shared/scheduler-history-target.ts')).replace("'./scheduler-history-v2'","'./scheduler-history-v2.js'").replace("'./scheduler-history-receipt'","'./scheduler-history-receipt.js'");
   const id='11111111-1111-4111-8111-111111111111';
@@ -126,7 +126,7 @@ test('actual Scheduler reports its object ID only under the operation restore fe
     {name:'scheduler',compatibilityDate:'2026-11-30',modules:[
       {type:'ESModule',path:'services/rotation-v2/src/index.js',contents:scheduler},{type:'ESModule',path:'services/shared/scheduler-index-proof.js',contents:await load('../services/shared/scheduler-index-proof.ts')},
       {type:'ESModule',path:'services/rotation/src/index.js',contents:await load('../services/rotation/src/index.ts')},
-      {type:'ESModule',path:'services/shared/scheduler-history-v2.js',contents:await load('../services/shared/scheduler-history-v2.ts')},
+      {type:'ESModule',path:'services/shared/v2-replay-receipt.js',contents:(await load('../services/shared/v2-replay-receipt.ts')).replace("'./scheduler-history-v2'","'./scheduler-history-v2.js'")},{type:'ESModule',path:'services/shared/scheduler-history-v2.js',contents:await load('../services/shared/scheduler-history-v2.ts')},
       {type:'ESModule',path:'services/shared/scheduler-history-receipt.js',contents:await load('../services/shared/scheduler-history-receipt.ts')},
       {type:'ESModule',path:'services/shared/scheduler-history-target.js',contents:target}],
       durableObjects:{SCHEDULER_V2:{className:'RotationSchedulerV2',useSQLite:true}},serviceBindings:{RESTORE_CONTROL:{name:'control',entrypoint:'Control'}}},

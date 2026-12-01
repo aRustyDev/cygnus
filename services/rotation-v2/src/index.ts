@@ -2,6 +2,7 @@ import { WorkerEntrypoint } from 'cloudflare:workers';
 import { RotationScheduler, isSchedulerRejection } from '../../rotation/src/index';
 import type { Issuance } from '../../issuer/src/index';
 import { verifyMigrationEvidence, type ExpectedMigrationEvidence, type VerifiedMigrationEvidence } from '../../shared/scheduler-history-receipt';
+import { verifyReplayReceipt, type ReplayCapture } from '../../shared/v2-replay-receipt';
 import { verifySchedulerHistorySegment, validateSchedulerDelta } from '../../shared/scheduler-history-v2';
 import { parseSnapshot, SchedulerHistoryTarget } from '../../shared/scheduler-history-target';
 import type { MigrationFence } from '../../shared/scheduler-history-migration';
@@ -23,6 +24,9 @@ type V2Env = BaseEnv & {
   V2_CLAIM_ENABLED: string;
   V2_ISSUE_ENABLED: string;
   V2_SUCCESSOR_OBSERVATION_ENABLED:string;
+  V2_RESTORE_REPLAY_ENABLED:string; REPLAY_PUBLIC_KEY:string;
+  RESTORE_REPLAY_CONTROL:{assert(input:{id:string;capture:ReplayCapture}):Promise<void>};
+  REPLAY_GUARD:{reserve(input:{receipt:string}):Promise<{digest:string;restoreAuthorized:false;activationAuthorized:false}>};
   V2_ISSUER_DISPATCH: { issue(input:Issuance):Promise<{itemId:string;digest:string}> };
   REPLACEMENT_EVIDENCE_JOB_ID: string;
   V2_ISSUER_PROOF: { assertEpoch(input: SchedulerAdmission): Promise<void> };
@@ -425,6 +429,9 @@ export class RotationSchedulerV2 extends RotationScheduler {
   }
 
   #historyPageInFlight=false;
+  #restoreReplayInFlight=false;
+  // No independent final index-completion checkpoint exists yet.
+  #replayIndexClosureVerified():boolean{return false;}
 
   // A durable guard is written before any index/lookup mutation. If the
   // invocation fails or loses its post-check, no caller can use the advanced
@@ -1244,6 +1251,53 @@ export class RotationSchedulerV2 extends RotationScheduler {
     if(this.#admissionInFlight || this.#historyPageInFlight || JSON.stringify(after)!==JSON.stringify(high) || JSON.stringify(readLocal())!==JSON.stringify(local)) throw new Error('conflict: restore verification changed');
   }
 
+  /** One authorized retained delta. Permit is consumed before mutation; unknown results never retry. */
+  async replayRestoreReceipt(input:{id:string;receipt:string}):Promise<{revision:number;digest:string;restoreAuthorized:false;activationAuthorized:false}> {
+    input=structuredClone(input);const env=this.env as V2Env;
+    if(env.V2_RESTORE_REPLAY_ENABLED!=='true') throw new Error('conflict: restore replay disabled');
+    if(!this.#replayIndexClosureVerified()) throw new Error('conflict: independent index closure unavailable');
+    if(!input || !RESTORE_ID.test(input.id) || typeof input.receipt!=='string') throw new Error('invalid restore replay request');
+    if(this.#restoreReplayInFlight) throw new Error('conflict: restore replay in flight');
+    this.#restoreReplayInFlight=true;
+    try {
+      const receipt=await verifyReplayReceipt(input.receipt,env.REPLAY_PUBLIC_KEY);
+      if(receipt.capture.operationId!==input.id || receipt.capture.schedulerObjectId!==this.ctx.id.toString()) throw new Error('conflict: restore replay target differs');
+      if(JSON.stringify(await env.DELTA_AUTHORITY.current())!==JSON.stringify(receipt.head)) throw new Error('conflict: restore replay authority changed');
+      const auxiliary=async()=>{if((await this.ctx.storage.list({limit:1})).size || await this.ctx.storage.getAlarm()!==null)throw new Error('conflict: restore KV or alarm state requires reconciliation');};
+      await auxiliary();await preflightSchema(this.ctx.storage);
+      if(this.#admissionInFlight || this.#historyPageInFlight) throw new Error('conflict: restore replay Scheduler invocation in flight');
+      const before=this.#readRestoreLocal(true);
+      const body=JSON.stringify(['cygnus.scheduler.restore-observation.v1',input.id,this.ctx.id.toString(),{...before,auxiliary:{userKvEmpty:true,alarmAbsent:true}}]);
+      if(before.head.revision!==receipt.expectedRevision || before.head.acknowledged_digest!==receipt.previousDigest || await dispatchCommitment(env.RESTORE_OBSERVATION_KEY,['cygnus.scheduler.restore-observation.commitment.v1',body])!==receipt.commitment) throw new Error('conflict: restore replay prestate differs');
+      const consumed=await env.REPLAY_GUARD.reserve({receipt:input.receipt});
+      if(!consumed || consumed.digest!==receipt.digest || consumed.restoreAuthorized!==false || consumed.activationAuthorized!==false) throw new Error('conflict: restore replay permit unavailable');
+      if(JSON.stringify(await env.DELTA_AUTHORITY.current())!==JSON.stringify(receipt.head)) throw new Error('conflict: restore replay authority changed');
+      await auxiliary();await preflightSchema(this.ctx.storage);
+      await env.RESTORE_REPLAY_CONTROL.assert({id:input.id,capture:receipt.capture});
+      const next=receipt.next,changes=(JSON.parse(next.delta) as {changes:Change[]}).changes;
+      this.ctx.storage.transactionSync(()=>{
+        if(this.#admissionInFlight || this.#historyPageInFlight || JSON.stringify(this.#readRestoreLocal(true))!==JSON.stringify(before)) throw new Error('conflict: restore replay state changed');
+        const sql=this.ctx.storage.sql;
+        sql.exec('UPDATE v2_scheduler_control SET ready=0 WHERE id=1');
+        for(const change of changes) {
+          const table=[...tables,...auditTables].find(x=>x.name===change.table);
+          if(!table) throw new Error('conflict: restore replay table invalid');
+          if(change.op==='delete') {
+            if(sql.exec(`DELETE FROM ${table.name} WHERE ${table.key}=? RETURNING ${table.key}`,change.key).toArray().length!==1) throw new Error('conflict: restore replay deletion differs');
+          } else {
+            const row=change.row!;const values=table.columns.map(column=>row[column]);
+            if(auditTables.some(item=>item.name===table.name)) sql.exec(`INSERT INTO ${table.name} (${table.columns.join(',')}) VALUES (${table.columns.map(()=>'?').join(',')})`,...values);
+            else sql.exec(`INSERT INTO ${table.name} (${table.columns.join(',')}) VALUES (${table.columns.map(()=>'?').join(',')}) ON CONFLICT (${table.key}) DO UPDATE SET ${table.columns.filter(column=>column!==table.key).map(column=>`${column}=excluded.${column}`).join(',')}`,...values);
+          }
+        }
+        sql.exec('UPDATE history_revision SET revision=? WHERE id=1',next.revision);
+        sql.exec('UPDATE v2_scheduler_control SET ready=1,acknowledged_revision=?,acknowledged_digest=? WHERE id=1',next.revision,next.digest);
+        this.#readRestoreLocal(true);
+      });
+      return {revision:next.revision,digest:next.digest,restoreAuthorized:false,activationAuthorized:false};
+    } finally {this.#restoreReplayInFlight=false;}
+  }
+
   /** Bounded, operation-fenced observation; never a restore or release receipt. */
   async observeRestorePage(input:{id:string;offset:number;commitment:string|null}):Promise<{id:string;objectId:string;revision:number;commitment:string;total:number;offset:number;next:number|null;data:string;restoreAuthorized:false}> {
     if (input) input = structuredClone(input);
@@ -1297,7 +1351,30 @@ export class RotationSchedulerV2 extends RotationScheduler {
       return body;
     }
 
-  /** Discover the retained guard without authorizing any operation. */
+  /** Read-only replay observation under an exact held restore capture. */
+  async observeReplayPage(input:{id:string;offset:number;commitment:string|null;capture:ReplayCapture}):Promise<{id:string;objectId:string;revision:number;commitment:string;total:number;offset:number;next:number|null;data:string;restoreAuthorized:false}> {
+    if (input) input = structuredClone(input);
+    if(!input || !RESTORE_ID.test(input.id) || !Number.isSafeInteger(input.offset) || input.offset<0 || (input.offset===0 ? input.commitment!==null : typeof input.commitment!=='string' || !DIGEST.test(input.commitment))) throw new Error('invalid restore observation request');
+    const control=(this.env as V2Env).RESTORE_REPLAY_CONTROL;
+    if(this.#admissionInFlight || this.#historyPageInFlight || this.#restoreReplayInFlight) throw new Error('conflict: restore Scheduler invocation in flight');
+    const auxiliary=async()=>{if((await this.ctx.storage.list({limit:1})).size || await this.ctx.storage.getAlarm()!==null)throw new Error('conflict: restore KV or alarm state requires reconciliation');};
+    await auxiliary();await preflightSchema(this.ctx.storage);
+    const local=this.#readRestoreLocal(true);
+    const objectId=this.ctx.id.toString();
+    const observation=()=>({...this.#readRestoreLocal(true),auxiliary:{userKvEmpty:true,alarmAbsent:true}});
+    const body=JSON.stringify(['cygnus.scheduler.restore-observation.v1',input.id,objectId,{...local,auxiliary:{userKvEmpty:true,alarmAbsent:true}}]);
+    const bytes=new TextEncoder().encode(body);
+    if(bytes.length<1 || bytes.length>2*1024*1024 || input.offset>=bytes.length || input.offset%8192!==0) throw new Error('conflict: restore observation bounds invalid');
+    const digest=await dispatchCommitment((this.env as V2Env).RESTORE_OBSERVATION_KEY,['cygnus.scheduler.restore-observation.commitment.v1',body]);
+    if(input.commitment!==null && input.commitment!==digest) throw new Error('conflict: restore observation changed');
+    await auxiliary();await preflightSchema(this.ctx.storage);
+    if(this.#admissionInFlight || this.#historyPageInFlight || this.#restoreReplayInFlight || JSON.stringify(['cygnus.scheduler.restore-observation.v1',input.id,this.ctx.id.toString(),observation()])!==body) throw new Error('conflict: restore observation changed');
+    await control.assert({id:input.id,capture:input.capture});
+    if(this.#admissionInFlight || this.#historyPageInFlight || this.#restoreReplayInFlight || JSON.stringify(['cygnus.scheduler.restore-observation.v1',input.id,this.ctx.id.toString(),observation()])!==body) throw new Error('conflict: restore observation changed');
+    const end=Math.min(input.offset+8192,bytes.length);
+    return {id:input.id,objectId,revision:local.head.revision,commitment:digest,total:bytes.length,offset:input.offset,next:end<bytes.length?end:null,data:btoa(String.fromCharCode(...bytes.subarray(input.offset,end))),restoreAuthorized:false};
+  }
+
   async observeIndexGuard():Promise<{id:string;objectId:string;operation:string;action:IndexAction;preCommitment:string;tag:string;revision:number;authorityDigest:string;anchorId:string;activationAuthorized:false}> {
     if(this.#historyPageInFlight || this.#admissionInFlight) throw new Error('conflict: index observation invocation in flight');
     const state=this.#bootstrapState(),guard=state?.historyGuard;
@@ -1355,6 +1432,16 @@ export class RotationSchedulerV2 extends RotationScheduler {
     if(marker()) throw new Error('conflict: v2 restore marker remains');
     await control.recordRestoreVerified({ id: input.id, bookmark });
   }
+}
+
+/** Read-only replay observation scoped to the exact held restore capture. */
+export class SchedulerV2ReplaySource extends WorkerEntrypoint<V2Env> {
+  observePage(input:{id:string;offset:number;commitment:string|null;capture:ReplayCapture}) {return this.env.SCHEDULER_V2.getByName('rotation-scheduler').observeReplayPage(input);}
+}
+
+/** Scoped restore-only replay; does not authorize issuance or gate release. */
+export class SchedulerV2RestoreReplay extends WorkerEntrypoint<V2Env> {
+  apply(input:{id:string;receipt:string}) {return this.env.SCHEDULER_V2.getByName('rotation-scheduler').replayRestoreReceipt(input);}
 }
 
 /** The caller must already hold the separately scoped issuer admission. */

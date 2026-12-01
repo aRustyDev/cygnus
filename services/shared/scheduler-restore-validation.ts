@@ -166,7 +166,7 @@ function validateLocal(local:Local):void {
 }
 
 /** Compare one authenticated source observation to independent immutable archives. This is a business-state comparison only and cannot authorize restore or release. */
-export async function verifyRestoreHistory(local:Local, expected:ExpectedMigrationEvidence, env:RestoreHistoryEnv) {
+async function compareRestoreHistory(local:Local, expected:ExpectedMigrationEvidence, env:RestoreHistoryEnv, allowTail:boolean) {
     validateLocal(local);
     let state:Bootstrap;try{state=JSON.parse(local.bootstrap) as Bootstrap;}catch{throw new Error('conflict: restore bootstrap unavailable');}
     if(!state || Object.keys(state).sort().join(',')!=='anchor,authorityDigest,cursor,evidence,phase,previous,receipt,revision,snapshot' || state.phase!=='imported' || state.historyGuard || typeof state.snapshot!=='string') throw new Error('conflict: restore bootstrap unavailable');
@@ -176,7 +176,7 @@ export async function verifyRestoreHistory(local:Local, expected:ExpectedMigrati
     const high=await env.DELTA_AUTHORITY.current();
     // The budget includes all sequential GETs and the four prefix LISTs below.
     if(!high || high.restoreAuthorized!==false || high.anchorId!==verified.anchorId || !Number.isSafeInteger(high.revision) || high.revision<local.head.revision || high.revision-verified.end>MAX_RESTORE_DELTAS || high.revision+5>MAX_RESTORE_ARCHIVE_READS || !DIGEST.test(high.digest)) throw new Error('conflict: restore authority unavailable or exceeds bound');
-    if(high.revision!==local.head.revision) throw new Error('conflict: restored audit tail requires reconciliation');
+    if(!allowTail && high.revision!==local.head.revision) throw new Error('conflict: restored audit tail requires reconciliation');
     const read=async(bucket:R2Bucket,key:string,max:number):Promise<string>=>{
       const object=await bucket.get(key);if(!object || !Number.isSafeInteger(object.size) || object.size<1 || object.size>max) throw new Error('conflict: restore history archive unavailable');
       const body=await object.text();if(new TextEncoder().encode(body).byteLength!==object.size) throw new Error('conflict: restore history archive size differs');return body;
@@ -217,6 +217,7 @@ export async function verifyRestoreHistory(local:Local, expected:ExpectedMigrati
     const expectedGenesis=JSON.stringify([AUTHORITY_DOMAIN,'genesis',verified.sourceNamespace,verified.targetNamespace,verified.migrationId,verified.anchorId,verified.end,verified.finalCommitment,state.authorityDigest]);
     if(genesis!==expectedGenesis) throw new Error('conflict: restore genesis archive differs');
     let previous=state.authorityDigest, localDigest=local.head.revision===verified.end?previous:null;
+    let next:{revision:number;delta:string;digest:string;previousDigest:string}|null=null;
     for(let revision=verified.end+1;revision<=high.revision;revision++) {
       const body=await read(env.RESTORE_HISTORY_ARCHIVE,`${prefix}${String(revision-verified.end).padStart(16,'0')}.json`,MAX_DELTA_BYTES+4096);
       let event:unknown;try{event=JSON.parse(body);}catch{throw new Error('conflict: restore history event invalid');}
@@ -230,6 +231,7 @@ export async function verifyRestoreHistory(local:Local, expected:ExpectedMigrati
         if(change.op==='delete') {if(!rows.delete(change.key)) throw new Error('conflict: restore delta deletion differs');}
         else {if(auditTables.some(item=>item.name===table.name) && rows.has(change.key)) throw new Error('conflict: restore audit identity reused');rows.set(change.key,table.columns.map(column=>change.row![column]));}
       }
+      if(revision===local.head.revision+1)next={revision,delta:event[9] as string,digest:event[10] as string,previousDigest:event[8] as string};
       previous=event[10];if(revision===local.head.revision)localDigest=previous;
     }
     if(previous!==high.digest || localDigest!==local.head.acknowledged_digest) throw new Error('conflict: restore history high-water differs');
@@ -250,5 +252,11 @@ export async function verifyRestoreHistory(local:Local, expected:ExpectedMigrati
     await complete(env.RESTORE_HISTORY_ARCHIVE,prefix,historyKeys);
     await env.checkFence();
     if(JSON.stringify(after)!==JSON.stringify(high)) throw new Error('conflict: restore verification changed');
-    return {revision:high.revision,digest:high.digest,anchorId:high.anchorId,restoreAuthorized:false as const};
+    return {head:{revision:high.revision,digest:high.digest,anchorId:high.anchorId,restoreAuthorized:false as const},next};
 }
+
+/** Strict business-state diagnostic; never authorizes replay or release. */
+export async function verifyRestoreHistory(local:Local,expected:ExpectedMigrationEvidence,env:RestoreHistoryEnv) {return (await compareRestoreHistory(local,expected,env,false)).head;}
+
+/** Authenticate an old prefix and its next event. This result alone grants no mutation authority. */
+export async function verifyRestorePrefix(local:Local,expected:ExpectedMigrationEvidence,env:RestoreHistoryEnv) {return compareRestoreHistory(local,expected,env,true);}

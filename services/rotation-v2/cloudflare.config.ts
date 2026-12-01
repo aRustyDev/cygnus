@@ -6,7 +6,7 @@ import { bindings, defineConfig, exports } from 'cf/config';
 export default defineConfig({ worker: {
   name: 'cygnus-rotation-v2', entrypoint: './src/index.ts', compatibilityDate: '2026-11-30',
   workersDev: false, previewUrls: false, observability: { enabled: true, redactQueryString: true, traces: { enabled: true } },
-  exports: { RotationSchedulerV2: exports.durableObject({ storage: 'sqlite' }), SchedulerV2Recovery: exports.worker(), SchedulerV2RestoreSource: exports.worker(), SchedulerV2IssuerProof: exports.worker(), SchedulerV2SuccessorObservation: exports.worker(), SchedulerV2IssuerClaim: exports.worker(), SchedulerV2Issue: exports.worker(), SchedulerV2Bootstrap: exports.worker(), SchedulerV2IndexObservation: exports.worker(), SchedulerV2IndexGuardPrepare: exports.worker(), SchedulerV2IndexApply: exports.worker(), SchedulerV2ReplacementEvidence: exports.worker(), SchedulerV2Bookmark: exports.worker() },
+  exports: { RotationSchedulerV2: exports.durableObject({ storage: 'sqlite' }), SchedulerV2Recovery: exports.worker(), SchedulerV2RestoreSource: exports.worker(), SchedulerV2RestoreReplay: exports.worker(), SchedulerV2ReplaySource: exports.worker(), SchedulerV2IssuerProof: exports.worker(), SchedulerV2SuccessorObservation: exports.worker(), SchedulerV2IssuerClaim: exports.worker(), SchedulerV2Issue: exports.worker(), SchedulerV2Bootstrap: exports.worker(), SchedulerV2IndexObservation: exports.worker(), SchedulerV2IndexGuardPrepare: exports.worker(), SchedulerV2IndexApply: exports.worker(), SchedulerV2ReplacementEvidence: exports.worker(), SchedulerV2Bookmark: exports.worker() },
   env: {
     REPLACEMENT_EVIDENCE_JOB_ID: bindings.text(''),
     INDEX_APPLY_ENABLED:bindings.text('false'),INDEX_COMPLETION_ENABLED:bindings.text('false'),INDEX_POST_PUBLIC_KEY:bindings.text(''),
@@ -14,6 +14,9 @@ export default defineConfig({ worker: {
     V2_CLAIM_ENABLED: bindings.text('false'),
     V2_ISSUE_ENABLED: bindings.text('false'),
     V2_SUCCESSOR_OBSERVATION_ENABLED:bindings.text('false'),
+    V2_RESTORE_REPLAY_ENABLED:bindings.text('false'),REPLAY_PUBLIC_KEY:bindings.text(''),
+    RESTORE_REPLAY_CONTROL:bindings.worker({worker:'cygnus-v2-restore-placeholder',exportName:'SchedulerReplayControl'}),
+    REPLAY_GUARD:bindings.worker({worker:'cygnus-v2-replay-guard-placeholder',exportName:'ReplayGuardConsumer'}),
     V2_ISSUER_DISPATCH: bindings.worker({worker:'cygnus-v2-issuer-dispatch-unconfigured',exportName:'V2IssuerDispatch'}),
     SCHEDULER: bindings.durableObject({ worker: 'cygnus-rotation-v2', exportName: 'RotationSchedulerV2' }),
     SCHEDULER_V2: bindings.durableObject({ worker: 'cygnus-rotation-v2', exportName: 'RotationSchedulerV2' }),

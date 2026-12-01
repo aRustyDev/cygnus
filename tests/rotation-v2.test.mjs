@@ -10,15 +10,16 @@ const url = code => `data:text/javascript;base64,${Buffer.from(code).toString('b
 const codecUrl = url(await load('../services/shared/scheduler-history-v2.ts'));
 const receiptUrl = url(await load('../services/shared/scheduler-history-receipt.ts'));
 const indexProofUrl=url(await load('../services/shared/scheduler-index-proof.ts'));
+const replayReceiptUrl=url((await load('../services/shared/v2-replay-receipt.ts')).replace("'./scheduler-history-v2'",`'${codecUrl}'`));
 const targetUrl = url((await load('../services/shared/scheduler-history-target.ts')).replace("'./scheduler-history-v2'", `'${codecUrl}'`).replace("'./scheduler-history-receipt'", `'${receiptUrl}'`));
 globalThis.V2TestBase = class { constructor(ctx, env) { this.ctx = ctx; this.env = env; } };
 const base = (await load('../services/rotation/src/index.ts')).replace("import { DurableObject, WorkerEntrypoint, WorkflowEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.V2TestBase, WorkerEntrypoint = globalThis.V2TestBase, WorkflowEntrypoint = globalThis.V2TestBase;');
 const baseUrl = url(base);
 const rawCode = (await load('../services/rotation-v2/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';", 'const WorkerEntrypoint = globalThis.V2TestBase;')
   .replace("'../../rotation/src/index'", `'${baseUrl}'`).replace("'../../shared/scheduler-history-receipt'", `'${receiptUrl}'`)
-  .replace("'../../shared/scheduler-history-v2'", `'${codecUrl}'`).replace("'../../shared/scheduler-history-target'", `'${targetUrl}'`).replace("'../../shared/scheduler-index-proof'",`'${indexProofUrl}'`);
+  .replace("'../../shared/scheduler-history-v2'", `'${codecUrl}'`).replace("'../../shared/scheduler-history-target'", `'${targetUrl}'`).replace("'../../shared/scheduler-index-proof'",`'${indexProofUrl}'`).replace("'../../shared/v2-replay-receipt'",`'${replayReceiptUrl}'`);
 // Synthetic legacy execution is test-only; production index mutation stays disabled.
-const code=rawCode.replace('#legacyIndexMutationAllowed() { return false; }','#legacyIndexMutationAllowed() { return true; }');
+const code=rawCode.replace('#legacyIndexMutationAllowed() { return false; }','#legacyIndexMutationAllowed() { return true; }').replace('#replayIndexClosureVerified() { return false; }','#replayIndexClosureVerified() { return true; }');
 const { RotationSchedulerV2, SchedulerV2ReplacementEvidence, SchedulerV2Issue, SchedulerV2RestoreSource, SchedulerV2IndexObservation } = await import(url(code));
 const { RotationSchedulerV2:ClosedRotationSchedulerV2, SchedulerV2Bootstrap:ClosedBootstrap, SchedulerV2IndexApply } = await import(url(rawCode));
 const restoreValidationCode=(await load('../services/shared/scheduler-restore-validation.ts')).replace("'./scheduler-history-receipt'",`'${receiptUrl}'`).replace("'./scheduler-history-v2'",`'${codecUrl}'`).replace("'./scheduler-history-target'",`'${targetUrl}'`);
@@ -1611,4 +1612,260 @@ test('guarded lookup never reports an intervening matching lookup as its own app
   await assert.rejects(actual.applyPreparedIndex({id:guard.id,lease:{id:'lease',epoch:1,capability:'cap:v1:'+'a'.repeat(64)},bundle:{}}),/guarded lookup no longer requires mutation/);
   assert.equal(JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state).historyGuard.id,guard.id);
  }finally{f.db.close();}
+});
+
+
+const replayVerifierCode=(await load('../services/v2-replay-verifier/src/index.ts')).replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';",'const DurableObject=globalThis.V2TestBase, WorkerEntrypoint=globalThis.V2TestBase;').replace("'../../shared/scheduler-restore-validation'",`'${restoreValidationUrl}'`).replace("'../../shared/scheduler-history-receipt'",`'${receiptUrl}'`).replace("'../../shared/v2-replay-receipt'",`'${replayReceiptUrl}'`);
+const {ReplayVerifier:ClosedReplayVerifier}=await import(url(replayVerifierCode));
+const {ReplayVerifier}=await import(url(replayVerifierCode.replace('#replayIndexClosureVerified() { return false; }','#replayIndexClosureVerified() { return true; }')));
+const replayGuardCode=(await load('../services/v2-replay-guard/src/index.ts')).replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';",'const DurableObject=globalThis.V2TestBase, WorkerEntrypoint=globalThis.V2TestBase;').replace("'../../shared/v2-replay-receipt'",`'${replayReceiptUrl}'`);
+const {ReplayGuard}=await import(url(replayGuardCode));
+function journalFixture(){
+ const objects=new Map();let lose=false;
+ return {objects,lose(){lose=true;},async head(key){return objects.has(key)?{}:null;},async get(key){const value=objects.get(key);return value===undefined?null:{size:Buffer.byteLength(value),text:async()=>value};},async put(key,value){if(objects.has(key))return null;objects.set(key,value);if(lose){lose=false;throw Error('lost acknowledgement');}return {};},async list({prefix,limit}){const keys=[...objects.keys()].filter(key=>key.startsWith(prefix)).sort();return {objects:keys.slice(0,limit).map(key=>({key})),truncated:keys.length>limit};}};
+}
+async function stagedReplayFixture(){
+ const f=await restoreHistoryFixture(),names=['schedules','pending_schedules','jobs','adoption','audit_identities','audit_outbox'];
+ const before=Object.fromEntries(names.map(name=>[name,f.db.prepare(`SELECT * FROM ${name}`).all()]));
+ const next={...config,path:'access/replay'};await f.scheduler.configure(next,'replay-configure');await f.scheduler.activate(next,'replay-activate');
+ const after=Object.fromEntries(names.map(name=>[name,f.db.prepare(`SELECT * FROM ${name} ORDER BY 1`).all()]));
+ const rewind=()=>{f.db.exec('UPDATE v2_scheduler_control SET ready=0');for(const name of names){f.db.exec(`DELETE FROM ${name}`);for(const row of before[name]){const columns=Object.keys(row);f.db.prepare(`INSERT INTO ${name} (${columns.join(',')}) VALUES (${columns.map(()=>'?').join(',')})`).run(...Object.values(row));}}f.db.prepare('UPDATE v2_scheduler_control SET ready=1,acknowledged_revision=2,acknowledged_digest=?').run(f.evidence.genesis);f.db.exec('UPDATE history_revision SET revision=2');};
+ rewind();const pair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+ const privateKey=Buffer.from(await crypto.subtle.exportKey('pkcs8',pair.privateKey)).toString('base64'),publicKey=Buffer.from(await crypto.subtle.exportKey('spki',pair.publicKey)).toString('base64');
+ const capture={rootId:f.id,operationId:f.id,target:'a'.repeat(32),gateGeneration:1,gateEpoch:2,selected:'0001',before:'0010',operationsEpoch:1,operationsRevision:6,operationsDigest:'sha256:'+'d'.repeat(64),operationsAnchorId:'anchor-1',baseline:'0011',undo:'0012',undoOf:null,schedulerObjectId:'c'.repeat(64),verifierPublicKey:publicKey,restoreAuthorized:false,activationAuthorized:false};
+ const journal=journalFixture(),permits=journalFixture(),dbs=[],guardDb=new DatabaseSync(':memory:');
+ const makeStorage=db=>({sql:{exec(query,...args){const stmt=db.prepare(query),rows=stmt.columns().length?stmt.all(...args):(stmt.run(...args),[]);return {toArray:()=>rows};}},transactionSync(fn){db.exec('BEGIN');try{const value=fn();db.exec('COMMIT');return value;}catch(e){db.exec('ROLLBACK');throw e;}}});
+ const control={async capture(){return structuredClone(capture);},async assert(input){await f.env.RESTORE_CONTROL.authorizeRestoreVerification({id:input.id});if(input.id!==f.id||JSON.stringify(input.capture)!==JSON.stringify(capture))throw Error('restore fence changed');}};
+ Object.assign(f.env,{RESTORE_CAPTURE:control,RESTORE_REPLAY_CONTROL:control,REPLAY_PUBLIC_KEY:publicKey,V2_RESTORE_REPLAY_ENABLED:'true'});
+ const guardEnv={GUARD:{idFromName(name){return {toString(){return name;}};}},JOURNAL:permits,GUARD_KEY:Buffer.alloc(32,87).toString('base64'),REPLAY_PUBLIC_KEY:publicKey,TARGET_NAMESPACE:capture.target,SCHEDULER_OBJECT_ID:capture.schedulerObjectId,REPLAY_ENABLED:'true',RESTORE_CONTROL:control,SOURCE:{observePage(input){return f.scheduler.observeReplayPage(input);}},DELTA_AUTHORITY:f.env.DELTA_AUTHORITY};
+ const guard=new ReplayGuard({storage:makeStorage(guardDb),id:{toString(){return capture.schedulerObjectId;}}},guardEnv);await guard.bootstrap();await guard.openSession({rootId:f.id,operationId:f.id,target:capture.target});
+ f.env.REPLAY_GUARD={reserve(input){return guard.reserve(input);}};
+ const produce=async (revision,mode='pre',receipt)=>{
+  const db=new DatabaseSync(':memory:');dbs.push(db);
+  const storage=makeStorage(db),scope=`${f.id}:${mode}:${revision}`,verifier=new ReplayVerifier({storage,id:{toString(){return scope;}}},{...f.env,VERIFIER:{idFromName(name){return {toString(){return name;}};}},CAPTURE:control,SOURCE:{observePage(input){return f.scheduler.observeReplayPage(input);}},VERIFIER_JOURNAL:journal,VERIFIER_SIGNING_KEY:privateKey,VERIFIER_PUBLIC_KEY:publicKey,VERIFIER_JOURNAL_KEY:Buffer.alloc(32,44).toString('base64'),REPLAY_ENABLED:'true'});
+  const input={id:f.id,expectedRevision:revision,mode};await verifier.begin(input);
+  while(!(await verifier.next(input)).complete){}while(!(await verifier.auditNext(input)).complete){}
+  await verifier.archiveBegin(input);while(!(await verifier.archiveNext(input)).complete){}
+  await verifier.archiveInventory(input);if(mode==='pre')await verifier.compare(input);else await verifier.comparePost({...input,receipt});await verifier.confirmInventory(input);await verifier.confirmSource(input);
+  return mode==='pre'?(await verifier.prepareReplay(input)).receipt:(await verifier.preparePost({...input,receipt})).proof;
+ };
+ return {...f,names,after,rewind,capture,journal,permits,privateKey,publicKey,produce,guard,guardDb,guardEnv,close(){for(const db of dbs)db.close();guardDb.close();f.db.close();}};
+}
+
+test('staged verifier and one-shot permit replay authenticated Scheduler history',async()=>{
+ const f=await stagedReplayFixture();
+ try {
+  const first=await f.produce(2);const changed=JSON.parse(first);changed[4]='hmac-sha256:v2:'+'f'.repeat(64);
+  await assert.rejects(f.scheduler.replayRestoreReceipt({id:f.id,receipt:JSON.stringify(changed)}),/receipt invalid/);assert.equal((await f.guard.status()).session.replay,null);
+  const applied=await f.scheduler.replayRestoreReceipt({id:f.id,receipt:first});assert.equal(applied.revision,3);assert.equal(applied.restoreAuthorized,false);
+  const proof=await f.produce(3,'post',first);assert.equal((await f.guard.complete({receipt:first,proof})).completed,true);
+  const second=await f.produce(3);assert.equal((await f.scheduler.replayRestoreReceipt({id:f.id,receipt:second})).revision,4);const proof2=await f.produce(4,'post',second);await f.guard.complete({receipt:second,proof:proof2});
+  for(const name of f.names)assert.deepEqual(f.db.prepare(`SELECT * FROM ${name} ORDER BY 1`).all(),f.after[name]);
+  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM v2_scheduler_dirty').get().n,0);assert.equal(f.recorded(),0);
+  f.rewind();await assert.rejects(f.scheduler.replayRestoreReceipt({id:f.id,receipt:first}),/replay guard unavailable/);
+  assert.equal(f.db.prepare('SELECT acknowledged_revision n FROM v2_scheduler_control').get().n,2);
+ }finally{f.close();}
+});
+
+test('lost one-shot permit acknowledgement stays fenced after a restored prestate',async()=>{
+ const f=await stagedReplayFixture();
+ try {
+  const receipt=await f.produce(2);f.permits.lose();
+  await assert.rejects(f.scheduler.replayRestoreReceipt({id:f.id,receipt}),/replay guard unavailable/);
+  assert.equal(f.db.prepare('SELECT acknowledged_revision n FROM v2_scheduler_control').get().n,2);
+  await assert.rejects(f.scheduler.replayRestoreReceipt({id:f.id,receipt}),/replay guard unavailable/);
+  await assert.rejects(f.guard.status(),/replay guard unavailable/);assert.equal(f.recorded(),0);
+ }finally{f.close();}
+});
+
+test('staged replay fences stale leases and modified restored state even after a permit is consumed',async()=>{
+ const f=await stagedReplayFixture();
+ try {
+  const receipt=await f.produce(2);
+  f.db.exec('UPDATE v2_scheduler_control SET ready=0');f.db.prepare('UPDATE schedules SET next_due=next_due+1 WHERE path=?').run('access/item-00');f.db.exec('UPDATE v2_scheduler_control SET ready=1');
+  await assert.rejects(f.scheduler.replayRestoreReceipt({id:f.id,receipt}),/prestate differs/);assert.equal((await f.guard.status()).session.replay,null);
+  f.db.exec('UPDATE v2_scheduler_control SET ready=0');f.db.prepare('UPDATE schedules SET next_due=next_due-1 WHERE path=?').run('access/item-00');f.db.exec('UPDATE v2_scheduler_control SET ready=1');
+  const reserve=f.env.REPLAY_GUARD.reserve;f.env.REPLAY_GUARD.reserve=async input=>{const value=await reserve(input);f.setAuthorized(false);return value;};
+  await assert.rejects(f.scheduler.replayRestoreReceipt({id:f.id,receipt}),/restore fence changed/);
+  f.setAuthorized(true);f.env.REPLAY_GUARD.reserve=reserve;
+  await assert.rejects(f.scheduler.replayRestoreReceipt({id:f.id,receipt}),/replay guard unavailable/);
+  assert.equal(f.db.prepare('SELECT acknowledged_revision n FROM v2_scheduler_control').get().n,2);assert.notEqual((await f.guard.status()).session.replay,null);
+ }finally{f.close();}
+});
+
+test('staged replay serializes simultaneous requests for the same one-shot receipt',async()=>{
+ const f=await stagedReplayFixture();
+ try {
+  const receipt=await f.produce(2),attempts=await Promise.allSettled([f.scheduler.replayRestoreReceipt({id:f.id,receipt}),f.scheduler.replayRestoreReceipt({id:f.id,receipt})]);
+  assert.equal(attempts.filter(x=>x.status==='fulfilled').length,1);assert.equal(attempts.filter(x=>x.status==='rejected').length,1);
+  assert.equal(f.db.prepare('SELECT acknowledged_revision n FROM v2_scheduler_control').get().n,3);assert.notEqual((await f.guard.status()).session.replay,null);
+ }finally{f.close();}
+});
+
+test('staged replay refuses corrupted archived tail before signing a receipt',async()=>{
+ const f=await stagedReplayFixture();
+ try {
+  const key=f.prefix+'0000000000000001.json',original=f.history.get(key);f.history.delete(key);
+  await assert.rejects(f.produce(2),/archive unavailable/);f.history.set(key,original);
+  const changed=JSON.parse(original);changed[10]='hmac-sha256:v2:'+'f'.repeat(64);f.history.set(key,JSON.stringify(changed));
+  await assert.rejects(f.produce(2),/archive differs|authentication failed/);
+  assert.equal((await f.guard.status()).session.replay,null);assert.equal(f.db.prepare('SELECT acknowledged_revision n FROM v2_scheduler_control').get().n,2);
+ }finally{f.close();}
+});
+
+test('failed SQLite replay after permit consumption stays fenced without partial changes',async()=>{
+ const f=await stagedReplayFixture();
+ try {
+  const receipt=await f.produce(2),tables=['schedules','pending_schedules','audit_identities','audit_outbox','v2_scheduler_control','v2_scheduler_dirty','history_revision'];
+  const before=Object.fromEntries(tables.map(name=>[name,f.db.prepare(`SELECT * FROM ${name} ORDER BY 1`).all()]));
+  const exec=f.storage.sql.exec;let injected=false;f.storage.sql.exec=(query,...args)=>{if(!injected && query.startsWith('INSERT INTO audit_outbox')){injected=true;throw Error('injected transaction failure');}return exec(query,...args);};
+  await assert.rejects(f.scheduler.replayRestoreReceipt({id:f.id,receipt}),/injected transaction failure/);assert.equal(injected,true);f.storage.sql.exec=exec;
+  for(const name of tables)assert.deepEqual(f.db.prepare(`SELECT * FROM ${name} ORDER BY 1`).all(),before[name]);
+  await assert.rejects(f.scheduler.replayRestoreReceipt({id:f.id,receipt}),/replay guard unavailable/);assert.notEqual((await f.guard.status()).session.replay,null);
+ }finally{f.close();}
+});
+
+test('staged replay rejects a changed Scheduler prestate after permit consumption',async()=>{
+ const f=await stagedReplayFixture();
+ try {
+  const receipt=await f.produce(2),check=f.env.RESTORE_CONTROL.authorizeRestoreVerification;
+  f.env.RESTORE_CONTROL.authorizeRestoreVerification=async input=>{await check(input);f.db.exec('UPDATE v2_scheduler_control SET ready=0');f.db.prepare('UPDATE schedules SET next_due=next_due+1 WHERE path=?').run('access/item-00');f.db.exec('UPDATE v2_scheduler_control SET ready=1');};
+  await assert.rejects(f.scheduler.replayRestoreReceipt({id:f.id,receipt}),/replay state changed/);
+  assert.equal(f.db.prepare('SELECT acknowledged_revision n FROM v2_scheduler_control').get().n,2);assert.notEqual((await f.guard.status()).session.replay,null);
+ }finally{f.close();}
+});
+
+test('independent guard blocks a different operation and detects guard state rollback',async()=>{
+ const f=await stagedReplayFixture();
+ try {
+  const first=await f.produce(2),initial=f.guardDb.prepare('SELECT state FROM replay_guard').get().state;
+  await f.scheduler.replayRestoreReceipt({id:f.id,receipt:first});
+  const alternate=JSON.parse(first),other='22222222-2222-4222-8222-222222222222';alternate[1].rootId=other;alternate[1].operationId=other;
+  const key=await crypto.subtle.importKey('pkcs8',Buffer.from(f.privateKey,'base64'),{name:'ECDSA',namedCurve:'P-256'},false,['sign']);alternate[7]='ecdsa-p256-sha256:'+Buffer.from(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},key,new TextEncoder().encode(JSON.stringify(alternate.slice(0,7))))).toString('hex');
+  await assert.rejects(f.guard.reserve({receipt:JSON.stringify(alternate)}),/replay guard unavailable/);
+  const active=f.guardDb.prepare('SELECT state FROM replay_guard').get().state;f.guardDb.prepare('UPDATE replay_guard SET state=?').run(initial);
+  await assert.rejects(f.guard.status(),/replay guard unavailable/);await assert.rejects(f.guard.reserve({receipt:JSON.stringify(alternate)}),/replay guard unavailable/);
+  f.guardDb.prepare('UPDATE replay_guard SET state=?').run(active);
+  const proof=await f.produce(3,'post',first);await f.guard.complete({receipt:first,proof});
+  await assert.rejects(f.guard.reserve({receipt:JSON.stringify(alternate)}),/replay guard unavailable/);assert.equal((await f.guard.status()).session.rootId,f.id);
+ }finally{f.close();}
+});
+
+test('lost guard-completion acknowledgement cannot reopen a second operation',async()=>{
+ const f=await stagedReplayFixture();
+ try {
+  const first=await f.produce(2);await f.scheduler.replayRestoreReceipt({id:f.id,receipt:first});const proof=await f.produce(3,'post',first);
+  f.permits.lose();await assert.rejects(f.guard.complete({receipt:first,proof}),/replay guard unavailable/);
+  await assert.rejects(f.guard.status(),/replay guard unavailable/);await assert.rejects(f.guard.reserve({receipt:first}),/replay guard unavailable/);
+  assert.equal(f.db.prepare('SELECT acknowledged_revision n FROM v2_scheduler_control').get().n,3);
+ }finally{f.close();}
+});
+
+test('replay guard rejects forged or stale poststate and retains the cross-operation lock',async()=>{
+ const f=await stagedReplayFixture();
+ try {
+  const first=await f.produce(2);await f.scheduler.replayRestoreReceipt({id:f.id,receipt:first});const proof=await f.produce(3,'post',first);
+  const forged=JSON.parse(proof);forged[5]='hmac-sha256:v2:'+'f'.repeat(64);await assert.rejects(f.guard.complete({receipt:first,proof:JSON.stringify(forged)}),/replay guard unavailable/);
+  const saved=f.env.DELTA_AUTHORITY.current;f.env.DELTA_AUTHORITY.current=async()=>({...await saved(),digest:'hmac-sha256:v2:'+'e'.repeat(64)});
+  await assert.rejects(f.guard.complete({receipt:first,proof}),/replay guard unavailable/);f.env.DELTA_AUTHORITY.current=saved;
+  assert.notEqual((await f.guard.status()).session.replay,null);
+  f.rewind();await assert.rejects(f.guard.complete({receipt:first,proof}),/replay guard unavailable/);assert.notEqual((await f.guard.status()).session.replay,null);
+ }finally{f.close();}
+});
+
+test('guard cannot restart from an earlier database after a completed replay',async()=>{
+ const f=await stagedReplayFixture();
+ try {
+  const original=f.guardDb.prepare('SELECT state FROM replay_guard').get().state,first=await f.produce(2);await f.scheduler.replayRestoreReceipt({id:f.id,receipt:first});
+  const proof=await f.produce(3,'post',first);await f.guard.complete({receipt:first,proof});
+  f.guardDb.prepare('UPDATE replay_guard SET state=?').run(original);
+  const restarted=new ReplayGuard({storage:{sql:{exec(query,...args){const stmt=f.guardDb.prepare(query),rows=stmt.columns().length?stmt.all(...args):(stmt.run(...args),[]);return {toArray:()=>rows};}},transactionSync(fn){f.guardDb.exec('BEGIN');try{const value=fn();f.guardDb.exec('COMMIT');return value;}catch(e){f.guardDb.exec('ROLLBACK');throw e;}}},id:{toString(){return f.capture.schedulerObjectId;}}},f.guardEnv);
+  await assert.rejects(restarted.status(),/replay guard unavailable/);await assert.rejects(restarted.reserve({receipt:first}),/replay guard unavailable/);
+ }finally{f.close();}
+});
+
+test('shared restore session atomically excludes replay, undo and release freeze',async()=>{
+ for(const action of ['advance','freeze']){
+  const f=await stagedReplayFixture(),next='22222222-2222-4222-8222-222222222222',claim='33333333-3333-4333-8333-333333333333';
+  try {
+   const receipt=await f.produce(2),session={rootId:f.id,operationId:f.id};
+   const attempt=action==='advance'?()=>f.guard.advanceSession({...session,nextOperationId:next}):()=>f.guard.freezeSession({...session,claimId:claim});
+   const results=await Promise.allSettled([f.guard.reserve({receipt}),attempt()]);
+   assert.equal(results.filter(x=>x.status==='fulfilled').length,1);assert.equal(results.filter(x=>x.status==='rejected').length,1);
+   const state=(await f.guard.status()).session;
+   if(results[0].status==='fulfilled'){assert.notEqual(state.replay,null);await assert.rejects(attempt(),/replay guard unavailable/);}
+   else {assert.equal(state.replay,null);assert.equal(state.phase,action==='advance'?'restoring':'frozen');await assert.rejects(f.guard.reserve({receipt}),/replay guard unavailable/);}
+  }finally{f.close();}
+ }
+});
+
+test('session advance enforces fresh undo identifiers and preserves rollback fencing',async()=>{
+ const f=await stagedReplayFixture(),next='22222222-2222-4222-8222-222222222222',other='33333333-3333-4333-8333-333333333333';
+ try {
+  const receipt=await f.produce(2),previous=f.guardDb.prepare('SELECT state FROM replay_guard').get().state;
+  await f.guard.advanceSession({rootId:f.id,operationId:f.id,nextOperationId:next});await f.guard.checkSession({rootId:f.id,operationId:next});
+  await assert.rejects(f.guard.openSession({rootId:other,operationId:other,target:f.capture.target}),/replay guard unavailable/);
+  const current=f.guardDb.prepare('SELECT state FROM replay_guard').get().state;f.guardDb.prepare('UPDATE replay_guard SET state=?').run(previous);
+  await assert.rejects(f.guard.checkSession({rootId:f.id,operationId:f.id}),/replay guard unavailable/);
+  f.guardDb.prepare('UPDATE replay_guard SET state=?').run(current);
+  await assert.rejects(f.guard.advanceSession({rootId:f.id,operationId:next,nextOperationId:f.id}),/replay guard unavailable/);
+  await assert.rejects(f.guard.status(),/replay guard unavailable/);await assert.rejects(f.guard.checkSession({rootId:f.id,operationId:f.id}),/replay guard unavailable/);await assert.rejects(f.guard.reserve({receipt}),/replay guard unavailable/);
+ }finally{f.close();}
+});
+
+test('replay remains fenced while the pre-PITR marker is present',async()=>{
+ for(const prepared of [false,true]){
+  const f=await stagedReplayFixture();
+  try {
+   const receipt=prepared?await f.produce(2):null;
+   f.db.exec('CREATE TABLE cygnus_v2_restore_markers (id TEXT PRIMARY KEY)');f.db.prepare('INSERT INTO cygnus_v2_restore_markers VALUES (?)').run(f.id);
+   if(prepared)await assert.rejects(f.scheduler.replayRestoreReceipt({id:f.id,receipt}),/prestate differs/);
+   else await assert.rejects(f.produce(2),/restore observation invalid/);
+   assert.equal((await f.guard.status()).session.replay,null);
+   assert.equal(f.db.prepare('SELECT acknowledged_revision n FROM v2_scheduler_control').get().n,2);
+  }finally{f.close();}
+ }
+});
+
+test('real replay stays closed without an independently committed final index checkpoint',async()=>{
+ const f=await stagedReplayFixture(),db=new DatabaseSync(':memory:');
+ try {
+  const receipt=await f.produce(2),rawScheduler=new ClosedRotationSchedulerV2(f.scheduler.ctx,f.env);
+  await assert.rejects(rawScheduler.replayRestoreReceipt({id:f.id,receipt}),/independent index closure unavailable/);
+  const storage={sql:{exec(query,...args){const stmt=db.prepare(query),rows=stmt.columns().length?stmt.all(...args):(stmt.run(...args),[]);return {toArray:()=>rows};}},transactionSync(fn){db.exec('BEGIN');try{const value=fn();db.exec('COMMIT');return value;}catch(e){db.exec('ROLLBACK');throw e;}}};
+  const scope=`${f.id}:pre:2`,rawVerifier=new ClosedReplayVerifier({storage,id:{toString(){return scope;}}},{REPLAY_ENABLED:'true'});
+  await assert.rejects(rawVerifier.prepareReplay({id:f.id}),/independent index closure unavailable/);
+  await assert.rejects(rawVerifier.preparePost({id:f.id,receipt}),/independent index closure unavailable/);
+  assert.equal((await f.guard.status()).session.replay,null);assert.equal(f.db.prepare('SELECT acknowledged_revision n FROM v2_scheduler_control').get().n,2);
+ }finally{db.close();f.close();}
+});
+
+test('a restored index predecessor is not accepted without independent completion-chain proof',async()=>{
+ const f=await stagedReplayFixture();
+ try {
+  const row=JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state);row.indexPredecessor={id:'44444444-4444-4444-8444-444444444444',postDigest:'hmac-sha256:v2:'+'e'.repeat(64)};
+  f.db.prepare('UPDATE v2_scheduler_bootstrap SET state=?').run(JSON.stringify(row));
+  await assert.rejects(f.produce(2),/restore bootstrap unavailable/);
+  assert.equal((await f.guard.status()).session.replay,null);
+ }finally{f.close();}
+});
+
+test('lost operation-marker acknowledgement cannot revive the prior restore operation',async()=>{
+ const f=await stagedReplayFixture(),next='22222222-2222-4222-8222-222222222222';
+ try {
+  const receipt=await f.produce(2),put=f.permits.put.bind(f.permits);let lost=false;
+  f.permits.put=async(key,body,options)=>{const result=await put(key,body,options);if(!lost && key.startsWith('v2-replay-operations/') && key.endsWith(`/${next}.json`)){lost=true;throw Error('lost operation marker acknowledgement');}return result;};
+  await assert.rejects(f.guard.advanceSession({rootId:f.id,operationId:f.id,nextOperationId:next}),/replay guard unavailable/);assert.equal(lost,true);
+  await assert.rejects(f.guard.checkSession({rootId:f.id,operationId:f.id}),/replay guard unavailable/);
+  await assert.rejects(f.guard.advanceSession({rootId:f.id,operationId:f.id,nextOperationId:next}),/replay guard unavailable/);
+  await assert.rejects(f.guard.reserve({receipt}),/replay guard unavailable/);
+  const state=await f.guard.status();assert.equal(state.session.operationId,next);assert.equal(state.session.replay,null);
+ }finally{f.close();}
+});
+
+test('independent replay guard rejects unexpected schema objects',()=>{
+ for(const ddl of ['CREATE TABLE surprise(id TEXT)',"CREATE TRIGGER __cf_kv AFTER INSERT ON replay_guard BEGIN SELECT RAISE(ABORT,'unexpected'); END","CREATE TRIGGER _cf_METADATA AFTER INSERT ON replay_guard BEGIN SELECT RAISE(ABORT,'unexpected'); END","CREATE TRIGGER sqliteXevil AFTER INSERT ON replay_guard BEGIN SELECT RAISE(ABORT,'unexpected'); END"]){
+  const db=new DatabaseSync(':memory:'),storage={sql:{exec(query,...args){const stmt=db.prepare(query),rows=stmt.columns().length?stmt.all(...args):(stmt.run(...args),[]);return {toArray:()=>rows};}}};
+  try{new ReplayGuard({storage},{});db.exec(ddl);assert.throws(()=>new ReplayGuard({storage},{}),/replay guard unavailable/);}finally{db.close();}
+ }
 });

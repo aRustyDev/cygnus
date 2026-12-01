@@ -5,7 +5,7 @@ import { bindings, defineConfig, exports } from 'cf/config';
 export default defineConfig({ worker: {
   name: 'cygnus-v2-restore', entrypoint: './src/index.ts', compatibilityDate: '2026-11-30',
   workersDev: false, previewUrls: false, observability: { enabled: true, redactQueryString: true, traces: { enabled: true } },
-  exports: { RestoreCoordinator: exports.durableObject({ storage: 'sqlite' }), RestoreAdmin: exports.worker(), SchedulerRestoreControl: exports.worker(), RestoreEvidence: exports.worker(), RestoreVerifierCapture: exports.worker() },
+  exports: { RestoreCoordinator: exports.durableObject({ storage: 'sqlite' }), RestoreAdmin: exports.worker(), SchedulerRestoreControl: exports.worker(), RestoreEvidence: exports.worker(), RestoreVerifierCapture: exports.worker(), SchedulerReplayControl: exports.worker() },
   env: { RESTORE: bindings.durableObject({ worker: 'cygnus-v2-restore', exportName: 'RestoreCoordinator' }),
     GATE_ADMIN: bindings.worker({ worker: 'cygnus-v2-gate-placeholder', exportName: 'IssuanceGateAdmin' }),
     GATE_RESTORE: bindings.worker({ worker: 'cygnus-v2-gate-placeholder', exportName: 'IssuanceGateRestore' }),
@@ -15,5 +15,6 @@ export default defineConfig({ worker: {
     EXPECTED_SCHEDULER_OBJECT_ID: bindings.text(''), TARGET_NAMESPACE: bindings.text(''),
     VERIFIER_DIAGNOSTIC: bindings.worker({worker:'cygnus-v2-verifier-placeholder',exportName:'RestoreVerifierEvidence'}), VERIFIER_PUBLIC_KEY:bindings.text(''),
     SCHEDULER_HISTORY:bindings.worker({worker:'cygnus-v2-history-placeholder',exportName:'V2HistoryReader'}),
+    REPLAY_SESSION: bindings.worker({worker:'cygnus-v2-replay-guard-placeholder',exportName:'ReplaySessionControl'}),
     PITR_EVIDENCE: bindings.r2({name:'cygnus-v2-pitr-evidence-unconfigured'}), PITR_EVIDENCE_KEY: bindings.secret() },
 } });

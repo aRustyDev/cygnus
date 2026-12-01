@@ -40,11 +40,11 @@ function fixture({real=false}={}) {
   const storage = { sql: { exec(query, ...params) { const statement = db.prepare(query), rows = statement.columns().length ? statement.all(...params) : (statement.run(...params), []); return { toArray: () => rows }; } },
     transactionSync(fn) { db.exec('BEGIN'); try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; } } };
   let gate = { generation: 1, epoch: 1, paused: false, outstanding: 0, drained: false }, lease = null, mark = 10, calls = 0, pitrCalls = 0, claim = null;
-  let ops = { epoch: 1, maintenance: true, outstanding: 0 }, opsLease = null;
+  let ops = { epoch: 1, maintenance: true, outstanding: 0 }, opsLease = null, replaySession=null;
   let authority = { revision: 6, digest: 'sha256:' + 'd'.repeat(64), anchorId: 'anchor-1', restoreAuthorized: false };
   const evidence=new Map();let lostUndo=false,lostArm=false,lostConsume=false,lostBaseline=false;
   const archive={async get(key){const body=evidence.get(key);return body===undefined?null:{size:Buffer.byteLength(body),async text(){return body;}};},async put(key,body){if(evidence.has(key))return null;evidence.set(key,body);if((lostUndo&&key.endsWith('/undo.json'))||(lostArm&&key.endsWith('/armed.json'))||(lostConsume&&key.endsWith('/consumed.json'))||(lostBaseline&&key.endsWith('/dispatch.json'))){lostUndo=false;lostArm=false;lostConsume=false;lostBaseline=false;throw Error('lost evidence acknowledgment');}return {};}};
-  const env = { TARGET_NAMESPACE: target, EXPECTED_SCHEDULER_OBJECT_ID:'a'.repeat(64), PITR_EVIDENCE:archive,PITR_EVIDENCE_KEY:Buffer.alloc(32,55).toString('base64'),
+  const env = { REPLAY_SESSION:{async open(input){if(replaySession)throw Error('replay session unavailable');replaySession={...input,phase:'open'};},async check(input){if(!replaySession||replaySession.rootId!==input.rootId||replaySession.operationId!==input.operationId||replaySession.phase!=='open')throw Error('replay session unavailable');},async advance(input){if(!replaySession||replaySession.rootId!==input.rootId||replaySession.operationId!==input.operationId||replaySession.phase!=='open')throw Error('replay session unavailable');replaySession={...replaySession,operationId:input.nextOperationId};},async freeze(input){if(!replaySession||replaySession.rootId!==input.rootId||replaySession.operationId!==input.operationId||replaySession.phase!=='open')throw Error('replay session unavailable');replaySession={...replaySession,phase:'frozen'};}}, TARGET_NAMESPACE: target, EXPECTED_SCHEDULER_OBJECT_ID:'a'.repeat(64), PITR_EVIDENCE:archive,PITR_EVIDENCE_KEY:Buffer.alloc(32,55).toString('base64'),
     GATE_ADMIN: { async pause() { if (!gate.paused) gate = { ...gate, paused: true, epoch: gate.epoch + 1, drained: gate.outstanding === 0 }; return { ...gate }; }, async status() { return { ...gate }; } },
     GATE_RESTORE: { async acquire(input) { if (!gate.drained) throw new Error('gate not drained'); if (lease && JSON.stringify(lease) !== JSON.stringify({ ...input, generation: gate.generation, epoch: gate.epoch, state: 'held' })) throw new Error('lease differs'); lease = { ...input, generation: gate.generation, epoch: gate.epoch, state: 'held' }; return { ...gate }; }, async lease({ id }) { return lease?.id === id ? { ...lease } : null; },
       async claim() { return claim ? {claim, claimDigest:'sha256:'+'e'.repeat(64)} : null; },
@@ -262,7 +262,7 @@ test('create-only dispatch intent fences a restored coordinator and lost acknowl
    // Simulate a rollback to the earlier Scheduler bookmark as well.
    f.env.SCHEDULER.currentBookmark=async()=> '0010';
    const restarted=new RestoreCoordinator({storage:f.storage},f.env);
-   await assert.rejects(restarted.dispatch({id}),/PITR evidence unavailable/);
+   await assert.rejects(restarted.dispatch({id}),/replay session unavailable/);
    assert.equal(f.calls(),firstCalls);
    assert.equal(f.lease().state,'held');
   } finally {f.db.close();}
@@ -323,7 +323,7 @@ test('a single independently journaled successor fences rollback and competing u
   f.db.prepare('UPDATE v2_restore_ops SET record=? WHERE id=?').run(verified,id);
   f.db.prepare('UPDATE v2_restore_active SET operation_id=? WHERE id=1').run(id);
   const stale=new RestoreCoordinator({storage:f.storage},f.env);
-  await assert.rejects(stale.prepareUndo({id:loser,undoOf:id}),/PITR evidence unavailable/);
+  await assert.rejects(stale.prepareUndo({id:loser,undoOf:id}),/replay session unavailable/);
   assert.equal(f.calls(),count);assert.equal(f.lease().state,'held');
  } finally {f.db.close();}
 });
@@ -442,7 +442,7 @@ test('synthetic verifier races undo atomically against private release freeze', 
     await started;
     await f.state.prepareUndo({ id: undoId, undoOf: id });
     release();
-    await assert.rejects(freezing, /restore state changed/);
+    await assert.rejects(freezing, /restore state changed|replay session unavailable/);
     assert.equal(f.state.status({ id: undoId }).phase, 'ready');
     assert.equal(f.claim(), null);
     assert.equal(f.lease().state, 'held');
@@ -546,4 +546,19 @@ test('baseline reconciliation racing an in-flight callback never reissues PITR',
   await assert.rejects(real.dispatch({id}),/dispatch unavailable/);
   assert.equal(f.calls(),1);assert.equal(f.pitrCalls(),0);assert.equal(f.lease().state,'held');
  }finally{release?.();f.db.close();}
+});
+
+test('replay-only coordinator capture binds exact held lease and independent journal',async()=>{
+ const f=fixture();
+ try {
+  f.env.VERIFIER_PUBLIC_KEY=Buffer.alloc(64,9).toString('base64');
+  await f.state.prepare({id,target,bookmark:'0001'});await f.state.dispatch({id});
+  const real=new rawExports.RestoreCoordinator({storage:f.storage},f.env),capture=await real.replayCapture({id});
+  assert.equal(capture.operationId,id);assert.equal(capture.baseline,'0011');assert.equal(capture.undo,'0012');assert.equal(capture.activationAuthorized,false);
+  await real.assertReplayCapture({id,capture});
+  await assert.rejects(real.assertReplayCapture({id,capture:{...capture,gateEpoch:capture.gateEpoch+1}}),/capture changed/);
+  const prior=f.gate();f.setGate({...prior,epoch:prior.epoch+1});await assert.rejects(real.replayCapture({id}),/fence changed/);f.setGate(prior);
+  const key=`v2-pitr-evidence/${id}/undo.json`,body=f.evidence.get(key);f.evidence.set(key,'tampered');await assert.rejects(real.replayCapture({id}),/PITR evidence unavailable/);f.evidence.set(key,body);
+  assert.equal(real.status({id}).phase,'undo_recorded');assert.equal(real.status({id}).activationAuthorized,false);
+ }finally{f.db.close();}
 });
