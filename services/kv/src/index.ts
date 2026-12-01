@@ -1,5 +1,6 @@
 import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
 import { captureMigrationRows, vaultMigrationSchema } from '../../shared/migration-inventory-schema';
+import { observeSourceManifest, type SourceManifestSpec } from '../../shared/v2-source-manifest';
 import { signSecret, verifySecret } from '../../shared/integrity';
 
 type SecretData = Record<string, unknown>;
@@ -8,7 +9,7 @@ type PendingRow = { path: string; version: number; operation_id: string; digest:
 type Deletion = { operationId: string; path: string; version: number; deletedAt: string };
 type BootstrapVersion = { operationId: string; version: number; itemId: string; digest: string; createdAt: string; deletedAt: string | null };
 type BootstrapSnapshot = { path: string; currentVersion: number; managed: boolean; versions: BootstrapVersion[] };
-type VaultEnv = { INTEGRITY_KEY: string; VAULT: DurableObjectNamespace<Vault>; ADAPTER: Fetcher & {
+type VaultEnv = { INTEGRITY_KEY: string; V2_SOURCE_MANIFEST_KEY?: string; VAULT: DurableObjectNamespace<Vault>; ADAPTER: Fetcher & {
   stageVersion(input: { operationId: string; path: string; version: number; data: SecretData }): Promise<{ itemId: string }>;
   findStagedVersion(input: { operationId: string }): Promise<{ itemId: string } | null>;
   findAfterLocalStage?(input: { operationId: string }): Promise<{ itemId: string } | null>;
@@ -270,6 +271,40 @@ export class Vault extends DurableObject<VaultEnv> {
     const after = await migration.sourceState(input);
     if (JSON.stringify(after) !== JSON.stringify(source) || await this.currentBookmark() !== bookmark || capture() !== snapshot) fail('conflict: vault migration inventory changed');
     return {bookmark,snapshot};
+  }
+
+  /** Additive observation only. Existing capture and bookmark checks remain unchanged. */
+  async observeMigrationState(input:{id:string;epoch:number;operationsBookmark:string;expectedSourceIdentity:string}) {
+    const migration=this.env.MIGRATION_OPERATIONS,key=this.env.V2_SOURCE_MANIFEST_KEY;
+    if(!migration || !input || typeof input.id!=='string' || !input.id || input.id.length>128 || !Number.isSafeInteger(input.epoch) || input.epoch<1 || typeof input.operationsBookmark!=='string' || !input.operationsBookmark || input.operationsBookmark.length>1024 || !/^sha256:[0-9a-f]{64}$/.test(input.expectedSourceIdentity) || typeof key!=='string' || key===this.env.INTEGRITY_KEY) fail('conflict: migration observation unavailable');
+    const objectId=this.ctx.id.toString();if(!/^[0-9a-f]{64}$/.test(objectId))fail('conflict: migration source unavailable');
+    const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(['cygnus.v1-migration-source.v1','vault',objectId])));
+    const identity='sha256:'+Array.from(new Uint8Array(hash),x=>x.toString(16).padStart(2,'0')).join('');
+    if(identity!==input.expectedSourceIdentity)fail('conflict: migration source differs');
+    const check=async()=>{const state=await migration.sourceState({id:input.id,epoch:input.epoch});if(!state || state.epoch!==input.epoch || state.maintenance!==true || state.outstanding!==1 || state.bookmark!==input.operationsBookmark || !Number.isSafeInteger(state.end) || state.end<0)fail('conflict: migration source fence unavailable');return state;};
+    const before=await check();
+    // Workerd exposes this runtime-owned table in sqlite_schema but forbids
+    // reading it. It may remain after a previously scheduled alarm is cleared.
+    if(this.ctx.storage.sql.exec("SELECT name FROM sqlite_schema WHERE name='_cf_METADATA' LIMIT 1").toArray().length) fail('conflict: diagnostic unavailable: _cf_METADATA is inaccessible, including after an alarm is cleared');
+    // This schema is deployment-managed, never provided by the caller.
+    const vaultSourceManifest:SourceManifestSpec={
+      contract:'cygnus.v1-vault-source-schema.v1',
+      objects:VAULT_SCHEMA.map((sql,index)=>({type:'table' as const,name:vaultMigrationSchema[index].name,tbl_name:vaultMigrationSchema[index].name,sql:sql.replace(' IF NOT EXISTS','')})),
+      tables:vaultMigrationSchema.map(table=>({name:table.name,columns:table.columns.map(c=>c.name),validateRow:row=>table.columns.every(c=>{
+        const value=row[c.name];return value===null ? !!c.nullable : c.type==='TEXT' ? typeof value==='string' && new TextEncoder().encode(value).length<=100_000 : Number.isSafeInteger(value);
+      }) && new TextEncoder().encode(JSON.stringify(row)).length<=100_000})),
+    };
+    // The helper uses a narrower structural storage interface than Workers types.
+    const storage=this.ctx.storage as unknown as Parameters<typeof observeSourceManifest>[0];
+    const first=await observeSourceManifest(storage,vaultSourceManifest,key);
+    if(JSON.stringify(before)!==JSON.stringify(await check()))fail('conflict: migration source fence changed');
+    const second=await observeSourceManifest(storage,vaultSourceManifest,key);
+    if(JSON.stringify(first)!==JSON.stringify(second) || JSON.stringify(before)!==JSON.stringify(await check()))fail('conflict: migration observation changed');
+    const body=JSON.stringify(['cygnus.v1-vault-observation.v1',identity,input.id,input.epoch,input.operationsBookmark,before.end,first.tag,first.rows,first.bytes]);
+    const signingKey=await crypto.subtle.importKey('raw',Uint8Array.from(atob(key),c=>c.charCodeAt(0)),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+    const signature=new Uint8Array(await crypto.subtle.sign('HMAC',signingKey,new TextEncoder().encode(body)));
+    if(JSON.stringify(before)!==JSON.stringify(await check()) || JSON.stringify(first)!==JSON.stringify(await observeSourceManifest(storage,vaultSourceManifest,key)) || JSON.stringify(before)!==JSON.stringify(await check()))fail('conflict: migration observation changed');
+    return {format:'cygnus.v1-vault-observation.v1',identity,sourceLease:{id:input.id,epoch:input.epoch},operationsBookmark:input.operationsBookmark,end:before.end,state:first,tag:'hmac-sha256:v1:'+Array.from(signature,x=>x.toString(16).padStart(2,'0')).join(''),activationAuthorized:false as const};
   }
 
   bootstrapSnapshot(input: { path: string }): BootstrapSnapshot {
@@ -726,6 +761,11 @@ export class VaultMigrationSource extends WorkerEntrypoint<VaultEnv> {
     if (JSON.stringify(before) !== JSON.stringify(after)) fail('conflict: migration inventory changed');
     return before;
   }
+}
+
+/** Separate, optional diagnostic binding; never a migration authorization. */
+export class VaultMigrationObservation extends WorkerEntrypoint<VaultEnv> {
+  observeState(input:{id:string;epoch:number;operationsBookmark:string;expectedSourceIdentity:string}) { return this.env.VAULT.getByName('default').observeMigrationState(input); }
 }
 
 // Read-only recovery entrypoint. Restoration remains unavailable until all

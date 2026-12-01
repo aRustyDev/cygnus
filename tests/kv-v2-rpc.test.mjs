@@ -8,6 +8,7 @@ const transpile = source => ts.transpileModule(source, { compilerOptions: { modu
 
 test('real workerd RPC cannot call the v2 Vault mutation guard or private methods', async () => {
   const base = transpile(await readFile(new URL('../services/kv/src/index.ts', import.meta.url), 'utf8'))
+    .replace("import { observeSourceManifest } from '../../shared/v2-source-manifest';",'async function observeSourceManifest(){throw Error(\"unused\");}')
     .replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", '')
     .replace("import { signSecret, verifySecret } from '../../shared/integrity';", 'async function signSecret(){throw Error("unused");} async function verifySecret(){throw Error("unused");}')
     .replace("import { captureMigrationRows, vaultMigrationSchema } from '../../shared/migration-inventory-schema';", 'function captureMigrationRows(){throw Error("unused");} const vaultMigrationSchema=[];')

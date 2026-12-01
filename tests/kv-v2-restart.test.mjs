@@ -10,6 +10,7 @@ const transpile=source=>ts.transpileModule(source,{compilerOptions:{module:ts.Mo
 
 test('real workerd Vault v2 restarts after ordinary reservation and commit without a legacy alarm', async () => {
   const base=transpile(await readFile(new URL('../services/kv/src/index.ts',import.meta.url),'utf8'))
+    .replace("import { observeSourceManifest } from '../../shared/v2-source-manifest';",'async function observeSourceManifest(){throw Error(\"unused\");}')
     .replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';",'')
     .replace("import { signSecret, verifySecret } from '../../shared/integrity';",'async function signSecret(){return "tag";} async function verifySecret(){return true;}')
     .replace("import { captureMigrationRows, vaultMigrationSchema } from '../../shared/migration-inventory-schema';", 'function captureMigrationRows(){throw Error("unused");} const vaultMigrationSchema=[];')

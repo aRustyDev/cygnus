@@ -1087,6 +1087,7 @@ export class VaultV2 extends Vault {
   // The legacy recovery APIs use a distinct authority and must not bypass v2.
   override async recordRotationReceipt(_input: {path:string;jobId:string;version:number;digest:string}): Promise<void> { fail('legacy receipt disabled'); }
   async migrationSnapshot(_input: {id:string;epoch:number;operationsBookmark:string}): Promise<{bookmark:string;snapshot:string}> { return fail('legacy migration source disabled'); }
+  override async observeMigrationState(_input:{id:string;epoch:number;operationsBookmark:string;expectedSourceIdentity:string}):Promise<never> { return fail('legacy migration source disabled'); }
   /** Read-only, source-bundle-bound genesis observation under the held lease. */
   async observeMigrationGenesis(input:MigrationInput & {nonce:string}):Promise<{kind:'ledger'|'vault';namespace:string;bundleDigest:string;leaseId:string;leaseEpoch:number;revision:0;digest:string;stateDigest:string;nonce:string;signature:string}> {
     if(this.#inFlight || this.#issuerInFlight || this.#settling || this.#local()) fail('migration observation unavailable');

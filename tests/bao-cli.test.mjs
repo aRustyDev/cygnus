@@ -16,6 +16,7 @@ const integrity = ts.transpileModule(await readFile(new URL('../services/shared/
 const integrityUrl = `data:text/javascript;base64,${Buffer.from(integrity).toString('base64')}`;
 const source = (await readFile(new URL('../services/kv/src/index.ts', import.meta.url), 'utf8'))
   .replace("'../../shared/integrity'", JSON.stringify(integrityUrl))
+  .replace("'../../shared/v2-source-manifest'",JSON.stringify(new URL('../services/shared/v2-source-manifest.ts',import.meta.url).href))
   .replace("'../../shared/migration-inventory-schema'", JSON.stringify(new URL('../services/shared/migration-inventory-schema.ts', import.meta.url).href))
   .replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.TestDurableObject; const WorkerEntrypoint = globalThis.TestWorkerEntrypoint;');
 const js = ts.transpileModule(source, options).outputText;

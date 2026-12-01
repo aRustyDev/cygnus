@@ -14,7 +14,7 @@ globalThis.TestWorkerEntrypoint = class {
 const integritySource = await readFile(new URL('../services/shared/integrity.ts', import.meta.url), 'utf8');
 const integrityJs = ts.transpileModule(integritySource, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
 const integrityUrl = `data:text/javascript;base64,${Buffer.from(integrityJs).toString('base64')}`;
-const source = (await readFile(new URL('../services/kv/src/index.ts', import.meta.url), 'utf8')).replace("'../../shared/integrity'", JSON.stringify(integrityUrl)).replace("'../../shared/migration-inventory-schema'", JSON.stringify(new URL('../services/shared/migration-inventory-schema.ts', import.meta.url).href));
+const source = (await readFile(new URL('../services/kv/src/index.ts', import.meta.url), 'utf8')).replace("'../../shared/integrity'", JSON.stringify(integrityUrl)).replace("'../../shared/v2-source-manifest'",JSON.stringify(new URL('../services/shared/v2-source-manifest.ts',import.meta.url).href)).replace("'../../shared/migration-inventory-schema'", JSON.stringify(new URL('../services/shared/migration-inventory-schema.ts', import.meta.url).href));
 const js = ts.transpileModule(source.replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.TestDurableObject; const WorkerEntrypoint = globalThis.TestWorkerEntrypoint;'), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
 const { Vault, default: KV, RotationKV, IssuerKV, AuditKV, VaultRecovery, VaultMigrationSource } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 const issuerSource = (await readFile(new URL('../services/issuer/src/index.ts', import.meta.url), 'utf8')).replace("'../../shared/integrity'", JSON.stringify(integrityUrl));
@@ -696,4 +696,17 @@ test('Vault migration capture rejects an extra plaintext column before producing
   f.db.exec('ALTER TABLE versions ADD COLUMN exposed_secret TEXT');
   f.db.prepare('UPDATE versions SET exposed_secret=?').run('private-should-not-escape');
   await assert.rejects(source.capture({id:'lease',epoch:2,operationsBookmark:'ops-bookmark'}),error=>/schema differs/.test(String(error)) && !String(error).includes('private-should-not-escape'));
+});
+
+
+test('diagnostic rejects a source admission released during its final state observation',async()=>{
+ const f=fixture(),objectId='1'.repeat(64);let listCount=0,active=true;
+ f.vault.ctx.id={toString:()=>objectId};
+ f.vault.ctx.storage.list=async()=>{if(++listCount===9)active=false;return new Map();};
+ f.vault.env.V2_SOURCE_MANIFEST_KEY=Buffer.alloc(32,9).toString('base64');
+ f.vault.env.MIGRATION_OPERATIONS={async sourceState(){if(!active)throw Error('source fence released');return {epoch:1,bookmark:'ops-bookmark',end:0,maintenance:true,outstanding:1};}};
+ const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(['cygnus.v1-migration-source.v1','vault',objectId])));
+ const identity='sha256:'+Buffer.from(digest).toString('hex');
+ await assert.rejects(f.vault.observeMigrationState({id:'lease',epoch:1,operationsBookmark:'ops-bookmark',expectedSourceIdentity:identity}),/source fence released/);
+ assert.equal(listCount,9);
 });

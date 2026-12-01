@@ -17,6 +17,7 @@ test('private helpers cannot leak durable object capabilities over Worker RPC', 
   let operations = await read('services/operations/src/index.ts');
   let migration = await read('services/scheduler-migration/src/index.ts');
   assert.ok(kv.includes(integrityImport)); assert.ok(migration.includes(migrationImport));
+  kv = kv.replace("import { observeSourceManifest } from '../../shared/v2-source-manifest';", 'async function observeSourceManifest(){throw Error(\"unused\");}');
   kv = kv.replace(integrityImport, 'async function signSecret(){throw new Error("unused");} async function verifySecret(){throw new Error("unused");}');
   kv = kv.replace("import { captureMigrationRows, vaultMigrationSchema } from '../../shared/migration-inventory-schema';", 'function captureMigrationRows(){throw Error("unused");} const vaultMigrationSchema=[];');
   operations = operations.replace("import { captureMigrationRows, operationsMigrationSchema } from '../../shared/migration-inventory-schema';", 'function captureMigrationRows(){throw Error("unused");} const operationsMigrationSchema=[];');

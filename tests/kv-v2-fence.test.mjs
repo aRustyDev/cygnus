@@ -11,7 +11,7 @@ const toUrl = source => `data:text/javascript;base64,${Buffer.from(ts.transpileM
 const integrity = toUrl(await readFile(new URL('../services/shared/integrity.ts', import.meta.url), 'utf8'));
 const base = toUrl((await readFile(new URL('../services/kv/src/index.ts', import.meta.url), 'utf8'))
   .replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject=globalThis.TestDurableObject; const WorkerEntrypoint=globalThis.TestWorkerEntrypoint;')
-  .replace("'../../shared/integrity'", JSON.stringify(integrity)).replace("'../../shared/migration-inventory-schema'", JSON.stringify(new URL('../services/shared/migration-inventory-schema.ts', import.meta.url).href)));
+  .replace("'../../shared/integrity'", JSON.stringify(integrity)).replace("'../../shared/v2-source-manifest'",JSON.stringify(new URL('../services/shared/v2-source-manifest.ts',import.meta.url).href)).replace("'../../shared/migration-inventory-schema'", JSON.stringify(new URL('../services/shared/migration-inventory-schema.ts', import.meta.url).href)));
 const v2 = toUrl((await readFile(new URL('../services/kv-v2/src/index.ts', import.meta.url), 'utf8'))
   .replace("import { WorkerEntrypoint } from 'cloudflare:workers';", 'const WorkerEntrypoint=globalThis.TestWorkerEntrypoint;')
   .replace("'../../kv/src/index'", JSON.stringify(base))
