@@ -17,6 +17,7 @@ export class ControlState extends DurableObject<Env> {
   finishScheduler(input: SchedulerAdmission) { return this.#control.finishScheduler(input); }
   assertScheduler(input: SchedulerAdmission) { return this.#control.assertScheduler(input); }
   assertHistory(input: SchedulerAdmission) { return this.#control.assertHistory(input); }
+  assertHistoryReconcile(input: SchedulerAdmission) { return this.#control.assertSchedulerReconcile(input); }
   beginIssuer(input: { id: string; kind: string; capability: string }) { return this.#control.beginIssuer(input); }
   assertIssuer(input: SchedulerAdmission) { return this.#control.assertIssuer(input); }
   assertIssuerReconcile(input: SchedulerAdmission) { return this.#control.assertIssuerReconcile(input); }
@@ -56,6 +57,7 @@ export class V2SchedulerAdmissions extends WorkerEntrypoint<Env> {
 /** Only history-drain capabilities can authorize the v2 delta recorder. */
 export class V2SchedulerProof extends WorkerEntrypoint<Env> {
   assertHistory(input: SchedulerAdmission) { return this.env.CONTROL.getByName('control').assertHistory(input); }
+  assertHistoryReconcile(input: SchedulerAdmission) { return this.env.CONTROL.getByName('control').assertHistoryReconcile(input); }
 }
 /** Private issuer-owned admission; globally exclusive with Scheduler operations. */
 export class V2IssuerAdmissions extends WorkerEntrypoint<Env> {

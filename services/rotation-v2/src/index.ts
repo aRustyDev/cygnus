@@ -23,6 +23,7 @@ type V2Env = BaseEnv & {
   SCHEDULER_V2: DurableObjectNamespace<RotationSchedulerV2>;
   DELTA_AUTHORITY: {
     recordSchedulerDelta(input: { revision: number; delta: string; admission: SchedulerAdmission }): Promise<{ revision: number; digest: string }>;
+    reconcileSchedulerDelta(input: { revision:number; delta:string; previousDigest:string; admission:SchedulerAdmission }): Promise<{revision:number;digest:string}>;
     current(): Promise<{ revision: number; digest: string; anchorId: string; restoreAuthorized: false }>;
   };
   MIGRATION_ARCHIVE: R2Bucket;
@@ -713,6 +714,42 @@ export class RotationSchedulerV2 extends RotationScheduler {
     return {state:'ambiguous',dispatchRecorded:true,revision:intent.revision,commitment:intent.commitment,recoveryAuthorized:false};
   }
 
+  /** Maintenance-only exact recovery. The authority must positively verify an
+   * already-existing exact immutable event; this never reissues an R2 write. */
+  async reconcileHistoryDispatch(): Promise<void> {
+    if (this.#admissionInFlight) throw new Error('conflict: v2 scheduler admission in flight');
+    this.#admissionInFlight = true;
+    try {
+      const sql=this.ctx.storage.sql, env=this.env as V2Env;
+      const admission=sql.exec<{id:string;kind:string;epoch:number;capability:string;phase:string}>('SELECT id,kind,epoch,capability,phase FROM v2_scheduler_admission WHERE singleton=1').toArray()[0];
+      const intent=sql.exec<{admission_id:string;epoch:number;revision:number;previous_digest:string;delta:string;commitment:string}>('SELECT admission_id,epoch,revision,previous_digest,delta,commitment FROM v2_scheduler_dispatch WHERE singleton=1').toArray()[0];
+      const queued=intent && sql.exec<{delta:string}>('SELECT delta FROM v2_scheduler_outbox WHERE revision=?',intent.revision).toArray()[0];
+      const head=sql.exec<{acknowledged_revision:number;acknowledged_digest:string}>('SELECT acknowledged_revision,acknowledged_digest FROM v2_scheduler_control WHERE id=1').toArray()[0];
+      if (!admission || admission.kind !== 'scheduler-v2-history-drain' || admission.phase !== 'active' || !intent || !queued || !head || admission.id !== intent.admission_id || admission.epoch !== intent.epoch || queued.delta !== intent.delta || head.acknowledged_revision + 1 !== intent.revision || head.acknowledged_digest !== intent.previous_digest) throw new Error('conflict: v2 history recovery state invalid');
+      const bootstrap=this.#bootstrapState(); if (!bootstrap || bootstrap.phase !== 'imported') throw new Error('conflict: v2 scheduler bootstrap unavailable');
+      const evidence=await verifyMigrationEvidence(bootstrap.anchor,bootstrap.receipt,this.#evidenceConfig());
+      if (JSON.stringify(evidence)!==JSON.stringify(bootstrap.evidence)) throw new Error('conflict: v2 scheduler bootstrap differs');
+      const intentFields=['cygnus.scheduler-history.dispatch-intent.v1',evidence.sourceNamespace,evidence.targetNamespace,evidence.migrationId,evidence.anchorId,admission.id,admission.epoch,intent.revision,intent.previous_digest,intent.delta];
+      if (!await verifyAuthorityDigest(env.MIGRATION_HISTORY_KEY,intent.commitment,intentFields)) throw new Error('conflict: v2 history dispatch commitment invalid');
+      const proof={id:admission.id,kind:admission.kind,epoch:admission.epoch,capability:admission.capability};
+      const receipt=await env.DELTA_AUTHORITY.reconcileSchedulerDelta({revision:intent.revision,delta:intent.delta,previousDigest:intent.previous_digest,admission:proof});
+      const fields=[AUTHORITY_DOMAIN,evidence.sourceNamespace,evidence.targetNamespace,evidence.migrationId,evidence.anchorId,evidence.end,evidence.finalCommitment,intent.revision,intent.previous_digest,intent.delta];
+      if (!receipt || receipt.revision!==intent.revision || !await verifyAuthorityDigest(env.MIGRATION_HISTORY_KEY,receipt.digest,fields)) throw new Error('conflict: v2 scheduler receipt invalid');
+      this.ctx.storage.transactionSync(() => {
+        const now=sql.exec<{admission_id:string;epoch:number;revision:number;previous_digest:string;delta:string;commitment:string}>('SELECT admission_id,epoch,revision,previous_digest,delta,commitment FROM v2_scheduler_dispatch WHERE singleton=1').toArray()[0];
+        const active=sql.exec<{id:string;kind:string;epoch:number;capability:string;phase:string}>('SELECT id,kind,epoch,capability,phase FROM v2_scheduler_admission WHERE singleton=1').toArray()[0];
+        const current=sql.exec<{acknowledged_revision:number;acknowledged_digest:string}>('SELECT acknowledged_revision,acknowledged_digest FROM v2_scheduler_control WHERE id=1').toArray()[0];
+        const item=sql.exec<{delta:string}>('SELECT delta FROM v2_scheduler_outbox WHERE revision=?',intent.revision).toArray()[0];
+        if (JSON.stringify(now)!==JSON.stringify(intent) || JSON.stringify(active)!==JSON.stringify(admission) || !current || current.acknowledged_revision!==head.acknowledged_revision || current.acknowledged_digest!==head.acknowledged_digest || !item || item.delta!==intent.delta) throw new Error('conflict: v2 history recovery changed');
+        sql.exec('UPDATE v2_scheduler_control SET acknowledged_revision=?,acknowledged_digest=? WHERE id=1',intent.revision,receipt.digest);
+        sql.exec('DELETE FROM v2_scheduler_outbox WHERE revision=? AND delta=?',intent.revision,intent.delta);
+        sql.exec('DELETE FROM v2_scheduler_dispatch WHERE singleton=1');
+        sql.exec("UPDATE v2_scheduler_admission SET phase='finishing' WHERE singleton=1");
+      });
+      await this.#finishAdmission(proof);
+    } finally { this.#admissionInFlight=false; }
+  }
+
   // Legacy restore entrypoints do not hold the independent v2 restore fence.
   override async applyRestore(_input: { id: string }): Promise<void> { throw new Error('conflict: v2 requires fenced restore'); }
   override async verifyRestore(_input: { id: string; operator: string; requestId: string }): Promise<void> { throw new Error('conflict: v2 requires fenced restore'); }
@@ -761,6 +798,7 @@ export class SchedulerV2Recovery extends WorkerEntrypoint<V2Env> {
   #scheduler() { return this.env.SCHEDULER_V2.getByName('rotation-scheduler'); }
   reconcileAdmission(restore?: { restoreId: string; restoreEpoch: number }) { return this.#scheduler().reconcileAdmission(restore); }
   historyRecoveryStatus() { return this.#scheduler().historyRecoveryStatus(); }
+  reconcileHistoryDispatch() { return this.#scheduler().reconcileHistoryDispatch(); }
   currentBookmark() { return this.#scheduler().currentBookmark(); }
   bookmarkForTime(input: { timestamp: number }) { return this.#scheduler().bookmarkForTime(input.timestamp); }
   applyRestore(input: { id: string }) { return this.#scheduler().applyFencedRestore(input); }

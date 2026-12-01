@@ -14,12 +14,14 @@ export class AuthorityState extends DurableObject<Env> {
   }
   bootstrap(input: { anchor: string; receipt: string }) { return this.#authority.bootstrap(input); }
   recordSchedulerDelta(input: { revision: number; delta: string; admission: Admission }) { return this.#authority.recordSchedulerDelta(input); }
+  reconcileSchedulerDelta(input: { revision:number; delta:string; previousDigest:string; admission:Admission }) { return this.#authority.reconcileSchedulerDelta(input); }
   current() { return this.#authority.current(); }
 }
 /** Private Scheduler binding; cannot bootstrap or bypass the control admission. */
 export class V2HistoryRecorder extends WorkerEntrypoint<Env> {
   #state() { return this.env.AUTHORITY.getByName('authority'); }
   recordSchedulerDelta(input: { revision: number; delta: string; admission: Admission }) { return this.#state().recordSchedulerDelta(input); }
+  reconcileSchedulerDelta(input: { revision:number; delta:string; previousDigest:string; admission:Admission }) { return this.#state().reconcileSchedulerDelta(input); }
   current() { return this.#state().current(); }
 }
 /** Isolated bootstrap capability; this is not migration activation. */

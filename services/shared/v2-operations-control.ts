@@ -287,6 +287,7 @@ export class V2OperationsControl {
     if (!state.maintenance || state.lease || !row || row.completed!==0 || row.owner!==owner || row.kind!==input.kind || row.epoch!==input.epoch || row.epoch+1!==state.epoch || !await this.validCapability(owner,input,row.verifier)) fail('reconciliation admission fenced');
     this.same(state);
   }
+  assertSchedulerReconcile(input: SchedulerAdmission) { if (!input || input.kind !== 'scheduler-v2-history-drain') fail('history reconciliation unavailable'); return this.assertReconcile(OWNER,input); }
   assertVaultReconcile(input: SchedulerAdmission) { return this.assertReconcile(VAULT_OWNER,input); }
   assertIssuerReconcile(input: SchedulerAdmission) { return this.assertReconcile(ISSUER_OWNER,input); }
   private async lookup(owner: string, input: { id: string; kind: string; capability: string }): Promise<{state: 'absent'} | {state: 'active' | 'completed' | 'cancelled'; epoch: number}> {

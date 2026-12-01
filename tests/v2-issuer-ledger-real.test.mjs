@@ -39,7 +39,7 @@ for(const lost of ['committed','archive'])test(`real ledger and Operations recon
  let value; const ds={async get(){return structuredClone(value);},async put(_k,v){value=structuredClone(v);}};
  let calls=0;
  const env={DISPATCH_ENABLED:'true',OPERATIONS_RESTORE:control,ADMISSIONS:{begin:x=>control.beginIssuer(x),assertEpoch:x=>control.assertIssuer(x),finish:x=>control.finishIssuer(x),reconcile:x=>control.reconcileIssuer(x)},
-  SCHEDULER_PROOF:{async assertIssuance(){}},ISSUER_LEDGER:{async reconcile(x){await ledger.reconcile(x);}},
+  SCHEDULER_PROOF:{async assertIssuance(){}},ISSUER_LEDGER:{async reconcile(x){await ledger.reconcile(x);},async fenceAbsent(x){await ledger.fenceAbsent(x);}},
   GUARDED_ISSUER:{async issue({issuance,admission}){calls++;const expectedRevision=await ledger.nextRevision({admission});const intentDigest=await issuerLedgerIntentDigest('capacity',issuance.jobId,[issuance.path,issuance.version]);const callback=new Dispatch({storage:ds},env);await callback.prepareLedgerIntent({admission,step:'capacity',revision:expectedRevision,intentDigest});
     if(lost==='archive'){const put=lArchive.put;let first=true;lArchive.put=async(...a)=>{if(first){first=false;throw Error('archive unavailable');}return put(...a);};}
     await ledger.reserveIssuerCapacity({admission,jobId:issuance.jobId,path:issuance.path,version:issuance.version,expectedRevision,intentDigest});throw Error('lost ledger acknowledgement');}}};
@@ -52,6 +52,8 @@ for(const lost of ['committed','archive'])test(`real ledger and Operations recon
  await assert.rejects(ledger.reconcile({...exact,intentDigest:'sha256:'+'e'.repeat(64)}));
  await assert.rejects(ledger.reconcile({...exact,expectedRevision:exact.expectedRevision+1}));
  await assert.rejects(ledger.reconcile({...exact,admission:{...exact.admission,capability:'cap:v1:'+'f'.repeat(64)}}));
+ await assert.rejects(new Dispatch({storage:ds},env).fenceAbsentLedger({jobId}));
+ assert.equal(value.ledgerIntent.state,'fencing_absent');
  assert.deepEqual(await new Dispatch({storage:ds},env).reconcileLedger({jobId}),{reconciled:true,requiresRecovery:true});
  assert.equal(value.ledgerIntent.state,'reconciled');assert.equal((await control.status()).outstanding,1);assert.equal(calls,1);
  await assert.rejects(new Dispatch({storage:ds},env).issue(input),/already recorded/);
@@ -88,4 +90,52 @@ test('real issuer and ledger execute capacity, claim, receipt and completion wit
   assert.equal(lStore.sql.exec('SELECT settled FROM ledger_attempts WHERE job_id=?',jobId).one().settled,1);
   assert.equal((await control.status()).outstanding,0);
  } finally {globalThis.fetch=original;}
+});
+
+
+test('real ledger absence fence survives lost acknowledgement and burns the delayed exact mutation',async()=>{
+ const cStore=storage(),cArchive=bucket(),schedulerHistory={async current(){return {revision:1,digest:tag,anchorId:'anchor',restoreAuthorized:false};}};
+ const control=new V2OperationsControl(cStore,cArchive,schedulerHistory,{controlId:'control',targetNamespace:namespace,historyKey:controlKey,admissionKey});
+ await control.bootstrap();await activate(control,cStore,cArchive);
+ const gate={async assertEpoch(a){return a.kind==='vault-v2-mutation'?control.assertVault(a):control.assertIssuer(a);},async assertReconcile(a){return a.kind==='vault-v2-mutation'?control.assertVaultReconcile(a):control.assertIssuerReconcile(a);}};
+ const aStore=storage(),aArchive=bucket(),authority=new V2LedgerAuthority(aStore,aArchive,gate,namespace,historyKey,publicKey),lStore=storage(),lArchive=bucket(),ledger=new V2Ledger(lStore,gate,authority,lArchive,namespace,stateKey,privateKey);
+ const vault=await control.beginVault({id:'bootstrap',kind:'vault-v2-mutation',capability:'cap:v1:'+'b'.repeat(64)});await ledger.bootstrapEmpty(vault);await control.finishVault(vault);
+ let value, originalRequest, fenceCalls=0, providerCalls=0; const ds={async get(){return structuredClone(value);},async put(_k,v){value=structuredClone(v);}};
+ const env={DISPATCH_ENABLED:'true',OPERATIONS_RESTORE:control,ADMISSIONS:{begin:x=>control.beginIssuer(x),assertEpoch:x=>control.assertIssuer(x),finish:x=>control.finishIssuer(x),reconcile:x=>control.reconcileIssuer(x)},SCHEDULER_PROOF:{async assertIssuance(){}},
+  ISSUER_LEDGER:{async reconcile(x){return ledger.reconcile(x);},async fenceAbsent(x){await ledger.fenceAbsent(x);if(++fenceCalls===1)throw Error('lost absence acknowledgement');}},
+  GUARDED_ISSUER:{async issue({issuance,admission}){providerCalls++;const expectedRevision=await ledger.nextRevision({admission}),intentDigest=await issuerLedgerIntentDigest('capacity',issuance.jobId,[issuance.path,issuance.version]);originalRequest={admission,jobId:issuance.jobId,path:issuance.path,version:issuance.version,expectedRevision,intentDigest};await new Dispatch({storage:ds},env).prepareLedgerIntent({admission,step:'capacity',revision:expectedRevision,intentDigest});throw Error('request not sent');}}};
+ const jobId='11111111-1111-4111-8111-111111111111',input={jobId,path:'path',version:1,accountId:'a'.repeat(32),serviceTokenId:'b'.repeat(36),probeUrl:'https://example.test',previousExpiresAt:2e12,refreshSeconds:300};
+ await assert.rejects(new Dispatch({storage:ds},env).issue(input),/request not sent/);
+ await assert.rejects(new Dispatch({storage:ds},env).fenceAbsentLedger({jobId}),/lost absence acknowledgement/);
+ assert.equal(value.ledgerIntent.state,'fencing_absent');
+ assert.deepEqual(await new Dispatch({storage:ds},env).fenceAbsentLedger({jobId}),{fenced:true,requiresRecovery:true});
+ assert.deepEqual(await new Dispatch({storage:ds},env).fenceAbsentLedger({jobId}),{fenced:true,requiresRecovery:true});
+ assert.equal(value.ledgerIntent.state,'absent');assert.equal((await control.status()).outstanding,1);assert.equal(providerCalls,1);
+ // Test-only simulated post-maintenance delivery; actual control remains paused.
+ gate.assertEpoch=async()=>{};
+ await assert.rejects(ledger.reserveIssuerCapacity(originalRequest),/revision|fenced|diverged/);
+ assert.equal(lStore.sql.exec('SELECT COUNT(*) AS n FROM ledger_capacity_reservations').one().n,0);
+ await assert.rejects(new Dispatch({storage:ds},env).issue(input),/already recorded/);
+ await assert.rejects(new Dispatch({storage:ds},env).reconcileUndispatched({jobId}),/requires recovery/);
+});
+
+test('in-flight original ledger mutation cannot be fenced absent and reconciles as committed action',async()=>{
+ const cStore=storage(),cArchive=bucket(),schedulerHistory={async current(){return {revision:1,digest:tag,anchorId:'anchor',restoreAuthorized:false};}};
+ const control=new V2OperationsControl(cStore,cArchive,schedulerHistory,{controlId:'control',targetNamespace:namespace,historyKey:controlKey,admissionKey});await control.bootstrap();await activate(control,cStore,cArchive);
+ const gate={async assertEpoch(a){return a.kind==='vault-v2-mutation'?control.assertVault(a):control.assertIssuer(a);},async assertReconcile(a){return a.kind==='vault-v2-mutation'?control.assertVaultReconcile(a):control.assertIssuerReconcile(a);}};
+ const aStore=storage(),aArchive=bucket(),authority=new V2LedgerAuthority(aStore,aArchive,gate,namespace,historyKey,publicKey),lStore=storage(),lArchive=bucket(),ledger=new V2Ledger(lStore,gate,authority,lArchive,namespace,stateKey,privateKey);
+ const vault=await control.beginVault({id:'bootstrap',kind:'vault-v2-mutation',capability:'cap:v1:'+'b'.repeat(64)});await ledger.bootstrapEmpty(vault);await control.finishVault(vault);
+ let value,release,ready;const blocked=new Promise(resolve=>{release=resolve;}),entered=new Promise(resolve=>{ready=resolve;});const put=lArchive.put;
+ lArchive.put=async(...args)=>{if(args[0].endsWith('0000000000000001.json')){ready();await blocked;}return put(...args);};
+ const ds={async get(){return structuredClone(value);},async put(_k,v){value=structuredClone(v);}};
+ const env={DISPATCH_ENABLED:'true',OPERATIONS_RESTORE:control,ADMISSIONS:{begin:x=>control.beginIssuer(x),assertEpoch:x=>control.assertIssuer(x),finish:x=>control.finishIssuer(x),reconcile:x=>control.reconcileIssuer(x)},SCHEDULER_PROOF:{async assertIssuance(){}},ISSUER_LEDGER:{reconcile:x=>ledger.reconcile(x),fenceAbsent:x=>ledger.fenceAbsent(x)},
+  GUARDED_ISSUER:{async issue({issuance,admission}){const expectedRevision=await ledger.nextRevision({admission}),intentDigest=await issuerLedgerIntentDigest('capacity',issuance.jobId,[issuance.path,issuance.version]);await new Dispatch({storage:ds},env).prepareLedgerIntent({admission,step:'capacity',revision:expectedRevision,intentDigest});await ledger.reserveIssuerCapacity({admission,jobId:issuance.jobId,path:issuance.path,version:issuance.version,expectedRevision,intentDigest});throw Error('no provider');}}};
+ const jobId='11111111-1111-4111-8111-111111111111',input={jobId,path:'path',version:1,accountId:'a'.repeat(32),serviceTokenId:'b'.repeat(36),probeUrl:'https://example.test',previousExpiresAt:2e12,refreshSeconds:300};
+ const issued=new Dispatch({storage:ds},env).issue(input); const outcome=assert.rejects(issued);await entered;
+ await assert.rejects(new Dispatch({storage:ds},env).fenceAbsentLedger({jobId}),/operation in flight/);
+ release();await outcome;assert.equal((await control.status()).outstanding,1);
+ await assert.rejects(new Dispatch({storage:ds},env).fenceAbsentLedger({jobId}),/prior mutation/);
+ assert.deepEqual(await new Dispatch({storage:ds},env).reconcileLedger({jobId}),{reconciled:true,requiresRecovery:true});
+ assert.equal(lStore.sql.exec('SELECT COUNT(*) AS n FROM ledger_capacity_reservations').one().n,1);
+ assert.equal((await control.status()).outstanding,1);
 });

@@ -16,8 +16,8 @@ export interface AuthorityArchive {
 }
 type Admission = { id: string; epoch: number; kind: string; capability: string };
 type AdmissionVerifier = { id: string; epoch: number; kind: string; verifier: string };
-export interface AuthorityControl { assertHistory(input: Admission): Promise<void> }
-type State = { source: string; target: string; migration: string; anchor: string; anchorEvidence: string; receiptEvidence: string; base: number; baseTag: string; revision: number; head: string; lastBody: string; pending: string | null; pendingRevision: number | null; pendingAdmission: AdmissionVerifier | null };
+export interface AuthorityControl { assertHistory(input: Admission): Promise<void>; assertHistoryReconcile(input: Admission): Promise<void> }
+type State = { source: string; target: string; migration: string; anchor: string; anchorEvidence: string; receiptEvidence: string; base: number; baseTag: string; revision: number; head: string; lastBody: string; pending: string | null; pendingRevision: number | null; pendingAdmission: AdmissionVerifier | null; lastAdmission?: AdmissionVerifier | null };
 export interface AuthorityConfig extends ExpectedMigrationEvidence {}
 
 function fail(message: string): never { throw new Error(`scheduler history authority: ${message}`); }
@@ -209,6 +209,9 @@ export class V2HistoryAuthority {
       try { fields = JSON.parse(raw); } catch { return fail('archive differs'); }
       if (!Array.isArray(fields) || fields.length !== 11 || fields[9] !== input.delta || fields[10] !== state.head || JSON.stringify(fields) !== raw) fail('divergent replay');
       if (!await verifyMac(this.config.historyKey, fields.slice(0, 10), state.head)) fail('archive differs');
+      const prior = state.lastAdmission;
+      const completionFields = ['cygnus.v2-authority.completed-admission.v1', this.config.targetNamespace, this.config.migrationId, input.admission.id, input.admission.kind, input.admission.epoch, input.admission.capability, input.revision, fields[8], input.delta];
+      if (!prior || prior.id !== input.admission.id || prior.kind !== input.admission.kind || prior.epoch !== input.admission.epoch || !await verifyMac(this.config.historyKey,completionFields,prior.verifier)) fail('divergent replay admission');
       await this.control.assertHistory(input.admission);
       this.same(state);
       return { revision: state.revision, digest: state.head };
@@ -234,8 +237,43 @@ export class V2HistoryAuthority {
     await this.createExact(this.key(sequence), event.body);
     if (await this.archive.head(this.key(sequence + 1))) fail('archive rollback detected');
     await this.control.assertHistory(input.admission);
-    this.storage.transactionSync(() => { this.same(state!); this.storage.sql.exec('UPDATE v2_history_authority SET state=? WHERE id=1', JSON.stringify({ ...state!, revision: input.revision, head: event.digest, lastBody: event.body, pending: null, pendingRevision: null, pendingAdmission: null })); });
+    const completionFields = ['cygnus.v2-authority.completed-admission.v1', this.config.targetNamespace, this.config.migrationId, input.admission.id, input.admission.kind, input.admission.epoch, input.admission.capability, input.revision, state.head, input.delta];
+    const lastAdmission = { ...state.pendingAdmission!, verifier: await mac(this.config.historyKey, completionFields) };
+    await this.control.assertHistory(input.admission);
+    this.storage.transactionSync(() => { this.same(state!); this.storage.sql.exec('UPDATE v2_history_authority SET state=? WHERE id=1', JSON.stringify({ ...state!, revision: input.revision, head: event.digest, lastBody: event.body, pending: null, pendingRevision: null, lastAdmission, pendingAdmission: null })); });
     return { revision: input.revision, digest: event.digest };
+  }
+
+  /** Maintenance-only, read-existing recovery; never issues an R2 write.
+   * A missing event remains uncertain even when no write is visible.
+   */
+  async reconcileSchedulerDelta(input: { revision: number; delta: string; previousDigest: string; admission: Admission }): Promise<{revision:number;digest:string}> {
+    if (!input || !input.admission || input.admission.kind !== 'scheduler-v2-history-drain' || !tagPattern.test(input.previousDigest)) fail('invalid recovery request');
+    validateSchedulerDelta(input.delta, input.revision);
+    await this.control.assertHistoryReconcile(input.admission);
+    const state = this.state(); if (!state || state.pending === 'bootstrap') fail('recovery unavailable');
+    const admissionFields = ['cygnus.v2-authority.pending-admission.v1', this.config.targetNamespace, this.config.migrationId, input.admission.id, input.admission.kind, input.admission.epoch, input.admission.capability];
+    const verifier = state.pending === null ? state.lastAdmission : state.pendingAdmission;
+    const verifierFields = state.pending === null ? ['cygnus.v2-authority.completed-admission.v1', this.config.targetNamespace, this.config.migrationId, input.admission.id, input.admission.kind, input.admission.epoch, input.admission.capability, input.revision, input.previousDigest, input.delta] : admissionFields;
+    if (!verifier || verifier.id !== input.admission.id || verifier.epoch !== input.admission.epoch || verifier.kind !== input.admission.kind || !await verifyMac(this.config.historyKey, verifierFields, verifier.verifier)) fail('recovery admission differs');
+    if (state.pending === null) {
+      if (state.revision !== input.revision || state.revision <= state.base) fail('recovery is not committed');
+      await this.stable(state);
+      let fields: unknown; try { fields = JSON.parse(state.lastBody); } catch { return fail('recovery event invalid'); }
+      if (!Array.isArray(fields) || fields.length !== 11 || fields[8] !== input.previousDigest || fields[9] !== input.delta || fields[10] !== state.head || !await verifyMac(this.config.historyKey, fields.slice(0,10), state.head)) fail('recovery event differs');
+      await this.control.assertHistoryReconcile(input.admission); this.same(state);
+      return {revision:state.revision,digest:state.head};
+    }
+    if (state.pendingRevision !== input.revision || state.revision + 1 !== input.revision || state.head !== input.previousDigest || state.pending !== input.delta) fail('recovery pending differs');
+    await this.verifyCurrent(state);
+    const event = await this.event(state,input.revision,input.delta), sequence=input.revision-state.base;
+    // Positive, exact readback only. Absence is never interpreted as quiescence.
+    if (!await this.readExact(this.key(sequence),event.body) || await this.archive.head(this.key(sequence+1))) fail('recovery archive unavailable or differs');
+    const completionFields = ['cygnus.v2-authority.completed-admission.v1', this.config.targetNamespace, this.config.migrationId, input.admission.id, input.admission.kind, input.admission.epoch, input.admission.capability, input.revision, input.previousDigest, input.delta];
+    const lastAdmission = {...state.pendingAdmission!, verifier:await mac(this.config.historyKey,completionFields)};
+    await this.control.assertHistoryReconcile(input.admission);
+    this.storage.transactionSync(() => { this.same(state); this.storage.sql.exec('UPDATE v2_history_authority SET state=? WHERE id=1', JSON.stringify({...state,revision:input.revision,head:event.digest,lastBody:event.body,pending:null,pendingRevision:null,lastAdmission,pendingAdmission:null})); });
+    return {revision:input.revision,digest:event.digest};
   }
 
   async current(): Promise<{ revision: number; digest: string; anchorId: string; restoreAuthorized: false }> {
