@@ -10,6 +10,11 @@ import type { MigrationFence } from '../../shared/scheduler-history-migration';
 // Activation and the signed checkpoint importer are intentionally absent.
 type BaseEnv = ConstructorParameters<typeof RotationScheduler>[1];
 type SchedulerAdmission = { id: string; kind: string; epoch: number; capability: string };
+type ArchiveReader = { get(key:string):Promise<{size:number;body:string}|null>; list(input:{prefix:string;limit:number}):Promise<{objects:Array<{key:string}>;truncated:boolean}> };
+function readOnlyArchive(reader:ArchiveReader) {
+  return { async get(key:string) { const item=await reader.get(key); return item ? {size:item.size,text:async()=>item.body} : null; },
+    list(input:{prefix:string;limit:number}) {return reader.list(input);} };
+}
 type V2Env = BaseEnv & {
   V2_CLAIM_ENABLED: string;
   V2_ISSUE_ENABLED: string;
@@ -32,8 +37,8 @@ type V2Env = BaseEnv & {
     verifyAuditSnapshot(input:{admission:SchedulerAdmission;outbox:Array<{id:string;event:string}>;identities:Array<{id:string;event:string}>}):Promise<void>;
     current(): Promise<{ revision: number; digest: string; anchorId: string; restoreAuthorized: false }>;
   };
-  MIGRATION_ARCHIVE: R2Bucket;
-  RESTORE_HISTORY_ARCHIVE: R2Bucket;
+  MIGRATION_ARCHIVE: ArchiveReader;
+  RESTORE_HISTORY_ARCHIVE: ArchiveReader;
   RESTORE_OBSERVATION_KEY: string;
   MIGRATION_SOURCE_EVIDENCE: { observe():Promise<MigrationFence> };
   MIGRATION_SOURCE: string; MIGRATION_TARGET: string; MIGRATION_ID: string; MIGRATION_EPOCH: string; MIGRATION_KEY_ID: string;
@@ -318,7 +323,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
     if (!state || state.phase !== 'verifying') throw new Error('conflict: v2 bootstrap verification unavailable');
     await this.#checkBootstrap(state);
     const env = this.env as V2Env;
-    const archive = await env.MIGRATION_ARCHIVE.get(`scheduler-history-v2/${state.evidence.targetNamespace}/${state.evidence.migrationId}/${state.revision}.json`);
+    const archive = await readOnlyArchive(env.MIGRATION_ARCHIVE).get(`scheduler-history-v2/${state.evidence.targetNamespace}/${state.evidence.migrationId}/${state.revision}.json`);
     if (!archive || !Number.isSafeInteger(archive.size) || archive.size < 1 || archive.size > 8 * 1024 * 1024) throw new Error('conflict: v2 bootstrap archive unavailable');
     const serialized = await archive.text();
     if (new TextEncoder().encode(serialized).byteLength !== archive.size) throw new Error('conflict: v2 bootstrap archive size differs');
@@ -378,7 +383,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
 
   #historicalTarget(state: Bootstrap): SchedulerHistoryTarget {
     const env = this.env as V2Env, expected = this.#evidenceConfig();
-    return new SchedulerHistoryTarget(this.ctx.storage, env.MIGRATION_ARCHIVE, {
+    return new SchedulerHistoryTarget(this.ctx.storage, readOnlyArchive(env.MIGRATION_ARCHIVE), {
       sourceNamespace: expected.sourceNamespace, targetNamespace: expected.targetNamespace, migrationId: expected.migrationId, epoch: expected.epoch,
       keyId: expected.keyId, anchorId: expected.anchorId, anchorKeyId: expected.anchorKeyId, anchorPublicKey: expected.anchorPublicKey,
       receiptKeyId: expected.receiptKeyId, receiptPublicKey: expected.receiptPublicKey, anchor: state.anchor, receipt: state.receipt, key: expected.historyKey,
@@ -986,11 +991,11 @@ export class RotationSchedulerV2 extends RotationScheduler {
     // The budget includes all sequential GETs and the four prefix LISTs below.
     if(!high || high.restoreAuthorized!==false || high.anchorId!==verified.anchorId || !Number.isSafeInteger(high.revision) || high.revision<local.head.revision || high.revision-verified.end>MAX_RESTORE_DELTAS || high.revision+5>MAX_RESTORE_ARCHIVE_READS || !DIGEST.test(high.digest)) throw new Error('conflict: restore authority unavailable or exceeds bound');
     if(high.revision!==local.head.revision) throw new Error('conflict: restored audit tail requires reconciliation');
-    const read=async(bucket:R2Bucket,key:string,max:number):Promise<string>=>{
-      const object=await bucket.get(key);if(!object || !Number.isSafeInteger(object.size) || object.size<1 || object.size>max) throw new Error('conflict: restore history archive unavailable');
+    const read=async(bucket:ArchiveReader,key:string,max:number):Promise<string>=>{
+      const object=await readOnlyArchive(bucket).get(key);if(!object || !Number.isSafeInteger(object.size) || object.size<1 || object.size>max) throw new Error('conflict: restore history archive unavailable');
       const body=await object.text();if(new TextEncoder().encode(body).byteLength!==object.size) throw new Error('conflict: restore history archive size differs');return body;
     };
-    const complete=async(bucket:R2Bucket,prefix:string,keys:string[]):Promise<void>=>{
+    const complete=async(bucket:ArchiveReader,prefix:string,keys:string[]):Promise<void>=>{
       const expected=new Set(keys),result=await bucket.list({prefix,limit:keys.length+1});
       if(!result || result.truncated!==false || !Array.isArray(result.objects) || result.objects.length!==keys.length || new Set(result.objects.map(x=>x.key)).size!==keys.length || result.objects.some(x=>!expected.has(x.key))) throw new Error('conflict: restore archive inventory differs');
     };

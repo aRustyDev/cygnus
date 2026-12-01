@@ -482,7 +482,7 @@ async function bootstrapFixture(extraRevisions=0) {
   Object.assign(f.env, { MIGRATION_SOURCE: baseId.sourceNamespace, MIGRATION_TARGET: baseId.targetNamespace, MIGRATION_ID: baseId.migrationId,
     MIGRATION_EPOCH: '3', MIGRATION_KEY_ID: baseId.keyId, MIGRATION_ANCHOR_ID: 'anchor-one', MIGRATION_ANCHOR_KEY_ID: 'anchor-key',
     MIGRATION_ANCHOR_PUBLIC_KEY: evidence.anchorPublic, MIGRATION_RECEIPT_KEY_ID: 'receipt-key', MIGRATION_RECEIPT_PUBLIC_KEY: evidence.receiptPublic,
-    MIGRATION_HISTORY_KEY: key, MIGRATION_ARCHIVE: { async get(name) { const value = objects.get(name); return value === undefined ? null : { size: Buffer.byteLength(value), text: async () => value }; }, async list({prefix,limit}) {const keys=[...objects.keys()].filter(x=>x.startsWith(prefix)).sort();return {objects:keys.slice(0,limit).map(key=>({key})),truncated:keys.length>limit};} } });
+    MIGRATION_HISTORY_KEY: key, MIGRATION_ARCHIVE: { async get(name) { const value = objects.get(name); return value === undefined ? null : { size: Buffer.byteLength(value), body: value }; }, async list({prefix,limit}) {const keys=[...objects.keys()].filter(x=>x.startsWith(prefix)).sort();return {objects:keys.slice(0,limit).map(key=>({key})),truncated:keys.length>limit};} } });
   f.env.MIGRATION_SOURCE_EVIDENCE = { async observe() { return {sourceNamespace:baseId.sourceNamespace,targetNamespace:baseId.targetNamespace,admissionId:'admission',epoch:baseId.epoch,operationsBookmark:'ops-bookmark',schedulerBookmark:'scheduler-bookmark',end:snapshots.length,maintenance:true,outstanding:1,schedulerPending:0,schedulerAuditPending:0,schedulerRebased:false,schedulerMatchesLedger:true}; } };
   f.env.DELTA_AUTHORITY.current = async () => ({ revision: snapshots.length, digest: evidence.genesis, anchorId: 'anchor-one', restoreAuthorized: false });
   return { ...f, evidence, objects, snapshots };
@@ -503,7 +503,7 @@ async function readyFixture(withHistory=false,extraRevisions=0) {
   const baseRevision=2+extraRevisions;let previous = f.evidence.genesis, revision = baseRevision;
   const history=new Map(),prefix=`v2-history-authority/${baseId.targetNamespace}/${baseId.migrationId}/`;
   history.set(prefix+'0000000000000000.json',JSON.stringify(['cygnus.scheduler-history.authority-event.v1','genesis',baseId.sourceNamespace,baseId.targetNamespace,baseId.migrationId,'anchor-one',baseRevision,f.evidence.finalCommitment,previous]));
-  f.env.RESTORE_HISTORY_ARCHIVE={async get(name){const value=history.get(name);return value===undefined?null:{size:Buffer.byteLength(value),text:async()=>value};},async list({prefix,limit}){const keys=[...history.keys()].filter(x=>x.startsWith(prefix)).sort();return {objects:keys.slice(0,limit).map(key=>({key})),truncated:keys.length>limit};}};
+  f.env.RESTORE_HISTORY_ARCHIVE={async get(name){const value=history.get(name);return value===undefined?null:{size:Buffer.byteLength(value),body:value};},async list({prefix,limit}){const keys=[...history.keys()].filter(x=>x.startsWith(prefix)).sort();return {objects:keys.slice(0,limit).map(key=>({key})),truncated:keys.length>limit};}};
   f.env.DELTA_AUTHORITY.current = async () => ({ revision, digest: previous, anchorId: 'anchor-one', restoreAuthorized: false });
   f.env.DELTA_AUTHORITY.recordSchedulerDelta = async input => {
     f.calls.push(['record', input]);
@@ -531,7 +531,7 @@ test('real Scheduler and authority retain and verify authenticated audit rows',a
  const authority=new V2HistoryAuthority(storage,archive,expected,gate);
  try {
   const boot=await authority.bootstrap(f.evidence);assert.equal(boot.digest,f.evidence.genesis);
-  f.env.DELTA_AUTHORITY=authority;f.env.RESTORE_HISTORY_ARCHIVE=archive;
+  f.env.DELTA_AUTHORITY=authority;f.env.RESTORE_HISTORY_ARCHIVE={async get(k){const item=await archive.get(k);return item?{size:item.size,body:await item.text()}:null;},list:archive.list};
   await f.scheduler.configure({...config,path:'access/real-authority'},'real-authority');
   assert.equal((await authority.current()).revision,3);
   assert.equal(f.db.prepare('SELECT count(*) n FROM audit_identities').get().n,1);
