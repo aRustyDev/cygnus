@@ -8,6 +8,7 @@ const COMPLETE_DOMAIN = 'cygnus.v2-operations.control-event.v5';
 // Older binaries do not understand non-v2 IDs in legacy quarantine rows.
 const RAW_QUARANTINE_DOMAIN = 'cygnus.v2-operations.control-event.v6-raw-quarantine';
 const RETIRED_CHECKPOINT_DOMAIN = 'cygnus.v2-operations.control-event.v7-retired-checkpoint';
+const QUARANTINE_SEED_DOMAIN = 'cygnus.v2-operations.control-event.v8-quarantine-seed';
 const MAX_ADMISSION_ROWS = 4096, MAX_ADMISSION_BYTES = 1024 * 1024;
 type AdmissionRow = { id: string; epoch: number; kind: string; owner: string; verifier: string; completed: number };
 const encoder = new TextEncoder();
@@ -16,9 +17,12 @@ const tagged=(value:unknown):value is string=>typeof value==='string' && tag.tes
 export type SchedulerAdmission = { id: string; epoch: number; kind: string; capability: string };
 type Lease = { id: string; epoch: number; revision: number; digest: string; anchorId: string; kind?: 'migration'; contextDigest?: string; migrationVerifier?: string; evidenceDigest?: string; indexClaim?:{id:string;guardTag:string;postDigest?:string;claimSeq?:number;claimHead?:string} };
 type Action = { kind: 'initialize' | 'begin' | 'finish' | 'cancel' | 'pause' | 'restore' | 'migration' | 'migration-evidence' | 'legacy-import' | 'index-enable' | 'compact' | 'scheduler-index-claim' | 'scheduler-index-complete' | 'retired-prepare' | 'retired-complete'; id?: string; admissionKind?: string; owner?: string; admissionEpoch?: number; verifier?: string; restoreId?: string; restoreEpoch?: number; revision?: number; digest?: string; anchorId?: string; contextDigest?: string; evidenceDigest?: string; legacyRows?:AdmissionRow[]; compactRow?:AdmissionRow; indexRoot?:string; indexKeyId?:string; baseHead?:string; baseSeq?:number; baseRoot?:string|null; indexClaimId?:string; indexGuardTag?:string; indexPostDigest?:string; indexClaimSeq?:number; indexClaimHead?:string; priorIndexClaimId?:string; priorIndexPostDigest?:string; checkpointProof?:string; checkpointAdmissionSet?:string };
-type State = { seq: number; epoch: number; maintenance: boolean; outstanding: number; totalAdmissions: number; admissionSet: string; indexRoot?:string|null; indexKeyId?:string; indexClaimProtocol?:1; indexCompletionProtocol?:1; rawQuarantineProtocol?:1; retiredCheckpoint?:{proof:string;phase:'prepared'|'completed';preparedSeq?:number;preparedHead?:string}; head: string; lastBody: string; pending: Action | null; lease: Lease | null };
-interface History { current(): Promise<{ revision: number; digest: string; anchorId: string; restoreAuthorized: false }> }
-interface Config { controlId: string; targetNamespace: string; historyKey: string; admissionKey: string; indexKey?: string }
+type SeedIdentity={sourceNamespace:string;targetNamespace:string;retirementId:string;commitment:string;count:number;inventory:string};
+type SeedPin={kind:'quarantine-seed-v1';digest:string;anchorId:string;identity:SeedIdentity};
+type State = { quarantineSeed?:SeedPin; seq: number; epoch: number; maintenance: boolean; outstanding: number; totalAdmissions: number; admissionSet: string; indexRoot?:string|null; indexKeyId?:string; indexClaimProtocol?:1; indexCompletionProtocol?:1; rawQuarantineProtocol?:1; retiredCheckpoint?:{proof:string;phase:'prepared'|'completed';preparedSeq?:number;preparedHead?:string}; head: string; lastBody: string; pending: Action | null; lease: Lease | null };
+type HistoryValue={revision:number;digest:string;anchorId:string;restoreAuthorized:false;seedKind?:'quarantine-v1';seedIdentity?:SeedIdentity;activationAuthorized?:false};
+interface History {current():Promise<HistoryValue | {format:'cygnus.v2-control.quarantine-seed.v1';digest:string;anchorId:string;identity:SeedIdentity;activationAuthorized:false}>}
+interface Config { controlId: string; targetNamespace: string; historyKey: string; admissionKey: string; indexKey?: string; quarantineSeed?:{sourceNamespace:string;retirementId:string} }
 type LegacyBundle=SignedMigrationBundle;
 type LegacyInput={lease:{id:string;epoch:number;capability:string};bundle:LegacyBundle;retirementId:string;offset:number};
 export type QuarantineInput={lease:{id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string};retirementId:string;offset:number};
@@ -124,13 +128,21 @@ export class V2OperationsControl {
     if (typeof row.state !== 'string' || row.state.length > 65536) fail('invalid state');
     let state: State;
     try { state = JSON.parse(row.state) as State; } catch { return fail('invalid state'); }
-    if (!state || !Number.isSafeInteger(state.seq) || state.seq < 0 || !Number.isSafeInteger(state.epoch) || state.epoch < 1 ||
+    if (!state || (state.quarantineSeed!==undefined && (!state.quarantineSeed || state.quarantineSeed.kind!=='quarantine-seed-v1' || !tagged(state.quarantineSeed.digest) || !ident(state.quarantineSeed.anchorId) || !state.quarantineSeed.identity || !this.config.quarantineSeed || state.quarantineSeed.identity.sourceNamespace!==this.config.quarantineSeed.sourceNamespace || state.quarantineSeed.identity.targetNamespace!==this.config.targetNamespace || state.quarantineSeed.identity.retirementId!==this.config.quarantineSeed.retirementId || !tagged(state.quarantineSeed.identity.commitment) || !tagged(state.quarantineSeed.identity.inventory) || !Number.isSafeInteger(state.quarantineSeed.identity.count) || state.quarantineSeed.identity.count<1 || state.quarantineSeed.identity.count>100 || !state.maintenance || state.outstanding!==0 || (state.lease!==null && state.lease.kind!=='migration'))) || !Number.isSafeInteger(state.seq) || state.seq < 0 || !Number.isSafeInteger(state.epoch) || state.epoch < 1 ||
         typeof state.maintenance !== 'boolean' || !Number.isSafeInteger(state.outstanding) || state.outstanding < 0 || !Number.isSafeInteger(state.totalAdmissions) || state.totalAdmissions < state.outstanding || !tagged(state.admissionSet) || (state.indexRoot!==undefined && state.indexRoot!==null && !tagged(state.indexRoot)) || (state.indexRoot===undefined ? state.indexKeyId!==undefined : !tagged(state.indexKeyId)) || (state.indexClaimProtocol!==undefined && state.indexClaimProtocol!==1) || (state.indexCompletionProtocol!==undefined && (state.indexCompletionProtocol!==1 || state.indexClaimProtocol!==1)) || (state.rawQuarantineProtocol!==undefined && state.rawQuarantineProtocol!==1) || !tagged(state.head) || typeof state.lastBody !== 'string' || state.lastBody.length > 32768 ||
         (state.retiredCheckpoint!==undefined && (!state.retiredCheckpoint || !['prepared','completed'].includes(state.retiredCheckpoint.phase) || typeof state.retiredCheckpoint.proof!=='string' || state.retiredCheckpoint.proof.length>8192 || (state.retiredCheckpoint.phase==='prepared' ? state.retiredCheckpoint.preparedSeq!==undefined||state.retiredCheckpoint.preparedHead!==undefined : !Number.isSafeInteger(state.retiredCheckpoint.preparedSeq)||!tagged(state.retiredCheckpoint.preparedHead)))) ||
         (state.pending !== null && (!state.pending || !['initialize', 'begin', 'finish', 'cancel', 'pause', 'restore', 'migration', 'migration-evidence', 'legacy-import', 'index-enable', 'compact', 'scheduler-index-claim', 'scheduler-index-complete','retired-prepare','retired-complete'].includes(state.pending.kind))) ||
         (state.lease !== null && (!state.lease || !ident(state.lease.id) || !Number.isSafeInteger(state.lease.epoch) || state.lease.epoch !== state.epoch ||
           !Number.isSafeInteger(state.lease.revision) || state.lease.revision < 1 || !tagged(state.lease.digest) || !ident(state.lease.anchorId) || (state.lease.kind !== undefined && (state.lease.kind !== 'migration' || !tagged(state.lease.contextDigest ?? '') || !tagged(state.lease.migrationVerifier ?? '') || (state.lease.evidenceDigest !== undefined && !tagged(state.lease.evidenceDigest)) || (state.lease.indexClaim!==undefined && (!state.indexClaimProtocol || !ident(state.lease.indexClaim.id) || !tagged(state.lease.indexClaim.guardTag) || (state.lease.indexClaim.postDigest!==undefined && (!state.indexCompletionProtocol || !tagged(state.lease.indexClaim.postDigest) || !Number.isSafeInteger(state.lease.indexClaim.claimSeq) || state.lease.indexClaim.claimSeq!<1 || !tagged(state.lease.indexClaim.claimHead ?? ''))))))) || !state.maintenance || state.outstanding !== 0))) fail('invalid state');
     return state;
+  }
+  private async currentHistory():Promise<HistoryValue> {
+    const raw=await this.history.current();let history:HistoryValue;
+    if(raw && 'format' in raw){if(raw.format!=='cygnus.v2-control.quarantine-seed.v1'||raw.activationAuthorized!==false||!this.config.quarantineSeed||Object.keys(raw).sort().join(',')!=='activationAuthorized,anchorId,digest,format,identity')fail('quarantine seed unavailable');history={revision:1,digest:raw.digest,anchorId:raw.anchorId,restoreAuthorized:false,seedKind:'quarantine-v1',seedIdentity:raw.identity,activationAuthorized:false};}
+    else {if(!raw||Object.keys(raw).sort().join(',')!=='anchorId,digest,restoreAuthorized,revision'||this.config.quarantineSeed)fail('history unavailable');history=raw as HistoryValue;}
+    const state=this.read(),pin=state?.quarantineSeed;
+    if(pin && (!history || history.seedKind!=='quarantine-v1' || history.activationAuthorized!==false || history.revision!==1 || history.digest!==pin.digest || history.anchorId!==pin.anchorId || JSON.stringify(history.seedIdentity)!==JSON.stringify(pin.identity)))fail('quarantine seed changed');
+    return history;
   }
   private same(state: State): void { if (JSON.stringify(this.read()) !== JSON.stringify(state)) fail('state changed'); }
   private async readExact(key: string, expected: string): Promise<boolean> {
@@ -147,7 +159,7 @@ export class V2OperationsControl {
     this.same(state);
     let fields: unknown;
     try { fields = JSON.parse(state.lastBody); } catch { return fail('invalid current event'); }
-    if (!Array.isArray(fields) || fields.length !== 9 || JSON.stringify(fields) !== state.lastBody || fields[0] !== (state.retiredCheckpoint?RETIRED_CHECKPOINT_DOMAIN:state.rawQuarantineProtocol===1?RAW_QUARANTINE_DOMAIN:state.indexCompletionProtocol===1?COMPLETE_DOMAIN:state.indexClaimProtocol===1?APPLY_DOMAIN:state.indexRoot===undefined?DOMAIN:INDEX_DOMAIN) || fields[1] !== this.config.controlId ||
+    if (!Array.isArray(fields) || fields.length !== 9 || JSON.stringify(fields) !== state.lastBody || fields[0] !== (state.quarantineSeed!==undefined?QUARANTINE_SEED_DOMAIN:state.retiredCheckpoint?RETIRED_CHECKPOINT_DOMAIN:state.rawQuarantineProtocol===1?RAW_QUARANTINE_DOMAIN:state.indexCompletionProtocol===1?COMPLETE_DOMAIN:state.indexClaimProtocol===1?APPLY_DOMAIN:state.indexRoot===undefined?DOMAIN:INDEX_DOMAIN) || fields[1] !== this.config.controlId ||
         fields[2] !== this.config.targetNamespace || fields[3] !== state.seq || JSON.stringify(fields[7]) !== JSON.stringify(this.summary(state)) ||
         fields[8] !== state.head || await hmac(this.config.historyKey, fields.slice(0, 8)) !== state.head || this.outstanding() !== state.outstanding || this.totalAdmissions() !== state.totalAdmissions) fail('current event differs');
     if (!await this.readExact(this.key(state.seq), state.lastBody)) fail('journal rollback or missing event');
@@ -197,7 +209,7 @@ export class V2OperationsControl {
     if(next.length>MAX_ADMISSION_ROWS || encoder.encode(JSON.stringify(next)).byteLength>MAX_ADMISSION_BYTES) fail('admission set exceeds bound');
     return next;
   }
-  private summary(state: State): unknown[] { return [state.epoch, state.maintenance, state.outstanding, state.totalAdmissions, state.lease, state.admissionSet,...(state.indexRoot===undefined?[]:[state.indexRoot,state.indexKeyId]),...(state.indexClaimProtocol===1?[1]:[]),...(state.indexCompletionProtocol===1?[1]:[]),...(state.rawQuarantineProtocol===1?[1]:[]),...(state.retiredCheckpoint?[state.retiredCheckpoint]:[])]; }
+  private summary(state: State): unknown[] { return [state.epoch, state.maintenance, state.outstanding, state.totalAdmissions, state.lease, state.admissionSet,...(state.indexRoot===undefined?[]:[state.indexRoot,state.indexKeyId]),...(state.indexClaimProtocol===1?[1]:[]),...(state.indexCompletionProtocol===1?[1]:[]),...(state.rawQuarantineProtocol===1?[1]:[]),...(state.retiredCheckpoint?[state.retiredCheckpoint]:[]),...(state.quarantineSeed!==undefined?[state.quarantineSeed]:[])]; }
   private async verifier(owner: string, input: SchedulerAdmission): Promise<string> {
     return hmac(this.config.admissionKey, ['cygnus.v2-operations.admission-verifier.v1', this.config.controlId, owner, input.kind, input.id, input.epoch, input.capability]);
   }
@@ -235,40 +247,45 @@ export class V2OperationsControl {
   /** Creates a permanently paused genesis using the independently observed history cursor. */
   async bootstrap(): Promise<void> {
     let state = this.read();
-    const history = await this.history.current();
+    const history = await this.currentHistory();
     if (!history || history.restoreAuthorized !== false || !Number.isSafeInteger(history.revision) || history.revision < 1 || !tagged(history.digest) || !ident(history.anchorId)) fail('history unavailable');
+    const seeded=history.seedKind==='quarantine-v1';
+    if(seeded){const pin=this.config.quarantineSeed,id=history.seedIdentity;if(!pin||!this.quarantine||history.revision!==1||history.activationAuthorized!==false||!id||Object.keys(id).sort().join(',')!=='commitment,count,inventory,retirementId,sourceNamespace,targetNamespace'||id.sourceNamespace!==pin.sourceNamespace||id.sourceNamespace!==this.quarantine.sourceNamespace||id.targetNamespace!==this.config.targetNamespace||id.retirementId!==pin.retirementId||!tagged(id.commitment)||!tagged(id.inventory)||!Number.isSafeInteger(id.count)||id.count<1||id.count>100)fail('quarantine seed differs');const q=await this.quarantine.read({retirementId:id.retirementId});if(!q||q.retained!==true||q.provisional!==true||q.sourceNamespace!==id.sourceNamespace||q.retirementId!==id.retirementId||q.commitment!==id.commitment||!Array.isArray(q.unresolvedAdmissions)||q.unresolvedAdmissions.length!==id.count||q.quiescenceVerified!==false||q.externalWriterFenceVerified!==false||q.credentialFenceVerified!==false||q.currentSourceVerified!==false||q.restoreAuthorized!==false||q.importAuthorized!==false||q.activationAuthorized!==false)fail('quarantine seed differs');}else if(history.seedKind!==undefined||history.seedIdentity!==undefined||history.activationAuthorized!==undefined)fail('history unavailable');
+    if(state && (state.quarantineSeed!==undefined)!==seeded)fail('bootstrap mode differs');if(!seeded && this.config.quarantineSeed)fail('quarantine seed required');
     if (state && state.pending === null) { await this.stable(state); return; }
     if (state && (state.pending?.kind !== 'initialize' || state.seq !== 0 || !state.maintenance)) fail('control pending');
     if (state) {
       if (state.admissionSet !== await this.admissionCommitment([])) fail('genesis admission set differs');
       let saved: unknown;
       try { saved = JSON.parse(state.lastBody); } catch { return fail('invalid genesis'); }
-      if (!Array.isArray(saved) || saved.length !== 9 || JSON.stringify(saved) !== state.lastBody || saved[0] !== DOMAIN || saved[1] !== this.config.controlId ||
+      if (!Array.isArray(saved) || saved.length !== 9 || JSON.stringify(saved) !== state.lastBody || saved[0] !== (seeded?QUARANTINE_SEED_DOMAIN:DOMAIN) || saved[1] !== this.config.controlId ||
           saved[2] !== this.config.targetNamespace || saved[3] !== 0 || saved[4] !== null || saved[5] !== 'initialize' || JSON.stringify(saved[6]) !== JSON.stringify(history) ||
           JSON.stringify(saved[7]) !== JSON.stringify(this.summary(state)) || saved[8] !== state.head || await hmac(this.config.historyKey, saved.slice(0, 8)) !== state.head || this.outstanding() !== 0 || this.totalAdmissions() !== 0) fail('genesis differs');
       if (await this.archive.head(this.key(1))) fail('control journal rollback');
       this.same(state); await this.createExact(this.key(0), state.lastBody);
-      if (JSON.stringify(await this.history.current()) !== JSON.stringify(history) || await this.archive.head(this.key(1))) fail('control bootstrap changed');
+      if (JSON.stringify(await this.currentHistory()) !== JSON.stringify(history) || await this.archive.head(this.key(1))) fail('control bootstrap changed');
       this.storage.transactionSync(() => { this.same(state!); this.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1', JSON.stringify({ ...state!, pending: null })); });
       return;
     }
     const listed = await this.archive.list({ prefix: this.prefix(), limit: 1 });
     if (!listed || !Array.isArray(listed.objects) || listed.objects.length !== 0 || listed.truncated !== false) fail('control journal already exists');
     const admissionSet = await this.admissionCommitment([]);
-    const fields = [DOMAIN, this.config.controlId, this.config.targetNamespace, 0, null, 'initialize', history, [1, true, 0, 0, null, admissionSet]];
+    const seedPin:SeedPin|undefined=seeded?{kind:'quarantine-seed-v1',digest:history.digest,anchorId:history.anchorId,identity:history.seedIdentity!}:undefined;
+    const fields = [seeded?QUARANTINE_SEED_DOMAIN:DOMAIN, this.config.controlId, this.config.targetNamespace, 0, null, 'initialize', history, [1, true, 0, 0, null, admissionSet,...(seedPin?[seedPin]:[])]];
     const digest = await hmac(this.config.historyKey, fields), body = JSON.stringify([...fields, digest]);
-    const initial: State = { seq: 0, epoch: 1, maintenance: true, outstanding: 0, totalAdmissions: 0, admissionSet, head: digest, lastBody: body, pending: { kind: 'initialize' }, lease: null };
+    const initial: State = { ...(seedPin?{quarantineSeed:seedPin}:{}), seq: 0, epoch: 1, maintenance: true, outstanding: 0, totalAdmissions: 0, admissionSet, head: digest, lastBody: body, pending: { kind: 'initialize' }, lease: null };
     this.storage.transactionSync(() => {
       if (this.read() || this.storage.sql.exec('SELECT id FROM v2_control_admissions LIMIT 1').toArray().length) fail('control already initialized');
       this.storage.sql.exec('INSERT INTO v2_control VALUES (1, ?)', JSON.stringify(initial));
     });
     state = initial;
-    if (JSON.stringify(await this.history.current()) !== JSON.stringify(history) || await this.archive.head(this.key(1))) fail('control bootstrap changed');
+    if (JSON.stringify(await this.currentHistory()) !== JSON.stringify(history) || await this.archive.head(this.key(1))) fail('control bootstrap changed');
     await this.createExact(this.key(0), body);
     if (await this.archive.head(this.key(1))) fail('control journal rollback');
     this.storage.transactionSync(() => { this.same(state!); this.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1', JSON.stringify({ ...state!, pending: null })); });
   }
   private validateAction(state: State, action: Action): void {
+    if(state.quarantineSeed!==undefined && (!['migration','migration-evidence','legacy-import','retired-prepare','retired-complete'].includes(action.kind) || (action.kind==='legacy-import' && (!Array.isArray(action.legacyRows)||action.legacyRows.some(row=>row.owner!==LEGACY_QUARANTINE))))) fail('maintenance-only seed action denied');
     if(state.retiredCheckpoint && action.kind!=='retired-complete')fail('retired checkpoint fenced');
     if(action.kind==='retired-prepare') {
       if(state.retiredCheckpoint || !state.maintenance || state.outstanding!==0 || state.lease?.kind!=='migration' || state.lease.indexClaim!==undefined || state.lease.id!==action.id || state.lease.epoch!==action.admissionEpoch || state.lease.contextDigest!==action.contextDigest || state.lease.evidenceDigest!==action.evidenceDigest || state.seq!==action.baseSeq || state.head!==action.baseHead || state.admissionSet!==action.checkpointAdmissionSet || typeof action.checkpointProof!=='string' || action.checkpointProof.length>8192)fail('retired prepare unavailable');
@@ -353,7 +370,7 @@ export class V2OperationsControl {
     projected.admissionSet = await this.admissionCommitment(nextRows);
     this.same(state);
     if (JSON.stringify(this.admissionRows()) !== JSON.stringify(rows)) fail('admission set changed');
-    const fields = [projected.retiredCheckpoint?RETIRED_CHECKPOINT_DOMAIN:projected.rawQuarantineProtocol===1?RAW_QUARANTINE_DOMAIN:projected.indexCompletionProtocol===1?COMPLETE_DOMAIN:projected.indexClaimProtocol===1?APPLY_DOMAIN:projected.indexRoot===undefined?DOMAIN:INDEX_DOMAIN, this.config.controlId, this.config.targetNamespace, state.seq + 1, state.head, action.kind, action, this.summary(projected)];
+    const fields = [projected.quarantineSeed!==undefined?QUARANTINE_SEED_DOMAIN:projected.retiredCheckpoint?RETIRED_CHECKPOINT_DOMAIN:projected.rawQuarantineProtocol===1?RAW_QUARANTINE_DOMAIN:projected.indexCompletionProtocol===1?COMPLETE_DOMAIN:projected.indexClaimProtocol===1?APPLY_DOMAIN:projected.indexRoot===undefined?DOMAIN:INDEX_DOMAIN, this.config.controlId, this.config.targetNamespace, state.seq + 1, state.head, action.kind, action, this.summary(projected)];
     const digest = await hmac(this.config.historyKey, fields), body = JSON.stringify([...fields, digest]);
     await this.createExact(this.key(state.seq + 1), body);
     if (await this.archive.head(this.key(state.seq + 2))) fail('control rollback detected');
@@ -381,15 +398,15 @@ export class V2OperationsControl {
       this.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1', JSON.stringify(next)); return next;
     });
   }
-  async status(): Promise<{ epoch: number; maintenance: boolean; outstanding: number; restoreLease: Lease | null; migrationActive?:true; legacyUnresolved?:number; quiescenceVerified?:false }> {
+  async status(): Promise<{ epoch: number; maintenance: boolean; outstanding: number; restoreLease: Lease | null; migrationActive?:true; legacyUnresolved?:number; maintenanceOnly?:true; quiescenceVerified?:false }> {
     const state = this.read(); if (!state) fail('not bootstrapped'); await this.stable(state);
     const unresolved=this.admissionRows().filter(row=>(row.owner===LEGACY_UNRESOLVED || row.owner===LEGACY_QUARANTINE)).length;
-    return { epoch: state.epoch, maintenance: state.maintenance, outstanding: this.outstanding(), restoreLease: state.lease?.kind === 'migration' ? null : state.lease,...(state.lease?.kind==='migration'?{migrationActive:true as const,legacyUnresolved:unresolved,...(state.lease.indexClaim && !state.lease.indexClaim.postDigest?{indexClaimPending:true as const}:{}),quiescenceVerified:false as const}:unresolved?{legacyUnresolved:unresolved,quiescenceVerified:false as const}:{}) };
+    return { epoch: state.epoch, maintenance: state.maintenance, outstanding: this.outstanding(), restoreLease: state.lease?.kind === 'migration' ? null : state.lease,...(state.quarantineSeed?{maintenanceOnly:true as const,quiescenceVerified:false as const}:{}),...(state.lease?.kind==='migration'?{migrationActive:true as const,legacyUnresolved:unresolved,...(state.lease.indexClaim && !state.lease.indexClaim.postDigest?{indexClaimPending:true as const}:{}),quiescenceVerified:false as const}:unresolved?{legacyUnresolved:unresolved,quiescenceVerified:false as const}:{}) };
   }
   private async begin(owner: string, input: { id: string; kind: string; capability: string; expectedEpoch:number }): Promise<SchedulerAdmission> {
     input=snapshot(input);
     if (!input || !ident(input.id) || !ownerKindValid(owner, input.kind) || typeof input.capability !== 'string' || !capabilityPattern.test(input.capability) || !Number.isSafeInteger(input.expectedEpoch) || input.expectedEpoch < 1) fail('invalid admission');
-    const prior = this.read(); if (!prior) fail('admission unavailable');
+    const prior = this.read(); if (!prior||prior.quarantineSeed!==undefined) fail('admission unavailable');
     const existing = this.storage.sql.exec('SELECT epoch, kind, owner, verifier, completed FROM v2_control_admissions WHERE id=?', input.id).toArray()[0] as { epoch: number; kind: string; owner: string; verifier: string; completed: number } | undefined;
     if (existing) {
       const admissions=await this.stable(prior);
@@ -421,7 +438,7 @@ export class V2OperationsControl {
   private async fencedAbsent(owner:string,input:{id:string;kind:string;capability:string;expectedEpoch:number}):Promise<{state:'fenced_absent';epoch:number}> {
     input=snapshot(input);
     if(!input || !ident(input.id)||!ownerKindValid(owner,input.kind)||typeof input.capability!=='string'||!capabilityPattern.test(input.capability)||!Number.isSafeInteger(input.expectedEpoch)||input.expectedEpoch<1) fail('invalid admission');
-    const state=this.read();if(!state) fail('not bootstrapped');const rows=await this.stable(state);
+    const state=this.read();if(!state||state.quarantineSeed!==undefined) fail('not bootstrapped');const rows=await this.stable(state);
     if(!state.maintenance || state.epoch<=input.expectedEpoch || this.admitted(rows,input.id) || await this.indexed(state,input.id)) fail('epoch absence unavailable');
     await this.stable(state);this.sameRows(state,rows);return {state:'fenced_absent',epoch:state.epoch};
   }
@@ -463,7 +480,7 @@ export class V2OperationsControl {
   private async assertReconcile(owner: string, input: SchedulerAdmission): Promise<void> {
     input=snapshot(input);
     if (!this.validInput(owner,input)) fail('invalid admission');
-    const state=this.read(); if (!state) fail('not bootstrapped');
+    const state=this.read(); if (!state||state.quarantineSeed!==undefined) fail('not bootstrapped');
     const admissions=await this.stable(state);
     const row=this.admitted(admissions,input.id);
     if (!state.maintenance || state.lease || !row || row.completed!==0 || row.owner!==owner || row.kind!==input.kind || row.epoch!==input.epoch || row.epoch+1!==state.epoch || !await this.validCapability(owner,input,row.verifier)) fail('reconciliation admission fenced');
@@ -475,7 +492,7 @@ export class V2OperationsControl {
   private async lookup(owner: string, input: { id: string; kind: string; capability: string }): Promise<{state: 'absent'} | {state: 'active' | 'completed' | 'cancelled'; epoch: number}> {
     input=snapshot(input);
     if (!input || !ident(input.id) || !ownerKindValid(owner, input.kind) || typeof input.capability !== 'string' || !capabilityPattern.test(input.capability)) fail('invalid admission');
-    const state = this.read(); if (!state) fail('not bootstrapped'); const admissions=await this.stable(state);
+    const state = this.read(); if (!state||state.quarantineSeed!==undefined) fail('not bootstrapped'); const admissions=await this.stable(state);
     const row = this.admitted(admissions,input.id) ?? await this.indexed(state,input.id);
     if (!row) { await this.stable(state);this.sameRows(state,admissions); return {state:'absent'}; }
     if (row.owner !== owner || row.kind !== input.kind || !await this.validCapability(owner, {...input, epoch:row.epoch}, row.verifier)) fail('admission unavailable');
@@ -488,7 +505,7 @@ export class V2OperationsControl {
   private async cancel(owner: string, input: { id: string; kind: string; capability: string }, restore?: {id:string;epoch:number}): Promise<{state:'cancelled'; epoch:number}> {
     input=snapshot(input);
     if (!input || !ident(input.id) || !ownerKindValid(owner, input.kind) || typeof input.capability !== 'string' || !capabilityPattern.test(input.capability)) fail('invalid admission');
-    const before = this.read(); if (!before || (!before.maintenance && owner !== VAULT_OWNER && owner !== OWNER)) fail('cancellation unavailable');
+    const before = this.read(); if (!before || before.quarantineSeed!==undefined || (!before.maintenance && owner !== VAULT_OWNER && owner !== OWNER)) fail('cancellation unavailable');
     if (before.pending && (before.pending.kind !== 'cancel' || before.pending.id !== input.id || before.pending.owner !== owner || before.pending.admissionKind !== input.kind)) fail('cancellation unavailable');
     if (restore) {
       if (!ident(restore.id) || !Number.isSafeInteger(restore.epoch) || !before.lease || before.lease.kind !== undefined || before.lease.id !== restore.id || before.lease.epoch !== restore.epoch) fail('cancellation unavailable');
@@ -513,7 +530,7 @@ export class V2OperationsControl {
   private async reconcile(owner:string, input:{id:string;kind:string;capability:string;restoreId?:string;restoreEpoch?:number}): Promise<{state:'absent'} | {state:'active'|'completed'|'cancelled';epoch:number}> {
     input=snapshot(input);
     if (!input || !ident(input.id) || !ownerKindValid(owner,input.kind) || typeof input.capability !== 'string' || !capabilityPattern.test(input.capability)) fail('invalid admission');
-    const state=this.read(); if (!state) fail('not bootstrapped');
+    const state=this.read(); if (!state||state.quarantineSeed!==undefined) fail('not bootstrapped');
     if (input.restoreId !== undefined || input.restoreEpoch !== undefined) {
       if (!ident(input.restoreId) || !Number.isSafeInteger(input.restoreEpoch) || !state.maintenance || !state.lease || state.lease.id !== input.restoreId || state.lease.epoch !== input.restoreEpoch) fail('reconciliation lease differs');
     }
@@ -570,7 +587,7 @@ export class V2OperationsControl {
   private async finish(owner: string, input: SchedulerAdmission): Promise<void> {
     input=snapshot(input);
     if (!this.validInput(owner, input)) fail('invalid admission');
-    const state = this.read(); if (!state) fail('not bootstrapped');
+    const state = this.read(); if (!state||state.quarantineSeed!==undefined) fail('not bootstrapped');
     const admissions=state.pending ? await this.verifyCurrent(state) : await this.stable(state);
     const row = this.admitted(admissions,input.id) ?? await this.indexed(state,input.id);
     if (!row || row.owner !== owner || row.kind !== input.kind || row.epoch !== input.epoch || !await this.validCapability(owner, input, row.verifier)) fail('admission unavailable');
@@ -580,7 +597,7 @@ export class V2OperationsControl {
     await this.advance({ kind: 'finish', id: input.id, admissionKind: input.kind, owner, admissionEpoch: input.epoch, verifier: row.verifier });
   }
   /** Upgrade is a fenced format transition. Old binaries reject its event. */
-  async enableAdmissionIndex():Promise<void> {const before=this.read();if(!before)fail('not bootstrapped');if(before.indexRoot!==undefined){await this.stable(before);return;}const indexKeyId=await this.indexKeyId();this.same(before);await this.advance({kind:'index-enable',indexKeyId});}
+  async enableAdmissionIndex():Promise<void> {const before=this.read();if(!before||before.quarantineSeed!==undefined)fail('not bootstrapped');if(before.indexRoot!==undefined){await this.stable(before);return;}const indexKeyId=await this.indexKeyId();this.same(before);await this.advance({kind:'index-enable',indexKeyId});}
   /** Retain exact terminal evidence before removing the local row. Never compact an unresolved legacy admission. */
   async compactAdmission(input:{id:string}):Promise<{compacted:true;quiescenceVerified:false}> {
     input=snapshot(input);if(!input||!ident(input.id))fail('invalid compaction request');const before=this.read();if(!before||before.indexRoot===undefined)fail('compaction unavailable');
@@ -599,7 +616,7 @@ export class V2OperationsControl {
     if (!input || !ident(input.id) || typeof input.capability !== 'string' || !capabilityPattern.test(input.capability) || typeof input.contextDigest !== 'string' || !tagged(input.contextDigest)) fail('invalid migration lease');
     const before=this.read(); if(!before || !before.maintenance || this.outstanding()!==0) fail('migration lease unavailable');
     if(before.lease) return this.assertMigration(input);
-    const history=await this.history.current();
+    const history=await this.currentHistory();
     if(!history || history.restoreAuthorized!==false || !Number.isSafeInteger(history.revision) || history.revision<1 || !tagged(history.digest) || !ident(history.anchorId)) fail('history differs');
     this.same(before);
     const verifier=await hmac(this.config.admissionKey,['cygnus.v2-operations.migration-lease.v1',this.config.controlId,this.config.targetNamespace,input.id,before.epoch,input.capability,input.contextDigest]);
@@ -614,7 +631,7 @@ export class V2OperationsControl {
     if(!state.maintenance || state.outstanding!==0 || !lease || lease.kind!=='migration' || lease.id!==input.id || lease.contextDigest!==input.contextDigest || (input.epoch!==undefined && input.epoch!==lease.epoch)) fail('migration lease unavailable');
     const fields=['cygnus.v2-operations.migration-lease.v1',this.config.controlId,this.config.targetNamespace,input.id,lease.epoch,input.capability,input.contextDigest];
     if(!await verifyHmac(this.config.admissionKey,fields,lease.migrationVerifier!)) fail('migration lease unavailable');
-    const history=await this.history.current();
+    const history=await this.currentHistory();
     if(!history || history.restoreAuthorized!==false || history.revision!==lease.revision || history.digest!==lease.digest || history.anchorId!==lease.anchorId) fail('history changed');
     this.sameRows(state,admissions); return {id:lease.id,epoch:lease.epoch};
   }
@@ -628,7 +645,7 @@ export class V2OperationsControl {
       if(before.pending.kind!=='migration-evidence' || before.pending.id!==input.id || before.pending.evidenceDigest!==input.evidenceDigest || !before.maintenance || before.outstanding!==0 || before.lease.id!==input.id || before.lease.epoch!==input.epoch || before.lease.contextDigest!==input.contextDigest) fail('migration evidence unavailable');
       const fields=['cygnus.v2-operations.migration-lease.v1',this.config.controlId,this.config.targetNamespace,input.id,input.epoch,input.capability,input.contextDigest];
       if(!await verifyHmac(this.config.admissionKey,fields,before.lease.migrationVerifier!)) fail('migration lease unavailable');
-      const admissions=await this.verifyCurrent(before); const history=await this.history.current();
+      const admissions=await this.verifyCurrent(before); const history=await this.currentHistory();
       if(!history || history.restoreAuthorized!==false || history.revision!==before.lease.revision || history.digest!==before.lease.digest || history.anchorId!==before.lease.anchorId) fail('history changed');
       this.sameRows(before,admissions); const after=await this.advance({kind:'migration-evidence',id:input.id,evidenceDigest:input.evidenceDigest});
       this.same(after); await this.assertMigration(input); return;
@@ -693,7 +710,7 @@ export class V2OperationsControl {
       if(JSON.stringify(state.pending)!==JSON.stringify(action)||!capabilityPattern.test(input.capability))fail('index completion pending differs');
       const fields=['cygnus.v2-operations.migration-lease.v1',this.config.controlId,this.config.targetNamespace,input.id,input.epoch,input.capability,input.contextDigest];
       if(!await verifyHmac(this.config.admissionKey,fields,state.lease.migrationVerifier!))fail('migration lease unavailable');
-      const admissions=await this.verifyCurrent(state),history=await this.history.current();
+      const admissions=await this.verifyCurrent(state),history=await this.currentHistory();
       if(!history||history.restoreAuthorized!==false||history.revision!==state.lease.revision||history.digest!==state.lease.digest||history.anchorId!==state.lease.anchorId||await this.archive.head(this.key(state.seq+2)))fail('history changed');
       this.sameRows(state,admissions);state=await this.advance(action);
     } else {
@@ -713,7 +730,7 @@ export class V2OperationsControl {
     if(state.pending.kind!=='legacy-import' || !state.maintenance || state.outstanding!==0 || state.lease?.kind!=='migration' || state.lease.id!==input.id || state.lease.epoch!==input.epoch || state.lease.contextDigest!==input.contextDigest || state.lease.evidenceDigest!==input.evidenceDigest || !capabilityPattern.test(input.capability)) fail('migration evidence unavailable');
     const fields=['cygnus.v2-operations.migration-lease.v1',this.config.controlId,this.config.targetNamespace,input.id,input.epoch,input.capability,input.contextDigest];
     if(!await verifyHmac(this.config.admissionKey,fields,state.lease.migrationVerifier!)) fail('migration evidence unavailable');
-    const admissions=await this.verifyCurrent(state),history=await this.history.current();
+    const admissions=await this.verifyCurrent(state),history=await this.currentHistory();
     if(!history || history.restoreAuthorized!==false || history.revision!==state.lease.revision || history.digest!==state.lease.digest || history.anchorId!==state.lease.anchorId || await this.archive.head(this.key(state.seq+2))) fail('migration evidence unavailable');
     this.sameRows(state,admissions);
   }
@@ -722,7 +739,7 @@ export class V2OperationsControl {
    * The unresolved owner is not a statement that the v1 request stopped. */
   async importLegacyAdmissions(input:LegacyInput):Promise<{nextOffset:number;total:number;unresolved:number;complete:boolean;quiescenceVerified:false;activationAuthorized:false}> {
     try {input=snapshot(input);} catch {return fail('legacy import unavailable');}
-    if(!this.legacy || !input || !input.lease || !ident(input.lease.id) || !Number.isSafeInteger(input.lease.epoch) || input.lease.epoch<1 || !capabilityPattern.test(input.lease.capability) || typeof input.retirementId!=='string' || !/^[0-9a-f-]{36}$/i.test(input.retirementId) || !Number.isSafeInteger(input.offset) || input.offset<0 || !input.bundle || typeof input.bundle.operationsSnapshot!=='string' || encoder.encode(input.bundle.operationsSnapshot).byteLength>2_000_000 || !/^sha256:[0-9a-f]{64}$/.test(input.bundle.fields?.operationsDigest)) fail('legacy import unavailable');
+    if(this.read()?.quarantineSeed!==undefined || !this.legacy || !input || !input.lease || !ident(input.lease.id) || !Number.isSafeInteger(input.lease.epoch) || input.lease.epoch<1 || !capabilityPattern.test(input.lease.capability) || typeof input.retirementId!=='string' || !/^[0-9a-f-]{36}$/i.test(input.retirementId) || !Number.isSafeInteger(input.offset) || input.offset<0 || !input.bundle || typeof input.bundle.operationsSnapshot!=='string' || encoder.encode(input.bundle.operationsSnapshot).byteLength>2_000_000 || !/^sha256:[0-9a-f]{64}$/.test(input.bundle.fields?.operationsDigest)) fail('legacy import unavailable');
     const proof={lease:input.lease,bundle:input.bundle};
     const assertProof=async()=>{
       await this.legacy!.assertRetiredBound(proof);
@@ -750,6 +767,16 @@ export class V2OperationsControl {
     return {nextOffset:end,total:expected.length,unresolved:1,complete:end===expected.length,quiescenceVerified:false,activationAuthorized:false};
   }
 
+  /** Seed mode must keep using the exact capture whose keyed inventory is
+   * rechecked by currentHistory() against the authenticated quarantine reader. */
+  private assertSeedCapture(state:State, value:{sourceNamespace:string;targetNamespace:string;retirementId:string;commitment:string;count:number}):void {
+    const pin=state.quarantineSeed?.identity;if(!pin)return;
+    if(value.sourceNamespace!==pin.sourceNamespace||value.targetNamespace!==pin.targetNamespace||value.retirementId!==pin.retirementId||value.commitment!==pin.commitment||value.count!==pin.count)fail('quarantine seed capture differs');
+  }
+  private assertSeedCheckpoint(state:State, context:RetiredCheckpointContext):void {
+    this.assertSeedCapture(state,{sourceNamespace:context.sourceNamespace,targetNamespace:context.targetNamespace,retirementId:context.retirementId,commitment:context.quarantineCommitment,count:context.totalAdmissions});
+  }
+
   /** Add exact historical unresolved IDs as permanent quarantine tombstones.
    * Provisional evidence never proves old-writer drain or authorizes release. */
   async importQuarantinedAdmissions(input:QuarantineInput):Promise<{nextOffset:number;total:number;complete:boolean;quiescenceVerified:false;activationAuthorized:false}> {
@@ -757,6 +784,7 @@ export class V2OperationsControl {
     if(!this.quarantine||!input||!input.lease||!ident(input.lease.id)||!Number.isSafeInteger(input.lease.epoch)||input.lease.epoch<1||!capabilityPattern.test(input.lease.capability)||!tagged(input.lease.contextDigest)||!tagged(input.lease.evidenceDigest)||typeof input.retirementId!=='string'||!/^[0-9a-f-]{36}$/i.test(input.retirementId)||!Number.isSafeInteger(input.offset)||input.offset<0)fail('quarantine import unavailable');
     const proof=async()=>{await this.assertRetirementEvidence(input.lease);const x=await this.quarantine!.read({retirementId:input.retirementId});
       if(!x||x.retained!==true||x.provisional!==true||!/^sha256:[0-9a-f]{64}$/.test(this.quarantine!.sourceNamespace)||x.sourceNamespace!==this.quarantine!.sourceNamespace||x.retirementId!==input.retirementId||!tagged(x.commitment)||x.quiescenceVerified!==false||x.externalWriterFenceVerified!==false||x.credentialFenceVerified!==false||x.currentSourceVerified!==false||x.restoreAuthorized!==false||x.importAuthorized!==false||x.activationAuthorized!==false||!Array.isArray(x.unresolvedAdmissions)||x.unresolvedAdmissions.length<1||x.unresolvedAdmissions.length>100)fail('quarantine evidence unavailable');
+      const state=this.read();if(!state)fail('quarantine seed unavailable');this.assertSeedCapture(state,{sourceNamespace:x.sourceNamespace,targetNamespace:this.config.targetNamespace,retirementId:x.retirementId,commitment:x.commitment,count:x.unresolvedAdmissions.length});
       await this.assertRetirementEvidence(input.lease);return x;};
     const observed=await proof(),source=observed.unresolvedAdmissions;
     if(source.some((row,i)=>!row||Object.keys(row).sort().join(',')!=='epoch,id,kind'||!quarantineId(row.id)||!Number.isSafeInteger(row.epoch)||row.epoch<1||!quarantineId(row.kind)||(i>0&&binaryCompare(source[i-1].id,row.id)>=0)))fail('quarantine inventory invalid');
@@ -786,6 +814,7 @@ export class V2OperationsControl {
     const state=this.read();if(!state || state.pending)fail('quarantine import changed');
     const observed=await this.quarantine.read({retirementId:input.retirementId});
     if(!observed||observed.retained!==true||observed.provisional!==true||observed.sourceNamespace!==input.sourceNamespace||observed.retirementId!==input.retirementId||observed.commitment!==input.commitment||observed.quiescenceVerified!==false||observed.externalWriterFenceVerified!==false||observed.credentialFenceVerified!==false||observed.currentSourceVerified!==false||observed.restoreAuthorized!==false||observed.importAuthorized!==false||observed.activationAuthorized!==false||!Array.isArray(observed.unresolvedAdmissions)||JSON.stringify(observed.unresolvedAdmissions)!==JSON.stringify(input.unresolvedAdmissions))fail('quarantine binding differs');
+    this.assertSeedCapture(state,{sourceNamespace:observed.sourceNamespace,targetNamespace:input.targetNamespace,retirementId:observed.retirementId,commitment:observed.commitment,count:observed.unresolvedAdmissions.length});
     if(input.unresolvedAdmissions.some((row,i)=>!row||Object.keys(row).sort().join(',')!=='epoch,id,kind'||!quarantineId(row.id)||!Number.isSafeInteger(row.epoch)||row.epoch<1||!quarantineId(row.kind)||(i>0&&binaryCompare(input.unresolvedAdmissions[i-1].id,row.id)>=0)))fail('quarantine inventory invalid');
     const expected:AdmissionRow[]=[];
     for(const row of input.unresolvedAdmissions) expected.push({id:row.id,epoch:row.epoch,kind:row.kind,owner:LEGACY_QUARANTINE,verifier:await hmac(this.config.admissionKey,['cygnus.v2-operations.quarantine-admission.v1',this.config.controlId,this.config.targetNamespace,input.lease.id,input.lease.epoch,input.sourceNamespace,input.retirementId,input.commitment,row]),completed:2});
@@ -810,6 +839,7 @@ export class V2OperationsControl {
     // immutability and old-binary/PITR fencing are independent prerequisites.
     const first=await read();
     const state=this.read();if(!state || state.pending || state.lease?.kind!=='migration' || state.lease.id!==input.lease.id || state.lease.epoch!==input.lease.epoch || state.lease.contextDigest!==input.lease.contextDigest || state.lease.evidenceDigest!==input.lease.evidenceDigest) fail('retired checkpoint lease unavailable');
+    this.assertSeedCapture(state,{sourceNamespace:first.sourceNamespace,targetNamespace:this.config.targetNamespace,retirementId:first.retirementId,commitment:first.quarantineCommitment,count:first.unresolvedAdmissions.length});
     const rows=await this.stable(state);
     await this.assertQuarantineImported({lease:input.lease,retirementId:first.retirementId,sourceNamespace:first.sourceNamespace,targetNamespace:this.config.targetNamespace,commitment:first.quarantineCommitment,unresolvedAdmissions:first.unresolvedAdmissions});
     this.sameRows(state,rows);
@@ -828,18 +858,18 @@ export class V2OperationsControl {
     if(!state.maintenance||state.outstanding!==0||state.lease?.kind!=='migration'||state.lease.id!==lease.id||state.lease.epoch!==lease.epoch||state.lease.contextDigest!==lease.contextDigest||state.lease.evidenceDigest!==lease.evidenceDigest)fail('retired lease unavailable');
     const fields=['cygnus.v2-operations.migration-lease.v1',this.config.controlId,this.config.targetNamespace,lease.id,lease.epoch,lease.capability,lease.contextDigest];
     if(!await verifyHmac(this.config.admissionKey,fields,state.lease.migrationVerifier!))fail('retired lease unavailable');
-    const rows=await this.verifyCurrent(state),history=await this.history.current();
+    const rows=await this.verifyCurrent(state),history=await this.currentHistory();
     if(!history||history.restoreAuthorized!==false||history.revision!==state.lease.revision||history.digest!==state.lease.digest||history.anchorId!==state.lease.anchorId)fail('history changed');this.sameRows(state,rows);
   }
   async assertRetiredPrepared(input:{lease:QuarantineInput['lease'];proof:string}):Promise<{prepared:true;seq:number;head:string;proof:string;activationAuthorized:false;restoreAuthorized:false}> {
-    input=snapshot(input);if(!input||!input.lease)fail('retired prepare unavailable');await this.retiredProof(input.proof);await this.assertMigrationEvidence(input.lease);const state=this.read();
-    if(!state||state.pending||state.retiredCheckpoint?.phase!=='prepared'||state.retiredCheckpoint.proof!==input.proof)fail('retired prepare unavailable');this.same(state);
+    input=snapshot(input);if(!input||!input.lease)fail('retired prepare unavailable');const proof=await this.retiredProof(input.proof);await this.assertMigrationEvidence(input.lease);const state=this.read();
+    if(!state||state.pending||state.retiredCheckpoint?.phase!=='prepared'||state.retiredCheckpoint.proof!==input.proof)fail('retired prepare unavailable');this.assertSeedCheckpoint(state,proof[3] as RetiredCheckpointContext);this.same(state);
     return {prepared:true,seq:state.seq,head:state.head,proof:input.proof,activationAuthorized:false,restoreAuthorized:false};
   }
   async prepareRetiredCheckpoint(input:{lease:QuarantineInput['lease'];proof:string}):Promise<{prepared:true;seq:number;head:string;proof:string;activationAuthorized:false;restoreAuthorized:false}> {
     input=snapshot(input);if(!input||!input.lease)fail('retired prepare unavailable');const proof=await this.retiredProof(input.proof),context=proof[3] as RetiredCheckpointContext;
     if(proof[2]!==context.exportId||proof[1]!==context.schedulerObjectId)fail('retired proof differs');
-    let state=this.read();if(!state)fail('retired prepare unavailable');
+    let state=this.read();if(!state)fail('retired prepare unavailable');this.assertSeedCheckpoint(state,context);
     if(state.retiredCheckpoint?.phase==='prepared')return this.assertRetiredPrepared(input);
     const action:Action={kind:'retired-prepare',id:input.lease.id,admissionEpoch:input.lease.epoch,contextDigest:input.lease.contextDigest,evidenceDigest:input.lease.evidenceDigest,baseSeq:context.seq,baseHead:context.head,checkpointAdmissionSet:context.admissionSet,checkpointProof:input.proof};
     if(state.pending){if(JSON.stringify(state.pending)!==JSON.stringify(action))fail('retired prepare pending differs');await this.assertPendingRetired(state,input.lease);}
@@ -848,7 +878,7 @@ export class V2OperationsControl {
   }
   async completeRetiredCheckpoint(input:{lease:QuarantineInput['lease'];exportId:string}):Promise<{completed:true;seq:number;head:string;activationAuthorized:false;restoreAuthorized:false}> {
     input=snapshot(input);if(!input||!input.lease||!this.retiredCheckpoint?.observe)fail('retired completion unavailable');let state=this.read();if(!state||!state.retiredCheckpoint)fail('retired completion unavailable');const proof=state.retiredCheckpoint.proof,fields=await this.retiredProof(proof);
-    if(fields[2]!==input.exportId)fail('retired completion unavailable');
+    if(fields[2]!==input.exportId)fail('retired completion unavailable');this.assertSeedCheckpoint(state,fields[3] as RetiredCheckpointContext);
     const preparedSeq=state.retiredCheckpoint.phase==='prepared'?state.seq:state.retiredCheckpoint.preparedSeq,preparedHead=state.retiredCheckpoint.phase==='prepared'?state.head:state.retiredCheckpoint.preparedHead;
     const seal=await this.retiredCheckpoint.observe({exportId:input.exportId});if(!seal||seal.proof!==proof||seal.objectId!==fields[1]||seal.exportId!==fields[2]||seal.projection!==fields[4]||seal.importHead!==fields[5]||seal.preparedSeq!==preparedSeq||seal.preparedHead!==preparedHead||seal.activationAuthorized!==false||seal.restoreAuthorized!==false)fail('retired seal differs');
     if(state.pending)await this.assertPendingRetired(state,input.lease);else await this.assertMigrationEvidence(input.lease);this.same(state);
@@ -872,7 +902,7 @@ export class V2OperationsControl {
     let prepared:unknown;try{prepared=JSON.parse(body);}catch{return fail('retired prepared event invalid');}
     const action:Action={kind:'retired-prepare',id:lease.id,admissionEpoch:lease.epoch,contextDigest:lease.contextDigest,evidenceDigest:lease.evidenceDigest,baseSeq:context.seq,baseHead:context.head,checkpointAdmissionSet:context.admissionSet,checkpointProof:checkpoint.proof};
     const projected:State={...state,retiredCheckpoint:{proof:checkpoint.proof,phase:'prepared'}};
-    if(!Array.isArray(prepared)||prepared.length!==9||JSON.stringify(prepared)!==body||prepared[0]!==RETIRED_CHECKPOINT_DOMAIN||prepared[1]!==this.config.controlId||prepared[2]!==this.config.targetNamespace||prepared[3]!==checkpoint.preparedSeq||prepared[4]!==context.head||prepared[5]!=='retired-prepare'||JSON.stringify(prepared[6])!==JSON.stringify(action)||JSON.stringify(prepared[7])!==JSON.stringify(this.summary(projected))||prepared[8]!==checkpoint.preparedHead||!await verifyHmac(this.config.historyKey,prepared.slice(0,8),checkpoint.preparedHead!))fail('retired prepared event differs');
+    if(!Array.isArray(prepared)||prepared.length!==9||JSON.stringify(prepared)!==body||prepared[0]!== (state.quarantineSeed!==undefined?QUARANTINE_SEED_DOMAIN:RETIRED_CHECKPOINT_DOMAIN)||prepared[1]!==this.config.controlId||prepared[2]!==this.config.targetNamespace||prepared[3]!==checkpoint.preparedSeq||prepared[4]!==context.head||prepared[5]!=='retired-prepare'||JSON.stringify(prepared[6])!==JSON.stringify(action)||JSON.stringify(prepared[7])!==JSON.stringify(this.summary(projected))||prepared[8]!==checkpoint.preparedHead||!await verifyHmac(this.config.historyKey,prepared.slice(0,8),checkpoint.preparedHead!))fail('retired prepared event differs');
     this.same(state);
   }
   /** Independent read-only observation; never releases or activates the gate. */
@@ -881,10 +911,10 @@ export class V2OperationsControl {
     if(!input||!input.lease||!binding?.observe||typeof input.exportId!=='string')fail('retired final unavailable');
     const state=this.read(),checkpoint=state?.retiredCheckpoint;
     if(!state||state.pending||checkpoint?.phase!=='completed'||!Number.isSafeInteger(checkpoint.preparedSeq)||!tagged(checkpoint.preparedHead)||state.seq!==checkpoint.preparedSeq!+1)fail('retired final unavailable');
-    const receipt=await this.retiredProof(checkpoint.proof),context=receipt[3] as RetiredCheckpointContext;
+    const receipt=await this.retiredProof(checkpoint.proof),context=receipt[3] as RetiredCheckpointContext;this.assertSeedCheckpoint(state,context);
     if(receipt[2]!==input.exportId||receipt[1]!==context.schedulerObjectId||context.exportId!==input.exportId||context.seq+1!==checkpoint.preparedSeq||context.controlId!==this.config.controlId||context.targetNamespace!==this.config.targetNamespace||context.leaseId!==input.lease.id||context.leaseEpoch!==input.lease.epoch||context.contextDigest!==input.lease.contextDigest||context.evidenceDigest!==input.lease.evidenceDigest||context.admissionSet!==state.admissionSet||context.totalAdmissions!==state.totalAdmissions||context.quiescenceVerified!==false||context.activationAuthorized!==false)fail('retired final proof differs');
     let event:unknown;try{event=JSON.parse(state.lastBody);}catch{return fail('retired final event invalid');}
-    if(!Array.isArray(event)||event[0]!==RETIRED_CHECKPOINT_DOMAIN||event[5]!=='retired-complete'||!event[6]||event[6].kind!=='retired-complete'||event[6].checkpointProof!==checkpoint.proof||event[6].id!==input.lease.id||event[6].admissionEpoch!==input.lease.epoch||event[6].contextDigest!==input.lease.contextDigest||event[6].evidenceDigest!==input.lease.evidenceDigest||event[6].checkpointAdmissionSet!==state.admissionSet||event[6].baseSeq!==checkpoint.preparedSeq||event[6].baseHead!==checkpoint.preparedHead||event[4]!==checkpoint.preparedHead)fail('retired final event differs');
+    if(!Array.isArray(event)||event[0]!== (state.quarantineSeed!==undefined?QUARANTINE_SEED_DOMAIN:RETIRED_CHECKPOINT_DOMAIN)||event[5]!=='retired-complete'||!event[6]||event[6].kind!=='retired-complete'||event[6].checkpointProof!==checkpoint.proof||event[6].id!==input.lease.id||event[6].admissionEpoch!==input.lease.epoch||event[6].contextDigest!==input.lease.contextDigest||event[6].evidenceDigest!==input.lease.evidenceDigest||event[6].checkpointAdmissionSet!==state.admissionSet||event[6].baseSeq!==checkpoint.preparedSeq||event[6].baseHead!==checkpoint.preparedHead||event[4]!==checkpoint.preparedHead)fail('retired final event differs');
     await this.assertRetiredPrepareEvent(state,input.lease,context);
     const seal=snapshot(await binding.observe({exportId:input.exportId}));
     if(!seal||seal.proof!==checkpoint.proof||seal.objectId!==receipt[1]||seal.exportId!==receipt[2]||seal.projection!==receipt[4]||seal.importHead!==receipt[5]||seal.preparedSeq!==checkpoint.preparedSeq||seal.preparedHead!==checkpoint.preparedHead||seal.activationAuthorized!==false||seal.restoreAuthorized!==false)fail('retired final seal differs');
@@ -895,16 +925,16 @@ export class V2OperationsControl {
   async acquireRestore(input: { id: string; expectedRevision: number; expectedDigest: string }): Promise<Lease> {
     input=snapshot(input);
     if (!input || !ident(input.id) || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1 || !tagged(input.expectedDigest)) fail('invalid restore request');
-    const before = this.read(); if (!before || !before.maintenance || this.outstanding() !== 0) fail('restore lease unavailable');
+    const before = this.read(); if (!before || before.quarantineSeed!==undefined || !before.maintenance || this.outstanding() !== 0) fail('restore lease unavailable');
     if (before.lease) {
       if (before.lease.kind !== undefined || before.lease.id !== input.id || before.lease.revision !== input.expectedRevision || before.lease.digest !== input.expectedDigest) fail('restore lease unavailable');
       return this.assertRestore({ id: input.id, epoch: before.lease.epoch });
     }
-    const history = await this.history.current();
+    const history = await this.currentHistory();
     if (!history || history.restoreAuthorized !== false || history.revision !== input.expectedRevision || history.digest !== input.expectedDigest || !ident(history.anchorId)) fail('history differs');
     this.same(before);
     const state = await this.advance({ kind: 'restore', id: input.id, revision: history.revision, digest: history.digest, anchorId: history.anchorId });
-    const after = await this.history.current();
+    const after = await this.currentHistory();
     if (after.revision !== history.revision || after.digest !== history.digest || after.anchorId !== history.anchorId) fail('history changed');
     await this.stable(state);
     return state.lease!;
@@ -912,9 +942,9 @@ export class V2OperationsControl {
   async assertRestore(input: { id: string; epoch: number }): Promise<Lease> {
     input=snapshot(input);
     if (!input || !ident(input.id) || !Number.isSafeInteger(input.epoch) || input.epoch < 1) fail('invalid restore request');
-    const state = this.read(); if (!state) fail('not bootstrapped'); const admissions=await this.stable(state);
+    const state = this.read(); if (!state||state.quarantineSeed!==undefined) fail('not bootstrapped'); const admissions=await this.stable(state);
     if (!state.maintenance || !state.lease || state.lease.kind !== undefined || state.lease.id !== input.id || state.lease.epoch !== input.epoch || this.outstanding() !== 0) fail('restore lease unavailable');
-    const history = await this.history.current();
+    const history = await this.currentHistory();
     if (history.revision !== state.lease.revision || history.digest !== state.lease.digest || history.anchorId !== state.lease.anchorId || history.restoreAuthorized !== false) fail('history changed');
     this.sameRows(state,admissions); return state.lease;
   }

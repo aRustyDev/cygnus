@@ -17,6 +17,7 @@ export default defineConfig({ worker: {
     RETIREMENT_WITNESS: bindings.worker({worker:'cygnus-v2-retirement-witness-unconfigured',exportName:'RetirementWitness'}),
     QUARANTINE_WITNESS: bindings.worker({worker:'cygnus-v2-retirement-witness-unconfigured',exportName:'QuarantineReader'}),
     RETIRED_CHECKPOINT_ENABLED:bindings.text('false'), RETIRED_CHECKPOINT_SCHEDULER_ID:bindings.text(''), RETIRED_CHECKPOINT_PUBLIC_KEY:bindings.text(''), RETIRED_CHECKPOINT_EXPORT:bindings.worker({worker:'cygnus-retired-history-export-unconfigured',exportName:'RetiredHistoryExport'}), RETIRED_CHECKPOINT_SEAL:bindings.worker({worker:'cygnus-scheduler-v2-unconfigured',exportName:'SchedulerV2RetiredSealObservation'}),
+    QUARANTINE_SEED_ENABLED:bindings.text('false'), QUARANTINE_SEED_RETIREMENT_ID:bindings.text(''),
     QUARANTINE_IMPORT_ENABLED:bindings.text('false'), QUARANTINE_SOURCE_NAMESPACE:bindings.text(''),
     CONTROL_ID: bindings.text(''), TARGET_NAMESPACE: bindings.text(''), HISTORY_KEY: bindings.secret(), ADMISSION_KEY: bindings.secret(), ADMISSION_INDEX_KEY: bindings.secret(), ADMISSION_COMPACTION_ENABLED: bindings.text('false'),
   },

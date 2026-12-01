@@ -12,7 +12,7 @@ export interface FenceConfig {controlId:string;targetNamespace:string;predecesso
 const enc = new TextEncoder();
 const ident = (x:unknown):x is string => typeof x === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(x);
 const tag = (x:unknown):x is string => typeof x === 'string' && /^hmac-sha256:v2:[0-9a-f]{64}$/.test(x);
-const domains = new Set(['cygnus.v2-operations.control-event.v2','cygnus.v2-operations.control-event.v3','cygnus.v2-operations.control-event.v4','cygnus.v2-operations.control-event.v5','cygnus.v2-operations.control-event.v6-raw-quarantine','cygnus.v2-operations.control-event.v7-retired-checkpoint']);
+const domains = new Set(['cygnus.v2-operations.control-event.v2','cygnus.v2-operations.control-event.v3','cygnus.v2-operations.control-event.v4','cygnus.v2-operations.control-event.v5','cygnus.v2-operations.control-event.v6-raw-quarantine','cygnus.v2-operations.control-event.v7-retired-checkpoint','cygnus.v2-operations.control-event.v8-quarantine-seed']);
 function fail():never { throw new Error('conflict: Operations retirement fence unavailable'); }
 function keyBytes(secret:string):Uint8Array<ArrayBuffer> {
   if (typeof secret !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(secret)) fail();
@@ -46,6 +46,9 @@ export class ControlRetirementFence {
     if(!Array.isArray(fields)||fields.length!==9||JSON.stringify(fields)!==body||!domains.has(fields[0])||fields[1]!==this.config.controlId||fields[2]!==this.config.targetNamespace||fields[3]!==this.config.predecessorSeq||fields[8]!==this.config.predecessorHead||await mac(this.config.controlKey,fields.slice(0,8))!==fields[8])fail();
     const summary=fields[7];if(!Array.isArray(summary)||summary.length<6||!Number.isSafeInteger(summary[0])||summary[0]<1||summary[1]!==true||summary[2]!==0||!Number.isSafeInteger(summary[3])||summary[3]<0||!tag(summary[5]))fail();
     const lease=summary[4];if(!lease||typeof lease!=='object'||Array.isArray(lease)||lease.kind!=='migration'||!ident(lease.id)||lease.epoch!==summary[0]||!Number.isSafeInteger(lease.revision)||lease.revision<1||!tag(lease.digest)||!ident(lease.anchorId)||!tag(lease.contextDigest)||!tag(lease.migrationVerifier))fail();
+    if(fields[0]==='cygnus.v2-operations.control-event.v8-quarantine-seed'){
+      const pin=summary.at(-1);if(!pin||typeof pin!=='object'||Array.isArray(pin)||Object.keys(pin).sort().join(',')!=='anchorId,digest,identity,kind'||pin.kind!=='quarantine-seed-v1'||!tag(pin.digest)||!ident(pin.anchorId)||!pin.identity||typeof pin.identity!=='object'||Array.isArray(pin.identity)||Object.keys(pin.identity).sort().join(',')!=='commitment,count,inventory,retirementId,sourceNamespace,targetNamespace'||!/^sha256:[0-9a-f]{64}$/.test(pin.identity.sourceNamespace)||pin.identity.targetNamespace!==this.config.targetNamespace||typeof pin.identity.retirementId!=='string'||!/^[0-9a-f-]{36}$/i.test(pin.identity.retirementId)||!tag(pin.identity.commitment)||!tag(pin.identity.inventory)||!Number.isSafeInteger(pin.identity.count)||pin.identity.count<1||pin.identity.count>100||lease.revision!==1||lease.digest!==pin.digest||lease.anchorId!==pin.anchorId)fail();
+    }
     return body;
   }
   private async marker():Promise<string> {
