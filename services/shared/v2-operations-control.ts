@@ -16,6 +16,9 @@ interface History { current(): Promise<{ revision: number; digest: string; ancho
 interface Config { controlId: string; targetNamespace: string; historyKey: string; admissionKey: string; indexKey?: string }
 type LegacyBundle=SignedMigrationBundle;
 type LegacyInput={lease:{id:string;epoch:number;capability:string};bundle:LegacyBundle;retirementId:string;offset:number};
+export type QuarantineInput={lease:{id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string};retirementId:string;offset:number};
+type QuarantineObservation={retained:true;provisional:true;sourceNamespace:string;retirementId:string;commitment:string;unresolvedAdmissions:Array<{id:string;epoch:number;kind:string}>;quiescenceVerified:false;externalWriterFenceVerified:false;credentialFenceVerified:false;currentSourceVerified:false;restoreAuthorized:false;importAuthorized:false;activationAuthorized:false};
+interface QuarantineProof {sourceNamespace:string;read(input:{retirementId:string}):Promise<QuarantineObservation>}
 interface LegacyProofs {assertRetiredBound(input:{lease:LegacyInput['lease'];bundle:LegacyBundle}):Promise<void>; observe(input:{retirementId:string;bundle:LegacyBundle}):Promise<{observed:true;unresolvedAdmissions:number;topologyVerified:false;quiescenceVerified:false;externalWriterFenceVerified:false;credentialFenceVerified:false;currentSourceVerified:false;restoreAuthorized:false;importAuthorized:false;activationAuthorized:false}>}
 function fail(message: string): never { throw new Error(`v2 operations control: ${message}`); }
 function snapshot<T>(input:T):T { try { return structuredClone(input); } catch { return fail('invalid request'); } }
@@ -25,7 +28,7 @@ const ISSUER_OWNER = 'issuer-v2';
 const VAULT_OWNER = 'vault-v2';
 const IDENTITY_OWNER = 'identity-reset-v2';
 const IDENTITY_KINDS = new Set(['identity-reset-login','identity-reset-lookup','identity-reset-revoke']);
-const LEGACY_DONE = 'legacy-v1-completed', LEGACY_UNRESOLVED = 'legacy-v1-unresolved';
+const LEGACY_DONE = 'legacy-v1-completed', LEGACY_UNRESOLVED = 'legacy-v1-unresolved', LEGACY_QUARANTINE = 'legacy-v1-quarantine';
 const VAULT_KIND = 'vault-v2-mutation';
 const ISSUER_KIND = 'issuer-v2-dispatch';
 const SCHEDULER_KINDS = new Set(['scheduler-configure', 'scheduler-activate', 'scheduler-acknowledge', 'scheduler-disable', 'scheduler-start', 'scheduler-quarantine',
@@ -88,7 +91,7 @@ class V2AdmissionIndex {
  * Its R2 bucket, binding and signing key must be protected independently.
  */
 export class V2OperationsControl {
-  constructor(private storage: AuthorityStorage, private archive: AuthorityArchive, private history: History, private config: Config, private legacy?:LegacyProofs) {
+  constructor(private storage: AuthorityStorage, private archive: AuthorityArchive, private history: History, private config: Config, private legacy?:LegacyProofs, private quarantine?:QuarantineProof) {
     if (!ident(config.controlId) || typeof config.targetNamespace !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(config.targetNamespace)) fail('invalid configuration');
     const historyBytes = decodeKey(config.historyKey), admissionBytes = decodeKey(config.admissionKey);
     if (historyBytes.every((byte, index) => byte === admissionBytes[index])) fail('admission key must be distinct');
@@ -146,7 +149,7 @@ export class V2OperationsControl {
     return admissions;
   }
   private outstanding(): number {
-    if (this.storage.sql.exec('SELECT id FROM v2_control_admissions WHERE completed NOT IN (0,1,2) OR typeof(completed) != \'integer\' OR typeof(epoch) != \'integer\' OR epoch < 1 OR owner NOT IN (?, ?, ?, ?, ?, ?) OR typeof(verifier) != \'text\' LIMIT 1', OWNER, ISSUER_OWNER, VAULT_OWNER, IDENTITY_OWNER, LEGACY_DONE, LEGACY_UNRESOLVED).toArray().length) fail('invalid admissions');
+    if (this.storage.sql.exec('SELECT id FROM v2_control_admissions WHERE completed NOT IN (0,1,2) OR typeof(completed) != \'integer\' OR typeof(epoch) != \'integer\' OR epoch < 1 OR owner NOT IN (?, ?, ?, ?, ?, ?, ?) OR typeof(verifier) != \'text\' LIMIT 1', OWNER, ISSUER_OWNER, VAULT_OWNER, IDENTITY_OWNER, LEGACY_DONE, LEGACY_UNRESOLVED, LEGACY_QUARANTINE).toArray().length) fail('invalid admissions');
     const rows = this.storage.sql.exec('SELECT COUNT(*) AS n FROM v2_control_admissions WHERE completed=0').toArray() as Array<{ n: number }>;
     if (rows.length !== 1 || !Number.isSafeInteger(rows[0].n) || rows[0].n < 0) fail('invalid admissions');
     return rows[0].n;
@@ -159,7 +162,7 @@ export class V2OperationsControl {
   private admissionRows(): AdmissionRow[] {
     const rows = this.storage.sql.exec(`SELECT id,epoch,kind,owner,verifier,completed FROM v2_control_admissions ORDER BY id COLLATE BINARY LIMIT ${MAX_ADMISSION_ROWS + 1}`).toArray() as AdmissionRow[];
     if (rows.length > MAX_ADMISSION_ROWS || rows.some(row => !ident(row.id) || !Number.isSafeInteger(row.epoch) || row.epoch < 1 ||
-      (!(row.owner===LEGACY_DONE || row.owner===LEGACY_UNRESOLVED) ? !ownerKindValid(row.owner,row.kind) : typeof row.kind!=='string' || !row.kind || row.kind.length>256 || row.completed!==2) || !tagged(row.verifier) || ![0,1,2].includes(row.completed))) fail('invalid or oversized admissions');
+      (!(row.owner===LEGACY_DONE || row.owner===LEGACY_UNRESOLVED || row.owner===LEGACY_QUARANTINE) ? !ownerKindValid(row.owner,row.kind) : typeof row.kind!=='string' || !row.kind || row.kind.length>256 || row.completed!==2) || !tagged(row.verifier) || ![0,1,2].includes(row.completed))) fail('invalid or oversized admissions');
     if (encoder.encode(JSON.stringify(rows)).byteLength > MAX_ADMISSION_BYTES) fail('admission set exceeds bound');
     return rows;
   }
@@ -279,7 +282,7 @@ export class V2OperationsControl {
     } else if (action.kind==='legacy-import') {
       const batch=action.legacyRows;
       if(!state.maintenance || state.outstanding!==0 || state.lease?.kind!=='migration' || !state.lease.evidenceDigest || state.lease.id!==action.id || !Array.isArray(batch) || !batch.length || batch.length>8 ||
-        batch.some(row=>!ident(row.id)||!Number.isSafeInteger(row.epoch)||row.epoch<1||typeof row.kind!=='string'||!row.kind||row.kind.length>256||![LEGACY_DONE,LEGACY_UNRESOLVED].includes(row.owner)||row.completed!==2||!tagged(row.verifier)) ||
+        batch.some(row=>!ident(row.id)||!Number.isSafeInteger(row.epoch)||row.epoch<1||typeof row.kind!=='string'||!row.kind||row.kind.length>256||![LEGACY_DONE,LEGACY_UNRESOLVED,LEGACY_QUARANTINE].includes(row.owner)||row.completed!==2||!tagged(row.verifier)) ||
         new Set(batch.map(row=>row.id)).size!==batch.length || batch.some(row=>this.storage.sql.exec('SELECT id FROM v2_control_admissions WHERE id=?',row.id).toArray().length) || !Number.isSafeInteger(state.totalAdmissions+batch.length)) fail('legacy import unavailable');
     } else fail('invalid control event');
   }
@@ -348,7 +351,7 @@ export class V2OperationsControl {
   }
   async status(): Promise<{ epoch: number; maintenance: boolean; outstanding: number; restoreLease: Lease | null; migrationActive?:true; legacyUnresolved?:number; quiescenceVerified?:false }> {
     const state = this.read(); if (!state) fail('not bootstrapped'); await this.stable(state);
-    const unresolved=this.admissionRows().filter(row=>row.owner===LEGACY_UNRESOLVED).length;
+    const unresolved=this.admissionRows().filter(row=>(row.owner===LEGACY_UNRESOLVED || row.owner===LEGACY_QUARANTINE)).length;
     return { epoch: state.epoch, maintenance: state.maintenance, outstanding: this.outstanding(), restoreLease: state.lease?.kind === 'migration' ? null : state.lease,...(state.lease?.kind==='migration'?{migrationActive:true as const,legacyUnresolved:unresolved,quiescenceVerified:false as const}:unresolved?{legacyUnresolved:unresolved,quiescenceVerified:false as const}:{}) };
   }
   private async begin(owner: string, input: { id: string; kind: string; capability: string; expectedEpoch:number }): Promise<SchedulerAdmission> {
@@ -652,15 +655,40 @@ export class V2OperationsControl {
     const expected:AdmissionRow[]=[];
     for(const r of source) expected.push({id:r.id,epoch:r.epoch,kind:r.kind,owner:r.completed===0?LEGACY_UNRESOLVED:LEGACY_DONE,verifier:await hmac(this.config.admissionKey,['cygnus.v2-operations.legacy-admission.v1',this.config.controlId,this.config.targetNamespace,input.lease.id,input.lease.epoch,input.retirementId,input.bundle.fields.operationsDigest,r]),completed:2});
     const state=this.read();if(!state || state.lease?.kind!=='migration' || state.lease.id!==input.lease.id || state.lease.epoch!==input.lease.epoch) fail('legacy import unavailable');
-    const existing=this.admissionRows();
+    const existing=this.admissionRows().filter(row=>row.owner!==LEGACY_QUARANTINE);
     if(existing.some(r=>![LEGACY_DONE,LEGACY_UNRESOLVED].includes(r.owner)) || existing.length>expected.length || JSON.stringify(existing)!==JSON.stringify(expected.slice(0,existing.length)) || input.offset>existing.length || input.offset>expected.length || (input.offset%8!==0 && input.offset!==expected.length)) fail('legacy import prefix differs');
     const end=Math.min(input.offset+8,expected.length);
     if(input.offset===existing.length && end>input.offset) {
       await this.advance({kind:'legacy-import',id:input.lease.id,legacyRows:expected.slice(input.offset,end)});
     } else if(end>existing.length) fail('legacy import offset differs');
     await assertProof();
-    const after=this.read();if(!after || after.pending || JSON.stringify(this.admissionRows())!==JSON.stringify(expected.slice(0,Math.max(existing.length,end)))) fail('legacy import changed');
+    const after=this.read();if(!after || after.pending || JSON.stringify(this.admissionRows().filter(row=>row.owner!==LEGACY_QUARANTINE))!==JSON.stringify(expected.slice(0,Math.max(existing.length,end)))) fail('legacy import changed');
     return {nextOffset:end,total:expected.length,unresolved:1,complete:end===expected.length,quiescenceVerified:false,activationAuthorized:false};
+  }
+
+  /** Add exact historical unresolved IDs as permanent quarantine tombstones.
+   * Provisional evidence never proves old-writer drain or authorizes release. */
+  async importQuarantinedAdmissions(input:QuarantineInput):Promise<{nextOffset:number;total:number;complete:boolean;quiescenceVerified:false;activationAuthorized:false}> {
+    input=snapshot(input);
+    if(!this.quarantine||!input||!input.lease||!ident(input.lease.id)||!Number.isSafeInteger(input.lease.epoch)||input.lease.epoch<1||!capabilityPattern.test(input.lease.capability)||!tagged(input.lease.contextDigest)||!tagged(input.lease.evidenceDigest)||typeof input.retirementId!=='string'||!/^[0-9a-f-]{36}$/i.test(input.retirementId)||!Number.isSafeInteger(input.offset)||input.offset<0)fail('quarantine import unavailable');
+    const proof=async()=>{await this.assertRetirementEvidence(input.lease);const x=await this.quarantine!.read({retirementId:input.retirementId});
+      if(!x||x.retained!==true||x.provisional!==true||!/^sha256:[0-9a-f]{64}$/.test(this.quarantine!.sourceNamespace)||x.sourceNamespace!==this.quarantine!.sourceNamespace||x.retirementId!==input.retirementId||!tagged(x.commitment)||x.quiescenceVerified!==false||x.externalWriterFenceVerified!==false||x.credentialFenceVerified!==false||x.currentSourceVerified!==false||x.restoreAuthorized!==false||x.importAuthorized!==false||x.activationAuthorized!==false||!Array.isArray(x.unresolvedAdmissions)||x.unresolvedAdmissions.length<1||x.unresolvedAdmissions.length>100)fail('quarantine evidence unavailable');
+      await this.assertRetirementEvidence(input.lease);return x;};
+    const observed=await proof(),source=observed.unresolvedAdmissions;
+    if(source.some((row,i)=>!row||Object.keys(row).sort().join(',')!=='epoch,id,kind'||!ident(row.id)||!Number.isSafeInteger(row.epoch)||row.epoch<1||typeof row.kind!=='string'||!row.kind||row.kind.length>256||(i>0&&source[i-1].id>=row.id)))fail('quarantine inventory invalid');
+    const expected:AdmissionRow[]=[];
+    for(const row of source)expected.push({id:row.id,epoch:row.epoch,kind:row.kind,owner:LEGACY_QUARANTINE,verifier:await hmac(this.config.admissionKey,['cygnus.v2-operations.quarantine-admission.v1',this.config.controlId,this.config.targetNamespace,input.lease.id,input.lease.epoch,observed.sourceNamespace,input.retirementId,observed.commitment,row]),completed:2});
+    const state=this.read();if(!state||state.lease?.kind!=='migration'||state.lease.id!==input.lease.id||state.lease.epoch!==input.lease.epoch)fail('quarantine lease unavailable');
+    const existing=this.admissionRows(),byId=new Map(existing.map(row=>[row.id,row]));let prefix=0,missing=false;
+    for(const row of expected){const current=byId.get(row.id);if(current&&JSON.stringify(current)!==JSON.stringify(row))fail('quarantine admission conflicts');if(current){if(missing)fail('quarantine prefix differs');prefix++;}else missing=true;}
+    if(input.offset>prefix||input.offset>expected.length||(input.offset%8!==0&&input.offset!==expected.length))fail('quarantine offset differs');
+    const end=Math.min(input.offset+8,expected.length);
+    if(input.offset===prefix&&end>input.offset)await this.advance({kind:'legacy-import',id:input.lease.id,legacyRows:expected.slice(input.offset,end)});
+    else if(end>prefix)fail('quarantine prefix differs');
+    const afterProof=await proof();if(JSON.stringify(afterProof)!==JSON.stringify(observed))fail('quarantine evidence changed');
+    const after=this.read();if(!after||after.pending)fail('quarantine import changed');const actual=new Map(this.admissionRows().map(row=>[row.id,row]));
+    for(const row of expected.slice(0,Math.max(prefix,end)))if(JSON.stringify(actual.get(row.id))!==JSON.stringify(row))fail('quarantine import changed');
+    return {nextOffset:end,total:expected.length,complete:end===expected.length,quiescenceVerified:false,activationAuthorized:false};
   }
 
   async acquireRestore(input: { id: string; expectedRevision: number; expectedDigest: string }): Promise<Lease> {

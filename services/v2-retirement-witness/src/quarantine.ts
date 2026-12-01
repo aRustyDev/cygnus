@@ -76,3 +76,29 @@ export async function captureQuarantinedRetirement(input:{retirementId:string},s
  const finalObject=await journal.get(key);if(!finalObject||finalObject.size!==object.size||await finalObject.text()!==body)fail();
  return {retained:true,provisional:true,unresolvedAdmissions:unresolved,quiescenceVerified:false,externalWriterFenceVerified:false,credentialFenceVerified:false,currentSourceVerified:false,restoreAuthorized:false,importAuthorized:false,activationAuthorized:false};
 }
+
+/** Authenticate and decrypt retained provisional inventory for quarantine only. */
+export async function readQuarantinedRetirement(input:{retirementId:string},journal:Bucket,config:{sourceNamespace:string;publicKey:string;commitKey:string;encryptionKey:string}):Promise<{retained:true;provisional:true;sourceNamespace:string;retirementId:string;commitment:string;unresolvedAdmissions:Admission[];quiescenceVerified:false;externalWriterFenceVerified:false;credentialFenceVerified:false;currentSourceVerified:false;restoreAuthorized:false;importAuthorized:false;activationAuthorized:false}> {
+ input=structuredClone(input);config=structuredClone(config);
+ if(!input||typeof input.retirementId!=='string'||!/^[0-9a-f-]{36}$/i.test(input.retirementId)||!config||typeof config.sourceNamespace!=='string'||!/^sha256:[0-9a-f]{64}$/.test(config.sourceNamespace))fail();
+ const commitRaw=raw(config.commitKey),encryptionRaw=raw(config.encryptionKey);if(commitRaw.length!==32||encryptionRaw.length!==32||commitRaw.every((v,i)=>v===encryptionRaw[i]))fail();
+ const hmacKey=await crypto.subtle.importKey('raw',commitRaw,{name:'HMAC',hash:'SHA-256'},false,['verify']);
+ const aes=await crypto.subtle.importKey('raw',encryptionRaw,{name:'AES-GCM'},false,['decrypt']);
+ const publicBytes=raw(config.publicKey),publicKey=await crypto.subtle.importKey('spki',publicBytes,{name:'ECDSA',namedCurve:'P-256'},true,['verify']);
+ const canonical=new Uint8Array(await crypto.subtle.exportKey('spki',publicKey));if(canonical.length!==publicBytes.length||!canonical.every((v,i)=>v===publicBytes[i]))fail();
+ const key='v1-quarantine-provisional/'+encodeURIComponent(input.retirementId)+'.json';
+ const object=await journal.get(key);if(!object||!Number.isSafeInteger(object.size)||object.size<1||object.size>5_000_000)fail();
+ const body=await object.text();if(enc.encode(body).length!==object.size)fail();let data:unknown;try{data=JSON.parse(body);}catch{return fail();}
+ const flags={provisional:true,quiescenceVerified:false,externalWriterFenceVerified:false,credentialFenceVerified:false,currentSourceVerified:false,restoreAuthorized:false,importAuthorized:false,activationAuthorized:false};
+ if(!Array.isArray(data)||data.length!==11||JSON.stringify(data)!==body||data[0]!=='cygnus.v1-quarantine-provisional.v1'||data[1]!==config.sourceNamespace||data[2]!==input.retirementId||typeof data[3]!=='string'||!data[3]||data[3].length>1024||!Number.isSafeInteger(data[4])||data[4]<1||!Number.isSafeInteger(data[5])||data[5]<1||data[5]>100||typeof data[6]!=='string'||!/^hmac-sha256:v2:[0-9a-f]{64}$/.test(data[6])||JSON.stringify(data[7])!==JSON.stringify(flags)||typeof data[8]!=='string'||typeof data[9]!=='string'||typeof data[10]!=='string'||!/^ecdsa-p256-sha256:[0-9a-f]{128}$/.test(data[10]))fail();
+ const sig=unhex(data[10].slice('ecdsa-p256-sha256:'.length));if(!await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},publicKey,sig,enc.encode(JSON.stringify(data.slice(0,10)))))fail();
+ const iv=unhex(data[8]),cipher=unhex(data[9]);if(iv.length!==12)fail();let decrypted:ArrayBuffer;try{decrypted=await crypto.subtle.decrypt({name:'AES-GCM',iv,additionalData:enc.encode(JSON.stringify(data.slice(0,8)))},aes,cipher);}catch{return fail();}
+ let plain:string;try{plain=new TextDecoder('utf-8',{fatal:true}).decode(decrypted);}catch{return fail();}
+ const mac=unhex(data[6].slice('hmac-sha256:v2:'.length));if(!await crypto.subtle.verify('HMAC',hmacKey,mac,enc.encode(plain)))fail();
+ let contents:unknown;try{contents=JSON.parse(plain);}catch{return fail();}
+ if(!Array.isArray(contents)||contents.length!==4||JSON.stringify(contents)!==plain||contents[0]!=='cygnus.v1-retirement-snapshot.v1'||contents[1]!==config.sourceNamespace||contents[2]!==input.retirementId)fail();
+ const observed=contents[3] as Observation,unresolved=validateObservation(observed,input.retirementId);
+ if(observed.bookmark!==data[3]||observed.epoch!==data[4]||unresolved.length!==data[5])fail();
+ const again=await journal.get(key);if(!again||again.size!==object.size||await again.text()!==body)fail();
+ return {retained:true,provisional:true,sourceNamespace:config.sourceNamespace,retirementId:input.retirementId,commitment:data[6],unresolvedAdmissions:unresolved,quiescenceVerified:false,externalWriterFenceVerified:false,credentialFenceVerified:false,currentSourceVerified:false,restoreAuthorized:false,importAuthorized:false,activationAuthorized:false};
+}

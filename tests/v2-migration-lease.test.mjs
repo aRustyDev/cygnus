@@ -458,3 +458,72 @@ test('target identifier limits reject inaccessible paths, items and operations',
    assert.throws(()=>validateTargetIdentifiers(changed(table,'item_id','a'.repeat(513),ops)),/target item ID/);
  }
 });
+
+test('held target lease imports thirteen authenticated quarantine tombstones, retries and rejects rollback',async()=>{
+ const f=await fixture(),retirementId='11111111-1111-4111-8111-111111111111';
+ const qcode=compile((await loadText('../services/v2-retirement-witness/src/quarantine.ts')).replace("'../../shared/migration-inventory-schema'",`'${schemaUrl}'`));
+ const {captureQuarantinedRetirement:capture,readQuarantinedRetirement:read}=await import(url(qcode));
+ const targetStorage=storage('target'),targetArchive=archive(),journal=archive();
+ try {
+  for(let i=0;i<12;i++)f.opStore.db.prepare('INSERT INTO admissions VALUES (?,1,?,0)').run('unresolved-'+String(i).padStart(2,'0'),'old-writer');
+  const ids=[f.config.sourceLease.id,...Array.from({length:12},(_,i)=>'unresolved-'+String(i).padStart(2,'0'))].sort();
+  await f.state.retire({id:retirementId,expectedAdmissionIds:ids,reason:'migration',operator:'operator',requestId:'request',confirm:true});
+  const source=new OperationsRetiredMigration({}, {OPERATIONS:{getByName:()=>f.state,idFromName:()=>({toString:()=> '1'.repeat(64)})}});
+  const keys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+  const qconfig={sourceNamespace:names.sourceOpsNamespace,privateKey:Buffer.from(await crypto.subtle.exportKey('pkcs8',keys.privateKey)).toString('base64'),publicKey:Buffer.from(await crypto.subtle.exportKey('spki',keys.publicKey)).toString('base64'),commitKey:Buffer.alloc(32,51).toString('base64'),encryptionKey:Buffer.alloc(32,52).toString('base64')};
+  await capture({retirementId},source,journal,qconfig);
+  const targetConfig={controlId:'quarantine-control',targetNamespace:names.targetLedgerNamespace,historyKey:Buffer.alloc(32,31).toString('base64'),admissionKey:Buffer.alloc(32,32).toString('base64'),indexKey:Buffer.alloc(32,33).toString('base64')};
+  const history={async current(){return {revision:1,digest:'hmac-sha256:v2:'+'e'.repeat(64),anchorId:'anchor',restoreAuthorized:false};}};
+  const qproof={sourceNamespace:names.sourceOpsNamespace,read:x=>read(x,journal,qconfig)};
+  const legacy={async assertRetiredBound(){},async observe(){return {observed:true,unresolvedAdmissions:1,topologyVerified:false,quiescenceVerified:false,externalWriterFenceVerified:false,credentialFenceVerified:false,currentSourceVerified:false,restoreAuthorized:false,importAuthorized:false,activationAuthorized:false};}};
+  const gate=new V2OperationsControl(targetStorage,targetArchive,history,targetConfig,legacy,qproof);await gate.bootstrap();await gate.enableAdmissionIndex();
+  const lease={id:'migration',epoch:1,capability:'cap:v1:'+'a'.repeat(64),contextDigest:'hmac-sha256:v2:'+'b'.repeat(64),evidenceDigest:'hmac-sha256:v2:'+'c'.repeat(64)};
+  await gate.acquireMigration(lease);await gate.bindMigrationEvidence(lease);
+  const request={lease,retirementId,offset:0},saved=journal.map.get('v1-quarantine-provisional/'+retirementId+'.json');
+  journal.map.set('v1-quarantine-provisional/'+retirementId+'.json',saved.replace(/.$/,' '));await assert.rejects(gate.importQuarantinedAdmissions(request));
+  assert.equal(targetStorage.db.prepare('SELECT count(*) n FROM v2_control_admissions').get().n,0);
+  journal.map.set('v1-quarantine-provisional/'+retirementId+'.json',saved);
+  const unsupported=await fixture(),unsupportedId='44444444-4444-4444-8444-444444444444';
+  try {
+   unsupported.opStore.db.prepare('INSERT INTO admissions VALUES (?,1,?,0)').run('bad space','old-writer');
+   await unsupported.state.retire({id:unsupportedId,expectedAdmissionIds:[unsupported.config.sourceLease.id,'bad space'],reason:'test',operator:'operator',requestId:'request',confirm:true});
+   const badSource=new OperationsRetiredMigration({}, {OPERATIONS:{getByName:()=>unsupported.state,idFromName:()=>({toString:()=> '1'.repeat(64)})}});
+   await capture({retirementId:unsupportedId},badSource,journal,qconfig);
+   await assert.rejects(gate.importQuarantinedAdmissions({...request,retirementId:unsupportedId}),/quarantine inventory invalid/);
+   assert.equal(targetStorage.db.prepare('SELECT count(*) n FROM v2_control_admissions').get().n,0);
+  }finally{unsupported.opStore.db.close();unsupported.vaultStore.db.close();}
+  const put=targetArchive.put;let failed=false;targetArchive.put=async(...args)=>{if(!failed){failed=true;throw Error('lost before write');}return put(...args);};
+  await assert.rejects(gate.importQuarantinedAdmissions(request),/journal write unavailable/);targetArchive.put=put;
+  const other=await fixture(),otherId='22222222-2222-4222-8222-222222222222';
+  try {
+   for(let i=0;i<12;i++)other.opStore.db.prepare('INSERT INTO admissions VALUES (?,1,?,0)').run('unresolved-'+String(i).padStart(2,'0'),'old-writer');
+   await other.state.retire({id:otherId,expectedAdmissionIds:ids,reason:'second retirement',operator:'operator',requestId:'request',confirm:true});
+   const otherSource=new OperationsRetiredMigration({}, {OPERATIONS:{getByName:()=>other.state,idFromName:()=>({toString:()=> '1'.repeat(64)})}});
+   await capture({retirementId:otherId},otherSource,journal,qconfig);
+   await assert.rejects(gate.importQuarantinedAdmissions({...request,retirementId:otherId}),/pending control event differs/);
+  }finally{other.opStore.db.close();other.vaultStore.db.close();}
+  const legacyBundle={fields:{operationsDigest:'sha256:'+'1'.repeat(64)},operationsSnapshot:JSON.stringify(['cygnus.v1-ledger-inventory.v2',[['admissions',[{id:'source-migration',epoch:1,kind:'scheduler-history-recovery',completed:0}]]]])};
+  await assert.rejects(gate.importLegacyAdmissions({lease,bundle:legacyBundle,retirementId,offset:0}),/pending control event differs/);
+  assert.deepEqual(await gate.importQuarantinedAdmissions(request),{nextOffset:8,total:13,complete:false,quiescenceVerified:false,activationAuthorized:false});
+  assert.deepEqual(await gate.importQuarantinedAdmissions(request),{nextOffset:8,total:13,complete:false,quiescenceVerified:false,activationAuthorized:false});
+  const previousState=targetStorage.db.prepare('SELECT state FROM v2_control').get().state;
+  assert.deepEqual(await gate.importQuarantinedAdmissions({...request,offset:8}),{nextOffset:13,total:13,complete:true,quiescenceVerified:false,activationAuthorized:false});
+  assert.deepEqual(targetStorage.db.prepare('SELECT id FROM v2_control_admissions ORDER BY id').all().map(x=>x.id),ids);
+  assert.equal(targetStorage.db.prepare("SELECT count(*) n FROM v2_control_admissions WHERE owner='legacy-v1-quarantine' AND completed=2").get().n,13);
+  const oldSource=await loadText('./fixtures/v2-operations-control-before-quarantine.ts'),{V2OperationsControl:OldControl}=await import(url(compile(oldSource)));
+  const old=new OldControl(targetStorage,targetArchive,history,targetConfig);await assert.rejects(old.status(),/invalid admissions|state invalid|invalid control|rollback|admission/);
+  const status=await gate.status();assert.equal(status.legacyUnresolved,13);assert.equal(status.maintenance,true);assert.equal(status.quiescenceVerified,false);
+  await assert.rejects(gate.importLegacyAdmissions({lease,bundle:legacyBundle,retirementId,offset:0}),/legacy import unavailable/);
+  const separateBundle={...legacyBundle,operationsSnapshot:JSON.stringify(['cygnus.v1-ledger-inventory.v2',[['admissions',[{id:'separate-legacy',epoch:1,kind:'scheduler-history-recovery',completed:0}]]]])};
+  const legacyRequest={lease,bundle:separateBundle,retirementId,offset:0};
+  const legacyResult=await gate.importLegacyAdmissions(legacyRequest);assert.equal(legacyResult.complete,true);assert.deepEqual(await gate.importLegacyAdmissions(legacyRequest),legacyResult);
+  await assert.rejects(gate.importQuarantinedAdmissions({...request,retirementId:otherId}),/admission conflicts/);
+  await assert.rejects(read({retirementId},journal,{...qconfig,encryptionKey:Buffer.alloc(32,53).toString('base64')}));
+  await assert.rejects(read({retirementId},journal,{...qconfig,sourceNamespace:'sha256:'+'f'.repeat(64)}));
+  await assert.rejects(gate.importQuarantinedAdmissions({...request,lease:{...lease,capability:'cap:v1:'+'d'.repeat(64)}}));
+  // Simulate an older target DO snapshot while the independent journal retains the later event.
+  targetStorage.db.prepare('UPDATE v2_control SET state=?').run(previousState);
+  for(const id of [...ids.slice(8),'separate-legacy'])targetStorage.db.prepare('DELETE FROM v2_control_admissions WHERE id=?').run(id);
+  await assert.rejects(gate.importQuarantinedAdmissions({...request,offset:8}),/rollback/);
+ }finally{f.opStore.db.close();f.vaultStore.db.close();targetStorage.db.close();}
+});
