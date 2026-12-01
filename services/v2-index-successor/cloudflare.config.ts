@@ -1,0 +1,6 @@
+import {bindings,defineConfig,exports} from 'cf/config';
+// Private evidence journal. No apply or release API exists.
+export default defineConfig({worker:{name:'cygnus-v2-index-successor',entrypoint:'./src/index.ts',compatibilityDate:'2026-11-30',workersDev:false,previewUrls:false,
+ exports:{IndexSuccessor:exports.durableObject({storage:'sqlite'}),IndexSuccessorAdmin:exports.worker()},env:{
+ SUCCESSOR:bindings.durableObject({worker:'cygnus-v2-index-successor',exportName:'IndexSuccessor'}),ARCHIVE_EVIDENCE:bindings.worker({worker:'cygnus-v2-index-archive-placeholder',exportName:'IndexArchiveEvidence'}),JOURNAL:bindings.r2({name:'cygnus-v2-index-successor-unconfigured'}),EXPECTED_SCHEDULER_OBJECT_ID:bindings.text(''),ARCHIVE_EVIDENCE_PUBLIC_KEY:bindings.text(''),SUCCESSOR_KEY:bindings.secret(),
+}}});
