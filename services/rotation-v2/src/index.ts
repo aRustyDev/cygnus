@@ -6,6 +6,7 @@ import { verifySchedulerHistorySegment, validateSchedulerDelta } from '../../sha
 import { parseSnapshot, SchedulerHistoryTarget } from '../../shared/scheduler-history-target';
 import type { MigrationFence } from '../../shared/scheduler-history-migration';
 import type { SignedMigrationBundle } from '../../ledger-v2/src/migration-signer';
+import { verifyIndexPostProof } from '../../shared/scheduler-index-proof';
 
 // This is a separate DO class, never bind it to a v1 Scheduler namespace.
 // Activation and the signed checkpoint importer are intentionally absent.
@@ -17,8 +18,8 @@ function readOnlyArchive(reader:ArchiveReader) {
     list(input:{prefix:string;limit:number}) {return reader.list(input);} };
 }
 type V2Env = BaseEnv & {
-  INDEX_APPLY_ENABLED:string;
-  INDEX_SUCCESSOR_CLAIM:{claim(input:{id:string;objectId:string;operation:string;action:IndexAction;preCommitment:string;guardTag:string;anchor:string;receipt:string;bundle:SignedMigrationBundle;lease:{id:string;epoch:number;capability:string}}):Promise<{claimed:true;activationAuthorized:false}>};
+  INDEX_APPLY_ENABLED:string; INDEX_COMPLETION_ENABLED:string; INDEX_POST_PUBLIC_KEY:string;
+  INDEX_SUCCESSOR_CLAIM:{claim(input:{id:string;objectId:string;operation:string;action:IndexAction;preCommitment:string;guardTag:string;anchor:string;receipt:string;bundle:SignedMigrationBundle;lease:{id:string;epoch:number;capability:string};priorIndexClaimId?:string;priorIndexPostDigest?:string}):Promise<{claimed:true;activationAuthorized:false}>;complete(input:{id:string;objectId:string;operation:string;action:IndexAction;preCommitment:string;guardTag:string;anchor:string;receipt:string;bundle:SignedMigrationBundle;lease:{id:string;epoch:number;capability:string}}):Promise<{completed:true;postDigest:string;postProof:string;activationAuthorized:false}>};
   V2_CLAIM_ENABLED: string;
   V2_ISSUE_ENABLED: string;
   V2_SUCCESSOR_OBSERVATION_ENABLED:string;
@@ -79,7 +80,7 @@ const MAX_INDEX_OBSERVATION = 2 * 1024 * 1024;
 const INDEX_POST_GROWTH_RESERVE = 128 * 1024;
 type IndexAction = {kind:'history-begin'} | {kind:'segment';revision:number} | {kind:'index';revision:number;cursor:number;limit:50} | {kind:'lookup-begin';id:string;jobId:string} | {kind:'lookup-next';id:string;jobId:string;expectedRevision:number};
 type IndexGuard = {version:'cygnus.scheduler.index-guard.v2';id:string;operation:string;action:IndexAction;preProjection:string;preCommitment:string;tag:string};
-type Bootstrap = { anchor: string; receipt: string; evidence: VerifiedMigrationEvidence; authorityDigest: string; phase: 'verifying' | 'importing' | 'imported'; revision: number; previous: string | null; snapshot: string | null; cursor: number; historyGuard?: IndexGuard };
+type Bootstrap = { anchor: string; receipt: string; evidence: VerifiedMigrationEvidence; authorityDigest: string; phase: 'verifying' | 'importing' | 'imported'; revision: number; previous: string | null; snapshot: string | null; cursor: number; historyGuard?: IndexGuard; indexPredecessor?:{id:string;postDigest:string} };
 // Only thrown synchronously inside the mutation transaction after detecting
 // an already retained audit ID; the transaction must roll back completely.
 const auditCollisions = new WeakSet<object>();
@@ -287,6 +288,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
   }
 
   async #checkBootstrap(state: Bootstrap, permittedGuard?:string): Promise<void> {
+    if(state.indexPredecessor && (!RESTORE_ID.test(state.indexPredecessor.id)||!DIGEST.test(state.indexPredecessor.postDigest)||Object.keys(state.indexPredecessor).sort().join(',')!=='id,postDigest')) throw new Error('conflict: invalid index predecessor');
     if (state.historyGuard) {
       const guard=state.historyGuard;
       if(guard.id!==permittedGuard) throw new Error('conflict: v2 history page requires reconciliation');
@@ -550,7 +552,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
         if(JSON.stringify(projection)!==guard.preProjection)throw new Error('conflict: index prestate changed');
       };
       checkBefore();
-      const claim=await env.INDEX_SUCCESSOR_CLAIM.claim({id:guard.id,objectId,operation:guard.operation,action:guard.action,preCommitment:guard.preCommitment,guardTag:guard.tag,anchor:state.anchor,receipt:state.receipt,bundle:input.bundle,lease:input.lease});
+      const claim=await env.INDEX_SUCCESSOR_CLAIM.claim({id:guard.id,objectId,operation:guard.operation,action:guard.action,preCommitment:guard.preCommitment,guardTag:guard.tag,anchor:state.anchor,receipt:state.receipt,bundle:input.bundle,lease:input.lease,...(state.indexPredecessor?{priorIndexClaimId:state.indexPredecessor.id,priorIndexPostDigest:state.indexPredecessor.postDigest}:{})});
       if(!claim||claim.claimed!==true||claim.activationAuthorized!==false)throw new Error('conflict: index claim unavailable');
       const target=this.#historicalTarget(state),after=()=>{if(JSON.stringify(this.#bootstrapState())!==JSON.stringify(state))throw new Error('conflict: index guard changed');},a=guard.action;
       if(a.kind==='history-begin')await target.beginWithSchema(checkBefore,after);
@@ -563,6 +565,31 @@ export class RotationSchedulerV2 extends RotationScheduler {
       this.#indexProjection(state,objectId,guard.id,guard.operation==='history-begin');
       return {applied:true,activationAuthorized:false};
     } finally {this.#historyPageInFlight=false;}
+  }
+  /** Complete one claim after checking the independently signed exact poststate. */
+  async completePreparedIndex(source:{id:string;lease:{id:string;epoch:number;capability:string};bundle:SignedMigrationBundle}):Promise<{completed:true;activationAuthorized:false}> {
+    let input:typeof source;try{input=structuredClone(source);}catch{throw new Error('conflict: index completion unavailable');}
+    const env=this.env as V2Env;
+    if(env.INDEX_COMPLETION_ENABLED!=='true'||!input||!RESTORE_ID.test(input.id)||!input.lease||!input.bundle||new TextEncoder().encode(JSON.stringify(input)).length>65536)throw new Error('conflict: index completion unavailable');
+    if(this.#historyPageInFlight)throw new Error('conflict: v2 history page in flight');this.#historyPageInFlight=true;
+    try{
+      const state=this.#bootstrapState(),guard=state?.historyGuard,objectId=this.ctx.id.toString();
+      if(!state||!guard||guard.id!==input.id)throw new Error('conflict: index guard unavailable');
+      await this.#checkBootstrap(state,guard.id);
+      const result=await env.INDEX_SUCCESSOR_CLAIM.complete({id:guard.id,objectId,operation:guard.operation,action:guard.action,preCommitment:guard.preCommitment,guardTag:guard.tag,anchor:state.anchor,receipt:state.receipt,bundle:input.bundle,lease:input.lease});
+      if(!result||result.completed!==true||result.activationAuthorized!==false||!DIGEST.test(result.postDigest)||typeof result.postProof!=='string'||!env.INDEX_POST_PUBLIC_KEY||[env.MIGRATION_ANCHOR_PUBLIC_KEY,env.MIGRATION_RECEIPT_PUBLIC_KEY].includes(env.INDEX_POST_PUBLIC_KEY))throw new Error('conflict: index completion proof unavailable');
+      const proof=await verifyIndexPostProof(result.postProof,env.INDEX_POST_PUBLIC_KEY,objectId,guard.id);
+      if(!proof)throw new Error('conflict: index completion proof invalid');
+      await this.#checkBootstrap(state,guard.id);
+      const actual=this.#indexProjection(state,objectId,guard.id,guard.operation==='history-begin');
+      if(!await verifyAuthorityDigest(this.#indexObservationKeys(),proof.postCommitment,['cygnus.scheduler.index-observation.commitment.v1',actual]))throw new Error('conflict: index poststate changed');
+      this.ctx.storage.transactionSync(()=>{
+        if(JSON.stringify(this.#bootstrapState())!==JSON.stringify(state)||this.#indexProjection(state,objectId,guard.id,guard.operation==='history-begin')!==actual)throw new Error('conflict: index poststate changed');
+        const after={...state,indexPredecessor:{id:guard.id,postDigest:result.postDigest}};delete after.historyGuard;
+        this.ctx.storage.sql.exec('UPDATE v2_scheduler_bootstrap SET state=? WHERE id=1',JSON.stringify(after));
+      });
+      return {completed:true,activationAuthorized:false};
+    }finally{this.#historyPageInFlight=false;}
   }
   async bootstrapHistoricalLookupStatus(input:{id:string;jobId:string}) {
     if (input) input = structuredClone(input);
@@ -1378,7 +1405,7 @@ export class SchedulerV2RestoreSource extends WorkerEntrypoint<V2Env> {
 
 /** Preparation only: no index mutation or guard release. */
 /** Private apply endpoint; never bound to consumers or the public gateway. */
-export class SchedulerV2IndexApply extends WorkerEntrypoint<V2Env>{apply(input:{id:string;lease:{id:string;epoch:number;capability:string};bundle:SignedMigrationBundle}){return this.env.SCHEDULER_V2.getByName('rotation-scheduler').applyPreparedIndex(input);}}
+export class SchedulerV2IndexApply extends WorkerEntrypoint<V2Env>{apply(input:{id:string;lease:{id:string;epoch:number;capability:string};bundle:SignedMigrationBundle}){return this.env.SCHEDULER_V2.getByName('rotation-scheduler').applyPreparedIndex(input);}complete(input:{id:string;lease:{id:string;epoch:number;capability:string};bundle:SignedMigrationBundle}){return this.env.SCHEDULER_V2.getByName('rotation-scheduler').completePreparedIndex(input);}}
 export class SchedulerV2IndexGuardPrepare extends WorkerEntrypoint<V2Env> {
  prepare(input:{operation:string;id?:string;jobId?:string;expectedRevision?:number}) {return this.env.SCHEDULER_V2.getByName('rotation-scheduler').prepareIndexGuard(input);}
 }

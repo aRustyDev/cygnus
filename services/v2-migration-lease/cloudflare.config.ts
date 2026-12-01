@@ -14,6 +14,7 @@ export default defineConfig({ worker: {
     MIGRATION_NAMES:bindings.text(''),SOURCE_LEASE_ID:bindings.text(''),SOURCE_LEASE_EPOCH:bindings.text(''),
     CONTEXT_KEY:bindings.secret(),SIGNER_KEY_ID:bindings.text(''),SIGNER_PUBLIC_KEY:bindings.text(''),
     TARGET_LEDGER_PUBLIC_KEY:bindings.text(''),TARGET_VAULT_PUBLIC_KEY:bindings.text(''),
+    SCHEDULER_OBJECT_ID:bindings.text(''),INDEX_POST_PUBLIC_KEY:bindings.text(''),
     SOURCE_NAMESPACE:bindings.text(''),TARGET_NAMESPACE:bindings.text(''),MIGRATION_ID:bindings.text(''),SOURCE_EPOCH:bindings.text(''),HISTORY_KEY_ID:bindings.text(''),HISTORY_KEY:bindings.secret(),ANCHOR_ID:bindings.text(''),ANCHOR_KEY_ID:bindings.text(''),ANCHOR_PUBLIC_KEY:bindings.text(''),RECEIPT_KEY_ID:bindings.text(''),RECEIPT_PUBLIC_KEY:bindings.text(''),
   },
 } });

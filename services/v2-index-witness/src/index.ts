@@ -3,7 +3,7 @@ import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
 type Guard={id:string;objectId:string;operation:string;action:Record<string,unknown>;preCommitment:string;tag:string;revision:number;authorityDigest:string;anchorId:string;activationAuthorized:false};
 type Head={revision:number;digest:string;anchorId:string;restoreAuthorized:false};
 interface Env {
- WITNESS:DurableObjectNamespace<IndexWitness>;
+ INDEX_MULTI_STEP_ENABLED:string; WITNESS:DurableObjectNamespace<IndexWitness>;
  SOURCE:{guard():Promise<Guard>;page(input:{id:string;offset:number;commitment:string|null}):Promise<{id:string;objectId:string;operation:string;commitment:string;total:number;offset:number;next:number|null;data:string;activationAuthorized:false}>}; HISTORY:{current():Promise<Head>}; JOURNAL:R2Bucket;
  EXPECTED_SCHEDULER_OBJECT_ID:string; WITNESS_KEY:string;INDEX_OBSERVATION_KEY:string;
 }
@@ -21,32 +21,33 @@ function validate(g:Guard,h:Head,expected:string):void{
 /** Permanent target lock. No method applies an index mutation or clears a guard. */
 export class IndexWitness extends DurableObject<Env>{
  #busy=false;
+ #prefix(objectId:string,id:string):string{return this.env.INDEX_MULTI_STEP_ENABLED==='true'?`v2-index-witness-v2/${objectId}/${id}/`:`v2-index-witness/${objectId}/`;}
  async #exact(path:string,body:string,create:boolean):Promise<void>{
   const read=async()=>{const object=await this.env.JOURNAL.get(path);if(!object)return false;if(object.size!==enc.encode(body).length||object.size>32768||await object.text()!==body)fail();return true;};
   if(await read())return;if(!create)fail();try{await this.env.JOURNAL.put(path,body,{onlyIf:new Headers({'If-None-Match':'*'})});}catch{/* reconcile only identical evidence */}if(!await read())fail();
  }
- async lock():Promise<{id:string;objectId:string;operation:string;locked:true;activationAuthorized:false}> {
+ async lock(input?:{id:string}):Promise<{id:string;objectId:string;operation:string;locked:true;activationAuthorized:false}> {
   if(this.#busy)fail();this.#busy=true;
   try{
    const expected=this.env.EXPECTED_SCHEDULER_OBJECT_ID;if(typeof expected!=='string'||!/^[0-9a-f]{64}$/.test(expected))fail();
-   const first=await this.env.SOURCE.guard(),head=await this.env.HISTORY.current();validate(first,head,expected);
+   const first=await this.env.SOURCE.guard(),head=await this.env.HISTORY.current();validate(first,head,expected);if(this.env.INDEX_MULTI_STEP_ENABLED==='true'&&(!input||input.id!==first.id))fail();
    if(this.env.INDEX_OBSERVATION_KEY===this.env.WITNESS_KEY || await mac(this.env.INDEX_OBSERVATION_KEY,['cygnus.scheduler.index-guard.v2',expected,first.id,first.operation,first.action,first.preCommitment])!==first.tag)fail();
-   const fields=['cygnus.index-witness.target-lock.v1',expected,first.id,first.operation,first.action,first.preCommitment,head];const signature=await mac(this.env.WITNESS_KEY,fields),body=JSON.stringify([...fields,signature]),path=`v2-index-witness/${expected}/lock.json`;
+   const fields=['cygnus.index-witness.target-lock.v1',expected,first.id,first.operation,first.action,first.preCommitment,head];const signature=await mac(this.env.WITNESS_KEY,fields),body=JSON.stringify([...fields,signature]),path=`${this.#prefix(expected,first.id)}lock.json`;
    await this.#exact(path,body,true);
    // Provisional only: confirmation is a separate, bounded request.
    return {id:first.id,objectId:expected,operation:first.operation,locked:true,activationAuthorized:false};
   }finally{this.#busy=false;}
  }
- async confirm():Promise<{id:string;confirmed:true;currentSourceVerified:false;prestateVerified:false;activationAuthorized:false}>{
+ async confirm(input?:{id:string}):Promise<{id:string;confirmed:true;currentSourceVerified:false;prestateVerified:false;activationAuthorized:false}>{
   if(this.#busy)fail();this.#busy=true;
   try{
    const expected=this.env.EXPECTED_SCHEDULER_OBJECT_ID;if(typeof expected!=='string'||!/^[0-9a-f]{64}$/.test(expected))fail();
-   const guard=await this.env.SOURCE.guard(),head=await this.env.HISTORY.current();validate(guard,head,expected);
+   const guard=await this.env.SOURCE.guard(),head=await this.env.HISTORY.current();validate(guard,head,expected);if(this.env.INDEX_MULTI_STEP_ENABLED==='true'&&(!input||input.id!==guard.id))fail();
    if(this.env.INDEX_OBSERVATION_KEY===this.env.WITNESS_KEY || await mac(this.env.INDEX_OBSERVATION_KEY,['cygnus.scheduler.index-guard.v2',expected,guard.id,guard.operation,guard.action,guard.preCommitment])!==guard.tag)fail();
    const fields=['cygnus.index-witness.target-lock.v1',expected,guard.id,guard.operation,guard.action,guard.preCommitment,head],body=JSON.stringify([...fields,await mac(this.env.WITNESS_KEY,fields)]);
-   await this.#exact(`v2-index-witness/${expected}/lock.json`,body,false);
+   await this.#exact(`${this.#prefix(expected,guard.id)}lock.json`,body,false);
    const confirmed=['cygnus.index-witness.confirmed.v1',expected,guard.id,await mac(this.env.WITNESS_KEY,fields)];
-   await this.#exact(`v2-index-witness/${expected}/confirmed.json`,JSON.stringify([...confirmed,await mac(this.env.WITNESS_KEY,confirmed)]),true);
+   await this.#exact(`${this.#prefix(expected,guard.id)}confirmed.json`,JSON.stringify([...confirmed,await mac(this.env.WITNESS_KEY,confirmed)]),true);
    return {id:guard.id,confirmed:true,currentSourceVerified:false,prestateVerified:false,activationAuthorized:false};
   }finally{this.#busy=false;}
  }
@@ -54,17 +55,17 @@ export class IndexWitness extends DurableObject<Env>{
   if(this.#busy)fail();this.#busy=true;
   try{
    const expected=this.env.EXPECTED_SCHEDULER_OBJECT_ID;if(!input||!uuid(input.id)||typeof expected!=='string'||!/^[0-9a-f]{64}$/.test(expected)||!Number.isSafeInteger(input.offset)||input.offset<0||input.offset%8192!==0||(input.offset===0?input.commitment!==null:!tag(input.commitment)))fail();
-   const path=`v2-index-witness/${expected}/lock.json`,lock=await this.env.JOURNAL.get(path);if(!lock||lock.size<1||lock.size>8192)fail();
+   const path=`${this.#prefix(expected,input.id)}lock.json`,lock=await this.env.JOURNAL.get(path);if(!lock||lock.size<1||lock.size>8192)fail();
    const body=await lock.text();if(enc.encode(body).length!==lock.size)fail();let fields:unknown;try{fields=JSON.parse(body);}catch{return fail();}
    if(!Array.isArray(fields)||fields.length!==8||JSON.stringify(fields)!==body||fields[0]!=='cygnus.index-witness.target-lock.v1'||fields[1]!==expected||fields[2]!==input.id||await mac(this.env.WITNESS_KEY,fields.slice(0,7))!==fields[7])fail();
-   const confirmed=['cygnus.index-witness.confirmed.v1',expected,input.id,fields[7]];await this.#exact(`v2-index-witness/${expected}/confirmed.json`,JSON.stringify([...confirmed,await mac(this.env.WITNESS_KEY,confirmed)]),false);
+   const confirmed=['cygnus.index-witness.confirmed.v1',expected,input.id,fields[7]];await this.#exact(`${this.#prefix(expected,input.id)}confirmed.json`,JSON.stringify([...confirmed,await mac(this.env.WITNESS_KEY,confirmed)]),false);
    const observed=await this.env.SOURCE.page(input);
    if(!observed||Object.keys(observed).sort().join(',')!=='activationAuthorized,commitment,data,id,next,objectId,offset,operation,total'||observed.id!==input.id||observed.objectId!==expected||observed.operation!==fields[3]||observed.offset!==input.offset||observed.activationAuthorized!==false||!tag(observed.commitment)||!Number.isSafeInteger(observed.total)||observed.total<1||observed.total>2*1024*1024||(input.commitment!==null&&observed.commitment!==input.commitment))fail();
    let raw:string;try{raw=atob(observed.data);}catch{return fail();}const end=Math.min(input.offset+8192,observed.total);if(input.offset>=observed.total||btoa(raw)!==observed.data||raw.length!==end-input.offset||observed.next!==(end<observed.total?end:null))fail();
    const header=['cygnus.index-witness.observation.v1',expected,input.id,fields[7],observed.commitment,observed.total],headerBody=JSON.stringify([...header,await mac(this.env.WITNESS_KEY,header)]);
-   await this.#exact(`v2-index-witness/${expected}/observation.json`,headerBody,input.offset===0);
+   await this.#exact(`${this.#prefix(expected,input.id)}observation.json`,headerBody,input.offset===0);
    const page=['cygnus.index-witness.page.v1',expected,input.id,fields[7],observed],pageBody=JSON.stringify([...page,await mac(this.env.WITNESS_KEY,page)]);
-   await this.#exact(`v2-index-witness/${expected}/page-${String(input.offset).padStart(8,'0')}.json`,pageBody,true);
+   await this.#exact(`${this.#prefix(expected,input.id)}page-${String(input.offset).padStart(8,'0')}.json`,pageBody,true);
    await this.#exact(path,body,false);
    return {next:observed.next,commitment:observed.commitment,activationAuthorized:false};
   }finally{this.#busy=false;}
@@ -85,7 +86,7 @@ export class IndexWitness extends DurableObject<Env>{
  async #readJournal(path:string,max=32768):Promise<string>{const obj=await this.env.JOURNAL.get(path);if(!obj||!Number.isSafeInteger(obj.size)||obj.size<1||obj.size>max)fail();const body=await obj.text();if(enc.encode(body).length!==obj.size)fail();return body;}
  async #context(id:string) {
   const expected=this.env.EXPECTED_SCHEDULER_OBJECT_ID;if(!uuid(id)||typeof expected!=='string'||!/^[0-9a-f]{64}$/.test(expected)||this.env.INDEX_OBSERVATION_KEY===this.env.WITNESS_KEY)fail();
-  const prefix=`v2-index-witness/${expected}/`,body=await this.#readJournal(`${prefix}lock.json`,8192);let lock:unknown;try{lock=JSON.parse(body);}catch{return fail();}
+  const prefix=this.#prefix(expected,id),body=await this.#readJournal(`${prefix}lock.json`,8192);let lock:unknown;try{lock=JSON.parse(body);}catch{return fail();}
   if(!Array.isArray(lock)||lock.length!==8||JSON.stringify(lock)!==body||lock[0]!=='cygnus.index-witness.target-lock.v1'||lock[1]!==expected||lock[2]!==id||!tag(lock[5])||await mac(this.env.WITNESS_KEY,lock.slice(0,7))!==lock[7])fail();
   const confirmed=['cygnus.index-witness.confirmed.v1',expected,id,lock[7]];await this.#exact(`${prefix}confirmed.json`,JSON.stringify([...confirmed,await mac(this.env.WITNESS_KEY,confirmed)]),false);
   const headerBody=await this.#readJournal(`${prefix}observation.json`);let header:unknown;try{header=JSON.parse(headerBody);}catch{return fail();}
@@ -179,19 +180,19 @@ export class IndexWitness extends DurableObject<Env>{
 }
 /** A private read-and-lock capability; no release or mutation method. */
 export class IndexWitnessAdmin extends WorkerEntrypoint<Env>{
- #state(){return this.env.WITNESS.getByName('index-witness');}
- lock(){return this.#state().lock();}
- confirm(){return this.#state().confirm();}
- page(input:{id:string;offset:number;commitment:string|null}){return this.#state().page(input);}
- auditNext(input:{id:string}){return this.#state().auditNext(input);}
- auditStatus(input:{id:string}){return this.#state().auditStatus(input);}
- compare(input:{id:string}){return this.#state().compare(input);}
- finish(input:{id:string}){return this.#state().finish(input);}
+ #state(id?:string){if(this.env.INDEX_MULTI_STEP_ENABLED==='true'&&!uuid(id))fail();return this.env.WITNESS.getByName(this.env.INDEX_MULTI_STEP_ENABLED==='true'?id!:'index-witness');}
+ lock(input?:{id:string}){return this.#state(input?.id).lock(input);}
+ confirm(input?:{id:string}){return this.#state(input?.id).confirm(input);}
+ page(input:{id:string;offset:number;commitment:string|null}){return this.#state(input.id).page(input);}
+ auditNext(input:{id:string}){return this.#state(input.id).auditNext(input);}
+ auditStatus(input:{id:string}){return this.#state(input.id).auditStatus(input);}
+ compare(input:{id:string}){return this.#state(input.id).compare(input);}
+ finish(input:{id:string}){return this.#state(input.id).finish(input);}
 }
 export default {fetch(){return new Response('Not Found',{status:404});}};
 
 /** Narrow capture access for the separately scoped archive verifier. */
 export class IndexWitnessEvidence extends WorkerEntrypoint<Env>{
- #state(){return this.env.WITNESS.getByName('index-witness');}
- capture(input:{id:string}){return this.#state().capture(input);}
+ #state(id:string){if(this.env.INDEX_MULTI_STEP_ENABLED==='true'&&!uuid(id))fail();return this.env.WITNESS.getByName(this.env.INDEX_MULTI_STEP_ENABLED==='true'?id:'index-witness');}
+ capture(input:{id:string}){return this.#state(input.id).capture(input);}
 }

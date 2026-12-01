@@ -9,13 +9,14 @@ const load = async file => ts.transpileModule(await readFile(new URL(file, impor
 const url = code => `data:text/javascript;base64,${Buffer.from(code).toString('base64')}`;
 const codecUrl = url(await load('../services/shared/scheduler-history-v2.ts'));
 const receiptUrl = url(await load('../services/shared/scheduler-history-receipt.ts'));
+const indexProofUrl=url(await load('../services/shared/scheduler-index-proof.ts'));
 const targetUrl = url((await load('../services/shared/scheduler-history-target.ts')).replace("'./scheduler-history-v2'", `'${codecUrl}'`).replace("'./scheduler-history-receipt'", `'${receiptUrl}'`));
 globalThis.V2TestBase = class { constructor(ctx, env) { this.ctx = ctx; this.env = env; } };
 const base = (await load('../services/rotation/src/index.ts')).replace("import { DurableObject, WorkerEntrypoint, WorkflowEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.V2TestBase, WorkerEntrypoint = globalThis.V2TestBase, WorkflowEntrypoint = globalThis.V2TestBase;');
 const baseUrl = url(base);
 const rawCode = (await load('../services/rotation-v2/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';", 'const WorkerEntrypoint = globalThis.V2TestBase;')
   .replace("'../../rotation/src/index'", `'${baseUrl}'`).replace("'../../shared/scheduler-history-receipt'", `'${receiptUrl}'`)
-  .replace("'../../shared/scheduler-history-v2'", `'${codecUrl}'`).replace("'../../shared/scheduler-history-target'", `'${targetUrl}'`);
+  .replace("'../../shared/scheduler-history-v2'", `'${codecUrl}'`).replace("'../../shared/scheduler-history-target'", `'${targetUrl}'`).replace("'../../shared/scheduler-index-proof'",`'${indexProofUrl}'`);
 // Synthetic legacy execution is test-only; production index mutation stays disabled.
 const code=rawCode.replace('#legacyIndexMutationAllowed() { return false; }','#legacyIndexMutationAllowed() { return true; }');
 const { RotationSchedulerV2, SchedulerV2ReplacementEvidence, SchedulerV2Issue, SchedulerV2RestoreSource, SchedulerV2IndexObservation } = await import(url(code));
@@ -1279,6 +1280,36 @@ test('independent target lock survives lost acknowledgment and source rollback',
       const savedState=pdb.prepare('SELECT state FROM post_state').get().state,altered=JSON.parse(savedState);altered.pre+=' ';pdb.prepare('UPDATE post_state SET state=?').run(JSON.stringify(altered));await assert.rejects(post().compare({id:first.id}),/index poststate unavailable/);pdb.prepare('UPDATE post_state SET state=?').run(savedState);const manifest=`v2-index-poststate/${'c'.repeat(64)}/${first.id}/evidence.json`,manifestBody=postObjects.get(manifest);postObjects.delete(manifest);await assert.rejects(post().compare({id:first.id}),/index poststate unavailable/);postObjects.set(manifest,manifestBody);
       const matched=await post().compare({id:first.id});assert.deepEqual(matched,{poststateMatches:true,currentSourceVerified:false,quiescenceProven:false,applyAuthorized:false,activationAuthorized:false});assert.deepEqual(await post().compare({id:first.id}),matched);
       const wrongPost=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);postEnv.POST_SIGNING_KEY=Buffer.from(await crypto.subtle.exportKey('pkcs8',wrongPost.privateKey)).toString('base64');await assert.rejects(post().evidence({id:first.id}),/index poststate unavailable/);assert.equal([...postObjects.keys()].some(k=>k.endsWith('/diagnostic.json')),false);postEnv.POST_SIGNING_KEY=postPrivate;const diagnostic=await post().evidence({id:first.id});assert.equal(await post().evidence({id:first.id}),diagnostic);const proof=JSON.parse(diagnostic);assert.deepEqual(proof.slice(7,12),[true,false,false,false,false]);successorEnv.POST_PUBLIC_KEY=postPublic;successorEnv.POST_EVIDENCE={evidence:x=>post().evidence(x)};lostSuccessor=true;const postRecord=await successor().recordPoststate({id:first.id});assert.deepEqual(postRecord,{poststateRecorded:true,currentSourceVerified:false,quiescenceProven:false,applyAuthorized:false,activationAuthorized:false});assert.deepEqual(await successor().recordPoststate({id:first.id}),postRecord);const wrongProof=JSON.parse(diagnostic);wrongProof[3]='0'.repeat(64);wrongProof[12]='ecdsa-p256-sha256:'+Buffer.from(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},postKey.privateKey,new TextEncoder().encode(JSON.stringify(wrongProof.slice(0,-1))))).toString('hex');successorEnv.POST_EVIDENCE={async evidence(){return JSON.stringify(wrongProof);}};await assert.rejects(successor().recordPoststate({id:first.id}),/index successor unavailable/);wrongProof[12]='ecdsa-p256-sha256:'+'0'.repeat(128);await assert.rejects(successor().recordPoststate({id:first.id}),/index successor unavailable/);
+      // Finish only after the independent poststate signer and retained successor agree.
+      successorEnv.POST_EVIDENCE={evidence:x=>post().evidence(x)};successorEnv.INDEX_COMPLETION_ENABLED='true';successorEnv.LINK.complete=async ({postProof})=>{assert.equal(postProof,diagnostic);return {completed:true,postDigest:'hmac-sha256:v2:'+'9'.repeat(64),activationAuthorized:false};};
+      f.env.INDEX_COMPLETION_ENABLED='true';f.env.INDEX_POST_PUBLIC_KEY=postPublic;f.env.INDEX_SUCCESSOR_CLAIM.complete=x=>successor().complete(x);
+      const priorState=f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state,priorIndex=f.db.prepare('SELECT state FROM scheduler_target_import').get().state;
+      successorEnv.LINK.complete=async ({postProof})=>{assert.equal(postProof,diagnostic);f.db.prepare('UPDATE scheduler_target_import SET state=? WHERE id=1').run(priorIndex+' ');return {completed:true,postDigest:'hmac-sha256:v2:'+'9'.repeat(64),activationAuthorized:false};};
+      await assert.rejects(actual.completePreparedIndex(apply),/index poststate changed/);assert.equal(JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state).historyGuard.id,first.id);
+      f.db.prepare('UPDATE scheduler_target_import SET state=? WHERE id=1').run(priorIndex);
+      successorEnv.LINK.complete=async ({postProof})=>{assert.equal(postProof,diagnostic);return {completed:true,postDigest:'hmac-sha256:v2:'+'9'.repeat(64),activationAuthorized:false};};
+      assert.deepEqual(await actual.completePreparedIndex(apply),{completed:true,activationAuthorized:false});
+      const completed=JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state);assert.equal(completed.historyGuard,undefined);assert.deepEqual(completed.indexPredecessor,{id:first.id,postDigest:'hmac-sha256:v2:'+'9'.repeat(64)});
+      const nextGuard=await actual.prepareIndexGuard({operation:'history-next'});assert.notEqual(nextGuard.id,first.id);
+      const nextWdb=new DatabaseSync(':memory:'),nextAdb=new DatabaseSync(':memory:'),nextWobjects=new Map(),nextAobjects=new Map();
+      const nextStore=db=>({sql:{exec(query,...args){const stmt=db.prepare(query),rows=stmt.columns().length?stmt.all(...args):(stmt.run(...args),[]);return {toArray:()=>rows};}},transactionSync(fn){db.exec('BEGIN');try{const value=fn();db.exec('COMMIT');return value;}catch(e){db.exec('ROLLBACK');throw e;}}});
+      const nextJournal=map=>({async get(k){const value=map.get(k);return value===undefined?null:{size:Buffer.byteLength(value),text:async()=>value};},async list({prefix}){return {objects:[...map.keys()].filter(k=>k.startsWith(prefix)).map(key=>({key})),truncated:false};},async put(k,value){if(map.has(k))return null;map.set(k,value);return {};}});
+      try {
+       const nenv={...env,INDEX_MULTI_STEP_ENABLED:'true',JOURNAL:nextJournal(nextWobjects)},nw=()=>new IndexWitness({storage:nextStore(nextWdb)},nenv);
+       await nw().lock({id:nextGuard.id});await nw().confirm({id:nextGuard.id});let offset=0,commitment=null;do{const page=await nw().page({id:nextGuard.id,offset,commitment});offset=page.next;commitment=page.commitment;}while(offset!==null);let audited;do{audited=await nw().auditNext({id:nextGuard.id});}while(!audited.complete);await nw().compare({id:nextGuard.id});await nw().finish({id:nextGuard.id});
+       const naenv={...archiveEnv,INDEX_MULTI_STEP_ENABLED:'true',CAPTURE:{capture:x=>nw().capture(x)},JOURNAL:nextJournal(nextAobjects)},na=()=>new IndexArchive({storage:nextStore(nextAdb)},naenv);
+       await na().begin({id:nextGuard.id});let step;for(let revision=1;;revision++){step=await na().step({id:nextGuard.id,expectedRevision:revision});if(step.complete)break;}let page,count=0,cursor=null;do{page=await na().inventory({id:nextGuard.id,expectedCount:count,cursor});count=page.count;cursor=page.cursor;}while(!page.complete);await na().compare({id:nextGuard.id});
+       successorEnv.INDEX_MULTI_STEP_ENABLED='true';successorEnv.CAPTURE={capture:x=>nw().capture(x)};successorEnv.ARCHIVE_EVIDENCE={evidence:x=>na().evidence(x)};
+       const predecessor={id:first.id,postDigest:'hmac-sha256:v2:'+'9'.repeat(64)};
+       await assert.rejects(successor().reserve({id:nextGuard.id,predecessor:{...predecessor,postDigest:'hmac-sha256:v2:'+'8'.repeat(64)},lease:apply.lease,bundle:{}}),/index successor unavailable/);
+       await successor().reserve({id:nextGuard.id,predecessor,lease:apply.lease,bundle:{}});
+       successorEnv.LINK.claim=async input=>{assert.equal(input.priorIndexClaimId,first.id);assert.equal(input.priorIndexPostDigest,predecessor.postDigest);return {claimed:true,activationAuthorized:false};};
+       assert.deepEqual(await actual.applyPreparedIndex({...apply,id:nextGuard.id}),{applied:true,activationAuthorized:false});
+       assert.equal(JSON.parse(f.db.prepare('SELECT state FROM scheduler_target_import').get().state).phase,'indexing');
+      }finally{nextWdb.close();nextAdb.close();}
+      // Restore the test fixture only; no production restore or release is performed.
+      f.db.prepare('UPDATE v2_scheduler_bootstrap SET state=? WHERE id=1').run(priorState);
+
     }finally{pdb.close();f.db.exec('DROP TABLE scheduler_target_lookup; DROP TABLE scheduler_target_jobs; DROP TABLE scheduler_target_import');}
 
 

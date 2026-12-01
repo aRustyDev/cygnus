@@ -65,7 +65,8 @@ export class ControlState extends DurableObject<Env> {
   bindMigrationEvidence(input: {id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}) { return this.#control.bindMigrationEvidence(input); }
   assertMigrationEvidence(input: {id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}) { return this.#control.assertMigrationEvidence(input); }
   assertRetirementEvidence(input: {id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}) { return this.#control.assertRetirementEvidence(input); }
-  claimSchedulerIndex(input:{id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string;indexClaimId:string;indexGuardTag:string}) {return this.#control.claimSchedulerIndex(input);}
+  claimSchedulerIndex(input:{id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string;indexClaimId:string;indexGuardTag:string;priorIndexClaimId?:string;priorIndexPostDigest?:string}) {return this.#control.claimSchedulerIndex(input);}
+  completeSchedulerIndex(input:{id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string;indexClaimId:string;indexGuardTag:string;indexPostDigest:string}) {return this.#control.completeSchedulerIndex(input);}
   importLegacyAdmissions(input:LegacyInput) { return this.#control.importLegacyAdmissions(input); }
   importQuarantinedAdmissions(input:QuarantineInput){if(this.env.QUARANTINE_IMPORT_ENABLED!=='true')throw Error('quarantine import disabled');return this.#control.importQuarantinedAdmissions(input);}
   reconcileMigrationEvidence(input: {id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}) { return this.#control.reconcileMigrationEvidence(input); }
@@ -162,7 +163,7 @@ export class V2MigrationGate extends WorkerEntrypoint<Env> {
   reconcileEvidence(input: {id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}) { return this.#state().reconcileMigrationEvidence(input); }
 }
 /** Private claim-only capability; bind solely to the migration link. */
-export class V2SchedulerIndexGate extends WorkerEntrypoint<Env>{claimSchedulerIndex(input:{id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string;indexClaimId:string;indexGuardTag:string}){return this.env.CONTROL.getByName('control').claimSchedulerIndex(input);}}
+export class V2SchedulerIndexGate extends WorkerEntrypoint<Env>{claimSchedulerIndex(input:{id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string;indexClaimId:string;indexGuardTag:string;priorIndexClaimId?:string;priorIndexPostDigest?:string}){return this.env.CONTROL.getByName('control').claimSchedulerIndex(input);}completeSchedulerIndex(input:{id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string;indexClaimId:string;indexGuardTag:string;indexPostDigest:string}){return this.env.CONTROL.getByName('control').completeSchedulerIndex(input);}}
 /** Bounded metadata staging only. No activation, release, or resolution. */
 export class V2LegacyAdmissionImport extends WorkerEntrypoint<Env> {
   stage(input:LegacyInput) { return this.env.CONTROL.getByName('control').importLegacyAdmissions(input); }

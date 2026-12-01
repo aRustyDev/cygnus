@@ -9,7 +9,7 @@ export default defineConfig({ worker: {
   exports: { RotationSchedulerV2: exports.durableObject({ storage: 'sqlite' }), SchedulerV2Recovery: exports.worker(), SchedulerV2RestoreSource: exports.worker(), SchedulerV2IssuerProof: exports.worker(), SchedulerV2SuccessorObservation: exports.worker(), SchedulerV2IssuerClaim: exports.worker(), SchedulerV2Issue: exports.worker(), SchedulerV2Bootstrap: exports.worker(), SchedulerV2IndexObservation: exports.worker(), SchedulerV2IndexGuardPrepare: exports.worker(), SchedulerV2IndexApply: exports.worker(), SchedulerV2ReplacementEvidence: exports.worker(), SchedulerV2Bookmark: exports.worker() },
   env: {
     REPLACEMENT_EVIDENCE_JOB_ID: bindings.text(''),
-    INDEX_APPLY_ENABLED:bindings.text('false'),
+    INDEX_APPLY_ENABLED:bindings.text('false'),INDEX_COMPLETION_ENABLED:bindings.text('false'),INDEX_POST_PUBLIC_KEY:bindings.text(''),
     INDEX_SUCCESSOR_CLAIM:bindings.worker({worker:'cygnus-v2-index-successor-unconfigured',exportName:'IndexSuccessorClaim'}),
     V2_CLAIM_ENABLED: bindings.text('false'),
     V2_ISSUE_ENABLED: bindings.text('false'),

@@ -13,7 +13,8 @@ test('real Scheduler calls scoped Operations over Workers RPC', async () => {
   let scheduler = (await load('../services/rotation-v2/src/index.ts')).replace("'../../rotation/src/index'", "'../../rotation/src/index.js'")
     .replace("'../../shared/scheduler-history-receipt'", "'../../shared/scheduler-history-receipt.js'")
     .replace("'../../shared/scheduler-history-v2'", "'../../shared/scheduler-history-v2.js'")
-    .replace("'../../shared/scheduler-history-target'", "'../../shared/scheduler-history-target.js'");
+    .replace("'../../shared/scheduler-history-target'", "'../../shared/scheduler-history-target.js'")
+    .replace("'../../shared/scheduler-index-proof'", "'../../shared/scheduler-index-proof.js'");
   scheduler = scheduler.replace("export default { fetch() { return new Response('Not Found', { status: 404 }); } };", `export default {async fetch(req,env) { try { const body=await req.json(); const stub=env.SCHEDULER_V2.getByName('scheduler'); const result=body.action==='reconcile' ? await stub.reconcileAdmission(body.restore) : body.action==='read' ? await stub.getSchedule(body.path) : await stub.configure(body, 'rpc-configure'); return Response.json({result:result??null}); } catch(e) { return Response.json({error:String(e)},{status:409}); } } };`);
   const target = (await load('../services/shared/scheduler-history-target.ts')).replace("'./scheduler-history-v2'", "'./scheduler-history-v2.js'").replace("'./scheduler-history-receipt'", "'./scheduler-history-receipt.js'");
   const historyKey = Buffer.alloc(32, 11).toString('base64'), admissionKey = Buffer.alloc(32, 12).toString('base64');
@@ -24,7 +25,7 @@ test('real Scheduler calls scoped Operations over Workers RPC', async () => {
     {name:'history',modules:true,script:fakeHistory,compatibilityDate:'2026-11-30'},
     {name:'control',compatibilityDate:'2026-11-30',modules:[{type:'ESModule',path:'services/v2-control/src/index.js',contents:main},{type:'ESModule',path:'services/shared/v2-operations-control.js',contents:await load('../services/shared/v2-operations-control.ts')}], durableObjects:{CONTROL:{className:'ControlState',useSQLite:true}},r2Buckets:{CONTROL_ARCHIVE:'archive'},bindings:{CONTROL_ID:'control-one',TARGET_NAMESPACE:targetNamespace,HISTORY_KEY:historyKey,ADMISSION_KEY:admissionKey},serviceBindings:{HISTORY:{name:'history',entrypoint:'History'}}},
     {name:'scheduler', compatibilityDate:'2026-11-30', modules:[
-      {type:'ESModule',path:'services/rotation-v2/src/index.js',contents:scheduler},
+      {type:'ESModule',path:'services/rotation-v2/src/index.js',contents:scheduler},{type:'ESModule',path:'services/shared/scheduler-index-proof.js',contents:await load('../services/shared/scheduler-index-proof.ts')},
       {type:'ESModule',path:'services/rotation/src/index.js',contents:await load('../services/rotation/src/index.ts')},
       {type:'ESModule',path:'services/shared/scheduler-history-v2.js',contents:await load('../services/shared/scheduler-history-v2.ts')},
       {type:'ESModule',path:'services/shared/scheduler-history-receipt.js',contents:await load('../services/shared/scheduler-history-receipt.ts')},
@@ -115,7 +116,7 @@ test('actual Scheduler reports its object ID only under the operation restore fe
   const scheduler=(await load('../services/rotation-v2/src/index.ts')).replace("'../../rotation/src/index'","'../../rotation/src/index.js'")
     .replace("'../../shared/scheduler-history-receipt'","'../../shared/scheduler-history-receipt.js'")
     .replace("'../../shared/scheduler-history-v2'","'../../shared/scheduler-history-v2.js'")
-    .replace("'../../shared/scheduler-history-target'","'../../shared/scheduler-history-target.js'");
+    .replace("'../../shared/scheduler-history-target'","'../../shared/scheduler-history-target.js'").replace("'../../shared/scheduler-index-proof'","'../../shared/scheduler-index-proof.js'");
   const target=(await load('../services/shared/scheduler-history-target.ts')).replace("'./scheduler-history-v2'","'./scheduler-history-v2.js'").replace("'./scheduler-history-receipt'","'./scheduler-history-receipt.js'");
   const id='11111111-1111-4111-8111-111111111111';
   const fixture=`import {WorkerEntrypoint} from 'cloudflare:workers'; export class Control extends WorkerEntrypoint { authorizeRestoreVerification(input){if(input?.id!=='${id}')throw Error('restore fence denied');} } export default {fetch(){return new Response(null,{status:404})}}`;
@@ -123,7 +124,7 @@ test('actual Scheduler reports its object ID only under the operation restore fe
   const mf=new Miniflare(convertV4MiniflareOptions({workers:[
     {name:'control',modules:true,script:fixture,compatibilityDate:'2026-11-30'},
     {name:'scheduler',compatibilityDate:'2026-11-30',modules:[
-      {type:'ESModule',path:'services/rotation-v2/src/index.js',contents:scheduler},
+      {type:'ESModule',path:'services/rotation-v2/src/index.js',contents:scheduler},{type:'ESModule',path:'services/shared/scheduler-index-proof.js',contents:await load('../services/shared/scheduler-index-proof.ts')},
       {type:'ESModule',path:'services/rotation/src/index.js',contents:await load('../services/rotation/src/index.ts')},
       {type:'ESModule',path:'services/shared/scheduler-history-v2.js',contents:await load('../services/shared/scheduler-history-v2.ts')},
       {type:'ESModule',path:'services/shared/scheduler-history-receipt.js',contents:await load('../services/shared/scheduler-history-receipt.ts')},

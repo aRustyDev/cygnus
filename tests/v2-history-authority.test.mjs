@@ -1006,3 +1006,30 @@ test('Scheduler index claims require an actually bound evidence digest',async()=
  await assert.rejects(f.instance.claimSchedulerIndex({...input,evidenceDigest:'hmac-sha256:v2:'+'c'.repeat(64)}),/migration evidence unavailable/);
  assert.equal([...f.archive.objects.keys()].some(k=>k.startsWith('v2-control-index-claims/')),false);f.storage.db.close();
 });
+
+test('authenticated index completion retains its predecessor and gates the next claim',async()=>{
+ const f=controlFixture();await f.instance.bootstrap();const lease={id:'migration',epoch:1,capability:'cap:v1:'+'a'.repeat(64),contextDigest:'hmac-sha256:v2:'+'b'.repeat(64),evidenceDigest:'hmac-sha256:v2:'+'c'.repeat(64)};await f.instance.acquireMigration(lease);await f.instance.bindMigrationEvidence(lease);
+ const first={...lease,indexClaimId:'index-one',indexGuardTag:'hmac-sha256:v2:'+'d'.repeat(64)};await f.instance.claimSchedulerIndex(first);
+ const before=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state,done={...first,indexPostDigest:'hmac-sha256:v2:'+'e'.repeat(64)};
+ assert.deepEqual(await f.instance.completeSchedulerIndex(done),{completed:true,activationAuthorized:false});assert.deepEqual(await f.instance.completeSchedulerIndex(done),{completed:true,activationAuthorized:false});
+ const after=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+ await assert.rejects(f.instance.completeSchedulerIndex({...done,indexPostDigest:'hmac-sha256:v2:'+'f'.repeat(64)}),/poststate differs/);
+ await assert.rejects(f.instance.claimSchedulerIndex({...first,indexClaimId:'index-two'}),/predecessor differs/);
+ await assert.rejects(f.instance.claimSchedulerIndex({...first,priorIndexClaimId:first.indexClaimId,priorIndexPostDigest:done.indexPostDigest}),/predecessor differs/);
+ const next={...lease,indexClaimId:'index-two',indexGuardTag:'hmac-sha256:v2:'+'f'.repeat(64),priorIndexClaimId:first.indexClaimId,priorIndexPostDigest:done.indexPostDigest};
+ const oldSource=await readFile(new URL('./fixtures/v2-operations-control-before-index-completion.ts',import.meta.url),'utf8'),{V2OperationsControl:Old}=await import('data:text/javascript;base64,'+Buffer.from(ts.transpileModule(oldSource,options).outputText).toString('base64'));
+ const old=new Old(f.storage,f.archive,f.history,f.config);await assert.rejects(old.status(),/current event differs/);
+ f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',before);await assert.rejects(old.status(),/rollback|missing event/);await assert.rejects(f.instance.completeSchedulerIndex(done),/rollback|missing event/);
+ f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',after);assert.deepEqual(await f.instance.claimSchedulerIndex(next),{claimed:true,activationAuthorized:false});
+ await assert.rejects(f.instance.claimSchedulerIndex(next),/already consumed|predecessor unavailable/);await assert.rejects(f.instance.acquireRestore({id:'restore',expectedRevision:f.current.revision,expectedDigest:f.current.digest}),/lease unavailable/);f.storage.db.close();
+});
+
+test('lost index completion journal acknowledgement reconciles only the exact proof',async()=>{
+ const f=controlFixture();await f.instance.bootstrap();const lease={id:'migration',epoch:1,capability:'cap:v1:'+'a'.repeat(64),contextDigest:'hmac-sha256:v2:'+'b'.repeat(64),evidenceDigest:'hmac-sha256:v2:'+'c'.repeat(64)};await f.instance.acquireMigration(lease);await f.instance.bindMigrationEvidence(lease);
+ const input={...lease,indexClaimId:'index-one',indexGuardTag:'hmac-sha256:v2:'+'d'.repeat(64)};await f.instance.claimSchedulerIndex(input);
+ const state=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state),path=`v2-control/${f.config.controlId}/${String(state.seq+1).padStart(16,'0')}.json`,get=f.archive.get;let lose=true;
+ f.archive.get=async k=>{if(k===path&&lose){lose=false;return null;}return get(k);};const done={...input,indexPostDigest:'hmac-sha256:v2:'+'e'.repeat(64)};
+ await assert.rejects(f.instance.completeSchedulerIndex(done),/journal write unavailable/);f.archive.get=get;
+ await assert.rejects(f.instance.completeSchedulerIndex({...done,indexPostDigest:'hmac-sha256:v2:'+'f'.repeat(64)}),/pending differs/);
+ assert.deepEqual(await f.instance.completeSchedulerIndex(done),{completed:true,activationAuthorized:false});f.storage.db.close();
+});

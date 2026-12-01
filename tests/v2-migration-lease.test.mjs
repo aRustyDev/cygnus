@@ -71,9 +71,10 @@ const controlUrl=url(compile(await loadText('../services/shared/v2-operations-co
 const {V2OperationsControl: NativeControl}=await import(controlUrl);
 // Synthetic fixture defaults; production requires an explicit persisted epoch.
 class V2OperationsControl extends NativeControl { beginScheduler(x){return super.beginScheduler({...x,expectedEpoch:x.expectedEpoch??2});} beginVault(x){return super.beginVault({...x,expectedEpoch:x.expectedEpoch??2});} beginIssuer(x){return super.beginIssuer({...x,expectedEpoch:x.expectedEpoch??2});} }
+const indexProofUrl=url(compile(await loadText('../services/shared/scheduler-index-proof.ts')));
 const schedReceiptUrl=url(compile(await loadText('../services/shared/scheduler-history-receipt.ts')));
 const authorityConfigUrl=url(compile(await loadText('../services/shared/v2-authority-config.ts')));
-const leaseSource=(await loadText('../services/v2-migration-lease/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.MigrationDOBase;').replace("'../../ledger-v2/src/migration-signer'",`'${url(signerJs)}'`).replace("'../../shared/v2-migration-rpc'",`'${migrationRpcUrl}'`).replace("'../../shared/scheduler-history-receipt'",`'${schedReceiptUrl}'`).replace("'../../shared/v2-authority-config'",`'${authorityConfigUrl}'`);
+const leaseSource=(await loadText('../services/v2-migration-lease/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.MigrationDOBase;').replace("'../../ledger-v2/src/migration-signer'",`'${url(signerJs)}'`).replace("'../../shared/v2-migration-rpc'",`'${migrationRpcUrl}'`).replace("'../../shared/scheduler-history-receipt'",`'${schedReceiptUrl}'`).replace("'../../shared/v2-authority-config'",`'${authorityConfigUrl}'`).replace("'../../shared/scheduler-index-proof'",`'${indexProofUrl}'`);
 const {V2MigrationAdmin,V2MigrationProof,V2MigrationImportProof,V2RetiredMigrationProof,V2SchedulerIndexClaim}=await import(url(compile(leaseSource)));
 const targetUrl=url(compile(await loadText('../services/shared/v2-migration-target.ts')));
 const observationUrl=url(compile(await loadText('../services/shared/v2-migration-observation.ts')));
@@ -535,7 +536,7 @@ test('Scheduler index claim binds signed history to the exact bound Vault and Le
  const controlConfig={controlId:'identity-link-control',targetNamespace:names.targetLedgerNamespace,historyKey:Buffer.alloc(32,31).toString('base64'),admissionKey:Buffer.alloc(32,32).toString('base64')};
  const history={async current(){return {revision:1,digest:'hmac-sha256:v2:'+'e'.repeat(64),anchorId:'anchor-one',restoreAuthorized:false};}};
  const gate=new V2OperationsControl(targetStorage,targetArchive,history,controlConfig);await gate.bootstrap();
- const gateBinding={acquire:x=>gate.acquireMigration(x),assert:x=>gate.assertMigration(x),bindEvidence:x=>gate.bindMigrationEvidence(x),reconcileEvidence:x=>gate.reconcileMigrationEvidence(x),assertEvidence:x=>gate.assertMigrationEvidence(x),assertRetirementEvidence:x=>gate.assertRetirementEvidence(x),claimSchedulerIndex:x=>gate.claimSchedulerIndex(x)};
+ const gateBinding={acquire:x=>gate.acquireMigration(x),assert:x=>gate.assertMigration(x),bindEvidence:x=>gate.bindMigrationEvidence(x),reconcileEvidence:x=>gate.reconcileMigrationEvidence(x),assertEvidence:x=>gate.assertMigrationEvidence(x),assertRetirementEvidence:x=>gate.assertRetirementEvidence(x),claimSchedulerIndex:x=>gate.claimSchedulerIndex(x),completeSchedulerIndex:x=>gate.completeSchedulerIndex(x)};
  const env={MIGRATION_NAMES:JSON.stringify(names),SOURCE_LEASE_ID:source.config.sourceLease.id,SOURCE_LEASE_EPOCH:String(source.config.sourceLease.epoch),CONTEXT_KEY:Buffer.alloc(32,33).toString('base64'),SIGNER_KEY_ID:'signer-key-one',SIGNER_PUBLIC_KEY:publicKey,TARGET_LEDGER_PUBLIC_KEY:targetPublicKeys[0],TARGET_VAULT_PUBLIC_KEY:targetPublicKeys[1],GATE:gateBinding,INDEX_GATE:gateBinding,SOURCE_OPS:source.operationsMigration,SOURCE_VAULT:source.vaultSource,TARGET_LEDGER_IDENTITY:{async targetIdentity(){return names.targetLedgerNamespace;}},TARGET_VAULT_IDENTITY:{async targetIdentity(){return names.targetVaultNamespace;}}};
  const admin=new V2MigrationAdmin({},env), proof=new V2MigrationProof({},env), capability='cap:v1:'+'a'.repeat(64),opened=await admin.acquire({id:'target-migration',capability}),lease={id:opened.id,epoch:opened.epoch,capability};
  const signer=new V2MigrationSigner(source.operationsMigration,source.vaultSource,proof,archive(),{...source.config,targetLease:lease}),bundle=await signer.capture();await admin.bindEvidence({lease,bundle});
@@ -559,5 +560,16 @@ test('Scheduler index claim binds signed history to the exact bound Vault and Le
  const old=JSON.parse(good.anchor);old[0]='cygnus.scheduler-migration.high-water-anchor.v1';old.splice(13,1);await assert.rejects(claim.claim({...input,anchor:JSON.stringify(old)}),/evidence invalid/);
  assert.deepEqual(await claim.claim(input),{claimed:true,activationAuthorized:false});
  await assert.rejects(claim.claim(input),/already consumed/);
+ const postPair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);env.SCHEDULER_OBJECT_ID='c'.repeat(64);env.INDEX_POST_PUBLIC_KEY=await spki(postPair);
+ const postFields=['cygnus.index-poststate.evidence.v1',env.SCHEDULER_OBJECT_ID,input.indexClaimId,'a'.repeat(64),'hmac-sha256:v2:'+'b'.repeat(64),'hmac-sha256:v2:'+'c'.repeat(64),'hmac-sha256:v2:'+'d'.repeat(64),true,false,false,false,false],postProof=JSON.stringify([...postFields,await sign(postPair,postFields)]),completion={...input,postProof};
+ const forged=JSON.parse(postProof);forged[5]='hmac-sha256:v2:'+'e'.repeat(64);await assert.rejects(claim.complete({...completion,postProof:JSON.stringify(forged)}),/unavailable/);
+ await assert.rejects(claim.complete({...completion,indexClaimId:'other'}),/unavailable/);
+ await assert.rejects(claim.complete({...completion,lease:{...lease,capability:'cap:v1:'+'b'.repeat(64)}}),/unavailable/);
+ env.INDEX_POST_PUBLIC_KEY=publicKey;await assert.rejects(claim.complete(completion),/unavailable/);env.INDEX_POST_PUBLIC_KEY=await spki(postPair);
+ const completed=await claim.complete(completion);assert.equal(completed.completed,true);assert.equal(completed.activationAuthorized,false);assert.match(completed.postDigest,/^hmac-sha256:v2:/);assert.deepEqual(await claim.complete(completion),completed);
+ const next={...input,indexClaimId:'operation-two',indexGuardTag:'hmac-sha256:v2:'+'e'.repeat(64),priorIndexClaimId:input.indexClaimId,priorIndexPostDigest:completed.postDigest};
+ await assert.rejects(claim.claim({...next,priorIndexPostDigest:'hmac-sha256:v2:'+'0'.repeat(64)}),/predecessor differs/);
+ assert.deepEqual(await claim.claim(next),{claimed:true,activationAuthorized:false});
+
  targetStorage.db.close();source.opStore.db.close();source.vaultStore.db.close();
 });
