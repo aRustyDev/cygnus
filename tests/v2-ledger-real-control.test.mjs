@@ -211,6 +211,16 @@ test('absence fence journals exact action and burns revision before delayed deli
  await assert.rejects(f.ledger.reserveIssuerCapacity({...req,admission:next}),/expected revision differs/);
  assert.equal(f.ledgerStore.sql.exec('SELECT count(*) AS n FROM ledger_capacity_reservations').one().n,0);
 });
+test('absence fencing snapshots the exact request before awaiting control',async()=>{
+ const f=await absenceFixture(),original=intent('capacity','j','p',1);
+ const missing={admission:{...f.issuer},jobId:'j',expectedRevision:1,step:'capacity',intentDigest:original};
+ await f.control.pause();const pending=f.ledger.fenceAbsent(missing);
+ missing.jobId='other';missing.intentDigest='sha256:'+'0'.repeat(64);missing.admission.capability='cap:v1:'+'f'.repeat(64);
+ await pending;
+ const rows=f.ledgerStore.sql.exec('SELECT job_id,intent_digest FROM ledger_absence_fences').toArray();
+ assert.deepEqual(rows.map(row=>({...row})),[{job_id:'j',intent_digest:original}]);
+ assert.equal((await f.control.status()).outstanding,1);
+});
 test('interrupted absence journal resumes exactly without treating provider outcome as known',async()=>{
  const f=await absenceFixture();const missing={admission:f.issuer,jobId:'j',expectedRevision:1,step:'receipt',intentDigest:intent('receipt','j',tag)};
  await f.control.pause();const original=f.historyArchive.get;let block=true;

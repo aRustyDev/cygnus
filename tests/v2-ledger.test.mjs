@@ -29,7 +29,7 @@ function fixture() {
   history.recordReconcile=async input=>{await gate.assertReconcile(input.admission);return history.record(input);};
   history.bootstrapReconcile=async input=>{await gate.assertReconcile(input.admission);if(head?.revision===0 && head.stateDigest===input.stateDigest)return head;return history.bootstrap(input);};
   const ledger=new V2Ledger(storage,gate,history,bucket,namespace,Buffer.alloc(32,1).toString('base64'),privateKey);
-  return {ledger:exactLedger(ledger),storage,db,bucket,gate,history,archive,rebaseForTest(stateDigest){head={...head,stateDigest};},accept(a){accepted=a;},fail(){failRecord=true;},recover(){failRecord=false;},loseAck(){loseAck=true;},pause(){paused=true;},resume(){paused=false;}};
+  return {ledger:exactLedger(ledger),rawLedger:ledger,storage,db,bucket,gate,history,archive,rebaseForTest(stateDigest){head={...head,stateDigest};},accept(a){accepted=a;},fail(){failRecord=true;},recover(){failRecord=false;},loseAck(){loseAck=true;},pause(){paused=true;},resume(){paused=false;}};
 }
 const publication={operationId:'one',path:'p',version:1,itemId:'item',digest:mac};
 const attempt={jobId:'job',path:'p',version:2,accountId:'a'.repeat(32),serviceTokenId:'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'};
@@ -45,10 +45,56 @@ test('publication history, deletion and high-water remain coupled to held admiss
   await assert.rejects(l.publicationHighWater({path:'p',admission:issuer}),/fenced/);
 });
 const intent=(step,job,...fields)=>'sha256:'+createHash('sha256').update(JSON.stringify(['cygnus.v2-issuer-ledger-intent.v1',step,job,...fields])).digest('hex');
+test('issuer claim proofs validate a single captured request before asynchronous work',async()=>{
+  const f=fixture();
+  const request=()=>({
+    get jobId(){this.admission.id='other';return 'job';},
+    path:'p',version:2,accountId:'a'.repeat(32),serviceTokenId:'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
+    admission:{...issuer,id:'issuer:job'},
+  });
+  await assert.rejects(f.rawLedger.assertIssuerClaim(request()),/invalid issuer claim proof/);
+  await assert.rejects(f.rawLedger.assertIssuerClaimReconcile(request()),/invalid issuer claim proof/);
+  f.db.close();
+});
 async function capacity(l,a=attempt){const expectedRevision=await l.nextRevision({admission:issuer});return l.reserveIssuerCapacity({...a,admission:issuer,expectedRevision,intentDigest:intent('capacity',a.jobId,a.path,a.version)});}
 async function claimArgs(l,a=attempt){return {...a,admission:issuer,expectedRevision:await l.nextRevision({admission:issuer}),intentDigest:intent('claim',a.jobId,a.path,a.version,a.accountId.toLowerCase(),a.serviceTokenId.toLowerCase())};}
 async function receiptArgs(l){return {jobId:'job',digest:mac,admission:issuer,expectedRevision:await l.nextRevision({admission:issuer}),intentDigest:intent('receipt','job',mac)};}
 async function completeArgs(l){return {jobId:'job',admission:issuer,expectedRevision:await l.nextRevision({admission:issuer}),intentDigest:intent('complete','job')};}
+test('ledger mutations commit the exact input authenticated before asynchronous work',async()=>{
+  const f=fixture(),l=f.rawLedger;await l.bootstrapEmpty(vault);
+  const envelope=async(admission,step,id,fields,body)=>({...body,admission:{...admission},expectedRevision:await l.nextRevision({admission}),intentDigest:intent(step,id,...fields)});
+  const invoke=async(method,input,change)=>{const pending=l[method](input);change(input);return pending;};
+  const never=await envelope(vault,'vault-fence-never-issued','never',['blocked',1],{jobId:'never',path:'blocked',version:1});
+  await invoke('fenceNeverIssued',never,x=>{x.path='changed';x.admission.capability='cap:v1:'+'e'.repeat(64);});
+  assert.equal(f.storage.sql.exec('SELECT path FROM ledger_issuance_fences WHERE job_id=?','never').one().path,'blocked');
+  for(const [method,step] of [['preparePublication','vault-prepare-publication'],['completePublication','vault-complete-publication']]){
+    const x=await envelope(vault,step,'one',[publication.path,publication.version,publication.itemId,publication.digest],publication);
+    await invoke(method,x,value=>{value.itemId='changed';});
+  }
+  assert.equal(f.storage.sql.exec('SELECT item_id FROM ledger_publications WHERE operation_id=?','one').one().item_id,publication.itemId);
+  const highWater={admission:{...vault},path:'p'},highWaterResult=l.publicationHighWater(highWater);
+  highWater.path='different';highWater.admission.capability='cap:v1:'+'e'.repeat(64);
+  assert.equal(await highWaterResult,1);
+  const deletion={operationId:'delete',path:'p',version:1,deletedAt:'2026-01-01T00:00:00.000Z'};
+  for(const [method,step] of [['prepareDeletion','vault-prepare-deletion'],['completeDeletion','vault-complete-deletion']]){
+    const x=await envelope(vault,step,deletion.operationId,[deletion.path,deletion.version,deletion.deletedAt],deletion);
+    await invoke(method,x,value=>{value.deletedAt='2027-01-01T00:00:00.000Z';});
+  }
+  assert.equal(f.storage.sql.exec('SELECT deleted_at FROM ledger_deletions WHERE operation_id=?','delete').one().deleted_at,deletion.deletedAt);
+  f.accept(issuer);
+  const cap=await envelope(issuer,'capacity',attempt.jobId,[attempt.path,attempt.version],attempt);
+  await invoke('reserveIssuerCapacity',cap,value=>{value.path='changed';});
+  assert.equal(f.storage.sql.exec('SELECT path FROM ledger_capacity_reservations WHERE job_id=?',attempt.jobId).one().path,attempt.path);
+  const claim=await envelope(issuer,'claim',attempt.jobId,[attempt.path,attempt.version,attempt.accountId,attempt.serviceTokenId],attempt);
+  await invoke('claimIssue',claim,value=>{value.serviceTokenId='cccccccc-cccc-cccc-cccc-cccccccccccc';});
+  assert.equal(f.storage.sql.exec('SELECT token_id FROM ledger_attempts WHERE job_id=?',attempt.jobId).one().token_id,attempt.serviceTokenId);
+  const receipt=await envelope(issuer,'receipt',attempt.jobId,[mac],{jobId:attempt.jobId,digest:mac});
+  await invoke('recordReceipt',receipt,value=>{value.digest='hmac-sha256:v2:'+'b'.repeat(64);});
+  assert.equal(f.storage.sql.exec('SELECT receipt FROM ledger_attempts WHERE job_id=?',attempt.jobId).one().receipt,mac);
+  const done=await envelope(issuer,'complete',attempt.jobId,[],{jobId:attempt.jobId});
+  await invoke('completeIssue',done,value=>{value.jobId='changed';});
+  assert.equal(f.storage.sql.exec('SELECT settled FROM ledger_attempts WHERE job_id=?',attempt.jobId).one().settled,1);
+});
 test('a malformed service token ID cannot create an unrecoverable issuer claim',async()=>{
   const f=fixture(),l=f.ledger;await l.bootstrapEmpty(vault);f.accept(issuer);await capacity(l);
   const claim=await claimArgs(l),before=await l.nextRevision({admission:issuer});

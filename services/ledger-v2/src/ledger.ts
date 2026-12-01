@@ -167,6 +167,7 @@ export class V2Ledger {
   }
   /** Import only a bound, independently verified bundle; does not release the lease. */
   async bootstrapMigration(input:MigrationInput):Promise<{imported:true;activationAuthorized:false}> {
+    input=structuredClone(input);
     if (this.#busy) fail('operation in flight');this.#busy=true;
     try {
       if (!this.migration || !this.history.assertMigrationReady || !this.history.bootstrapMigration || !input?.lease || !input.bundle || input.bundle.fields?.names?.targetLedgerNamespace!==this.namespace || await this.migration.actualTargetIdentity()!==this.namespace) fail('migration unavailable');
@@ -240,6 +241,7 @@ export class V2Ledger {
   }
   /** Read-only, bundle-bound observation while the migration gate is held. */
   async observeMigrationGenesis(input:MigrationInput & {nonce:string}):Promise<{kind:'ledger'|'vault';namespace:string;bundleDigest:string;leaseId:string;leaseEpoch:number;revision:0;digest:string;stateDigest:string;nonce:string;signature:string}> {
+    input=structuredClone(input);
     if(this.#busy) fail('operation in flight'); this.#busy=true;
     try {
       if(!this.migration || !this.history.assertMigrationReady || !input?.lease || !input.bundle || typeof input.nonce!=='string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(input.nonce) || input.bundle.fields?.names?.targetLedgerNamespace!==this.namespace || await this.migration.actualTargetIdentity()!==this.namespace) fail('migration observation unavailable');
@@ -346,6 +348,7 @@ export class V2Ledger {
   }
   /** Finish the exact journal write; never repeat the original mutation or provider call. */
   async reconcile(input: Admission | {admission:Admission;expectedRevision:number;step:string;intentDigest:string}, expectedRevision?: number): Promise<void> {
+    input=structuredClone(input);
     if (this.#busy) fail('operation in flight'); this.#busy=true;
     try {
       const admission='admission' in input ? input.admission : input;
@@ -371,6 +374,7 @@ export class V2Ledger {
    * outcome of an issuer/provider request.
    */
   async fenceAbsent(input: {admission:Admission;expectedRevision:number;step:string;intentDigest:string;jobId:string}): Promise<void> {
+    input=structuredClone(input);
     const allowed = input?.admission?.kind==='issuer-v2-dispatch' ? ['capacity','claim','receipt','complete'] : input?.admission?.kind==='vault-v2-mutation' ? ['vault-prepare-publication','vault-complete-publication','vault-prepare-deletion','vault-complete-deletion','vault-fence-never-issued'] : [];
     if (!input || !allowed.includes(input.step) || !version(input.expectedRevision) || !/^sha256:[0-9a-f]{64}$/.test(input.intentDigest) || !name(input.jobId)) fail('invalid absence fence');
     if (this.#busy) fail('operation in flight');this.#busy=true;
@@ -413,6 +417,7 @@ export class V2Ledger {
   }
   /** Only fresh empty namespace; nonempty migration needs separately verified source. */
   async bootstrapEmpty(admission: Admission): Promise<void> {
+    admission=structuredClone(admission);
     if (this.#busy) fail('operation in flight'); this.#busy = true;
     try {
       await this.#assert(admission);
@@ -465,6 +470,7 @@ export class V2Ledger {
   }
   /** Only completes the existing empty genesis while maintenance holds the admission. */
   async reconcileGenesis(admission: Admission): Promise<void> {
+    admission=structuredClone(admission);
     if (this.#busy) fail('operation in flight');this.#busy=true;
     try {
       await this.#ensureInitialized();
@@ -480,6 +486,7 @@ export class V2Ledger {
   /** Verify all caller-persisted actions against one authenticated current
    * snapshot. Older receipt rows alone are not independent high-water proof. */
   async verifyCommittedBatch(input: {admission:Admission;intents:Array<{revision:number;step:string;intentDigest:string}>}): Promise<void> {
+    input=structuredClone(input);
     if (this.#busy) fail('operation in flight'); this.#busy=true;
     try {
       if (!input || !Array.isArray(input.intents) || !input.intents.length || input.intents.length>100 || input.intents.some((x,i,a)=>!version(x.revision) || typeof x.step!=='string' || !/^sha256:[0-9a-f]{64}$/.test(x.intentDigest) || (i>0 && x.revision!==a[i-1].revision+1))) fail('invalid completed batch');
@@ -515,6 +522,7 @@ export class V2Ledger {
   }
   /** Caller may persist this under the same exclusive admission before dispatch. */
   nextRevision(input: {admission: Admission}): Promise<number> {
+    input=structuredClone(input);
     if (this.#busy) return Promise.reject(new Error('v2 ledger: operation in flight'));
     this.#busy=true;
     return (async()=>{
@@ -528,6 +536,7 @@ export class V2Ledger {
   }
   /** Caller must hold this exclusive admission through the cancellation commit. */
   assertNeverIssued(input: WithAdmission<{path:string;jobId:string;version:number}>): Promise<void> {
+    input=structuredClone(input);
     if (input?.admission?.kind!=='vault-v2-mutation' || !name(input.path) || !name(input.jobId) || !version(input.version)) fail('invalid never-issued proof');
     return this.#run(input.admission,false,()=>{
       const sql=this.storage.sql;
@@ -538,6 +547,7 @@ export class V2Ledger {
   }
   /** Persist a permanent denial before acknowledging a never-issued cancellation. */
   async fenceNeverIssued(input: WithAdmission<{path:string;jobId:string;version:number;expectedRevision:number;intentDigest:string}>): Promise<void> {
+    input=structuredClone(input);
     if (input?.admission?.kind!=='vault-v2-mutation' || !name(input.path) || !name(input.jobId) || !version(input.version)) fail('invalid never-issued fence');
     if (!version(input.expectedRevision)) fail('invalid expected revision');
     const action=await this.#intent('vault-fence-never-issued',input.jobId,[input.path,input.version],input.intentDigest);
@@ -555,10 +565,12 @@ export class V2Ledger {
     },input.expectedRevision,undefined,false,action);
   }
   publicationHighWater(input: WithAdmission<{path:string}>): Promise<number> {
+    input=structuredClone(input);
     if (!name(input?.path)) fail('invalid path');
     return this.#run(input.admission,false,()=>this.storage.sql.exec<{version:number}>('SELECT COALESCE(MAX(version),0) AS version FROM ledger_publications WHERE path=?',input.path).one().version);
   }
   publicationRecord(input: WithAdmission<{operationId:string}>): Promise<{path:string;version:number}|null> {
+    input=structuredClone(input);
     if (!name(input?.operationId)) fail('invalid operation');
     return this.#run(input.admission,false,()=>this.storage.sql.exec<{path:string;version:number}>('SELECT path,version FROM ledger_publications WHERE operation_id=?',input.operationId).toArray()[0] ?? null);
   }
@@ -576,6 +588,7 @@ export class V2Ledger {
     });
   }
   async preparePublication(input: WithAdmission<Publication & {expectedRevision:number;intentDigest:string}>): Promise<void> {
+    input=structuredClone(input);
     validatePublication(input); if (input.admission?.kind !== 'vault-v2-mutation') fail('invalid admission');
     if (!version(input.expectedRevision)) fail('invalid expected revision');
     const action=await this.#intent('vault-prepare-publication',input.operationId,[input.path,input.version,input.itemId,input.digest],input.intentDigest);
@@ -596,6 +609,7 @@ export class V2Ledger {
     },input.expectedRevision,input.operationId,false,action);
   }
   async completePublication(input: WithAdmission<Publication & {expectedRevision:number;intentDigest:string}>): Promise<void> {
+    input=structuredClone(input);
     validatePublication(input); if (input.admission?.kind !== 'vault-v2-mutation') fail('invalid admission');
     if (!version(input.expectedRevision)) fail('invalid expected revision');
     const action=await this.#intent('vault-complete-publication',input.operationId,[input.path,input.version,input.itemId,input.digest],input.intentDigest);
@@ -608,6 +622,7 @@ export class V2Ledger {
     },input.expectedRevision,input.operationId,true,action);
   }
   deletionStatus(input: WithAdmission<{path:string;version:number}>): Promise<(Deletion & {completed:boolean})|null> {
+    input=structuredClone(input);
     if (!name(input?.path) || !version(input.version)) fail('invalid deletion lookup');
     return this.#run(input.admission,false,()=>{
       const r=this.storage.sql.exec<{operation_id:string;path:string;version:number;deleted_at:string;completed:number}>('SELECT * FROM ledger_deletions WHERE path=? AND version=?',input.path,input.version).toArray()[0];
@@ -615,6 +630,7 @@ export class V2Ledger {
     });
   }
   deletionStatuses(input: WithAdmission<{path:string;versions:number[]}>): Promise<Array<Deletion & {completed:boolean}>> {
+    input=structuredClone(input);
     if (!name(input?.path) || !Array.isArray(input.versions) || input.versions.length>100 || input.versions.some(v=>!version(v))) fail('invalid deletion lookup');
     return this.#run(input.admission,false,()=>{
       const wanted=new Set(input.versions);
@@ -622,6 +638,7 @@ export class V2Ledger {
     });
   }
   async prepareDeletion(input: WithAdmission<Deletion & {expectedRevision:number;intentDigest:string}>): Promise<void> {
+    input=structuredClone(input);
     validateDeletion(input); if (input.admission?.kind !== 'vault-v2-mutation') fail('invalid admission');
     if (!version(input.expectedRevision)) fail('invalid expected revision');
     const action=await this.#intent('vault-prepare-deletion',input.operationId,[input.path,input.version,input.deletedAt],input.intentDigest);
@@ -632,12 +649,14 @@ export class V2Ledger {
     },input.expectedRevision,undefined,false,action);
   }
   async completeDeletion(input: WithAdmission<Deletion & {expectedRevision:number;intentDigest:string}>): Promise<void> {
+    input=structuredClone(input);
     validateDeletion(input); if (input.admission?.kind !== 'vault-v2-mutation') fail('invalid admission');
     if (!version(input.expectedRevision)) fail('invalid expected revision');
     const action=await this.#intent('vault-complete-deletion',input.operationId,[input.path,input.version,input.deletedAt],input.intentDigest);
     return this.#run(input.admission,true,()=>{ if (this.storage.sql.exec('UPDATE ledger_deletions SET completed=1 WHERE operation_id=? AND path=? AND version=? AND deleted_at=? RETURNING operation_id',input.operationId,input.path,input.version,input.deletedAt).toArray().length!==1) fail('deletion differs'); },input.expectedRevision,undefined,false,action);
   }
   async reserveIssuerCapacity(input: WithAdmission<{jobId:string;path:string;version:number;expectedRevision:number;intentDigest:string}>): Promise<void> {
+    input=structuredClone(input);
     if (!input || input.admission?.kind!=='issuer-v2-dispatch' || !name(input.jobId) || !name(input.path) || !version(input.version) || !version(input.expectedRevision)) fail('invalid capacity reservation');
     const action=await this.#intent('capacity',input.jobId,[input.path,input.version],input.intentDigest);
     return this.#run(input.admission,true,()=>{
@@ -652,6 +671,7 @@ export class V2Ledger {
     },input.expectedRevision,undefined,false,action);
   }
   async claimIssue(input: WithAdmission<Attempt & {expectedRevision:number;intentDigest:string}>): Promise<boolean> {
+    input=structuredClone(input);
     if (!input || input.admission?.kind !== 'issuer-v2-dispatch' || !name(input.jobId) || !name(input.path) || !version(input.version) || !version(input.expectedRevision) || typeof input.accountId !== 'string' || !/^[0-9a-f]{32}$/i.test(input.accountId) || typeof input.serviceTokenId !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(input.serviceTokenId)) fail('invalid issue claim');
     const action=await this.#intent('claim',input.jobId,[input.path,input.version,input.accountId.toLowerCase(),input.serviceTokenId.toLowerCase()],input.intentDigest);
     return this.#run(input.admission,true,()=>{
@@ -670,10 +690,10 @@ export class V2Ledger {
   }
   /** Proof-only: the exact uncompleted attempt and its capacity remain held. */
   async assertIssuerClaim(input: WithAdmission<Attempt>): Promise<void> {
-    if (!input || input.admission?.kind !== 'issuer-v2-dispatch' || input.admission.id !== `issuer:${input.jobId}` ||
-        !name(input.jobId) || !name(input.path) || !version(input.version) || !/^[0-9a-f]{32}$/i.test(input.accountId) ||
-        !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(input.serviceTokenId)) fail('invalid issuer claim proof');
     const captured = structuredClone(input);
+    if (!captured || captured.admission?.kind !== 'issuer-v2-dispatch' || captured.admission.id !== `issuer:${captured.jobId}` ||
+        !name(captured.jobId) || !name(captured.path) || !version(captured.version) || !/^[0-9a-f]{32}$/i.test(captured.accountId) ||
+        !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(captured.serviceTokenId)) fail('invalid issuer claim proof');
     return this.#run(captured.admission,false,()=>{
       const attempt=this.storage.sql.exec<{path:string;version:number;account_id:string;token_id:string;admission_id:string;receipt:string|null;settled:number}>('SELECT path,version,account_id,token_id,admission_id,receipt,settled FROM ledger_attempts WHERE job_id=?',captured.jobId).toArray();
       const capacity=this.storage.sql.exec<{path:string;version:number;admission_id:string;attempt_slot:number}>('SELECT path,version,admission_id,attempt_slot FROM ledger_capacity_reservations WHERE job_id=?',captured.jobId).toArray();
@@ -685,8 +705,8 @@ export class V2Ledger {
   }
   /** Maintenance proof only; never changes a claim or authorizes reissuance. */
   async assertIssuerClaimReconcile(input: WithAdmission<Attempt>): Promise<void> {
-    if (!input || input.admission?.kind!=='issuer-v2-dispatch' || input.admission.id!==`issuer:${input.jobId}` || !name(input.jobId) || !name(input.path) || !version(input.version) || !/^[0-9a-f]{32}$/i.test(input.accountId) || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(input.serviceTokenId)) fail('invalid issuer claim proof');
     const x=structuredClone(input);
+    if (!x || x.admission?.kind!=='issuer-v2-dispatch' || x.admission.id!==`issuer:${x.jobId}` || !name(x.jobId) || !name(x.path) || !version(x.version) || !/^[0-9a-f]{32}$/i.test(x.accountId) || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(x.serviceTokenId)) fail('invalid issuer claim proof');
     if(this.#busy) fail('operation in flight');this.#busy=true;
     try {
       await this.#ensureInitialized();const before=await this.#stablePaused(x.admission);
@@ -697,6 +717,7 @@ export class V2Ledger {
     } finally {this.#busy=false;}
   }
   async recordReceipt(input: WithAdmission<{jobId:string;digest:string;expectedRevision:number;intentDigest:string}>): Promise<void> {
+    input=structuredClone(input);
     if (input?.admission?.kind!=='issuer-v2-dispatch' || !name(input.jobId) || !version(input.expectedRevision) || !tag.test(input.digest)) fail('invalid receipt');
     const action=await this.#intent('receipt',input.jobId,[input.digest],input.intentDigest);
     return this.#run(input.admission,true,()=>{
@@ -706,6 +727,7 @@ export class V2Ledger {
     },input.expectedRevision,input.jobId,false,action);
   }
   async completeIssue(input: WithAdmission<{jobId:string;expectedRevision:number;intentDigest:string}>): Promise<void> {
+    input=structuredClone(input);
     if (input?.admission?.kind!=='issuer-v2-dispatch' || !name(input.jobId) || !version(input.expectedRevision)) fail('invalid issue completion');
     const action=await this.#intent('complete',input.jobId,[],input.intentDigest);
     return this.#run(input.admission,true,()=>{
