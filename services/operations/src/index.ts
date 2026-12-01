@@ -720,6 +720,15 @@ export class OperationsState extends DurableObject<Env> {
     return { epoch: input.epoch, bookmark, end: before.end, maintenance: true, outstanding: 1 };
   }
 
+  /** Read both source facts under the same pinned migration fence and bookmark. */
+  async schedulerMigrationStateWithLatest(input:{id:string;epoch:number}) {
+    const state=await this.schedulerMigrationState(input);
+    const latest=await this.schedulerMigrationPage({...input,after:state.end-1,limit:1,bookmark:state.bookmark,end:state.end});
+    const after=await this.schedulerMigrationState(input);
+    if(JSON.stringify(after)!==JSON.stringify(state)) throw new Error('conflict: scheduler migration state changed');
+    return {state,latest};
+  }
+
   /**
    * Source metadata inventory. Operator-controlled text may contain secrets.
    * This observes a frozen v1 ledger; it is
@@ -1520,6 +1529,7 @@ export class OperationsMigration extends WorkerEntrypoint<Env> {
     return 'sha256:'+Array.from(new Uint8Array(digest),x=>x.toString(16).padStart(2,'0')).join('');
   }
   sourceState(input: { id: string; epoch: number }) { return this.env.OPERATIONS.getByName('control').schedulerMigrationState(input); }
+  sourceStateWithLatest(input: {id:string;epoch:number}) { return this.env.OPERATIONS.getByName('control').schedulerMigrationStateWithLatest(input); }
   historyPage(input: SchedulerMigrationPage) { return this.env.OPERATIONS.getByName('control').schedulerMigrationPage(input); }
   vaultLedgerSnapshot(input: { id: string; epoch: number; bookmark: string }) { return this.env.OPERATIONS.getByName('control').vaultLedgerMigrationSnapshot(input); }
   vaultLedgerArchive(input: { id: string; epoch: number; bookmark: string }) { return this.env.OPERATIONS.getByName('control').vaultLedgerMigrationArchive(input); }

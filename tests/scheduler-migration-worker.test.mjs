@@ -23,8 +23,8 @@ function fixture() {
   const env = { SOURCE_OPERATIONS_NAMESPACE_ID: '1'.repeat(32), SOURCE_SCHEDULER_NAMESPACE_ID: '2'.repeat(32), SOURCE_ARCHIVE_BUCKET: 'source-bucket',
     TARGET_OPERATIONS_NAMESPACE_ID: '3'.repeat(32), TARGET_SCHEDULER_NAMESPACE_ID: '4'.repeat(32), TARGET_COORDINATOR_NAMESPACE_ID: '5'.repeat(32), DESTINATION_BUCKET: 'destination-bucket',
     MIGRATION_ID: 'migration', MIGRATION_KEY_ID: 'key', MIGRATION_KEY: Buffer.alloc(32, 4).toString('base64'), SOURCE_ADMISSION_ID: 'admission', SOURCE_EPOCH: '1',
-    SOURCE_OPERATIONS: { async sourceState() { return { ...sourceState }; }, async historyPage({ epoch, bookmark, end, after }) { return { records: [{ revision: after + 1, snapshot: '{"jobs":[]}' }], nextAfter: null, epoch, bookmark, end }; } },
-    SOURCE_SCHEDULER: { async currentBookmark() { return 'scheduler-one'; }, async bridgeCutoverState() { return { ...scheduler }; } },
+    SOURCE_OPERATIONS: { async sourceState() { return { ...sourceState }; }, async sourceStateWithLatest(){const state={...sourceState};return {state,latest:await this.historyPage({epoch:state.epoch,bookmark:state.bookmark,end:state.end,after:state.end-1})};}, async historyPage({ epoch, bookmark, end, after }) { return { records: [{ revision: after + 1, snapshot: '{"jobs":[]}' }], nextAfter: null, epoch, bookmark, end }; } },
+    SOURCE_SCHEDULER: { async currentBookmark() { return 'scheduler-one'; }, async migrationCutoverObservation() { return {bookmark:'scheduler-one',state:{...scheduler}}; } },
     DESTINATION: { async put(key, value) { if (objects.has(key)) return null; objects.set(key, value); return {}; }, async get(key) { const value = objects.get(key); return value === undefined ? null : { size: Buffer.byteLength(value), text: async () => value }; } } };
   const ctx = { storage, blockConcurrencyWhile(fn) { ctx.ready = fn(); return ctx.ready; } };
   return { db, ctx, env, sourceState, scheduler, objects };
@@ -57,6 +57,16 @@ test('private migration source evidence binds the configured admission and reche
   assert.throws(() => entrypoint.historyPage({ ...request, id: 'other' }), /admission differs/);
   assert.throws(() => entrypoint.historyPage({ ...request, epoch: 2 }), /admission differs/);
   f.scheduler.auditPending = 1; await assert.rejects(entrypoint.observe(), /not drained/);
+  f.db.close();
+});
+
+test('batched witness still rechecks both independently held source states',async()=>{
+  const f=fixture(), entry=new MigrationSourceEvidence({},f.env);
+  const scheduler=f.env.SOURCE_SCHEDULER.currentBookmark;
+  f.env.SOURCE_SCHEDULER.currentBookmark=async()=> 'changed';await assert.rejects(entry.observe(),/source fence changed/);
+  f.env.SOURCE_SCHEDULER.currentBookmark=scheduler;
+  const ops=f.env.SOURCE_OPERATIONS.sourceState;
+  f.env.SOURCE_OPERATIONS.sourceState=async()=>({...await ops(),bookmark:'changed'});await assert.rejects(entry.observe(),/source fence changed/);
   f.db.close();
 });
 

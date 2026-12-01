@@ -99,6 +99,13 @@ function fixture() {
     setFailVerify(value) { failVerify = value; }, setItem(value) { item = value; }, get issueCount() { return issueCount; } };
 }
 
+test('batched migration Scheduler observation rejects bookmark drift',async()=>{
+  const f=fixture();let bookmark='one';f.sched.currentBookmark=async()=>bookmark;
+  const observed=await f.sched.migrationCutoverObservation();assert.equal(observed.bookmark,'one');assert.equal(observed.state.auditPending,0);
+  const read=f.sched.bridgeCutoverState.bind(f.sched);f.sched.bridgeCutoverState=()=>{const value=read();bookmark='two';return value;};
+  await assert.rejects(f.sched.migrationCutoverObservation(),/bookmark changed/);f.db.close();
+});
+
 test('scheduler cutover inspection includes undrained audit records', () => {
   const f = fixture();
   assert.equal(f.sched.bridgeCutoverState().auditPending, 0);

@@ -9,9 +9,10 @@ interface Env {
   DESTINATION: R2Bucket;
   SOURCE_OPERATIONS: {
     sourceState(input: { id: string; epoch: number }): Promise<SourceState>;
+    sourceStateWithLatest(input: { id: string; epoch: number }): Promise<{state:SourceState;latest:SourcePage}>;
     historyPage(input: { id: string; epoch: number; after: number; limit: number; bookmark: string; end: number }): Promise<SourcePage>;
   };
-  SOURCE_SCHEDULER: { currentBookmark(): Promise<string>; bridgeCutoverState(): Promise<SchedulerState> };
+  SOURCE_SCHEDULER: { currentBookmark(): Promise<string>; migrationCutoverObservation(): Promise<{bookmark:string;state:SchedulerState}> };
   SOURCE_OPERATIONS_NAMESPACE_ID: string; SOURCE_SCHEDULER_NAMESPACE_ID: string; SOURCE_ARCHIVE_BUCKET: string;
   TARGET_OPERATIONS_NAMESPACE_ID: string; TARGET_SCHEDULER_NAMESPACE_ID: string; TARGET_COORDINATOR_NAMESPACE_ID: string; DESTINATION_BUCKET: string;
   MIGRATION_ID: string; MIGRATION_KEY_ID: string; MIGRATION_KEY: string;
@@ -50,16 +51,13 @@ class SourceObserver implements MigrationSource {
   async observe(): Promise<MigrationFence> {
     const id = this.env.SOURCE_ADMISSION_ID, sourceEpoch = epoch(this.env);
     if (typeof id !== 'string' || !id || id.length > 128) throw new Error('invalid source admission');
-    const ops = await this.env.SOURCE_OPERATIONS.sourceState({ id, epoch: sourceEpoch });
+    const {state:ops,latest} = await this.env.SOURCE_OPERATIONS.sourceStateWithLatest({ id, epoch: sourceEpoch });
     if (!ops || ops.epoch !== sourceEpoch || ops.maintenance !== true || ops.outstanding !== 1 ||
         !Number.isSafeInteger(ops.end) || ops.end < 1 || typeof ops.bookmark !== 'string' || !ops.bookmark) throw new Error('source maintenance unavailable');
-    const beforeBookmark = await this.env.SOURCE_SCHEDULER.currentBookmark();
-    const scheduler = await this.env.SOURCE_SCHEDULER.bridgeCutoverState();
-    const afterBookmark = await this.env.SOURCE_SCHEDULER.currentBookmark();
-    if (!beforeBookmark || beforeBookmark !== afterBookmark || !scheduler || scheduler.revision !== ops.end || scheduler.pending !== 0 ||
+    const observed=await this.env.SOURCE_SCHEDULER.migrationCutoverObservation(), beforeBookmark=observed?.bookmark, scheduler=observed?.state;
+    if (!beforeBookmark || !scheduler || scheduler.revision !== ops.end || scheduler.pending !== 0 ||
         scheduler.auditPending !== 0 || scheduler.rebased !== false || typeof scheduler.snapshot !== 'string' || scheduler.snapshot.length > 8 * 1024 * 1024 ||
         new TextEncoder().encode(scheduler.snapshot).byteLength > 4 * 1024 * 1024) throw new Error('source scheduler changed or is not drained');
-    const latest = await this.env.SOURCE_OPERATIONS.historyPage({ id, epoch: sourceEpoch, after: ops.end - 1, limit: 1, bookmark: ops.bookmark, end: ops.end });
     if (!latest || latest.epoch !== ops.epoch || latest.bookmark !== ops.bookmark || latest.end !== ops.end || latest.nextAfter !== null ||
         latest.records?.length !== 1 || latest.records[0].revision !== ops.end || latest.records[0].snapshot !== scheduler.snapshot) throw new Error('source scheduler and ledger differ');
     const [opsAfter, schedulerAfter] = await Promise.all([

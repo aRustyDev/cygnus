@@ -159,6 +159,13 @@ export class RotationScheduler extends DurableObject<Env> {
 
   async currentBookmark(): Promise<string> { return this.ctx.storage.getCurrentBookmark(); }
 
+  /** One private RPC preserves the two bookmark reads around the Scheduler snapshot. */
+  async migrationCutoverObservation() {
+    const before=await this.currentBookmark(),state=this.bridgeCutoverState(),after=await this.currentBookmark();
+    if(!before || before!==after) throw new Error('conflict: scheduler migration bookmark changed');
+    return {bookmark:before,state};
+  }
+
   async reapplyQuarantine(input: { path: string; jobId: string; requestId: string; admissionId: string; epoch: number }): Promise<void> {
     input={...input};
     const { schedulerRevision } = await this.env.RECOVERY_OPERATIONS.authorizeQuarantineReapply({ id: input.admissionId, target: 'scheduler', path: input.path, jobId: input.jobId, epoch: input.epoch });
@@ -803,6 +810,7 @@ export class SchedulerMetrics extends WorkerEntrypoint<Env> {
 
 export class SchedulerRecovery extends WorkerEntrypoint<Env> {
   async bridgeCutoverState() { return scheduler(this.env).bridgeCutoverState(); }
+  async migrationCutoverObservation() { return scheduler(this.env).migrationCutoverObservation(); }
   async historyState() { return scheduler(this.env).historyState(); }
   async currentBookmark(): Promise<string> { return scheduler(this.env).currentBookmark(); }
   async drainHistory(): Promise<{ pending: number }> {

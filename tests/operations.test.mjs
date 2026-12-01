@@ -944,6 +944,8 @@ test('scheduler migration exports only contiguous archive-verified pages under i
   state.currentBookmark = async () => 'bookmark';
   const input = { id: admission.id, epoch: admission.epoch, after: 0, limit: 1, end: 2, bookmark: 'bookmark' };
   assert.deepEqual(await state.schedulerMigrationState(admission), { epoch: admission.epoch, bookmark: 'bookmark', end: 2, maintenance: true, outstanding: 1 });
+  const combined=await state.schedulerMigrationStateWithLatest(admission);
+  assert.equal(combined.state.end,2);assert.deepEqual(combined.latest.records,[{revision:2,snapshot:'{\"jobs\":[1]}'}]);
   const otherAdmission = state.beginSchedulerHistoryRecovery({ id: 'other-recovery' });
   await assert.rejects(state.schedulerMigrationState(admission), /fence changed/);
   state.finishRecovery(otherAdmission);
@@ -960,6 +962,7 @@ test('scheduler migration exports only contiguous archive-verified pages under i
   state.env.OPERATIONS_ARCHIVE.get = async () => ({ size: 4 * 1024 * 1024 + 1, text: async () => { throw new Error('must not read oversized'); } });
   await assert.rejects(state.schedulerMigrationPage(input), /oversized/);
   state.env.OPERATIONS_ARCHIVE.get = async key => { const value = await get(key); state.finishRecovery(admission); return value; };
+  await assert.rejects(state.schedulerMigrationStateWithLatest(admission), /fence changed/);
   await assert.rejects(state.schedulerMigrationPage(input), /fence changed/);
   await assert.rejects(state.schedulerMigrationState(admission), /fence changed/);
 });
