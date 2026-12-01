@@ -57,7 +57,7 @@ async function evidence(end, pair) {
 async function authorityFixture() {
   const pair = await signing(), config = { ...base, anchorPublicKey: pair.anchorPublicKey, receiptPublicKey: pair.receiptPublicKey }, proofs = await evidence(12, pair);
   const storage = fixtureStorage(), archive = fixtureArchive(); let valid = true;
-  const control = { async assertHistory(admission) { if (!valid || JSON.stringify(admission) !== JSON.stringify(testAdmission)) throw new Error('maintenance'); } };
+  const control = { async assertHistory(admission) { if (!valid || JSON.stringify(admission) !== JSON.stringify(testAdmission)) throw new Error('maintenance'); }, async assertAuditRead(admission) {if(!valid || admission.kind!=='scheduler-v2-read' || admission.epoch!==4 || admission.capability!=='cap:v1:'+'b'.repeat(64))throw Error('maintenance');}, async assertAuditDelivery(admission) {if(!valid || admission.kind!=='scheduler-v2-audit-drain' || admission.epoch!==4 || admission.capability!=='cap:v1:'+'c'.repeat(64))throw Error('maintenance');} };
   return { config, proofs, storage, archive, control, pause() { valid = false; }, instance: new V2HistoryAuthority(storage, archive, config, control) };
 }
 
@@ -70,6 +70,24 @@ test('authority accepts pinned signed bootstrap and records consecutive canonica
   assert.deepEqual(await f.instance.recordSchedulerDelta(input), result);
   await assert.rejects(f.instance.recordSchedulerDelta({ ...input, delta: delta(13).replace('alpha', 'other') }), /divergent replay|invalid delta/);
   await assert.rejects(f.instance.recordSchedulerDelta({ ...input, revision: 15, delta: delta(15) }), /consecutive/);
+  f.storage.db.close();
+});
+
+test('audit read and delivery proofs require the exact complete independently retained history',async()=>{
+  const f=await authorityFixture();await f.instance.bootstrap(f.proofs);
+  const read={id:'read',kind:'scheduler-v2-read',epoch:4,capability:'cap:v1:'+'b'.repeat(64)},delivery={id:'delivery',kind:'scheduler-v2-audit-drain',epoch:4,capability:'cap:v1:'+'c'.repeat(64)};
+  await f.instance.verifyAuditSnapshot({admission:read,outbox:[],identities:[]});
+  for(const revision of [13,14]) await f.instance.recordSchedulerDelta({revision,delta:delta(revision),admission:testAdmission});
+  const rows=[13,14].map(revision=>JSON.parse(delta(revision)).changes.find(x=>x.table==='audit_outbox').row);
+  await f.instance.verifyAuditSnapshot({admission:read,outbox:rows,identities:rows});
+  const head=await f.instance.current(),proof={admission:delivery,id:rows[0].id,event:rows[0].event,expectedRevision:head.revision,expectedDigest:head.digest};
+  await f.instance.assertPendingAudit(proof);
+  for(const bad of [{...proof,event:'{}'},{...proof,id:'other'},{...proof,expectedRevision:13},{...proof,expectedDigest:'hmac-sha256:v2:'+'f'.repeat(64)},{...proof,admission:read}]) await assert.rejects(f.instance.assertPendingAudit(bad),/invalid|differs/);
+  for(const bad of [{outbox:rows.slice(1),identities:rows},{outbox:rows,identities:rows.slice(1)},{outbox:[{...rows[0],event:'{}'},rows[1]],identities:rows},{outbox:[...rows].reverse(),identities:rows}]) await assert.rejects(f.instance.verifyAuditSnapshot({admission:read,...bad}),/invalid|differs/);
+  const object=`v2-history-authority/${base.targetNamespace}/${base.migrationId}/0000000000000001.json`,original=f.archive.objects.get(object);
+  f.archive.objects.delete(object);await assert.rejects(f.instance.verifyAuditSnapshot({admission:read,outbox:rows,identities:rows}),/unavailable/);f.archive.objects.set(object,original);
+  const get=f.archive.get;let calls=0;f.archive.get=async name=>{const value=await get(name);if(++calls===2)f.pause();return value;};
+  await assert.rejects(f.instance.assertPendingAudit(proof),/maintenance/);
   f.storage.db.close();
 });
 

@@ -29,6 +29,7 @@ type V2Env = BaseEnv & {
   DELTA_AUTHORITY: {
     recordSchedulerDelta(input: { revision: number; delta: string; admission: SchedulerAdmission }): Promise<{ revision: number; digest: string }>;
     reconcileSchedulerDelta(input: { revision:number; delta:string; previousDigest:string; admission:SchedulerAdmission }): Promise<{revision:number;digest:string}>;
+    verifyAuditSnapshot(input:{admission:SchedulerAdmission;outbox:Array<{id:string;event:string}>;identities:Array<{id:string;event:string}>}):Promise<void>;
     current(): Promise<{ revision: number; digest: string; anchorId: string; restoreAuthorized: false }>;
   };
   MIGRATION_ARCHIVE: R2Bucket;
@@ -533,6 +534,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
         return;
       }
       if (row.phase === 'active' && row.kind === 'scheduler-v2-history-drain') throw new Error('conflict: v2 history drain requires independent quiescence');
+      if (row.phase === 'active' && row.kind === 'scheduler-v2-audit-drain') throw new Error('conflict: v2 audit delivery requires independent quiescence');
       // No mutation or provider call is replayed. Persist the epoch recovered
       // from Operations before retrying the idempotent completion.
       sql.exec("UPDATE v2_scheduler_admission SET epoch = ?, phase = 'finishing' WHERE singleton = 1", status.epoch);
@@ -643,7 +645,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
     return super.claimIssuer(jobId);
   }
 
-  async #readCurrent<T>(read: () => T): Promise<T> {
+  async #readCurrent<T>(read: (admission:SchedulerAdmission) => T | Promise<T>): Promise<T> {
     this.#requireReady();
     if (this.#admissionInFlight) throw new Error('conflict: v2 scheduler admission in flight');
     this.#admissionInFlight = true;
@@ -652,7 +654,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
       admission = await this.#beginAdmission(crypto.randomUUID(), 'scheduler-v2-read');
       try {
         await this.#assertCurrent(admission, input => (this.env as V2Env).V2_OPERATIONS.assertEpoch(input));
-        const value = read();
+        const value = await read(admission);
         await this.#assertCurrent(admission, input => (this.env as V2Env).V2_OPERATIONS.assertEpoch(input));
         await this.#finishAdmission(admission);
         return value;
@@ -673,7 +675,22 @@ export class RotationSchedulerV2 extends RotationScheduler {
   override async ackAudit(_ids: string[]): Promise<void> { throw new Error('conflict: v2 audit drain unavailable'); }
   override async ensureAuditDrain(): Promise<void> { throw new Error('conflict: v2 audit drain unavailable'); }
 
-  override async auditEvents() { return this.#readCurrent(() => this.ctx.storage.sql.exec<{id:string;event:string}>('SELECT id, event FROM audit_outbox ORDER BY rowid LIMIT 100').toArray()); }
+  override async auditEvents() {
+    return this.#readCurrent(async admission=>{
+      const read=()=>{
+        const sql=this.ctx.storage.sql;
+        const compare=(a:{id:string},b:{id:string})=>a.id<b.id?-1:a.id>b.id?1:0;
+        const outbox=sql.exec<{id:string;event:string}>('SELECT id,event FROM audit_outbox LIMIT 33').toArray().sort(compare);
+        const identities=sql.exec<{id:string;event:string}>('SELECT id,event FROM audit_identities LIMIT 33').toArray().sort(compare);
+        if(outbox.length>32 || identities.length>32) throw new Error('conflict: v2 audit state exceeds bound');
+        return {outbox,identities};
+      };
+      const before=read();
+      await (this.env as V2Env).DELTA_AUTHORITY.verifyAuditSnapshot({admission,...before});
+      if(JSON.stringify(read())!==JSON.stringify(before)) throw new Error('conflict: v2 audit state changed');
+      return before.outbox;
+    });
+  }
   override async getSchedule(path: string) {
     return this.#readCurrent(() => {
       const row = this.ctx.storage.sql.exec<{config:string;next_due:number}>('SELECT config,next_due FROM schedules WHERE path = ?',path).toArray()[0];

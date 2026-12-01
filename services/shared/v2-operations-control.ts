@@ -18,7 +18,7 @@ const VAULT_OWNER = 'vault-v2';
 const VAULT_KIND = 'vault-v2-mutation';
 const ISSUER_KIND = 'issuer-v2-dispatch';
 const SCHEDULER_KINDS = new Set(['scheduler-configure', 'scheduler-activate', 'scheduler-acknowledge', 'scheduler-disable', 'scheduler-start', 'scheduler-quarantine',
-  'scheduler-v2-read', 'scheduler-beginQuarantine', 'scheduler-enrollLegacy', 'scheduler-claimIssuer', 'scheduler-setState', 'scheduler-ackAudit', 'scheduler-ensureAuditDrain', 'scheduler-v2-history-drain']);
+  'scheduler-v2-read', 'scheduler-beginQuarantine', 'scheduler-enrollLegacy', 'scheduler-claimIssuer', 'scheduler-setState', 'scheduler-ackAudit', 'scheduler-ensureAuditDrain', 'scheduler-v2-history-drain', 'scheduler-v2-audit-drain']);
 const ownerKindValid = (owner: string | undefined, kind: string | undefined): boolean =>
   (owner === OWNER && !!kind && SCHEDULER_KINDS.has(kind)) || (owner === ISSUER_OWNER && kind === ISSUER_KIND) || (owner === VAULT_OWNER && kind === VAULT_KIND);
 const capabilityPattern = /^cap:v1:[0-9a-f]{64}$/;
@@ -374,6 +374,14 @@ export class V2OperationsControl {
   finishIssuer(input: SchedulerAdmission): Promise<void> { return this.finish(ISSUER_OWNER, input); }
   async assertHistory(input: SchedulerAdmission): Promise<void> {
     if (!input || input.kind !== 'scheduler-v2-history-drain') fail('history admission unavailable');
+    await this.assertScheduler(input);
+  }
+  async assertAuditRead(input: SchedulerAdmission): Promise<void> {
+    if (!input || input.kind !== 'scheduler-v2-read') fail('audit read admission unavailable');
+    await this.assertScheduler(input);
+  }
+  async assertAuditDelivery(input: SchedulerAdmission): Promise<void> {
+    if (!input || input.kind !== 'scheduler-v2-audit-drain') fail('audit delivery admission unavailable');
     await this.assertScheduler(input);
   }
   private async finish(owner: string, input: SchedulerAdmission): Promise<void> {

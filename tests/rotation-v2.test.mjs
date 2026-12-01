@@ -527,7 +527,7 @@ test('real Scheduler and authority retain and verify authenticated audit rows',a
  const storage={sql:{exec(query,...args){const stmt=db.prepare(query),rows=stmt.columns().length?stmt.all(...args):(stmt.run(...args),[]);return {toArray:()=>rows};}},transactionSync(fn){db.exec('BEGIN');try{const value=fn();db.exec('COMMIT');return value;}catch(e){db.exec('ROLLBACK');throw e;}}};
  const archive={async get(k){const body=objects.get(k);return body===undefined?null:{size:Buffer.byteLength(body),text:async()=>body};},async head(k){return objects.has(k)?{}:null;},async put(k,body){if(objects.has(k))return null;objects.set(k,body);return {};},async list({prefix,limit}){const keys=[...objects.keys()].filter(k=>k.startsWith(prefix)).sort();return {objects:keys.slice(0,limit).map(key=>({key})),truncated:keys.length>limit};}};
  const expected={...baseId,anchorId:'anchor-one',anchorKeyId:'anchor-key',anchorPublicKey:f.evidence.anchorPublic,receiptKeyId:'receipt-key',receiptPublicKey:f.evidence.receiptPublic,historyKey:key};
- const gate={async assertHistory(a){if(a.kind!=='scheduler-v2-history-drain')throw Error('wrong admission');},async assertHistoryReconcile(){}};
+ const gate={async assertHistory(a){if(a.kind!=='scheduler-v2-history-drain')throw Error('wrong admission');},async assertHistoryReconcile(){},async assertAuditRead(a){if(a.kind!=='scheduler-v2-read')throw Error('wrong admission');},async assertAuditDelivery(a){if(a.kind!=='scheduler-v2-audit-drain')throw Error('wrong admission');}};
  const authority=new V2HistoryAuthority(storage,archive,expected,gate);
  try {
   const boot=await authority.bootstrap(f.evidence);assert.equal(boot.digest,f.evidence.genesis);
@@ -536,10 +536,19 @@ test('real Scheduler and authority retain and verify authenticated audit rows',a
   assert.equal((await authority.current()).revision,3);
   assert.equal(f.db.prepare('SELECT count(*) n FROM audit_identities').get().n,1);
   assert.equal(f.db.prepare('SELECT count(*) n FROM audit_outbox').get().n,1);
+  assert.equal((await f.scheduler.auditEvents()).length,1);
+  // SQLite BINARY and JS order supplementary and private-use Unicode differently.
+  await f.scheduler.configure({...config,path:'access/unicode-one',serviceTokenId:'a'.repeat(36)},'\ue000');
+  await f.scheduler.configure({...config,path:'access/unicode-two',serviceTokenId:'c'.repeat(36)},'\u{10000}');
+  const audit=await f.scheduler.auditEvents();
+  assert.equal(audit.length,3);
+  assert.deepEqual(audit.map(row=>row.id),audit.map(row=>row.id).sort());
   await f.scheduler.verifyFencedRestore({id:f.id});assert.equal(f.recorded(),1);
   const entry=f.db.prepare('SELECT id,event FROM audit_outbox').get();
   f.db.exec('UPDATE v2_scheduler_control SET ready=0');f.db.prepare('UPDATE audit_outbox SET event=? WHERE id=?').run('{}',entry.id);f.db.exec('UPDATE v2_scheduler_control SET ready=1');
   await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/rows differ/);
+  await assert.rejects(f.scheduler.auditEvents(),/audit state differs/);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM v2_scheduler_admission').get().n,0);
  } finally {db.close();f.db.close();}
 });
 

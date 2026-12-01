@@ -15,6 +15,8 @@ export class AuthorityState extends DurableObject<Env> {
   bootstrap(input: { anchor: string; receipt: string }) { return this.#authority.bootstrap(input); }
   recordSchedulerDelta(input: { revision: number; delta: string; admission: Admission }) { return this.#authority.recordSchedulerDelta(input); }
   reconcileSchedulerDelta(input: { revision:number; delta:string; previousDigest:string; admission:Admission }) { return this.#authority.reconcileSchedulerDelta(input); }
+  verifyAuditSnapshot(input:{admission:Admission;outbox:Array<{id:string;event:string}>;identities:Array<{id:string;event:string}>}) {return this.#authority.verifyAuditSnapshot(input);}
+  assertPendingAudit(input:{admission:Admission;id:string;event:string;expectedRevision:number;expectedDigest:string}) {return this.#authority.assertPendingAudit(input);}
   current() { return this.#authority.current(); }
 }
 /** Private Scheduler binding; cannot bootstrap or bypass the control admission. */
@@ -22,7 +24,12 @@ export class V2HistoryRecorder extends WorkerEntrypoint<Env> {
   #state() { return this.env.AUTHORITY.getByName('authority'); }
   recordSchedulerDelta(input: { revision: number; delta: string; admission: Admission }) { return this.#state().recordSchedulerDelta(input); }
   reconcileSchedulerDelta(input: { revision:number; delta:string; previousDigest:string; admission:Admission }) { return this.#state().reconcileSchedulerDelta(input); }
+  verifyAuditSnapshot(input:{admission:Admission;outbox:Array<{id:string;event:string}>;identities:Array<{id:string;event:string}>}) {return this.#state().verifyAuditSnapshot(input);}
   current() { return this.#state().current(); }
+}
+/** Read-only capability for an audit writer; it cannot record Scheduler history. */
+export class V2AuditPendingProof extends WorkerEntrypoint<Env> {
+  assertPendingAudit(input:{admission:Admission;id:string;event:string;expectedRevision:number;expectedDigest:string}) {return this.env.AUTHORITY.getByName('authority').assertPendingAudit(input);}
 }
 /** Isolated bootstrap capability; this is not migration activation. */
 export class V2HistoryAuthorityAdmin extends WorkerEntrypoint<Env> {

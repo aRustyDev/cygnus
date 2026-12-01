@@ -18,7 +18,7 @@ export interface AuthorityArchive {
 }
 type Admission = { id: string; epoch: number; kind: string; capability: string };
 type AdmissionVerifier = { id: string; epoch: number; kind: string; verifier: string };
-export interface AuthorityControl { assertHistory(input: Admission): Promise<void>; assertHistoryReconcile(input: Admission): Promise<void> }
+export interface AuthorityControl { assertHistory(input: Admission): Promise<void>; assertHistoryReconcile(input: Admission): Promise<void>; assertAuditRead(input:Admission):Promise<void>; assertAuditDelivery(input:Admission):Promise<void> }
 type State = { source: string; target: string; migration: string; anchor: string; anchorEvidence: string; receiptEvidence: string; base: number; baseTag: string; revision: number; head: string; lastBody: string; pending: string | null; pendingRevision: number | null; pendingAdmission: AdmissionVerifier | null; lastAdmission?: AdmissionVerifier | null };
 export interface AuthorityConfig extends ExpectedMigrationEvidence {}
 
@@ -115,13 +115,13 @@ export class V2HistoryAuthority {
 
   // A v3 append is permitted only on a fully authenticated v3-from-genesis
   // chain. Looking only at the latest event would miss a legacy mixed prefix.
-  private async assertAuditChain(state:State,candidate:string):Promise<void> {
+  private async scanAuditChain(state:State,candidate?:string):Promise<Array<{id:string;event:string}>> {
     const count=state.revision-state.base;
-    if(!Number.isSafeInteger(count) || count<0 || count>=32 || state.base>16 || state.revision+6>40) fail('audit history exceeds restorable bound');
+    if(!Number.isSafeInteger(count) || count<0 || count>32 || state.base>16 || state.revision+5>40 || (candidate!==undefined && (count>=32 || state.revision+6>40))) fail('audit history exceeds restorable bound');
     let previous=await mac(this.config.historyKey,[DOMAIN,'genesis',state.source,state.target,state.migration,state.anchor,state.base,state.baseTag,state.anchorEvidence,state.receiptEvidence]);
     const genesis=JSON.stringify([DOMAIN,'genesis',state.source,state.target,state.migration,state.anchor,state.base,state.baseTag,previous]);
     if(!await this.readExact(this.key(0),genesis)) fail('audit genesis unavailable or differs');
-    const identities=new Set<string>();
+    const identities=new Map<string,string>();let totalBytes=0;
     for(let sequence=1;sequence<=count;sequence++) {
       const item=await this.archive.get(this.key(sequence));
       if(!item || !Number.isSafeInteger(item.size) || item.size<1 || item.size>MAX_DELTA+4096) fail('audit history unavailable');
@@ -131,15 +131,49 @@ export class V2HistoryAuthority {
       if(!Array.isArray(event) || event.length!==11 || JSON.stringify(event)!==body || event[0]!==DOMAIN || event[1]!==state.source || event[2]!==state.target || event[3]!==state.migration || event[4]!==state.anchor || event[5]!==state.base || event[6]!==state.baseTag || event[7]!==revision || event[8]!==previous || typeof event[9]!=='string' || typeof event[10]!=='string') fail('audit history differs');
       validateSchedulerDelta(event[9],revision);
       if((JSON.parse(event[9]) as {format:string}).format!=='cygnus-scheduler-delta-v3' || !await verifyMac(this.config.historyKey,event.slice(0,10),event[10])) fail('legacy or unauthenticated audit history');
-      const changes=(JSON.parse(event[9]) as {changes:Array<{table:string;key:string}>}).changes,identity=changes.find(change=>change.table==='audit_identities');
-      if(!identity || identities.has(identity.key)) fail('audit identity reused');identities.add(identity.key);
+      const changes=(JSON.parse(event[9]) as {changes:Array<{table:string;key:string;row:{event:string}|null}>}).changes,identity=changes.find(change=>change.table==='audit_identities');
+      if(!identity || !identity.row || typeof identity.row.event!=='string' || identities.has(identity.key)) fail('audit identity reused');
+      if((totalBytes+=bytes(identity.key)+bytes(identity.row.event))>MAX_DELTA) fail('audit history exceeds bound');
+      identities.set(identity.key,identity.row.event);
       previous=event[10];
     }
-    const proposed=(JSON.parse(candidate) as {changes:Array<{table:string;key:string}>}).changes.find(change=>change.table==='audit_identities');
-    if(!proposed || identities.has(proposed.key)) fail('audit identity reused');
+    if(candidate!==undefined) {
+      const proposed=(JSON.parse(candidate) as {changes:Array<{table:string;key:string}>}).changes.find(change=>change.table==='audit_identities');
+      if(!proposed || identities.has(proposed.key)) fail('audit identity reused');
+    }
     if(previous!==state.head) fail('audit history differs');
     this.same(state);
-    return;
+    return [...identities].map(([id,event])=>({id,event})).sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
+  }
+
+  /** Compare both complete local audit tables with independently archived v3 history. */
+  async verifyAuditSnapshot(input:{admission:Admission;outbox:Array<{id:string;event:string}>;identities:Array<{id:string;event:string}>}):Promise<void> {
+    if(!input || !input.admission || input.admission.kind!=='scheduler-v2-read' || !Array.isArray(input.outbox) || !Array.isArray(input.identities) || input.outbox.length>32 || input.identities.length>32) fail('invalid audit observation');
+    const check=(rows:Array<{id:string;event:string}>)=>{
+      let size=0,previous='';
+      for(const row of rows) {
+        if(!row || Object.keys(row).sort().join(',')!=='event,id' || typeof row.id!=='string' || !row.id || row.id.length>512 || typeof row.event!=='string' || row.event.length>MAX_DELTA || (previous && row.id<=previous) || (size+=bytes(row.id)+bytes(row.event))>MAX_DELTA) fail('invalid audit observation');
+        previous=row.id;
+      }
+    };
+    check(input.outbox);check(input.identities);
+    await this.control.assertAuditRead(input.admission);
+    const state=this.state();if(!state || state.pending!==null) fail('audit history unavailable');
+    await this.stable(state);
+    const expected=await this.scanAuditChain(state);
+    if(JSON.stringify(input.outbox)!==JSON.stringify(expected) || JSON.stringify(input.identities)!==JSON.stringify(expected)) fail('audit state differs');
+    await this.control.assertAuditRead(input.admission);await this.stable(state);this.same(state);
+  }
+
+  /** Private audit-writer proof for one exact pending v3 event and held epoch. */
+  async assertPendingAudit(input:{admission:Admission;id:string;event:string;expectedRevision:number;expectedDigest:string}):Promise<void> {
+    if(!input || input.admission?.kind!=='scheduler-v2-audit-drain' || typeof input.id!=='string' || !input.id || input.id.length>512 || typeof input.event!=='string' || !input.event || input.event.length>MAX_DELTA || bytes(input.event)>MAX_DELTA || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision<1 || typeof input.expectedDigest!=='string' || !tagPattern.test(input.expectedDigest)) fail('invalid pending audit proof');
+    await this.control.assertAuditDelivery(input.admission);
+    const state=this.state();if(!state || state.pending!==null || state.revision!==input.expectedRevision || state.head!==input.expectedDigest) fail('audit head differs');
+    await this.stable(state);
+    const expected=await this.scanAuditChain(state);
+    if(!expected.some(row=>row.id===input.id && row.event===input.event)) fail('pending audit event differs');
+    await this.control.assertAuditDelivery(input.admission);await this.stable(state);this.same(state);
   }
 
   /** Bootstrap from externally pinned, separately authenticated evidence. */
@@ -211,7 +245,7 @@ export class V2HistoryAuthority {
     // new unauthenticated-audit delta would make v3 restoration ambiguous.
     if ((JSON.parse(input.delta) as {format:string}).format!=='cygnus-scheduler-delta-v3') fail('legacy audit delta cannot be appended');
     if (input.revision !== state.revision + 1 || !Number.isSafeInteger(input.revision)) fail('revision is not consecutive');
-    await this.assertAuditChain(state,input.delta);
+    await this.scanAuditChain(state,input.delta);
     if (state.pending === null) {
       await this.stable(state);
       const before = state;
