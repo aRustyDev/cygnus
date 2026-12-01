@@ -8,7 +8,7 @@ type OperationsState = { epoch: number; maintenance: boolean; outstanding: numbe
 type OperationsLease = { id: string; epoch: number; revision: number; digest: string; anchorId: string };
 type AuthorityState = { revision: number; digest: string; anchorId: string; restoreAuthorized: false };
 type FrozenClaim = { rootId: string; claimId: string; operationId: string; target: string; generation: number; epoch: number; restored: string; undo: string; operationsEpoch: number; operationsRevision: number; operationsDigest: string; anchorId: string };
-type Restore = { id: string; rootId: string; target: string; selected: string; phase: Phase; before: string | null;
+type Restore = { schedulerObjectId?: string; id: string; rootId: string; target: string; selected: string; phase: Phase; before: string | null;
   gateGeneration: number | null; gateEpoch: number | null; operationsEpoch: number | null; operationsRevision: number | null; operationsDigest: string | null; operationsAnchorId: string | null;
   baseline: string | null; undo: string | null; restored: string | null; undoOf: string | null; release: FrozenClaim | null };
 interface Env {
@@ -57,7 +57,8 @@ export class RestoreCoordinator extends DurableObject<Env> {
     const phases = ['preparing','captured','ready','dispatching','claimed','baseline_recorded','scheduling','undo_recorded','verified','release_frozen'];
     const needsBaseline = ['baseline_recorded','scheduling','undo_recorded','verified','release_frozen'].includes(value?.phase);
     const needsUndo = ['undo_recorded','verified','release_frozen'].includes(value?.phase);
-    if (!value || typeof value !== 'object' || Object.keys(value).sort().join(',') !== 'baseline,before,gateEpoch,gateGeneration,id,operationsAnchorId,operationsDigest,operationsEpoch,operationsRevision,phase,release,restored,rootId,selected,target,undo,undoOf' ||
+    if (!value || typeof value !== 'object' || !['baseline,before,gateEpoch,gateGeneration,id,operationsAnchorId,operationsDigest,operationsEpoch,operationsRevision,phase,release,restored,rootId,selected,target,undo,undoOf','baseline,before,gateEpoch,gateGeneration,id,operationsAnchorId,operationsDigest,operationsEpoch,operationsRevision,phase,release,restored,rootId,schedulerObjectId,selected,target,undo,undoOf'].includes(Object.keys(value).sort().join(',')) ||
+        (value.schedulerObjectId !== undefined && (typeof value.schedulerObjectId !== 'string' || !/^[0-9a-f]{64}$/.test(value.schedulerObjectId))) ||
         !uuid(value.id) || value.id !== id || !uuid(value.rootId) || !/^[0-9a-f]{32}$/.test(value.target) || value.target !== this.env.TARGET_NAMESPACE || !bookmark(value.selected) || !phases.includes(value.phase) ||
         (value.undoOf === null ? value.rootId !== value.id : !uuid(value.undoOf) || value.undoOf === value.id || value.rootId === value.id) ||
         (value.phase === 'preparing' ? value.before !== null || value.gateGeneration !== null || value.gateEpoch !== null || value.operationsEpoch !== null || value.operationsRevision !== null || value.operationsDigest !== null || value.operationsAnchorId !== null :
@@ -213,15 +214,19 @@ export class RestoreCoordinator extends DurableObject<Env> {
   }
 
   // Called only by the private Scheduler recovery binding.
-  async consumeRestore(input: { id: string }): Promise<{ bookmark: string }> {
+  async consumeRestore(input: { id: string; schedulerObjectId: string }): Promise<{ bookmark: string }> {
     input=structuredClone(input);
     const state = this.#active();
     if (!input || !state || state.id !== input.id || state.phase !== 'dispatching') throw new Error('restore permit unavailable');
     if (!this.#independentVerifierAvailable()) throw new Error('conflict: independent restore verifier unavailable');
+    const schedulerObjectId=input.schedulerObjectId;this.#assertSchedulerIdentity(schedulerObjectId);
+    if(state.schedulerObjectId !== undefined && state.schedulerObjectId !== schedulerObjectId) throw new Error('conflict: restore scheduler identity changed');
     await this.#held(state);
+    this.#assertSchedulerIdentity(schedulerObjectId);
     await this.#journal().consumePermit(this.#capture(state));
     await this.#held(state);
-    this.#cas(state, { ...state, phase: 'claimed' });
+    this.#assertSchedulerIdentity(schedulerObjectId);
+    this.#cas(state, { ...state, phase: 'claimed', schedulerObjectId });
     return { bookmark: state.selected };
   }
   async recordRestoreBaseline(input: { id: string; bookmark: string }): Promise<void> {
@@ -244,12 +249,17 @@ export class RestoreCoordinator extends DurableObject<Env> {
     await this.#held(state);
     this.#cas(state, { ...state, phase: 'undo_recorded', undo: input.bookmark });
   }
+  #assertSchedulerIdentity(actual:string):void {
+    if(typeof actual!=='string'||!/^[0-9a-f]{64}$/.test(actual)||actual!==this.env.EXPECTED_SCHEDULER_OBJECT_ID) throw new Error('conflict: restore scheduler identity differs');
+  }
   /** Issue a second one-shot permit after the Scheduler marker and baseline are durable. */
-  async consumeScheduling(input:{id:string}):Promise<{bookmark:string;baseline:string}> {
+  async consumeScheduling(input:{id:string;schedulerObjectId:string}):Promise<{bookmark:string;baseline:string}> {
     input=structuredClone(input);const state=this.#active();
     if(!input||!state||state.id!==input.id||state.phase!=='baseline_recorded'||!state.baseline) throw new Error('restore scheduling permit unavailable');
     if(!this.#independentVerifierAvailable()) throw new Error('conflict: independent restore verifier unavailable');
-    await this.#held(state);await this.#journal().consumeScheduling(this.#capture(state),state.baseline);await this.#held(state);
+    const schedulerObjectId=input.schedulerObjectId;this.#assertSchedulerIdentity(schedulerObjectId);
+    if(state.schedulerObjectId!==schedulerObjectId) throw new Error('conflict: restore scheduler identity changed');
+    await this.#held(state);this.#assertSchedulerIdentity(schedulerObjectId);await this.#journal().consumeScheduling(this.#capture(state),state.baseline);await this.#held(state);this.#assertSchedulerIdentity(schedulerObjectId);
     this.#cas(state,{...state,phase:'scheduling'});return {bookmark:state.selected,baseline:state.baseline};
   }
   /** Accept only an undo response for the exact independently consumed schedule. */
@@ -477,8 +487,8 @@ export class RestoreAdmin extends WorkerEntrypoint<Env> {
 /** Only the v2 Scheduler recovery entrypoint should bind this capability. */
 export class SchedulerRestoreControl extends WorkerEntrypoint<Env> {
   #state() { return this.env.RESTORE.getByName('restore'); }
-  consumeRestore(input: { id: string }) { return this.#state().consumeRestore(input); }
-  consumeScheduling(input:{id:string}) {return this.#state().consumeScheduling(input);}
+  consumeRestore(input: { id: string; schedulerObjectId: string }) { return this.#state().consumeRestore(input); }
+  consumeScheduling(input:{id:string;schedulerObjectId:string}) {return this.#state().consumeScheduling(input);}
   recordScheduledUndo(input:{id:string;bookmark:string}) {return this.#state().recordScheduledUndo(input);}
   recordRestoreBaseline(input: { id: string; bookmark: string }) { return this.#state().recordRestoreBaseline(input); }
   recordRestoreUndo(input: { id: string; bookmark: string }) { return this.#state().recordRestoreUndo(input); }

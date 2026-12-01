@@ -56,7 +56,7 @@ function fixture({real=false}={}) {
       async assertRestore({ id, epoch }) { if (!ops.maintenance || ops.outstanding || !opsLease || opsLease.id !== id || opsLease.epoch !== epoch) throw new Error('ops lease unavailable'); return { ...opsLease }; } },
     OPERATIONS_AUTHORITY: { async current() { return { ...authority }; } },
     SCHEDULER: { async observeRestoreIdentity(){return 'a'.repeat(64);}, async currentBookmark() { return String(mark).padStart(4, '0'); }, async applyRestore({ id }) {
-      calls++; await state.consumeRestore({ id }); mark++; await state.recordRestoreBaseline({ id, bookmark: String(mark).padStart(4, '0') });
+      calls++; await state.consumeRestore({id,schedulerObjectId:'a'.repeat(64)}); mark++; await state.recordRestoreBaseline({ id, bookmark: String(mark).padStart(4, '0') });
       pitrCalls++; mark++; await state.recordRestoreUndo({ id, bookmark: String(mark).padStart(4, '0') }); mark++; throw new Error('scheduled abort');
     }, async verifyRestore({ id }) { await state.authorizeRestoreVerification({ id }); await state.recordRestoreVerified({ id, bookmark: String(mark).padStart(4, '0') }); } } };
   const state = new (real ? rawExports.RestoreCoordinator : SyntheticVerifiedCoordinator)({ storage }, env);
@@ -104,7 +104,7 @@ test('real coordinator refuses old ready and delayed PITR dispatch',async()=>{
   assert.equal(f.calls(),0);assert.equal(state.status({id}).phase,'ready');
   const row=JSON.parse(f.db.prepare('SELECT record FROM v2_restore_ops WHERE id=?').get(id).record);
   f.db.prepare('UPDATE v2_restore_ops SET record=? WHERE id=?').run(JSON.stringify({...row,phase:'dispatching'}),id);
-  await assert.rejects(state.consumeRestore({id}),/independent restore verifier unavailable/);
+  await assert.rejects(state.consumeRestore({id,schedulerObjectId:'a'.repeat(64)}),/independent restore verifier unavailable/);
   assert.equal(state.status({id}).phase,'dispatching');assert.equal(f.calls(),0);assert.equal(f.lease().state,'held');
   await assert.rejects(state.recordRestoreVerified({id,bookmark:'0013'}),/independent restore verification receipt required/);
  } finally {f.db.close();}
@@ -200,7 +200,7 @@ test('unknown dispatch cannot be repeated, even after restart', async () => {
     const f = fixture();
     try {
       await f.state.prepare({ id, target, bookmark: '0001' });
-      f.env.SCHEDULER.applyRestore = async ({ id }) => { if (claim) await f.state.consumeRestore({ id }); throw new Error('timeout'); };
+      f.env.SCHEDULER.applyRestore = async ({ id }) => { if (claim) await f.state.consumeRestore({id,schedulerObjectId:'a'.repeat(64)}); throw new Error('timeout'); };
       await assert.rejects(f.state.dispatch({ id }), /outcome unknown/);
       assert.equal(f.state.status({ id }).phase, claim ? 'claimed' : 'dispatching');
       const restarted = new RestoreCoordinator({ storage: f.storage }, f.env);
@@ -215,7 +215,7 @@ test('lost exact undo receipt after PITR scheduling stays fenced across restart'
   try {
     await f.state.prepare({ id, target, bookmark: '0001' });
     f.env.SCHEDULER.applyRestore = async ({ id }) => {
-      await f.state.consumeRestore({ id });
+      await f.state.consumeRestore({id,schedulerObjectId:'a'.repeat(64)});
       await f.state.recordRestoreBaseline({ id, bookmark: '0011' });
       // Simulate scheduling PITR but losing the exact undo before it can be journaled.
       throw new Error('lost undo before independent record');
@@ -278,13 +278,13 @@ test('Scheduler permit is consumed once across a stale coordinator rollback',asy
   let dispatching;
   f.env.SCHEDULER.applyRestore=async({id})=>{
    dispatching=f.db.prepare('SELECT record FROM v2_restore_ops WHERE id=?').get(id).record;
-   const permit=await f.state.consumeRestore({id});assert.equal(permit.bookmark,'0001');
+   const permit=await f.state.consumeRestore({id,schedulerObjectId:'a'.repeat(64)});assert.equal(permit.bookmark,'0001');
    throw Error('lost scheduling response');
   };
   await assert.rejects(f.state.dispatch({id}),/outcome unknown/);
   f.db.prepare('UPDATE v2_restore_ops SET record=? WHERE id=?').run(dispatching,id);
   const stale=new RestoreCoordinator({storage:f.storage},f.env);
-  await assert.rejects(stale.consumeRestore({id}),/PITR evidence unavailable/);
+  await assert.rejects(stale.consumeRestore({id,schedulerObjectId:'a'.repeat(64)}),/PITR evidence unavailable/);
   assert.equal(stale.status({id}).phase,'dispatching');
   assert.equal(f.lease().state,'held');
  } finally {f.db.close();}
@@ -297,10 +297,10 @@ test('lost permit acknowledgement remains fenced and concurrent consumers cannot
    await f.state.prepare({id,target,bookmark:'0001'});
    f.env.SCHEDULER.applyRestore=async({id})=>{
     if(lost) {
-     f.loseConsume();await assert.rejects(f.state.consumeRestore({id}),/PITR evidence unavailable/);
-     await assert.rejects(f.state.consumeRestore({id}),/PITR evidence unavailable/);
+     f.loseConsume();await assert.rejects(f.state.consumeRestore({id,schedulerObjectId:'a'.repeat(64)}),/PITR evidence unavailable/);
+     await assert.rejects(f.state.consumeRestore({id,schedulerObjectId:'a'.repeat(64)}),/PITR evidence unavailable/);
     } else {
-     const results=await Promise.allSettled([f.state.consumeRestore({id}),f.state.consumeRestore({id})]);
+     const results=await Promise.allSettled([f.state.consumeRestore({id,schedulerObjectId:'a'.repeat(64)}),f.state.consumeRestore({id,schedulerObjectId:'a'.repeat(64)})]);
      assert.equal(results.filter(x=>x.status==='fulfilled').length,1);
     }
     throw Error('no further provider call');
@@ -336,7 +336,7 @@ test('lost Scheduler acknowledgement after independently recorded undo never res
     await f.state.prepare({ id, target, bookmark: '0001' });
     let calls = 0;
     f.env.SCHEDULER.applyRestore = async ({ id }) => {
-      calls++; await f.state.consumeRestore({ id }); await f.state.recordRestoreBaseline({ id, bookmark: '0011' });
+      calls++; await f.state.consumeRestore({id,schedulerObjectId:'a'.repeat(64)}); await f.state.recordRestoreBaseline({ id, bookmark: '0011' });
       await f.state.recordRestoreUndo({ id, bookmark: '0012' }); throw new Error('abort or lost response');
     };
     assert.deepEqual(await f.state.dispatch({ id }), { scheduled: true, outcome: 'unknown' });
@@ -463,7 +463,7 @@ test('restore callbacks retain the validated bookmarks across delayed fence chec
   await f.state.prepare({id,target,bookmark:'0001'});
   let initial, undo;
   f.env.SCHEDULER.applyRestore=async({id})=>{
-   await f.state.consumeRestore({id});
+   await f.state.consumeRestore({id,schedulerObjectId:'a'.repeat(64)});
    const status=f.env.GATE_ADMIN.status;
    initial={id,bookmark:'0011'};
    f.env.GATE_ADMIN.status=async()=>{initial.bookmark='0012';return status();};
@@ -570,9 +570,9 @@ test('staged PITR arm, marker baseline and scheduling consume distinct durable t
  try {
   await f.state.prepare({id,target,bookmark:'0001'});assert.deepEqual(await f.state.stageDispatch({id}),{armed:true,restoreAuthorized:false,activationAuthorized:false});
   assert.equal(f.calls(),0);assert.equal(f.state.status({id}).phase,'dispatching');
-  assert.deepEqual(await f.state.consumeRestore({id}),{bookmark:'0001'});await f.state.recordRestoreBaseline({id,bookmark:'0011'});
-  assert.deepEqual(await f.state.consumeScheduling({id}),{bookmark:'0001',baseline:'0011'});assert.equal(f.state.status({id}).phase,'scheduling');
-  await assert.rejects(f.state.consumeScheduling({id}),/unavailable/);await f.state.recordScheduledUndo({id,bookmark:'0012'});
+  assert.deepEqual(await f.state.consumeRestore({id,schedulerObjectId:'a'.repeat(64)}),{bookmark:'0001'});await f.state.recordRestoreBaseline({id,bookmark:'0011'});
+  assert.deepEqual(await f.state.consumeScheduling({id,schedulerObjectId:'a'.repeat(64)}),{bookmark:'0001',baseline:'0011'});assert.equal(f.state.status({id}).phase,'scheduling');
+  await assert.rejects(f.state.consumeScheduling({id,schedulerObjectId:'a'.repeat(64)}),/unavailable/);await f.state.recordScheduledUndo({id,bookmark:'0012'});
   assert.equal(f.state.status({id}).phase,'undo_recorded');assert.equal(f.calls(),0);assert.equal(f.lease().state,'held');
  }finally{f.db.close();}
 });
@@ -580,20 +580,20 @@ test('staged PITR arm, marker baseline and scheduling consume distinct durable t
 test('a rolled-back coordinator cannot reissue the one-shot scheduling permit',async()=>{
  const f=fixture();
  try {
-  await f.state.prepare({id,target,bookmark:'0001'});await f.state.stageDispatch({id});await f.state.consumeRestore({id});await f.state.recordRestoreBaseline({id,bookmark:'0011'});
-  const baseline=f.db.prepare('SELECT record FROM v2_restore_ops WHERE id=?').get(id).record;await f.state.consumeScheduling({id});
+  await f.state.prepare({id,target,bookmark:'0001'});await f.state.stageDispatch({id});await f.state.consumeRestore({id,schedulerObjectId:'a'.repeat(64)});await f.state.recordRestoreBaseline({id,bookmark:'0011'});
+  const baseline=f.db.prepare('SELECT record FROM v2_restore_ops WHERE id=?').get(id).record;await f.state.consumeScheduling({id,schedulerObjectId:'a'.repeat(64)});
   f.db.prepare('UPDATE v2_restore_ops SET record=? WHERE id=?').run(baseline,id);
-  await assert.rejects(f.state.consumeScheduling({id}),/PITR evidence unavailable/);assert.equal(f.calls(),0);assert.equal(f.lease().state,'held');
+  await assert.rejects(f.state.consumeScheduling({id,schedulerObjectId:'a'.repeat(64)}),/PITR evidence unavailable/);assert.equal(f.calls(),0);assert.equal(f.lease().state,'held');
  }finally{f.db.close();}
 });
 
 test('lost scheduling acknowledgement cannot authorize a retry or infer a stopped call',async()=>{
  const f=fixture();
  try {
-  await f.state.prepare({id,target,bookmark:'0001'});await f.state.stageDispatch({id});await f.state.consumeRestore({id});await f.state.recordRestoreBaseline({id,bookmark:'0011'});
-  f.loseSchedule();await assert.rejects(f.state.consumeScheduling({id}),/PITR evidence unavailable/);
+  await f.state.prepare({id,target,bookmark:'0001'});await f.state.stageDispatch({id});await f.state.consumeRestore({id,schedulerObjectId:'a'.repeat(64)});await f.state.recordRestoreBaseline({id,bookmark:'0011'});
+  f.loseSchedule();await assert.rejects(f.state.consumeScheduling({id,schedulerObjectId:'a'.repeat(64)}),/PITR evidence unavailable/);
   assert.equal(f.state.status({id}).phase,'baseline_recorded');
-  await assert.rejects(f.state.consumeScheduling({id}),/PITR evidence unavailable/);
+  await assert.rejects(f.state.consumeScheduling({id,schedulerObjectId:'a'.repeat(64)}),/PITR evidence unavailable/);
   await assert.rejects(f.state.reconcileRestoreUndo({id}),/PITR evidence unavailable/);
   assert.equal(f.calls(),0);assert.equal(f.lease().state,'held');
  }finally{f.db.close();}
@@ -612,19 +612,19 @@ test('real coordinator and legacy dispatch remain closed when staged activation 
 test('staged scheduled undo acknowledgement is reconciled only from the exact scheduling journal',async()=>{
  const f=fixture();
  try {
-  await f.state.prepare({id,target,bookmark:'0001'});await f.state.stageDispatch({id});await f.state.consumeRestore({id});await f.state.recordRestoreBaseline({id,bookmark:'0011'});await f.state.consumeScheduling({id});
+  await f.state.prepare({id,target,bookmark:'0001'});await f.state.stageDispatch({id});await f.state.consumeRestore({id,schedulerObjectId:'a'.repeat(64)});await f.state.recordRestoreBaseline({id,bookmark:'0011'});await f.state.consumeScheduling({id,schedulerObjectId:'a'.repeat(64)});
   f.loseUndo();await assert.rejects(f.state.recordScheduledUndo({id,bookmark:'0012'}),/PITR evidence unavailable/);assert.equal(f.state.status({id}).phase,'scheduling');
   const scheduleKey=`v2-pitr-evidence/${id}/scheduling.json`,saved=f.evidence.get(scheduleKey);f.evidence.delete(scheduleKey);
   await assert.rejects(f.state.reconcileRestoreUndo({id}),/PITR evidence unavailable/);assert.equal(f.state.status({id}).phase,'scheduling');f.evidence.set(scheduleKey,saved);
   const restarted=new rawExports.RestoreCoordinator({storage:f.storage},f.env);await restarted.reconcileRestoreUndo({id});
-  assert.equal(restarted.status({id}).phase,'undo_recorded');await assert.rejects(restarted.consumeScheduling({id}),/unavailable/);assert.equal(f.lease().state,'held');
+  assert.equal(restarted.status({id}).phase,'undo_recorded');await assert.rejects(restarted.consumeScheduling({id,schedulerObjectId:'a'.repeat(64)}),/unavailable/);assert.equal(f.lease().state,'held');
  }finally{f.db.close();}
 });
 
 test('pre-schedule legacy undo callbacks and old undo records cannot advance staged PITR',async()=>{
  const f=fixture();
  try {
-  await f.state.prepare({id,target,bookmark:'0001'});await f.state.stageDispatch({id});await f.state.consumeRestore({id});await f.state.recordRestoreBaseline({id,bookmark:'0011'});
+  await f.state.prepare({id,target,bookmark:'0001'});await f.state.stageDispatch({id});await f.state.consumeRestore({id,schedulerObjectId:'a'.repeat(64)});await f.state.recordRestoreBaseline({id,bookmark:'0011'});
   const real=new rawExports.RestoreCoordinator({storage:f.storage},f.env),control=new rawExports.SchedulerRestoreControl({}, {RESTORE:{getByName(){return real;}}});
   await assert.rejects(control.recordRestoreUndo({id,bookmark:'0012'}),/legacy restore undo unavailable/);
   assert.equal(f.evidence.has(`v2-pitr-evidence/${id}/undo.json`),false);
@@ -640,10 +640,29 @@ test('pre-schedule legacy undo callbacks and old undo records cannot advance sta
 test('a retained legacy undo record cannot reconcile a staged baseline without scheduling',async()=>{
  const f=fixture();
  try {
-  await f.state.prepare({id,target,bookmark:'0001'});await f.state.stageDispatch({id});await f.state.consumeRestore({id});await f.state.recordRestoreBaseline({id,bookmark:'0011'});
+  await f.state.prepare({id,target,bookmark:'0001'});await f.state.stageDispatch({id});await f.state.consumeRestore({id,schedulerObjectId:'a'.repeat(64)});await f.state.recordRestoreBaseline({id,bookmark:'0011'});
   const real=new rawExports.RestoreCoordinator({storage:f.storage},f.env),{PitrEvidenceJournal}=await import(evidenceUrl),j=new PitrEvidenceJournal(f.env.PITR_EVIDENCE,f.env.PITR_EVIDENCE_KEY),state=JSON.parse(f.db.prepare('SELECT record FROM v2_restore_ops WHERE id=?').get(id).record);
   const capture={rootId:state.rootId,operationId:state.id,target:state.target,gateGeneration:state.gateGeneration,gateEpoch:state.gateEpoch,selected:state.selected,before:state.before,operationsEpoch:state.operationsEpoch,operationsRevision:state.operationsRevision,operationsDigest:state.operationsDigest,operationsAnchorId:state.operationsAnchorId};
   await j.recordUndo(capture,'0011','0012');await assert.rejects(real.reconcileRestoreUndo({id}),/restore undo reconciliation unavailable/);
   assert.equal(real.status({id}).phase,'baseline_recorded');assert.equal(f.pitrCalls(),0);assert.equal(f.lease().state,'held');
+ }finally{f.db.close();}
+});
+
+test('staged permits bind the actual Scheduler identity and reject pin changes',async()=>{
+ const f=fixture();const good='a'.repeat(64),wrong='b'.repeat(64);
+ try {
+  await f.state.prepare({id,target,bookmark:'0001'});await f.state.stageDispatch({id});
+  await assert.rejects(f.state.consumeRestore({id,schedulerObjectId:wrong}),/scheduler identity differs/);
+  assert.equal(f.state.status({id}).phase,'dispatching');assert.equal(f.evidence.has(`v2-pitr-evidence/${id}/consumed.json`),false);
+  await f.state.consumeRestore({id,schedulerObjectId:good});await f.state.recordRestoreBaseline({id,bookmark:'0011'});
+  f.env.EXPECTED_SCHEDULER_OBJECT_ID=wrong;
+  await assert.rejects(f.state.consumeScheduling({id,schedulerObjectId:good}),/scheduler identity differs/);
+  await assert.rejects(f.state.consumeScheduling({id,schedulerObjectId:wrong}),/scheduler identity changed/);
+  assert.equal(f.state.status({id}).phase,'baseline_recorded');assert.equal(f.evidence.has(`v2-pitr-evidence/${id}/scheduling.json`),false);assert.equal(f.pitrCalls(),0);
+  f.env.EXPECTED_SCHEDULER_OBJECT_ID=good;
+  const status=f.env.GATE_ADMIN.status;let change=true;
+  f.env.GATE_ADMIN.status=async()=>{const result=await status();if(change){change=false;f.env.EXPECTED_SCHEDULER_OBJECT_ID=wrong;}return result;};
+  await assert.rejects(f.state.consumeScheduling({id,schedulerObjectId:good}),/scheduler identity differs/);
+  assert.equal(f.state.status({id}).phase,'baseline_recorded');assert.equal(f.evidence.has(`v2-pitr-evidence/${id}/scheduling.json`),false);assert.equal(f.pitrCalls(),0);
  }finally{f.db.close();}
 });

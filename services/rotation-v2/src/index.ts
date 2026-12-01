@@ -58,10 +58,10 @@ type V2Env = BaseEnv & {
   MIGRATION_ANCHOR_ID: string; MIGRATION_ANCHOR_KEY_ID: string; MIGRATION_ANCHOR_PUBLIC_KEY: string;
   MIGRATION_RECEIPT_KEY_ID: string; MIGRATION_RECEIPT_PUBLIC_KEY: string; MIGRATION_HISTORY_KEY: string;
   RESTORE_CONTROL: {
-    consumeRestore(input: { id: string }): Promise<{ bookmark: string }>;
+    consumeRestore(input: { id: string; schedulerObjectId: string }): Promise<{ bookmark: string }>;
     recordRestoreBaseline(input: { id: string; bookmark: string }): Promise<void>;
     recordRestoreUndo(input: { id: string; bookmark: string }): Promise<void>;
-    consumeScheduling(input:{id:string}):Promise<{bookmark:string;baseline:string}>;
+    consumeScheduling(input:{id:string;schedulerObjectId:string}):Promise<{bookmark:string;baseline:string}>;
     recordScheduledUndo(input:{id:string;bookmark:string}):Promise<void>;
     authorizeRestoreVerification(input: { id: string }): Promise<void>;
     recordRestoreVerified(input: { id: string; bookmark: string }): Promise<void>;
@@ -1096,7 +1096,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
     if (!input || !RESTORE_ID.test(input.id)) throw new Error('invalid v2 restore id');
     if(!this.#legacyNestedRestoreAllowed()) throw new Error('conflict: staged restore dispatch required');
     const control = (this.env as V2Env).RESTORE_CONTROL;
-    const permit = await control.consumeRestore({ id: input.id });
+    const permit = await control.consumeRestore({ id: input.id, schedulerObjectId:this.ctx.id.toString() });
     this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS cygnus_v2_restore_markers (id TEXT PRIMARY KEY)');
     this.ctx.storage.sql.exec('INSERT INTO cygnus_v2_restore_markers (id) VALUES (?)', input.id);
     await this.ctx.storage.sync();
@@ -1112,7 +1112,8 @@ export class RotationSchedulerV2 extends RotationScheduler {
   /** Prepare marker and baseline in a request separate from PITR scheduling. */
   async prepareFencedRestore(input:{id:string}):Promise<{prepared:true;activationAuthorized:false}> {
     input=structuredClone(input);if(!input||!RESTORE_ID.test(input.id))throw new Error('invalid v2 restore id');
-    const control=(this.env as V2Env).RESTORE_CONTROL,permit=await control.consumeRestore({id:input.id});
+    const schedulerObjectId=this.ctx.id.toString(),control=(this.env as V2Env).RESTORE_CONTROL,permit=await control.consumeRestore({id:input.id,schedulerObjectId});
+    if(this.ctx.id.toString()!==schedulerObjectId)throw new Error('conflict: restore scheduler identity changed');
     this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS cygnus_v2_restore_markers (id TEXT PRIMARY KEY)');
     this.ctx.storage.sql.exec('INSERT INTO cygnus_v2_restore_markers (id) VALUES (?)',input.id);await this.ctx.storage.sync();
     const baseline=await this.ctx.storage.getCurrentBookmark();
@@ -1123,9 +1124,9 @@ export class RotationSchedulerV2 extends RotationScheduler {
   /** Consume the independent scheduling permit once, then always abort after a PITR attempt. */
   async scheduleFencedRestore(input:{id:string}):Promise<void> {
     input=structuredClone(input);if(!input||!RESTORE_ID.test(input.id))throw new Error('invalid v2 restore id');
-    const control=(this.env as V2Env).RESTORE_CONTROL,permit=await control.consumeScheduling({id:input.id});
+    const schedulerObjectId=this.ctx.id.toString(),control=(this.env as V2Env).RESTORE_CONTROL,permit=await control.consumeScheduling({id:input.id,schedulerObjectId});
     const marker=()=>this.ctx.storage.sql.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='cygnus_v2_restore_markers'").toArray().length && this.ctx.storage.sql.exec('SELECT id FROM cygnus_v2_restore_markers WHERE id=?',input.id).toArray().length;
-    if(!permit||typeof permit.bookmark!=='string'||!permit.bookmark||typeof permit.baseline!=='string'||!permit.baseline||permit.bookmark>=permit.baseline||!marker()||await this.ctx.storage.getCurrentBookmark()!==permit.baseline||!marker())throw new Error('conflict: restore scheduling prestate changed');
+    if(!permit||typeof permit.bookmark!=='string'||!permit.bookmark||typeof permit.baseline!=='string'||!permit.baseline||permit.bookmark>=permit.baseline||this.ctx.id.toString()!==schedulerObjectId||!marker()||await this.ctx.storage.getCurrentBookmark()!==permit.baseline||this.ctx.id.toString()!==schedulerObjectId||!marker())throw new Error('conflict: restore scheduling prestate changed');
     try {const undo=await this.ctx.storage.onNextSessionRestoreBookmark(permit.bookmark);await control.recordScheduledUndo({id:input.id,bookmark:undo});}
     finally {this.ctx.abort('V2 Scheduler restore scheduled or uncertain; independent fence remains held');}
   }
