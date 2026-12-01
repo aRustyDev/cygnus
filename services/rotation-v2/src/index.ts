@@ -325,6 +325,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
 
   /** Prepare a bounded verified import; this never opens the Scheduler. */
   async bootstrapBegin(input: { anchor: string; receipt: string }): Promise<void> {
+    if (input) input = structuredClone(input);
     if (!input || typeof input.anchor !== 'string' || typeof input.receipt !== 'string') throw new Error('invalid v2 bootstrap');
     const evidence = await verifyMigrationEvidence(input.anchor, input.receipt, this.#evidenceConfig());
     if (evidence.end > MAX_BOOTSTRAP_REVISIONS) throw new Error('conflict: v2 bootstrap history exceeds bound');
@@ -497,6 +498,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
     return result;
   }
   async bootstrapHistoricalJob(input: { jobId: string }) {
+    if (input) input = structuredClone(input);
     const state = this.#bootstrapState();
     if (!state || state.phase !== 'imported' || !input || typeof input.jobId !== 'string') throw new Error('conflict: v2 historical index unavailable');
     await this.#checkBootstrap(state);
@@ -505,11 +507,11 @@ export class RotationSchedulerV2 extends RotationScheduler {
     return result;
   }
   async #lookupBegin(input:{id:string;jobId:string},execute:boolean):Promise<string|null> {
-    if(input) input={...input};
+    try { if(input) input=structuredClone(input); } catch { throw new Error('conflict: historical lookup unavailable'); }
     return await this.#prepareHistoryPage('lookup-begin',async target=>(await target.preflightBeginLookup(input)) ? {action:{kind:'lookup-begin',id:input.id,jobId:input.jobId},run:check=>target.beginLookup(input,check)} : null,execute);
   }
   async #lookupNext(input:{id:string;jobId:string;expectedRevision:number},execute:boolean):Promise<string|null> {
-    if(input) input={...input};
+    try { if(input) input=structuredClone(input); } catch { throw new Error('conflict: historical lookup unavailable'); }
     return await this.#prepareHistoryPage('lookup-next',async target=>{await target.preflightLookupNext(input);return {action:{kind:'lookup-next',id:input.id,jobId:input.jobId,expectedRevision:input.expectedRevision},run:check=>target.lookupNext(input,check)};},execute);
   }
   #legacyIndexMutationAllowed():boolean {return false;}
@@ -518,6 +520,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
   async bootstrapHistoricalLookupBegin(input:{id:string;jobId:string}):Promise<void>{if(!this.#legacyIndexMutationAllowed()) throw new Error('conflict: independent index guard required');await this.#lookupBegin(input,true);}
   async bootstrapHistoricalLookupNext(input:{id:string;jobId:string;expectedRevision:number}):Promise<void>{if(!this.#legacyIndexMutationAllowed()) throw new Error('conflict: independent index guard required');await this.#lookupNext(input,true);}
   async prepareIndexGuard(input:{operation:string;id?:string;jobId?:string;expectedRevision?:number}):Promise<{id:string|null;activationAuthorized:false}> {
+    if (input) input = structuredClone(input);
     if(!input || typeof input.operation!=='string') throw new Error('invalid index guard request');
     const keys=Object.keys(input).sort().join(',');let id:string|null;
     if(input.operation==='history-begin' && keys==='operation') id=await this.#historyBegin(false);
@@ -528,6 +531,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
     return {id,activationAuthorized:false};
   }
   async bootstrapHistoricalLookupStatus(input:{id:string;jobId:string}) {
+    if (input) input = structuredClone(input);
     const state=this.#bootstrapState(); if(!state || state.phase!=='imported') throw new Error('conflict: v2 snapshot import incomplete');
     await this.#checkBootstrap(state); const result=await this.#historicalTarget(state).lookupStatus(input); await this.#checkBootstrap(state); return result;
   }
@@ -576,6 +580,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
   // recorder in the active phase may still have a remote write in flight and
   // stays fenced until an independent quiescence proof exists.
   async reconcileAdmission(restore?: { restoreId: string; restoreEpoch: number }): Promise<void> {
+    if (restore) restore = structuredClone(restore);
     if (this.#admissionInFlight) throw new Error('conflict: v2 scheduler admission in flight');
     this.#admissionInFlight = true;
     try { await this.#reconcileAdmission(restore); }
@@ -672,6 +677,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
   // issuer must retain that admission through provider completion; this method
   // neither claims a job nor activates a gate.
   async assertIssuerHead(admission: SchedulerAdmission): Promise<void> {
+    if (admission) admission = structuredClone(admission);
     this.#requireReady();
     if (!admission || admission.kind !== 'issuer-v2-dispatch' || typeof admission.id !== 'string' ||
         !Number.isSafeInteger(admission.epoch) || admission.epoch < 1 || !/^cap:v1:[0-9a-f]{64}$/.test(admission.capability)) throw new Error('invalid v2 issuer admission');
@@ -684,6 +690,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
   // fencing every reservation mutation under this same issuer admission.
   // No production binding exists until the v1 Vault is coordinated.
   async assertIssuance(input: { admission: SchedulerAdmission; issuance: Issuance }): Promise<void> {
+    if (input) input = structuredClone(input);
     if (!input || !input.issuance || typeof input.issuance !== 'object') throw new Error('invalid v2 issuer request');
     const { admission, issuance } = input;
     const fields = ['jobId','path','accountId','serviceTokenId','probeUrl','previousExpiresAt','refreshSeconds'] as const;
@@ -710,6 +717,14 @@ export class RotationSchedulerV2 extends RotationScheduler {
   // These v1 methods release their admission before a Workflow/provider call.
   // Keep them disabled until the dispatch path can hold an exclusive admission
   // and independently verify the authority through completion.
+  // The inherited methods defer their work until admission completes. Freeze
+  // caller-owned arguments before crossing that first asynchronous boundary.
+  override async configure(...args: Parameters<RotationScheduler['configure']>): ReturnType<RotationScheduler['configure']> { args[0]=structuredClone(args[0]); return super.configure(...args); }
+  override async activate(...args: Parameters<RotationScheduler['activate']>): ReturnType<RotationScheduler['activate']> { args[0]=structuredClone(args[0]); return super.activate(...args); }
+  override async acknowledge(...args: Parameters<RotationScheduler['acknowledge']>): ReturnType<RotationScheduler['acknowledge']> { args[0]=structuredClone(args[0]); return super.acknowledge(...args); }
+  override async disable(...args: Parameters<RotationScheduler['disable']>): ReturnType<RotationScheduler['disable']> { if(args[1]) args[1]=structuredClone(args[1]); return super.disable(...args); }
+  override async enrollLegacy(...args: Parameters<RotationScheduler['enrollLegacy']>): ReturnType<RotationScheduler['enrollLegacy']> { args[0]=structuredClone(args[0]); return super.enrollLegacy(...args); }
+
   override async start(_path: string, _expected?: { accountId: string; serviceTokenId: string }, _requestId?: string): ReturnType<RotationScheduler['start']> { throw new Error('conflict: v2 issuer dispatch unavailable'); }
   override async startDue(_path: string): ReturnType<RotationScheduler['startDue']> { throw new Error('conflict: v2 issuer dispatch unavailable'); }
   override async claimIssuer(_jobId: string): ReturnType<RotationScheduler['claimIssuer']> { throw new Error('conflict: v2 issuer dispatch unavailable'); }
@@ -789,6 +804,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
 
   /** Narrow read-only replacement facts, bound to the current independent head. */
   async replacementEvidence(input: { jobId: string }) {
+    if (input) input = structuredClone(input);
     if (!input || !RESTORE_ID.test(input.jobId)) throw new Error('invalid replacement job');
     return this.#readCurrent(() => {
       const sql=this.ctx.storage.sql;
@@ -1001,6 +1017,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
   override async resolveHistoryRebase(_input: { id: string; epoch: number; requestId: string }): Promise<{ resolved: boolean; reason?: string }> { throw new Error('conflict: v2 requires independent history recovery'); }
 
   async applyFencedRestore(input: { id: string }): Promise<void> {
+    if (input) input = structuredClone(input);
     if (!input || !RESTORE_ID.test(input.id)) throw new Error('invalid v2 restore id');
     const control = (this.env as V2Env).RESTORE_CONTROL;
     const permit = await control.consumeRestore({ id: input.id });
@@ -1168,6 +1185,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
 
   /** Bounded, operation-fenced observation; never a restore or release receipt. */
   async observeRestorePage(input:{id:string;offset:number;commitment:string|null}):Promise<{id:string;objectId:string;revision:number;commitment:string;total:number;offset:number;next:number|null;data:string;restoreAuthorized:false}> {
+    if (input) input = structuredClone(input);
     if(!input || !RESTORE_ID.test(input.id) || !Number.isSafeInteger(input.offset) || input.offset<0 || (input.offset===0 ? input.commitment!==null : typeof input.commitment!=='string' || !DIGEST.test(input.commitment))) throw new Error('invalid restore observation request');
     const control=(this.env as V2Env).RESTORE_CONTROL;
     await control.authorizeRestoreVerification({id:input.id});
@@ -1231,7 +1249,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
 
   /** Operation-bound owner observation; an independent verifier must reconstruct the index. */
   async observeIndexPage(input:{id:string;offset:number;commitment:string|null}):Promise<{id:string;objectId:string;operation:string;commitment:string;total:number;offset:number;next:number|null;data:string;activationAuthorized:false}> {
-    if(input) input={...input};
+    if(input) input=structuredClone(input);
     if(!input || !RESTORE_ID.test(input.id) || !Number.isSafeInteger(input.offset) || input.offset<0 || input.offset%8192!==0 || (input.offset===0 ? input.commitment!==null : typeof input.commitment!=='string' || !DIGEST.test(input.commitment))) throw new Error('invalid index observation request');
     const env=this.env as V2Env;this.#indexObservationKeys();
     if(this.#historyPageInFlight || this.#admissionInFlight) throw new Error('conflict: index observation invocation in flight');
@@ -1252,6 +1270,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
 
   // Identity only: neither an independent state proof nor release authority.
   async observeRestoreIdentity(input: { id: string }): Promise<string> {
+    if (input) input = structuredClone(input);
     if (!input || !RESTORE_ID.test(input.id)) throw new Error('invalid v2 restore id');
     const control = (this.env as V2Env).RESTORE_CONTROL;
     await control.authorizeRestoreVerification(input);
@@ -1261,6 +1280,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
   }
 
   async verifyFencedRestore(input: { id: string }): Promise<void> {
+    if (input) input = structuredClone(input);
     if (!input || !RESTORE_ID.test(input.id)) throw new Error('invalid v2 restore id');
     const control = (this.env as V2Env).RESTORE_CONTROL;
     await control.authorizeRestoreVerification({ id: input.id });
@@ -1294,6 +1314,7 @@ export class SchedulerV2IssuerClaim extends WorkerEntrypoint<V2Env> {
 /** One claim followed by the durable issuer dispatcher; no implicit retry. */
 export class SchedulerV2Issue extends WorkerEntrypoint<V2Env> {
   async issue(input:{jobId:string;version:number}):Promise<{itemId:string;digest:string}> {
+    if (input) input = structuredClone(input);
     if(this.env.V2_ISSUE_ENABLED!=='true' || this.env.V2_CLAIM_ENABLED!=='true') throw new Error('conflict: v2 issuer workflow disabled');
     if(!input || typeof input.jobId!=='string' || !ISSUER_JOB_ID.test(input.jobId) || !Number.isSafeInteger(input.version) || input.version<1) throw new Error('invalid v2 issuer request');
     const job=await this.env.SCHEDULER_V2.getByName('rotation-scheduler').claimIssuerV2(input.jobId);
@@ -1352,7 +1373,7 @@ export default { fetch(): Response { return new Response('Not Found', { status: 
 
 /** Read-only, separately bound replacement observer. */
 export class SchedulerV2ReplacementEvidence extends WorkerEntrypoint<V2Env> {
-  observe(input: {jobId:string}) { if (!input || !this.env.REPLACEMENT_EVIDENCE_JOB_ID || input.jobId!==this.env.REPLACEMENT_EVIDENCE_JOB_ID) throw new Error('forbidden: replacement job differs'); return this.env.SCHEDULER_V2.getByName('rotation-scheduler').replacementEvidence(input); }
+  observe(input: {jobId:string}) { if(input) input=structuredClone(input); if (!input || !this.env.REPLACEMENT_EVIDENCE_JOB_ID || input.jobId!==this.env.REPLACEMENT_EVIDENCE_JOB_ID) throw new Error('forbidden: replacement job differs'); return this.env.SCHEDULER_V2.getByName('rotation-scheduler').replacementEvidence(input); }
 }
 
 /** Read-only bookmark observation; no restore RPCs. */

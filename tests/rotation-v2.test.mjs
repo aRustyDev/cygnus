@@ -1468,3 +1468,90 @@ test('workerd successor history proof uses bounded archive RPCs and rejects alte
   await history.put(f.prefix+'0000000000000000.json','{}');assert.equal((await call('PROOF','verify',{admission,local})).status,409);
  }finally{if(mf)await mf.dispose();f.db.close();}
 });
+
+test('bootstrap snapshots its request before asynchronous verification', async () => {
+  const f = await bootstrapFixture();
+  try {
+    const input = { anchor: f.evidence.anchor, receipt: f.evidence.receipt };
+    const pending = f.scheduler.bootstrapBegin(input);
+    input.anchor = 'changed-after-call';
+    input.receipt = 'changed-after-call';
+    await pending;
+    const stored = JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap WHERE id = 1').get().state);
+    assert.equal(stored.anchor, f.evidence.anchor);
+    assert.equal(stored.receipt, f.evidence.receipt);
+  } finally { f.db.close(); }
+});
+
+test('Scheduler snapshots inherited mutation arguments before acquiring admission', async () => {
+  const f = await readyFixture();
+  try {
+    const original = {...config, path:'access/snapshot', consumers:[{role:'reader',subject:'consumer'}]};
+    const input = structuredClone(original);
+    const pending = f.scheduler.configure(input, 'snapshot-request');
+    input.path = 'access/changed';
+    input.consumers[0].subject = 'changed';
+    await pending;
+    const row = f.db.prepare('SELECT config FROM schedules WHERE path=?').get(original.path);
+    assert.deepEqual(JSON.parse(row.config), original);
+    assert.equal(f.db.prepare('SELECT path FROM schedules WHERE path=?').get('access/changed'), undefined);
+  } finally { f.db.close(); }
+});
+
+test('restore snapshots the same operation id across consume, marker and undo', async () => {
+  const f = await sqlFixture(), id = '11111111-1111-4111-8111-111111111111', other = '22222222-2222-4222-8222-222222222222', ids = [];
+  try {
+    f.env.RESTORE_CONTROL = { async consumeRestore(input) { ids.push(input.id); return {bookmark:'a'}; },
+      async recordRestoreBaseline(input) { ids.push(input.id); }, async recordRestoreUndo(input) { ids.push(input.id); } };
+    const request = {id};
+    const pending = f.scheduler.applyFencedRestore(request);
+    request.id = other;
+    await assert.rejects(pending, /independent fence remains held/);
+    assert.deepEqual(ids, [id,id,id]);
+    assert.deepEqual(f.db.prepare('SELECT id FROM cygnus_v2_restore_markers').all().map(row=>row.id), [id]);
+  } finally { f.db.close(); }
+});
+
+test('replacement observer validates and forwards one snapshot even for accessor input', () => {
+  const id='11111111-1111-4111-8111-111111111111', other='22222222-2222-4222-8222-222222222222';
+  let reads=0, forwarded;
+  const entry=new SchedulerV2ReplacementEvidence({}, {REPLACEMENT_EVIDENCE_JOB_ID:id,SCHEDULER_V2:{getByName(){return {replacementEvidence(input){forwarded=input;}}}}});
+  entry.observe({get jobId(){return ++reads===1 ? id : other;}});
+  assert.equal(reads,1);
+  assert.deepEqual(forwarded,{jobId:id});
+});
+
+test('issuer proof snapshots nested admission and issuance before checking the held epoch', async () => {
+  const f = await readyFixture(), jobId='11111111-1111-4111-8111-111111111111';
+  try {
+    const admission={id:`issuer:${jobId}`,kind:'issuer-v2-dispatch',epoch:1,capability:'cap:v1:'+'1'.repeat(64)};
+    const job={...config,jobId,state:'issuing',issuerEpoch:1,createdAt:1,previousExpiresAt:5000};
+    const issuance={jobId,path:job.path,accountId:job.accountId,serviceTokenId:job.serviceTokenId,probeUrl:job.probeUrl,previousExpiresAt:job.previousExpiresAt,refreshSeconds:job.refreshSeconds,version:42};
+    f.storage.sql.exec('UPDATE v2_scheduler_control SET ready=0');
+    f.storage.sql.exec('INSERT INTO jobs VALUES (?, ?, ?, ?)',jobId,job.path,job.state,JSON.stringify(job));
+    f.storage.sql.exec('UPDATE v2_scheduler_control SET ready=1');
+    f.env.V2_ISSUER_PROOF={async assertEpoch(input){assert.deepEqual(input,admission);}};
+    let observed;
+    f.env.ISSUER_RESERVATION_PROOF={async assertReservation(input){observed=input;}};
+    const request={admission:structuredClone(admission),issuance:structuredClone(issuance)};
+    const pending=f.scheduler.assertIssuance(request);
+    request.admission.epoch=2;
+    request.issuance.version=43;
+    await pending;
+    assert.deepEqual(observed,{admission,path:config.path,operationId:jobId,version:42});
+  } finally {f.db.close();}
+});
+
+test('historical lookup snapshots identifiers before source fence checks', async () => {
+  const f=await importedWithHistory();
+  try {
+    for(let n=0;n<10 && (await f.scheduler.bootstrapHistoryStatus()).phase!=='indexed';n++) await f.scheduler.bootstrapHistoryNext();
+    await f.scheduler.bootstrapHistoricalLookupBegin({id:'lookup-one',jobId:'job-old'});
+    const input={id:'lookup-one',jobId:'job-old'};
+    const pending=f.scheduler.bootstrapHistoricalLookupStatus(input);
+    input.id='lookup-other';
+    input.jobId='job-other';
+    const result=await pending;
+    assert.equal(result.nextRevision,1);
+  } finally { f.db.close(); }
+});
