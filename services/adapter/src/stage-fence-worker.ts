@@ -1,13 +1,20 @@
 import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
 import { StageFence, type BridgeAdmission, type StageInput } from './stage-fence';
 import type { PasswordBridge } from './index';
+import type { Issuance } from '../../v2-issuer/src/index';
 
 type Scope=StageInput;
+type IssuerAdmission=BridgeAdmission & {kind:'issuer-v2-dispatch'};
+type GateProof={gate:{jobId:string;generation:number;epoch:number};signature:string};
+type PreparedRequest={issuance:Issuance;admission:IssuerAdmission;gateProof:GateProof};
 type Env={
   STAGE_FENCE:DurableObjectNamespace<StageFenceState>; BRIDGE:DurableObjectNamespace<PasswordBridge>; ARCHIVE:R2Bucket;
   BRIDGE_NAMESPACE:string; BRIDGE_STATE_KEY:string; STAGE_ENABLED:string; VAULT_INTEGRITY_KEY_FINGERPRINT:string; ISSUER_INTEGRITY_KEY_FINGERPRINT:string; VAULT_STATE_KEY_FINGERPRINT:string;
-  VAULT_CONTROL:{assertEpoch(input:BridgeAdmission):Promise<void>}; ISSUER_CONTROL:{assertEpoch(input:BridgeAdmission):Promise<void>};
+  VAULT_CONTROL:{assertEpoch(input:BridgeAdmission):Promise<void>}; ISSUER_CONTROL:{assertEpoch(input:BridgeAdmission):Promise<void>;assertReconcile(input:BridgeAdmission):Promise<void>};
   VAULT_STAGE_PROOF:{assertStage(input:Scope):Promise<void>}; ISSUER_STAGE_PROOF:{assertStage(input:Scope):Promise<void>};
+  PREPARED_STAGE_ENABLED:string;
+  PREPARED_PERMIT:{assertPrepared(input:PreparedRequest):Promise<void>};
+  ISSUER_GATE_PROOF:{assertConsumed(input:PreparedRequest):Promise<void>};
 };
 const identitySchema='CREATE TABLE v2_bridge_identity (id INTEGER PRIMARY KEY CHECK(id=1), namespace TEXT NOT NULL)';
 const intentSchema='CREATE TABLE v2_bridge_stage_intents (operation_key TEXT PRIMARY KEY, commitment TEXT NOT NULL, admission_verifier TEXT NOT NULL, phase TEXT NOT NULL, item_id TEXT, receipt TEXT)';
@@ -19,6 +26,8 @@ async function identity(id:string):Promise<string>{
 /** Private isolated namespace only. No config binds this prototype. */
 export class StageFenceState extends DurableObject<Env> {
   #fence!:StageFence;
+  #provider!:{stage(input:Omit<StageInput,'admission'>):Promise<{itemId:string}>;readStaged(input:{itemId:string}):Promise<{operationId:string;path:string;version:number;data:Record<string,unknown>}>;find(input:{operationId:string}):Promise<{itemId:string}|null>};
+  #busy=false;
   constructor(ctx:DurableObjectState,env:Env){
     super(ctx,env);
     ctx.blockConcurrencyWhile(async()=>{
@@ -37,12 +46,30 @@ export class StageFenceState extends DurableObject<Env> {
         const response=await env.BRIDGE.getByName('vault').fetch('http://container/'+method,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data)});
         if(!response.ok)throw Error('bridge provider unavailable');return response.json<T>();
       };
-      const gate={assertEpoch:(a:BridgeAdmission)=>a.kind==='vault-v2-mutation'?env.VAULT_CONTROL.assertEpoch(a):a.kind==='issuer-v2-dispatch'?env.ISSUER_CONTROL.assertEpoch(a):Promise.reject(Error('invalid admission')),assertStage:(scope:Scope)=>scope.admission.kind==='vault-v2-mutation'?env.VAULT_STAGE_PROOF.assertStage(scope):scope.admission.kind==='issuer-v2-dispatch'?env.ISSUER_STAGE_PROOF.assertStage(scope):Promise.reject(Error('invalid stage owner'))};
-      this.#fence=new StageFence(ctx.storage,env.ARCHIVE,gate,{stage:input=>call('stage',input),readStaged:input=>call('read-staged',input)},env.BRIDGE_NAMESPACE,env.BRIDGE_STATE_KEY);
+      const gate={assertEpoch:(a:BridgeAdmission)=>a.kind==='vault-v2-mutation'?env.VAULT_CONTROL.assertEpoch(a):a.kind==='issuer-v2-dispatch'?env.ISSUER_CONTROL.assertEpoch(a):Promise.reject(Error('invalid admission')),assertReconcile:(a:BridgeAdmission)=>a.kind==='issuer-v2-dispatch'?env.ISSUER_CONTROL.assertReconcile(a):Promise.reject(Error('invalid admission')),assertStage:(scope:Scope)=>scope.admission.kind==='vault-v2-mutation'?env.VAULT_STAGE_PROOF.assertStage(scope):scope.admission.kind==='issuer-v2-dispatch'?env.ISSUER_STAGE_PROOF.assertStage(scope):Promise.reject(Error('invalid stage owner'))};
+      this.#provider={stage:input=>call('stage',input),readStaged:input=>call('read-staged',input),find:input=>call('find',input)};
+      this.#fence=new StageFence(ctx.storage,env.ARCHIVE,gate,this.#provider,env.BRIDGE_NAMESPACE,env.BRIDGE_STATE_KEY);
     });
   }
-  stage(input:StageInput){if(this.env.STAGE_ENABLED!=='true')throw Error('stage fence disabled');return this.#fence.stage(input);}
-  assertIssuerReceipt(input:Parameters<StageFence['assertIssuerReceipt']>[0]){if(this.env.STAGE_ENABLED!=='true')throw Error('stage fence disabled');return this.#fence.assertIssuerReceipt(input);}
+  async #run<T>(fn:()=>Promise<T>):Promise<T>{if(this.#busy)throw Error('stage fence busy');this.#busy=true;try{return await fn();}finally{this.#busy=false;}}
+  stage(input:StageInput){if(this.env.STAGE_ENABLED!=='true')throw Error('stage fence disabled');return this.#run(()=>this.#fence.stage(input));}
+  assertIssuerReceipt(input:Parameters<StageFence['assertIssuerReceipt']>[0]){if(this.env.STAGE_ENABLED!=='true')throw Error('stage fence disabled');return this.#run(()=>this.#fence.assertIssuerReceipt(input));}
+  observeIssuerStage(input:Parameters<StageFence['observeIssuerStage']>[0]){if(this.env.STAGE_ENABLED!=='true')throw Error('stage fence disabled');return this.#run(()=>this.#fence.observeIssuerStage(input));}
+  /** Only a trusted issuer may pass the provider response over this private RPC. */
+  stagePrepared(input:{request:PreparedRequest;data:{client_id:string;client_secret:string}}):Promise<{itemId:string}>{
+    if(this.env.STAGE_ENABLED!=='true' || this.env.PREPARED_STAGE_ENABLED!=='true')throw Error('prepared stage disabled');
+    return this.#run(async()=>{
+      const captured=structuredClone(input),request=captured?.request,i=request?.issuance,a=request?.admission,data=captured?.data;
+      if(!i || !a || a.kind!=='issuer-v2-dispatch' || a.id!==`issuer:${i.jobId}` || !data || Object.keys(data).sort().join(',')!=='client_id,client_secret' || typeof data.client_id!=='string' || !data.client_id || typeof data.client_secret!=='string' || !data.client_secret || new TextEncoder().encode(JSON.stringify(data)).length>65536)throw Error('invalid prepared stage');
+      const gate={assertEpoch:(admission:BridgeAdmission)=>this.env.ISSUER_CONTROL.assertEpoch(admission),assertStage:async(scope:Scope)=>{
+        if(JSON.stringify(scope.admission)!==JSON.stringify(a) || scope.operationId!==i.jobId || scope.path!==i.path || scope.version!==i.version || JSON.stringify(scope.data)!==JSON.stringify(data))throw Error('prepared stage differs');
+        await this.env.PREPARED_PERMIT.assertPrepared(request);
+        await this.env.ISSUER_GATE_PROOF.assertConsumed(request);
+      },assertFinal:async()=>this.env.ISSUER_GATE_PROOF.assertConsumed(request)};
+      const fence=new StageFence(this.ctx.storage,this.env.ARCHIVE,gate,this.#provider,this.env.BRIDGE_NAMESPACE,this.env.BRIDGE_STATE_KEY);
+      return fence.stagePrepared({admission:a,operationId:i.jobId,path:i.path,version:i.version,data});
+    });
+  }
 }
 /** Bind only to the trusted Vault and issuer; never expose as a public Worker. */
 export class VaultStageWriter extends WorkerEntrypoint<Env>{
@@ -51,8 +78,16 @@ export class VaultStageWriter extends WorkerEntrypoint<Env>{
 export class IssuerStageWriter extends WorkerEntrypoint<Env>{
   stage(input:StageInput){if(this.env.STAGE_ENABLED!=='true'||input?.admission?.kind!=='issuer-v2-dispatch'||input.admission.id!==`issuer:${input.operationId}`)throw Error('stage fence disabled or wrong owner');return this.env.STAGE_FENCE.getByName('vault').stage(input);}
 }
+/** Bound only to the provider response Worker. It cannot issue or promote. */
+export class PreparedIssuerStage extends WorkerEntrypoint<Env>{
+  stage(input:{request:PreparedRequest;data:{client_id:string;client_secret:string}}){if(this.env.PREPARED_STAGE_ENABLED!=='true')throw Error('prepared stage disabled');return this.env.STAGE_FENCE.getByName('vault').stagePrepared(input);}
+}
 export class IssuerStageReceipt extends WorkerEntrypoint<Env>{
   assertIssuerReceipt(input:Parameters<StageFence['assertIssuerReceipt']>[0]){if(this.env.STAGE_ENABLED!=='true'||input?.admission?.kind!=='vault-v2-mutation')throw Error('stage fence disabled or wrong owner');return this.env.STAGE_FENCE.getByName('vault').assertIssuerReceipt(input);}
+}
+/** Private recovery observation; it never authorizes promotion or release. */
+export class IssuerStageRecovery extends WorkerEntrypoint<Env>{
+  observe(input:Parameters<StageFence['observeIssuerStage']>[0]){if(this.env.STAGE_ENABLED!=='true')throw Error('stage fence disabled');return this.env.STAGE_FENCE.getByName('vault').observeIssuerStage(input);}
 }
 /** Private bootstrap helper; does not authorize staging or activation. */
 export class StageFenceIdentity extends WorkerEntrypoint<Env>{

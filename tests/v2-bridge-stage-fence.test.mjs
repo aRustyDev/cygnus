@@ -120,3 +120,51 @@ test('issuer stage rejects unsupported IDs before provider dispatch',async()=>{
  }
  assert.equal(f.calls,0);assert.equal(f.objects.size,0);
 });
+test('prepared stage checks exact permit immediately before bridge call and never replays',async()=>{
+ const f=fixture(),issuer={id:'issuer:job-1',kind:'issuer-v2-dispatch',epoch:1,capability:'cap:v1:'+'b'.repeat(64)},req={...input,admission:issuer};let proofs=0,epochs=0;
+ const gate={async assertEpoch(a){assert.deepEqual(a,issuer);epochs++;},async assertStage(scope){proofs++;assert.deepEqual(scope,req);},async assertFinal(){}};
+ const bridge=new StageFence(f.storage,f.archive,gate,f.provider,'sha256:'+'1'.repeat(64),Buffer.alloc(32,21).toString('base64'));
+ assert.deepEqual(await bridge.stagePrepared(req),{itemId:'immutable-item-id'});assert.equal(proofs,1);assert.equal(epochs,6);assert.equal(f.calls,1);
+ await assert.rejects(bridge.stagePrepared(req),/reconciliation/);assert.equal(f.calls,1);
+});
+test('prepared stage fences a changed permit immediately before external write',async()=>{
+ const f=fixture(),issuer={id:'issuer:job-1',kind:'issuer-v2-dispatch',epoch:1,capability:'cap:v1:'+'b'.repeat(64)},req={...input,admission:issuer};let proofs=0;
+ const gate={async assertEpoch(){},async assertStage(){proofs++;},async assertFinal(){throw Error('fenced');}};
+ const bridge=new StageFence(f.storage,f.archive,gate,f.provider,'sha256:'+'1'.repeat(64),Buffer.alloc(32,21).toString('base64'));
+ await assert.rejects(bridge.stagePrepared(req),/reconciliation/);assert.equal(f.calls,0);assert.equal(f.storage.sql.exec('SELECT phase FROM v2_bridge_stage_intents').one().phase,'uncertain');
+ await assert.rejects(bridge.stagePrepared(req),/reconciliation/);assert.equal(f.calls,0);
+});
+
+test('prepared stage cannot acknowledge when the gate pauses during bridge readback',async()=>{
+ const f=fixture(),issuer={id:'issuer:job-1',kind:'issuer-v2-dispatch',epoch:1,capability:'cap:v1:'+'b'.repeat(64)},req={...input,admission:issuer};let gateOpen=true;
+ const read=f.provider.readStaged;f.provider.readStaged=async(...x)=>{const value=await read(...x);gateOpen=false;return value;};
+ const gate={async assertEpoch(){},async assertStage(){if(!gateOpen)throw Error('gate paused');},async assertFinal(){if(!gateOpen)throw Error('gate paused');}};
+ const bridge=new StageFence(f.storage,f.archive,gate,f.provider,'sha256:'+'1'.repeat(64),Buffer.alloc(32,21).toString('base64'));
+ await assert.rejects(bridge.stagePrepared(req),/reconciliation/);assert.equal(f.calls,1);assert.equal(f.storage.sql.exec('SELECT phase FROM v2_bridge_stage_intents').one().phase,'uncertain');
+ gateOpen=true;await assert.rejects(bridge.stagePrepared(req),/reconciliation/);assert.equal(f.calls,1);
+});
+
+test('Operations pause during final gate proof prevents prepared stage acknowledgement',async()=>{
+ const f=fixture(),issuer={id:'issuer:job-1',kind:'issuer-v2-dispatch',epoch:1,capability:'cap:v1:'+'b'.repeat(64)},req={...input,admission:issuer};let active=true,entered,release;const inFinal=new Promise(r=>entered=r),waiting=new Promise(r=>release=r);
+ const gate={async assertEpoch(){if(!active)throw Error('paused');},async assertStage(){},async assertFinal(){entered();await waiting;}};
+ const bridge=new StageFence(f.storage,f.archive,gate,f.provider,'sha256:'+'1'.repeat(64),Buffer.alloc(32,21).toString('base64'));
+ const running=bridge.stagePrepared(req);await inFinal;active=false;release();await assert.rejects(running,/reconciliation/);assert.equal(f.calls,1);assert.equal(f.storage.sql.exec('SELECT phase FROM v2_bridge_stage_intents').one().phase,'uncertain');
+});
+test('paused recovery positively verifies staged bytes against immutable intent without authorizing promotion',async()=>{
+ const f=fixture(),issuer={id:'issuer:job-1',kind:'issuer-v2-dispatch',epoch:1,capability:'cap:v1:'+'b'.repeat(64)},req={...input,admission:issuer};let reconcile=true;
+ const create=f.provider.stage;f.provider.stage=async x=>{await create(x);throw Error('lost acknowledgement');};f.provider.find=async()=>({itemId:'immutable-item-id'});
+ const gate={async assertEpoch(){},async assertStage(){},async assertFinal(){},async assertReconcile(a){assert.deepEqual(a,issuer);if(!reconcile)throw Error('not in maintenance');}};
+ const bridge=new StageFence(f.storage,f.archive,gate,f.provider,'sha256:'+'1'.repeat(64),Buffer.alloc(32,21).toString('base64'));
+ await assert.rejects(bridge.stagePrepared(req),/reconciliation/);assert.equal(f.calls,1);
+ const observation={admission:issuer,operationId:'job-1',path:'example/path',version:1};const result=await bridge.observeIssuerStage(observation);
+ assert.equal(result.itemId,'immutable-item-id');assert.match(result.commitment,/^hmac-sha256:v2:/);assert.equal(result.quiescenceProven,false);assert.equal(result.promotionAuthorized,false);assert.ok(!JSON.stringify(result).includes('never-log-this-secret'));
+ f.setItem({...input,data:{password:'tampered'}});await assert.rejects(bridge.observeIssuerStage(observation),/reconciliation/);
+ f.setItem(input);const intent=[...f.objects.keys()].find(k=>k.endsWith('intent.json'));f.objects.delete(intent);await assert.rejects(bridge.observeIssuerStage(observation),/reconciliation/);
+ f.provider.find=async()=>null;await assert.rejects(bridge.observeIssuerStage(observation),/reconciliation/);reconcile=false;await assert.rejects(bridge.observeIssuerStage(observation),/reconciliation/);assert.equal(f.calls,1);
+});
+test('prepared stage evidence cannot satisfy legacy Vault promotion proof',async()=>{
+ const f=fixture(),issuer={id:'issuer:job-1',kind:'issuer-v2-dispatch',epoch:1,capability:'cap:v1:'+'b'.repeat(64)},req={...input,admission:issuer};
+ const gate={async assertEpoch(){},async assertStage(){},async assertFinal(){}};const bridge=new StageFence(f.storage,f.archive,gate,f.provider,'sha256:'+'1'.repeat(64),Buffer.alloc(32,21).toString('base64'));
+ await bridge.stagePrepared(req);assert.equal(f.storage.sql.exec('SELECT phase FROM v2_bridge_stage_intents').one().phase,'observed');
+ await assert.rejects(bridge.assertIssuerReceipt({admission,operationId:req.operationId,path:req.path,version:req.version,itemId:'immutable-item-id',data:req.data}),/reconciliation/);
+});

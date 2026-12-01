@@ -366,6 +366,15 @@ export class IssuanceGate extends DurableObject<Env> {
         admission.generation !== input.generation || admission.epoch !== input.epoch) throw new Error('issuer gate fenced');
   }
 
+  /** A consumed claim remains outstanding; it is not evidence of quiescence. */
+  assertConsumed(input: Admission): void {
+    if (!input || !uuid(input.jobId) || !integer(input.generation) || !integer(input.epoch)) throw new Error('invalid issuer gate admission');
+    const state = this.status();
+    const admission = this.ctx.storage.sql.exec<{ generation: number; epoch: number; completed: number }>('SELECT generation, epoch, completed FROM issuer_gate_admissions WHERE job_id = ?', input.jobId.toLowerCase()).toArray()[0];
+    if (state.paused || state.generation !== input.generation || state.epoch !== input.epoch || !admission || admission.completed !== 2 ||
+        admission.generation !== input.generation || admission.epoch !== input.epoch) throw new Error('issuer gate fenced');
+  }
+
   /** Atomically consumes the gate permission before a provider POST. */
   consume(input:Admission):void {
     if(!input || !uuid(input.jobId) || !integer(input.generation) || !integer(input.epoch)) throw new Error('invalid issuer gate admission');
@@ -452,6 +461,20 @@ export class IssuerGateProof extends WorkerEntrypoint<Env> {
     if(!await crypto.subtle.verify('HMAC',key,signature,new TextEncoder().encode(JSON.stringify(fields))))throw new Error('invalid issuer gate proof');return proof.gate;
   }
   async assert(input:{issuance:Issuance;admission:IssuerAdmission;gateProof:GateProof}):Promise<void>{const gate=await this.#verify(input);await this.env.GATE.getByName('issuance').assertAdmission(gate);}
+  /** Prove the exact consumed gate and both independently retained records. */
+  async assertConsumed(input:{issuance:Issuance;admission:IssuerAdmission;gateProof:GateProof}):Promise<void>{
+    const captured=structuredClone(input),gate=await this.#verify(captured),owner=this.env.GATE.getByName('issuance');
+    if(this.env.ISSUER_TARGET_FENCE_KEY===this.env.ISSUER_GATE_PROOF_KEY)throw new Error('issuer target fence unavailable');
+    const targetKey=await proofKey(this.env.ISSUER_TARGET_FENCE_KEY,['sign']);
+    const bytes=await crypto.subtle.sign('HMAC',targetKey,new TextEncoder().encode(JSON.stringify(['cygnus.issuer-gate.target-key.v1',captured.issuance.accountId.toLowerCase(),captured.issuance.serviceTokenId.toLowerCase()])));
+    const targetId=Array.from(new Uint8Array(bytes),x=>x.toString(16).padStart(2,'0')).join('');
+    const expectedTarget=JSON.stringify(['cygnus.issuer-gate.target-claim.v1',targetId,gate.jobId,gate.generation,gate.epoch,captured.gateProof.signature]);
+    const expectedJob=JSON.stringify(['cygnus.issuer-gate.dispatch.v1',gate.jobId,gate.generation,gate.epoch,captured.gateProof.signature]);
+    await owner.assertConsumed(gate);
+    const [target,job]=await Promise.all([this.env.ISSUER_TARGET_JOURNAL.get(`v2-issuer-target/${targetId}.json`),this.env.ISSUER_DISPATCH_JOURNAL.get(`v2-issuer-dispatch/${gate.jobId}.json`)]);
+    if(!target || !job || target.size!==new TextEncoder().encode(expectedTarget).length || job.size!==new TextEncoder().encode(expectedJob).length || await target.text()!==expectedTarget || await job.text()!==expectedJob)throw new Error('issuer consumed evidence differs');
+    await owner.assertConsumed(gate);
+  }
   async consume(input:{issuance:Issuance;admission:IssuerAdmission;gateProof:GateProof}):Promise<void>{
     // The caller may lose this RPC at any point. Never turn an existing record
     // into permission to dispatch; only the single successful create may proceed.
