@@ -16,8 +16,8 @@ test('real v2 control Worker enforces exclusive capability admissions over RPC',
   const client = `export default {async fetch(req,env){const {binding,method,input}=await req.json(); try{return Response.json({value:(await env[binding][method](input))??null});}catch(e){return Response.json({error:String(e)},{status:409});}}}`;
   const mf = new Miniflare(convertV4MiniflareOptions({ unsafeInspectDurableObjects:true, workers:[
     {name:'history',modules:true,script:fakeHistory,compatibilityDate:'2026-11-30'},
-    {name:'control',compatibilityDate:'2026-11-30',modules:[{type:'ESModule',path:'services/v2-control/src/index.js',contents:main},{type:'ESModule',path:'services/shared/v2-operations-control.js',contents:await load('../services/shared/v2-operations-control.ts')}], durableObjects:{CONTROL:{className:'ControlState',useSQLite:true}},r2Buckets:{CONTROL_ARCHIVE:'archive'},bindings:{CONTROL_ID:'control-one',TARGET_NAMESPACE:targetNamespace,HISTORY_KEY:historyKey,ADMISSION_KEY:admissionKey},serviceBindings:{HISTORY:{name:'history',entrypoint:'History'}}},
-    {name:'client',modules:true,script:client,compatibilityDate:'2026-11-30',serviceBindings:{ADMIN:{name:'control',entrypoint:'V2OperationsBootstrap'},ADMISSIONS:{name:'control',entrypoint:'V2SchedulerAdmissions'},PROOF:{name:'control',entrypoint:'V2SchedulerProof'},ISSUER:{name:'control',entrypoint:'V2IssuerAdmissions'},ISSUER_PROOF:{name:'control',entrypoint:'V2IssuerProof'},VAULT:{name:'control',entrypoint:'V2VaultAdmissions'},VAULT_PROOF:{name:'control',entrypoint:'V2VaultProof'},RESTORE:{name:'control',entrypoint:'V2OperationsRestore'}}}
+    {name:'control',compatibilityDate:'2026-11-30',modules:[{type:'ESModule',path:'services/v2-control/src/index.js',contents:main},{type:'ESModule',path:'services/shared/v2-operations-control.js',contents:await load('../services/shared/v2-operations-control.ts')}], durableObjects:{CONTROL:{className:'ControlState',useSQLite:true}},r2Buckets:{CONTROL_ARCHIVE:'archive'},bindings:{CONTROL_ID:'control-one',TARGET_NAMESPACE:targetNamespace,HISTORY_KEY:historyKey,ADMISSION_KEY:admissionKey,ADMISSION_INDEX_KEY:Buffer.alloc(32,13).toString('base64'),ADMISSION_COMPACTION_ENABLED:'true'},serviceBindings:{HISTORY:{name:'history',entrypoint:'History'}}},
+    {name:'client',modules:true,script:client,compatibilityDate:'2026-11-30',serviceBindings:{ADMIN:{name:'control',entrypoint:'V2OperationsBootstrap'},COMPACTOR:{name:'control',entrypoint:'V2AdmissionCompactor'},ADMISSIONS:{name:'control',entrypoint:'V2SchedulerAdmissions'},PROOF:{name:'control',entrypoint:'V2SchedulerProof'},ISSUER:{name:'control',entrypoint:'V2IssuerAdmissions'},ISSUER_PROOF:{name:'control',entrypoint:'V2IssuerProof'},VAULT:{name:'control',entrypoint:'V2VaultAdmissions'},VAULT_PROOF:{name:'control',entrypoint:'V2VaultProof'},RESTORE:{name:'control',entrypoint:'V2OperationsRestore'}}}
   ]}));
   const call = async (binding,method,input) => {const worker=await mf.getWorker('client'); const res=await worker.fetch('http://localhost/',{method:'POST',body:JSON.stringify({binding,method,input:method==='begin' && ['ADMISSIONS','ISSUER','VAULT','IA','VA'].includes(binding) ? {...input,expectedEpoch:input?.expectedEpoch??2} : input})}); return {status:res.status,body:await res.json()};};
   try {
@@ -99,6 +99,13 @@ test('real v2 control Worker enforces exclusive capability admissions over RPC',
     assert.equal((await call('ISSUER','begin',absent)).status,409);
     assert.equal((await call('ISSUER_PROOF','lookup',absent)).status,409);
     assert.equal((await call('ISSUER','begin',issuerRequest)).status,409);
+    assert.equal((await call('ADMISSIONS','compact',input)).status,409);
+    assert.equal((await call('COMPACTOR','enable',{})).status,200);
+    assert.deepEqual((await call('COMPACTOR','compact',{id:'one'})).body.value,{compacted:true,quiescenceVerified:false});
+    await mf.unsafeEvictDurableObject('control','ControlState',{name:'control'});
+    assert.deepEqual((await call('ADMISSIONS','lookup',input)).body.value,{state:'completed',epoch:2});
+    assert.equal((await call('ADMISSIONS','finish',admission)).status,200);
+    assert.equal((await call('COMPACTOR','compact',{id:'one'})).status,200);
     const lease=(await call('RESTORE','acquireRestore',{id:'restore-one',expectedRevision:12,expectedDigest:'hmac-sha256:v2:'+'e'.repeat(64)})).body.value;
     const duringRestore={id:'restore-intent',kind:'issuer-v2-dispatch',capability:cap,restoreId:lease.id,restoreEpoch:lease.epoch};
     assert.equal((await call('ISSUER','cancel',duringRestore)).status,409);

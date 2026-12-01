@@ -2,6 +2,7 @@ import type { AuthorityArchive, AuthorityStorage } from './v2-history-authority'
 import type { SignedMigrationBundle } from '../ledger-v2/src/migration-signer';
 
 const DOMAIN = 'cygnus.v2-operations.control-event.v2';
+const INDEX_DOMAIN = 'cygnus.v2-operations.control-event.v3';
 const MAX_ADMISSION_ROWS = 4096, MAX_ADMISSION_BYTES = 1024 * 1024;
 type AdmissionRow = { id: string; epoch: number; kind: string; owner: string; verifier: string; completed: number };
 const encoder = new TextEncoder();
@@ -9,10 +10,10 @@ const tag = /^hmac-sha256:v2:[0-9a-f]{64}$/;
 const tagged=(value:unknown):value is string=>typeof value==='string' && tag.test(value);
 export type SchedulerAdmission = { id: string; epoch: number; kind: string; capability: string };
 type Lease = { id: string; epoch: number; revision: number; digest: string; anchorId: string; kind?: 'migration'; contextDigest?: string; migrationVerifier?: string; evidenceDigest?: string };
-type Action = { kind: 'initialize' | 'begin' | 'finish' | 'cancel' | 'pause' | 'restore' | 'migration' | 'migration-evidence' | 'legacy-import'; id?: string; admissionKind?: string; owner?: string; admissionEpoch?: number; verifier?: string; restoreId?: string; restoreEpoch?: number; revision?: number; digest?: string; anchorId?: string; contextDigest?: string; evidenceDigest?: string; legacyRows?:AdmissionRow[] };
-type State = { seq: number; epoch: number; maintenance: boolean; outstanding: number; totalAdmissions: number; admissionSet: string; head: string; lastBody: string; pending: Action | null; lease: Lease | null };
+type Action = { kind: 'initialize' | 'begin' | 'finish' | 'cancel' | 'pause' | 'restore' | 'migration' | 'migration-evidence' | 'legacy-import' | 'index-enable' | 'compact'; id?: string; admissionKind?: string; owner?: string; admissionEpoch?: number; verifier?: string; restoreId?: string; restoreEpoch?: number; revision?: number; digest?: string; anchorId?: string; contextDigest?: string; evidenceDigest?: string; legacyRows?:AdmissionRow[]; compactRow?:AdmissionRow; indexRoot?:string; indexKeyId?:string; baseHead?:string; baseSeq?:number; baseRoot?:string|null };
+type State = { seq: number; epoch: number; maintenance: boolean; outstanding: number; totalAdmissions: number; admissionSet: string; indexRoot?:string|null; indexKeyId?:string; head: string; lastBody: string; pending: Action | null; lease: Lease | null };
 interface History { current(): Promise<{ revision: number; digest: string; anchorId: string; restoreAuthorized: false }> }
-interface Config { controlId: string; targetNamespace: string; historyKey: string; admissionKey: string }
+interface Config { controlId: string; targetNamespace: string; historyKey: string; admissionKey: string; indexKey?: string }
 type LegacyBundle=SignedMigrationBundle;
 type LegacyInput={lease:{id:string;epoch:number;capability:string};bundle:LegacyBundle;retirementId:string;offset:number};
 interface LegacyProofs {assertRetiredBound(input:{lease:LegacyInput['lease'];bundle:LegacyBundle}):Promise<void>; observe(input:{retirementId:string;bundle:LegacyBundle}):Promise<{observed:true;unresolvedAdmissions:number;topologyVerified:false;quiescenceVerified:false;externalWriterFenceVerified:false;credentialFenceVerified:false;currentSourceVerified:false;restoreAuthorized:false;importAuthorized:false;activationAuthorized:false}>}
@@ -54,6 +55,33 @@ async function verifyHmac(secret:string,fields:unknown[],value:string):Promise<b
   return crypto.subtle.verify('HMAC',key,bytes,encoder.encode(JSON.stringify(fields)));
 }
 
+/** A content-addressed Patricia trie. Root references are committed by the
+ * independently retained Operations journal, never inferred from listing or
+ * absence of an individual R2 object. All writes are exact and create-only. */
+type ArchivedAdmission={id:string;epoch:number;kind:string;owner:string;verifier:string;completed:number};
+type Leaf={kind:'leaf';key:string;row:ArchivedAdmission};
+type Branch={kind:'branch';bit:number;left:string;right:string};
+type Node=Leaf|Branch;
+const indexTag=/^hmac-sha256:v2:[0-9a-f]{64}$/;
+const indexIdPattern=/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const indexEncoder=new TextEncoder();
+function indexFail(message:string):never {throw new Error(`v2 admission index: ${message}`);}
+function indexKeyBytes(value:string):Uint8Array<ArrayBuffer>{if(typeof value!=='string'||!/^[A-Za-z0-9+/]{43}=$/.test(value))indexFail('invalid key');let raw:string;try{raw=atob(value);}catch{return indexFail('invalid key');}if(raw.length!==32||btoa(raw)!==value)indexFail('invalid key');return Uint8Array.from(raw,c=>c.charCodeAt(0));}
+function validIndexRow(r:ArchivedAdmission):boolean{return !!r&&Object.keys(r).sort().join(',')==='completed,epoch,id,kind,owner,verifier'&&indexIdPattern.test(r.id)&&Number.isSafeInteger(r.epoch)&&r.epoch>0&&ownerKindValid(r.owner,r.kind)&&indexTag.test(r.verifier)&&[1,2].includes(r.completed);}
+const bitAt=(hex:string,bit:number)=>((parseInt(hex[bit>>2],16)>>(3-(bit&3)))&1);
+function firstDifference(a:string,b:string):number{for(let i=0;i<256;i++)if(bitAt(a,i)!==bitAt(b,i))return i;return -1;}
+class V2AdmissionIndex {
+ constructor(private archive:AuthorityArchive,private controlId:string,private namespace:string,private secret:string){if(!indexIdPattern.test(controlId)||!/^sha256:[0-9a-f]{64}$/.test(namespace))indexFail('invalid configuration');indexKeyBytes(secret);}
+ async #mac(fields:unknown[]):Promise<string>{const key=await crypto.subtle.importKey('raw',indexKeyBytes(this.secret),{name:'HMAC',hash:'SHA-256'},false,['sign']);const bytes=await crypto.subtle.sign('HMAC',key,indexEncoder.encode(JSON.stringify(fields)));return 'hmac-sha256:v2:'+Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,'0')).join('');}
+ async #idKey(id:string):Promise<string>{if(!indexIdPattern.test(id))indexFail('invalid id');return (await this.#mac(['cygnus.v2-admission-index.key.v1',this.controlId,this.namespace,id])).slice('hmac-sha256:v2:'.length);}
+ #path(digest:string):string{if(!indexTag.test(digest))indexFail('invalid reference');return `v2-admission-index/${this.controlId}/${digest.slice('hmac-sha256:v2:'.length)}.json`;}
+ #fields(node:Node):unknown[]{return ['cygnus.v2-admission-index.node.v1',this.controlId,this.namespace,node];}
+ async #load(digest:string):Promise<Node>{const item=await this.archive.get(this.#path(digest));if(!item||!Number.isSafeInteger(item.size)||item.size<1||item.size>4096)indexFail('node missing');const body=await item.text();if(indexEncoder.encode(body).length!==item.size)indexFail('node size differs');let fields:unknown;try{fields=JSON.parse(body);}catch{return indexFail('node invalid');}if(!Array.isArray(fields)||fields.length!==4||JSON.stringify(fields)!==body||fields[0]!=='cygnus.v2-admission-index.node.v1'||fields[1]!==this.controlId||fields[2]!==this.namespace||!fields[3]||typeof fields[3]!=='object'||Array.isArray(fields[3])||await this.#mac(fields)!==digest)indexFail('node authentication failed');const n=fields[3] as Node;if(n.kind==='leaf'){if(Object.keys(n).sort().join(',')!=='key,kind,row'||!/^\w{64}$/.test(n.key)||!/^[0-9a-f]{64}$/.test(n.key)||!validIndexRow(n.row)||await this.#idKey(n.row.id)!==n.key)indexFail('leaf invalid');}else if(n.kind==='branch'){if(Object.keys(n).sort().join(',')!=='bit,kind,left,right'||!Number.isSafeInteger(n.bit)||n.bit<0||n.bit>255||!indexTag.test(n.left)||!indexTag.test(n.right)||n.left===n.right)indexFail('branch invalid');}else indexFail('node invalid');return n;}
+ async #put(n:Node):Promise<string>{const fields=this.#fields(n),body=JSON.stringify(fields),digest=await this.#mac(fields),path=this.#path(digest);if(indexEncoder.encode(body).length>4096)indexFail('node oversized');try{await this.archive.put(path,body,{onlyIf:new Headers({'If-None-Match':'*'})});}catch{/* exact readback only */}const item=await this.archive.get(path);if(!item||item.size!==indexEncoder.encode(body).length||await item.text()!==body)indexFail('node unavailable or differs');return digest;}
+ async lookup(root:string|null,id:string):Promise<ArchivedAdmission|null>{const wanted=await this.#idKey(id);if(root===null)return null;const seen=new Set<string>();let ref=root,prior=-1;for(let depth=0;depth<=256;depth++){if(seen.has(ref))indexFail('cycle');seen.add(ref);const node=await this.#load(ref);if(node.kind==='leaf'){if(node.key!==wanted)return null;if(node.row.id!==id)indexFail('key collision');return {...node.row};}if(node.bit<=prior)indexFail('branch order');prior=node.bit;ref=bitAt(wanted,node.bit)?node.right:node.left;}return indexFail('depth exceeded');}
+ async insert(root:string|null,row:ArchivedAdmission):Promise<string>{row=structuredClone(row);if(!validIndexRow(row))indexFail('row invalid');const wanted=await this.#idKey(row.id);if(root===null)return this.#put({kind:'leaf',key:wanted,row});let ref=root,prior=-1;const path:Array<{ref:string;node:Branch}>=[],seen=new Set<string>();let leaf:Leaf|undefined;for(let depth=0;depth<=256;depth++){if(seen.has(ref))indexFail('cycle');seen.add(ref);const node=await this.#load(ref);if(node.kind==='leaf'){leaf=node;break;}if(node.bit<=prior)indexFail('branch order');prior=node.bit;path.push({ref,node});ref=bitAt(wanted,node.bit)?node.right:node.left;}if(!leaf)indexFail('depth exceeded');const diff=firstDifference(wanted,leaf.key);if(diff<0)indexFail('duplicate id');let at=path.findIndex(entry=>entry.node.bit>=diff);if(at<0)at=path.length;const oldRef=at<path.length?path[at].ref:ref,newRef=await this.#put({kind:'leaf',key:wanted,row});let current=await this.#put(bitAt(wanted,diff)?{kind:'branch',bit:diff,left:oldRef,right:newRef}:{kind:'branch',bit:diff,left:newRef,right:oldRef});for(let i=at-1;i>=0;i--){const branch=path[i].node;current=await this.#put(bitAt(wanted,branch.bit)?{...branch,right:current}:{...branch,left:current});}return current;}
+}
+
 /**
  * Independent v2 control journal. Every admission and restore fence is an
  * immutable event. No method releases a restore lease or activates this gate.
@@ -81,8 +109,8 @@ export class V2OperationsControl {
     let state: State;
     try { state = JSON.parse(row.state) as State; } catch { return fail('invalid state'); }
     if (!state || !Number.isSafeInteger(state.seq) || state.seq < 0 || !Number.isSafeInteger(state.epoch) || state.epoch < 1 ||
-        typeof state.maintenance !== 'boolean' || !Number.isSafeInteger(state.outstanding) || state.outstanding < 0 || !Number.isSafeInteger(state.totalAdmissions) || state.totalAdmissions < state.outstanding || !tagged(state.admissionSet) || !tagged(state.head) || typeof state.lastBody !== 'string' || state.lastBody.length > 32768 ||
-        (state.pending !== null && (!state.pending || !['initialize', 'begin', 'finish', 'cancel', 'pause', 'restore', 'migration', 'migration-evidence', 'legacy-import'].includes(state.pending.kind))) ||
+        typeof state.maintenance !== 'boolean' || !Number.isSafeInteger(state.outstanding) || state.outstanding < 0 || !Number.isSafeInteger(state.totalAdmissions) || state.totalAdmissions < state.outstanding || !tagged(state.admissionSet) || (state.indexRoot!==undefined && state.indexRoot!==null && !tagged(state.indexRoot)) || (state.indexRoot===undefined ? state.indexKeyId!==undefined : !tagged(state.indexKeyId)) || !tagged(state.head) || typeof state.lastBody !== 'string' || state.lastBody.length > 32768 ||
+        (state.pending !== null && (!state.pending || !['initialize', 'begin', 'finish', 'cancel', 'pause', 'restore', 'migration', 'migration-evidence', 'legacy-import', 'index-enable', 'compact'].includes(state.pending.kind))) ||
         (state.lease !== null && (!state.lease || !ident(state.lease.id) || !Number.isSafeInteger(state.lease.epoch) || state.lease.epoch !== state.epoch ||
           !Number.isSafeInteger(state.lease.revision) || state.lease.revision < 1 || !tagged(state.lease.digest) || !ident(state.lease.anchorId) || (state.lease.kind !== undefined && (state.lease.kind !== 'migration' || !tagged(state.lease.contextDigest ?? '') || !tagged(state.lease.migrationVerifier ?? '') || (state.lease.evidenceDigest !== undefined && !tagged(state.lease.evidenceDigest)))) || !state.maintenance || state.outstanding !== 0))) fail('invalid state');
     return state;
@@ -96,12 +124,13 @@ export class V2OperationsControl {
   private sameRows(state:State, rows:string):void { this.same(state); if (JSON.stringify(this.admissionRows()) !== rows) fail('admission set changed'); }
   private async verifyCurrent(state: State): Promise<string> {
     const admissions = this.admissionRows();
+    if(state.indexRoot!==undefined && state.indexKeyId!==await this.indexKeyId())fail('admission index key changed');
     const expectedSet = await this.admissionCommitment(admissions);
     if (expectedSet !== state.admissionSet || JSON.stringify(this.admissionRows()) !== JSON.stringify(admissions)) fail('admission set differs');
     this.same(state);
     let fields: unknown;
     try { fields = JSON.parse(state.lastBody); } catch { return fail('invalid current event'); }
-    if (!Array.isArray(fields) || fields.length !== 9 || JSON.stringify(fields) !== state.lastBody || fields[0] !== DOMAIN || fields[1] !== this.config.controlId ||
+    if (!Array.isArray(fields) || fields.length !== 9 || JSON.stringify(fields) !== state.lastBody || fields[0] !== (state.indexRoot===undefined?DOMAIN:INDEX_DOMAIN) || fields[1] !== this.config.controlId ||
         fields[2] !== this.config.targetNamespace || fields[3] !== state.seq || JSON.stringify(fields[7]) !== JSON.stringify(this.summary(state)) ||
         fields[8] !== state.head || await hmac(this.config.historyKey, fields.slice(0, 8)) !== state.head || this.outstanding() !== state.outstanding || this.totalAdmissions() !== state.totalAdmissions) fail('current event differs');
     if (!await this.readExact(this.key(state.seq), state.lastBody)) fail('journal rollback or missing event');
@@ -138,16 +167,20 @@ export class V2OperationsControl {
   private async admissionCommitment(rows: AdmissionRow[]): Promise<string> {
     return hmac(this.config.historyKey, ['cygnus.v2-operations.admission-set.v1', this.config.controlId, this.config.targetNamespace, rows]);
   }
+  private index():V2AdmissionIndex { const k=this.config.indexKey;if(typeof k!=='string')fail('admission index key unavailable');const keys=[decodeKey(k),decodeKey(this.config.historyKey),decodeKey(this.config.admissionKey)];if(keys[0].every((v,i)=>v===keys[1][i])||keys[0].every((v,i)=>v===keys[2][i]))fail('admission index key must be distinct');return new V2AdmissionIndex(this.archive,this.config.controlId,this.config.targetNamespace,k); }
+  private async indexKeyId():Promise<string> {this.index();return hmac(this.config.indexKey!,['cygnus.v2-admission-index.key-id.v1',this.config.controlId,this.config.targetNamespace]);}
+  private async indexed(state:State,id:string):Promise<AdmissionRow|null> {if(state.indexRoot===undefined)return null;return this.index().lookup(state.indexRoot,id);}
   private projectAdmissions(rows: AdmissionRow[], action: Action): AdmissionRow[] {
     const next = rows.map(row => ({...row}));
     if (action.kind === 'begin' || action.kind === 'cancel') next.push({id:action.id!,epoch:action.admissionEpoch!,kind:action.admissionKind!,owner:action.owner!,verifier:action.verifier!,completed:action.kind === 'begin' ? 0 : 2});
     else if (action.kind==='legacy-import') next.push(...action.legacyRows!.map(row=>({...row})));
+    else if (action.kind==='compact') {const pos=next.findIndex(row=>row.id===action.compactRow?.id);if(pos<0 || JSON.stringify(next[pos])!==JSON.stringify(action.compactRow))fail('compact row differs');next.splice(pos,1);}
     else if (action.kind === 'finish') {const row=next.find(item => item.id===action.id);if(!row || row.completed!==0) fail('admission unavailable');row.completed=1;}
     next.sort((a,b)=>a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
     if(next.length>MAX_ADMISSION_ROWS || encoder.encode(JSON.stringify(next)).byteLength>MAX_ADMISSION_BYTES) fail('admission set exceeds bound');
     return next;
   }
-  private summary(state: State): unknown[] { return [state.epoch, state.maintenance, state.outstanding, state.totalAdmissions, state.lease, state.admissionSet]; }
+  private summary(state: State): unknown[] { return [state.epoch, state.maintenance, state.outstanding, state.totalAdmissions, state.lease, state.admissionSet,...(state.indexRoot===undefined?[]:[state.indexRoot,state.indexKeyId])]; }
   private async verifier(owner: string, input: SchedulerAdmission): Promise<string> {
     return hmac(this.config.admissionKey, ['cygnus.v2-operations.admission-verifier.v1', this.config.controlId, owner, input.kind, input.id, input.epoch, input.capability]);
   }
@@ -166,6 +199,8 @@ export class V2OperationsControl {
     else if (action.kind === 'finish') next.outstanding--;
     else if (action.kind === 'cancel') next.totalAdmissions++;
     else if (action.kind === 'legacy-import') next.totalAdmissions+=action.legacyRows!.length;
+    else if (action.kind === 'index-enable') {next.indexRoot=null;next.indexKeyId=action.indexKeyId!;}
+    else if (action.kind === 'compact') {next.totalAdmissions--;next.indexRoot=action.indexRoot!;}
     else if (action.kind === 'pause') { next.maintenance = true; next.epoch++; }
     else if (action.kind === 'restore') next.lease = { id: action.id!, epoch: state.epoch, revision: action.revision!, digest: action.digest!, anchorId: action.anchorId! };
     else if (action.kind === 'migration') next.lease = { id:action.id!, epoch:state.epoch, revision:action.revision!, digest:action.digest!, anchorId:action.anchorId!, kind:'migration', contextDigest:action.contextDigest!, migrationVerifier:action.verifier! };
@@ -236,6 +271,11 @@ export class V2OperationsControl {
       if (!state.maintenance || state.lease || state.outstanding !== 0 || this.outstanding() !== 0 || !ident(action.id) || !Number.isSafeInteger(action.revision) || !tagged(action.digest ?? '') || !ident(action.anchorId) || !tagged(action.contextDigest ?? '') || !tagged(action.verifier ?? '')) fail('migration lease unavailable');
     } else if (action.kind === 'migration-evidence') {
       if (!state.maintenance || state.outstanding !== 0 || state.lease?.kind !== 'migration' || state.lease.id !== action.id || state.lease.evidenceDigest !== undefined || !tagged(action.evidenceDigest ?? '')) fail('migration evidence unavailable');
+    } else if (action.kind==='index-enable') {
+      if(!state.maintenance || state.lease || state.outstanding!==0 || state.indexRoot!==undefined || !tagged(action.indexKeyId))fail('index upgrade unavailable');this.index();
+    } else if (action.kind==='compact') {
+      const row=action.compactRow;if(!state.maintenance||state.lease||state.outstanding!==0||state.indexRoot===undefined||!row||!ident(row.id)||![1,2].includes(row.completed)||![OWNER,VAULT_OWNER,ISSUER_OWNER,IDENTITY_OWNER].includes(row.owner)||!ownerKindValid(row.owner,row.kind)||!tagged(row.verifier)||!tagged(action.indexRoot)||state.totalAdmissions<1||state.seq!==action.baseSeq||state.head!==action.baseHead||state.indexRoot!==action.baseRoot)fail('compaction unavailable');
+      const actual=this.admissionRows().find(candidate=>candidate.id===row.id);if(!actual||JSON.stringify(actual)!==JSON.stringify(row))fail('compaction row changed');
     } else if (action.kind==='legacy-import') {
       const batch=action.legacyRows;
       if(!state.maintenance || state.outstanding!==0 || state.lease?.kind!=='migration' || !state.lease.evidenceDigest || state.lease.id!==action.id || !Array.isArray(batch) || !batch.length || batch.length>8 ||
@@ -249,6 +289,15 @@ export class V2OperationsControl {
     if (state.pending === null) {
       const admissions=await this.stable(state);
       if (!Number.isSafeInteger(state.seq + 1)) fail('sequence exhausted');
+      this.validateAction(state,action);
+      if(action.kind==='index-enable' && await this.indexKeyId()!==action.indexKeyId)fail('admission index key changed');
+      if(state.indexRoot!==undefined){
+        const ids=action.kind==='begin'||action.kind==='cancel'?[action.id!]:action.kind==='legacy-import'?action.legacyRows!.map(row=>row.id):[];
+        for(const id of ids)if(await this.indexed(state,id))fail('admission already compacted');
+        if(action.kind==='compact' && await this.index().insert(state.indexRoot,action.compactRow!)!==action.indexRoot)fail('compaction index differs');
+        if(await this.indexKeyId()!==state.indexKeyId)fail('admission index key changed');
+      }
+      this.sameRows(state,admissions);
       const before = state, pending = { ...state, pending: action };
       this.storage.transactionSync(() => { this.sameRows(before, admissions); this.validateAction(before, action); this.projectAdmissions(JSON.parse(admissions) as AdmissionRow[],action); this.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1', JSON.stringify(pending)); });
       state = pending;
@@ -257,12 +306,19 @@ export class V2OperationsControl {
     if (await this.archive.head(this.key(state.seq + 2))) fail('control rollback detected');
     this.sameRows(state, verifiedRows);
     this.validateAction(state, action);
+    if(action.kind==='index-enable' && await this.indexKeyId()!==action.indexKeyId)fail('admission index key changed');
+    if(state.indexRoot!==undefined){
+      const ids=action.kind==='begin'||action.kind==='cancel'?[action.id!]:action.kind==='legacy-import'?action.legacyRows!.map(row=>row.id):[];
+      for(const id of ids)if(await this.indexed(state,id))fail('admission already compacted');
+      if(action.kind==='compact' && await this.index().insert(state.indexRoot,action.compactRow!)!==action.indexRoot)fail('compaction index differs');
+      if(await this.indexKeyId()!==state.indexKeyId)fail('admission index key changed');this.sameRows(state,verifiedRows);
+    }
     const rows = this.admissionRows(), nextRows = this.projectAdmissions(rows, action);
     const projected = this.project(state, action);
     projected.admissionSet = await this.admissionCommitment(nextRows);
     this.same(state);
     if (JSON.stringify(this.admissionRows()) !== JSON.stringify(rows)) fail('admission set changed');
-    const fields = [DOMAIN, this.config.controlId, this.config.targetNamespace, state.seq + 1, state.head, action.kind, action, this.summary(projected)];
+    const fields = [projected.indexRoot===undefined?DOMAIN:INDEX_DOMAIN, this.config.controlId, this.config.targetNamespace, state.seq + 1, state.head, action.kind, action, this.summary(projected)];
     const digest = await hmac(this.config.historyKey, fields), body = JSON.stringify([...fields, digest]);
     await this.createExact(this.key(state.seq + 1), body);
     if (await this.archive.head(this.key(state.seq + 2))) fail('control rollback detected');
@@ -277,6 +333,8 @@ export class V2OperationsControl {
         if (!this.storage.sql.exec('UPDATE v2_control_admissions SET completed=1 WHERE id=? AND epoch=? AND kind=? AND owner=? AND verifier=? AND completed=0 RETURNING id', action.id!, action.admissionEpoch!, action.admissionKind!, action.owner!, action.verifier!).toArray().length) fail('admission unavailable');
       } else if (action.kind === 'cancel') {
         this.storage.sql.exec('INSERT INTO v2_control_admissions VALUES (?, ?, ?, ?, ?, 2)', action.id!, before.epoch, action.admissionKind!, action.owner!, action.verifier!);
+      } else if(action.kind==='compact') {
+        const result=this.storage.sql.exec('DELETE FROM v2_control_admissions WHERE id=? AND epoch=? AND kind=? AND owner=? AND verifier=? AND completed=? RETURNING id',action.compactRow!.id,action.compactRow!.epoch,action.compactRow!.kind,action.compactRow!.owner,action.compactRow!.verifier,action.compactRow!.completed).toArray();if(result.length!==1)fail('compaction row changed');
       } else if(action.kind==='legacy-import') {
         for(const row of action.legacyRows!) this.storage.sql.exec('INSERT INTO v2_control_admissions VALUES (?, ?, ?, ?, ?, ?)',row.id,row.epoch,row.kind,row.owner,row.verifier,row.completed);
       } else if (action.kind === 'pause') {
@@ -309,9 +367,10 @@ export class V2OperationsControl {
       if (prior.lease || existing.completed !== 0 || existing.epoch!==input.expectedEpoch || !recoverableEpoch || existing.kind !== input.kind || existing.owner !== owner) fail('admission unavailable');
       const admission = { id: input.id, kind: input.kind, epoch: existing.epoch, capability: input.capability };
       if (!await this.validCapability(owner, admission, existing.verifier)) fail('admission unavailable');
-      this.sameRows(prior,admissions); return admission;
+      await this.stable(prior);this.sameRows(prior,admissions); return admission;
     }
     if (prior.maintenance || prior.lease || prior.epoch!==input.expectedEpoch) fail('admission unavailable');
+    if(!prior.pending){const rows=await this.stable(prior);if(await this.indexed(prior,input.id))fail('admission unavailable');this.sameRows(prior,rows);}
     const admission = { id: input.id, kind: input.kind, epoch: prior.epoch, capability: input.capability };
     const verifier = await this.verifier(owner, admission);
     const state = await this.advance({ kind: 'begin', id: input.id, admissionKind: input.kind, owner, admissionEpoch: prior.epoch, verifier });
@@ -328,8 +387,8 @@ export class V2OperationsControl {
     input=snapshot(input);
     if(!input || !ident(input.id)||!ownerKindValid(owner,input.kind)||typeof input.capability!=='string'||!capabilityPattern.test(input.capability)||!Number.isSafeInteger(input.expectedEpoch)||input.expectedEpoch<1) fail('invalid admission');
     const state=this.read();if(!state) fail('not bootstrapped');const rows=await this.stable(state);
-    if(!state.maintenance || state.epoch<=input.expectedEpoch || this.admitted(rows,input.id)) fail('epoch absence unavailable');
-    this.sameRows(state,rows);return {state:'fenced_absent',epoch:state.epoch};
+    if(!state.maintenance || state.epoch<=input.expectedEpoch || this.admitted(rows,input.id) || await this.indexed(state,input.id)) fail('epoch absence unavailable');
+    await this.stable(state);this.sameRows(state,rows);return {state:'fenced_absent',epoch:state.epoch};
   }
   fencedAbsentScheduler(input:{id:string;kind:string;capability:string;expectedEpoch:number}) {return this.fencedAbsent(OWNER,input);}
   fencedAbsentVault(input:{id:string;kind:string;capability:string;expectedEpoch:number}) {return this.fencedAbsent(VAULT_OWNER,input);}
@@ -352,7 +411,7 @@ export class V2OperationsControl {
         const admissions=await this.stable(state);
         const row = this.admitted(admissions,input.id);
         if (!row || row.completed !== 0 || row.owner !== owner || row.kind !== input.kind || row.epoch !== state.epoch || row.epoch !== input.epoch || !await this.validCapability(owner, input, row.verifier)) fail('admission fenced');
-        this.sameRows(state,admissions);
+        await this.stable(state);this.sameRows(state,admissions);
         return;
       } catch (error) {
         const after=this.read();
@@ -373,7 +432,7 @@ export class V2OperationsControl {
     const admissions=await this.stable(state);
     const row=this.admitted(admissions,input.id);
     if (!state.maintenance || state.lease || !row || row.completed!==0 || row.owner!==owner || row.kind!==input.kind || row.epoch!==input.epoch || row.epoch+1!==state.epoch || !await this.validCapability(owner,input,row.verifier)) fail('reconciliation admission fenced');
-    this.sameRows(state,admissions);
+    await this.stable(state);this.sameRows(state,admissions);
   }
   assertSchedulerReconcile(input: SchedulerAdmission) { input=snapshot(input); if (!input || input.kind !== 'scheduler-v2-history-drain') fail('history reconciliation unavailable'); return this.assertReconcile(OWNER,input); }
   assertVaultReconcile(input: SchedulerAdmission) { return this.assertReconcile(VAULT_OWNER,input); }
@@ -382,10 +441,10 @@ export class V2OperationsControl {
     input=snapshot(input);
     if (!input || !ident(input.id) || !ownerKindValid(owner, input.kind) || typeof input.capability !== 'string' || !capabilityPattern.test(input.capability)) fail('invalid admission');
     const state = this.read(); if (!state) fail('not bootstrapped'); const admissions=await this.stable(state);
-    const row = this.admitted(admissions,input.id);
-    if (!row) { this.sameRows(state,admissions); return {state:'absent'}; }
+    const row = this.admitted(admissions,input.id) ?? await this.indexed(state,input.id);
+    if (!row) { await this.stable(state);this.sameRows(state,admissions); return {state:'absent'}; }
     if (row.owner !== owner || row.kind !== input.kind || !await this.validCapability(owner, {...input, epoch:row.epoch}, row.verifier)) fail('admission unavailable');
-    this.sameRows(state,admissions);
+    await this.stable(state);this.sameRows(state,admissions);
     if (row.completed === 0) return {state:'active', epoch:row.epoch};
     if (row.completed === 1) return {state:'completed', epoch:row.epoch};
     if (row.completed === 2) return {state:'cancelled', epoch:row.epoch};
@@ -405,8 +464,10 @@ export class V2OperationsControl {
       const verifiedRow=this.admitted(admissions,input.id);
       if (!verifiedRow || JSON.stringify({epoch:verifiedRow.epoch,kind:verifiedRow.kind,owner:verifiedRow.owner,verifier:verifiedRow.verifier,completed:verifiedRow.completed})!==JSON.stringify(row)) fail('admission set changed');
       if (row.completed !== 2 || row.owner !== owner || row.kind !== input.kind || !await this.validCapability(owner, {...input,epoch:row.epoch}, row.verifier)) fail('cancellation unavailable');
-      this.sameRows(before,admissions); return {state:'cancelled',epoch:row.epoch};
+      await this.stable(before);this.sameRows(before,admissions); return {state:'cancelled',epoch:row.epoch};
     }
+    const verified=before.pending?await this.verifyCurrent(before):await this.stable(before);const archived=await this.indexed(before,input.id);this.sameRows(before,verified);
+    if(archived){if(before.pending||archived.completed!==2||archived.owner!==owner||archived.kind!==input.kind||!await this.validCapability(owner,{...input,epoch:archived.epoch},archived.verifier))fail('cancellation unavailable');await this.stable(before);this.sameRows(before,verified);return {state:'cancelled',epoch:archived.epoch};}
     const admission = {...input,epoch:before.epoch};
     const verifier = await this.verifier(owner, admission);
     const after = await this.advance({kind:'cancel',id:input.id,admissionKind:input.kind,owner,admissionEpoch:before.epoch,verifier,...(restore ? {restoreId:restore.id,restoreEpoch:restore.epoch} : {})});
@@ -476,12 +537,22 @@ export class V2OperationsControl {
     if (!this.validInput(owner, input)) fail('invalid admission');
     const state = this.read(); if (!state) fail('not bootstrapped');
     const admissions=state.pending ? await this.verifyCurrent(state) : await this.stable(state);
-    const row = this.admitted(admissions,input.id);
+    const row = this.admitted(admissions,input.id) ?? await this.indexed(state,input.id);
     if (!row || row.owner !== owner || row.kind !== input.kind || row.epoch !== input.epoch || !await this.validCapability(owner, input, row.verifier)) fail('admission unavailable');
     this.sameRows(state,admissions);
-    if (row.completed === 1) { if(state.pending) fail('admission unavailable'); return; }
+    if (row.completed === 1) { if(state.pending) fail('admission unavailable'); await this.stable(state);this.sameRows(state,admissions);return; }
     if (row.completed !== 0) fail('admission unavailable');
     await this.advance({ kind: 'finish', id: input.id, admissionKind: input.kind, owner, admissionEpoch: input.epoch, verifier: row.verifier });
+  }
+  /** Upgrade is a fenced format transition. Old binaries reject its event. */
+  async enableAdmissionIndex():Promise<void> {const before=this.read();if(!before)fail('not bootstrapped');if(before.indexRoot!==undefined){await this.stable(before);return;}const indexKeyId=await this.indexKeyId();this.same(before);await this.advance({kind:'index-enable',indexKeyId});}
+  /** Retain exact terminal evidence before removing the local row. Never compact an unresolved legacy admission. */
+  async compactAdmission(input:{id:string}):Promise<{compacted:true;quiescenceVerified:false}> {
+    input=snapshot(input);if(!input||!ident(input.id))fail('invalid compaction request');const before=this.read();if(!before||before.indexRoot===undefined)fail('compaction unavailable');
+    if(before.pending){if(before.pending.kind!=='compact'||before.pending.compactRow?.id!==input.id)fail('compaction pending');await this.advance(before.pending);return {compacted:true,quiescenceVerified:false};}
+    const rows=await this.stable(before),row=this.admitted(rows,input.id);if(!row){const prior=await this.indexed(before,input.id);await this.stable(before);this.sameRows(before,rows);if(!prior)fail('compaction row unavailable');return {compacted:true,quiescenceVerified:false};}
+    if(!before.maintenance||before.lease||before.outstanding!==0||![1,2].includes(row.completed)||![OWNER,VAULT_OWNER,ISSUER_OWNER,IDENTITY_OWNER].includes(row.owner))fail('compaction unavailable');
+    const root=await this.index().insert(before.indexRoot,row);this.sameRows(before,rows);await this.advance({kind:'compact',compactRow:row,indexRoot:root,baseSeq:before.seq,baseHead:before.head,baseRoot:before.indexRoot});return {compacted:true,quiescenceVerified:false};
   }
   async pause(): Promise<{ epoch: number; maintenance: true; outstanding: number }> {
     const prior = this.read(); if (!prior) fail('not bootstrapped');

@@ -91,9 +91,9 @@ const targetPrivateKeys=await Promise.all(targetPairs.map(async pair=>Buffer.fro
 
 test('nonempty signer uses a separately journaled target migration gate and exact bound evidence',async()=>{
  const source=await fixture(),targetStorage=storage('target'),targetArchive=archive();
- const controlConfig={controlId:'migration-control',targetNamespace:names.targetLedgerNamespace,historyKey:Buffer.alloc(32,31).toString('base64'),admissionKey:Buffer.alloc(32,32).toString('base64')};
+ const controlConfig={controlId:'migration-control',targetNamespace:names.targetLedgerNamespace,historyKey:Buffer.alloc(32,31).toString('base64'),admissionKey:Buffer.alloc(32,32).toString('base64'),indexKey:Buffer.alloc(32,33).toString('base64')};
  const history={async current(){return {revision:1,digest:'hmac-sha256:v2:'+'e'.repeat(64),anchorId:'anchor',restoreAuthorized:false};}};
- let gate=new V2OperationsControl(targetStorage,targetArchive,history,controlConfig); await gate.bootstrap();
+ let gate=new V2OperationsControl(targetStorage,targetArchive,history,controlConfig); await gate.bootstrap();await gate.enableAdmissionIndex();
  const gateBinding={acquire:x=>gate.acquireMigration(x),assert:x=>gate.assertMigration(x),bindEvidence:x=>gate.bindMigrationEvidence(x),reconcileEvidence:x=>gate.reconcileMigrationEvidence(x),assertEvidence:x=>gate.assertMigrationEvidence(x),assertRetirementEvidence:x=>gate.assertRetirementEvidence(x)};
  const env={MIGRATION_NAMES:JSON.stringify(names),SOURCE_LEASE_ID:source.config.sourceLease.id,SOURCE_LEASE_EPOCH:String(source.config.sourceLease.epoch),CONTEXT_KEY:Buffer.alloc(32,33).toString('base64'),SIGNER_KEY_ID:'signer-key-one',SIGNER_PUBLIC_KEY:publicKey,TARGET_LEDGER_PUBLIC_KEY:targetPublicKeys[0],TARGET_VAULT_PUBLIC_KEY:targetPublicKeys[1],GATE:gateBinding,SOURCE_OPS:source.operationsMigration,SOURCE_VAULT:source.vaultSource,TARGET_LEDGER_IDENTITY:{async targetIdentity(){return names.targetLedgerNamespace;}},TARGET_VAULT_IDENTITY:{async targetIdentity(){return names.targetVaultNamespace;}}};
  const admin=new V2MigrationAdmin({},env),proof=new V2MigrationProof({},env),importProof=new V2MigrationImportProof({},env);
@@ -134,7 +134,7 @@ test('nonempty signer uses a separately journaled target migration gate and exac
  }
  const capability='cap:v1:'+'a'.repeat(64);
  const readBeforeAcquire=targetArchive.get; let loseAcquire=true;
- targetArchive.get=async key=>{if(loseAcquire && key.endsWith('0000000000000001.json')){loseAcquire=false;return null;}return readBeforeAcquire.call(targetArchive,key);};
+ targetArchive.get=async key=>{if(loseAcquire && key.endsWith('0000000000000002.json')){loseAcquire=false;return null;}return readBeforeAcquire.call(targetArchive,key);};
  await assert.rejects(admin.acquire({id:'target-migration',capability}),/journal write unavailable/);
  gate=new V2OperationsControl(targetStorage,targetArchive,history,controlConfig);
  await assert.rejects(admin.acquire({id:'target-migration',capability:'cap:v1:'+'b'.repeat(64)}),/pending control event differs/);
@@ -178,7 +178,7 @@ test('nonempty signer uses a separately journaled target migration gate and exac
  await assert.rejects(importProof.assertBound({lease,bundle:oversized}),/migration bundle exceeds ledger RPC capacity/);
  assert.equal(targetArchive.map.size,beforeOversize);
  const read=targetArchive.get; let lost=true;
- targetArchive.get=async key=>{if(lost && key.endsWith('0000000000000002.json')){lost=false;return null;}return read.call(targetArchive,key);};
+ targetArchive.get=async key=>{if(lost && key.endsWith('0000000000000003.json')){lost=false;return null;}return read.call(targetArchive,key);};
  await assert.rejects(admin.bindEvidence({lease,bundle}),/journal write unavailable/);
  // Recreated Operations reconciles only the same signed bundle and capability.
  gate=new V2OperationsControl(targetStorage,targetArchive,history,controlConfig);
@@ -371,7 +371,7 @@ test('nonempty signer uses a separately journaled target migration gate and exac
  const pendingMutation=gate.importLegacyAdmissions(mutated);await entered;mutated.lease.capability=lease.capability;unblock();await assert.rejects(pendingMutation,/unavailable/);
  gate=new V2OperationsControl(targetStorage,targetArchive,history,controlConfig,legacyDeps);
  let loseLegacy=true;const archiveGet=targetArchive.get;
- targetArchive.get=async key=>{if(loseLegacy && key.endsWith('0000000000000003.json')){loseLegacy=false;return null;}return archiveGet.call(targetArchive,key);};
+ targetArchive.get=async key=>{if(loseLegacy && key.endsWith('0000000000000004.json')){loseLegacy=false;return null;}return archiveGet.call(targetArchive,key);};
  await assert.rejects(gate.importLegacyAdmissions(requestImport),/journal write unavailable/);
  gate=new V2OperationsControl(targetStorage,targetArchive,history,controlConfig,legacyDeps);
  await assert.rejects(gate.importLegacyAdmissions({...requestImport,bundle:{...bundle,operationsSnapshot:bundle.operationsSnapshot+' '}}),/unavailable/);
@@ -387,7 +387,20 @@ test('nonempty signer uses a separately journaled target migration gate and exac
  assert.equal(last.complete,true);assert.equal(last.unresolved,1);
  const imported=targetStorage.db.prepare('SELECT id,owner,completed FROM v2_control_admissions ORDER BY id').all();
  assert.equal(imported.length,first.total);assert.equal(imported.filter(x=>x.owner==='legacy-v1-unresolved').length,1);
- assert.equal(imported.find(x=>x.owner==='legacy-v1-unresolved').id,'source-migration');assert.ok(imported.every(x=>x.completed===2));
+ assert.equal(imported.find(x=>x.id==='source-migration').owner,'legacy-v1-unresolved');assert.ok(imported.every(x=>x.completed===2));
+ for(const row of imported) await assert.rejects(gate.compactAdmission({id:row.id}),/compaction unavailable/);
+ assert.deepEqual(targetStorage.db.prepare('SELECT id,owner,completed FROM v2_control_admissions ORDER BY id').all(),imported);
+ // Test-only simulated signed transition: no production API releases a migration lease.
+ const beforeSynthetic=targetStorage.db.prepare('SELECT state FROM v2_control WHERE id=1').get().state,prior=JSON.parse(beforeSynthetic);
+ const fields=['cygnus.v2-operations.control-event.v3',controlConfig.controlId,controlConfig.targetNamespace,prior.seq+1,prior.head,'test-only-simulated-lease-release',{},[prior.epoch,prior.maintenance,prior.outstanding,prior.totalAdmissions,null,prior.admissionSet,prior.indexRoot,prior.indexKeyId]];
+ const key=await crypto.subtle.importKey('raw',Buffer.from(controlConfig.historyKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+ const digest='hmac-sha256:v2:'+Buffer.from(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(JSON.stringify(fields)))).toString('hex'),body=JSON.stringify([...fields,digest]);
+ const syntheticKey='v2-control/'+controlConfig.controlId+'/'+String(prior.seq+1).padStart(16,'0')+'.json';
+ targetArchive.map.set(syntheticKey,body);targetStorage.db.prepare('UPDATE v2_control SET state=? WHERE id=1').run(JSON.stringify({...prior,lease:null,seq:prior.seq+1,head:digest,lastBody:body}));
+ for(const row of imported) await assert.rejects(gate.compactAdmission({id:row.id}),/compaction unavailable/);
+ assert.deepEqual(targetStorage.db.prepare('SELECT id,owner,completed FROM v2_control_admissions ORDER BY id').all(),imported);
+ targetStorage.db.prepare('UPDATE v2_control SET state=? WHERE id=1').run(beforeSynthetic);targetArchive.map.delete(syntheticKey);
+
  assert.equal((await gate.status()).legacyUnresolved,1);assert.equal((await gate.status()).quiescenceVerified,false);
  targetStorage.db.prepare("UPDATE v2_control_admissions SET kind='altered' WHERE id='legacy-00'").run();
  await assert.rejects(gate.importLegacyAdmissions(requestImport),/admission set differs/);

@@ -4,7 +4,7 @@ import type { SignedMigrationBundle } from '../../ledger-v2/src/migration-signer
 type LegacyInput={lease:{id:string;epoch:number;capability:string};bundle:SignedMigrationBundle;retirementId:string;offset:number};
 
 interface Env {
-  CONTROL: DurableObjectNamespace<ControlState>; CONTROL_ARCHIVE: R2Bucket; CONTROL_ID: string; TARGET_NAMESPACE: string; HISTORY_KEY: string; ADMISSION_KEY: string;
+  CONTROL: DurableObjectNamespace<ControlState>; CONTROL_ARCHIVE: R2Bucket; CONTROL_ID: string; TARGET_NAMESPACE: string; HISTORY_KEY: string; ADMISSION_KEY: string; ADMISSION_INDEX_KEY:string; ADMISSION_COMPACTION_ENABLED:string;
   HISTORY: { current(): Promise<{ revision: number; digest: string; anchorId: string; restoreAuthorized: false }> };
   RETIRED_PROOF:{assertRetiredBound(input:{lease:LegacyInput['lease'];bundle:SignedMigrationBundle}):Promise<void>};
   RETIREMENT_WITNESS:{observe(input:{retirementId:string;bundle:SignedMigrationBundle}):Promise<{observed:true;unresolvedAdmissions:number;topologyVerified:false;quiescenceVerified:false;externalWriterFenceVerified:false;credentialFenceVerified:false;currentSourceVerified:false;restoreAuthorized:false;importAuthorized:false;activationAuthorized:false}>};
@@ -14,10 +14,12 @@ export class ControlState extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.#control = new V2OperationsControl(ctx.storage, env.CONTROL_ARCHIVE, env.HISTORY,
-      { controlId: env.CONTROL_ID, targetNamespace: env.TARGET_NAMESPACE, historyKey: env.HISTORY_KEY, admissionKey: env.ADMISSION_KEY },
+      { controlId: env.CONTROL_ID, targetNamespace: env.TARGET_NAMESPACE, historyKey: env.HISTORY_KEY, admissionKey: env.ADMISSION_KEY, indexKey: env.ADMISSION_INDEX_KEY },
       {assertRetiredBound:input=>env.RETIRED_PROOF.assertRetiredBound(input),observe:input=>env.RETIREMENT_WITNESS.observe(input)});
   }
   bootstrap() { return this.#control.bootstrap(); }
+  enableAdmissionIndex(){if(this.env.ADMISSION_COMPACTION_ENABLED!=='true')throw Error('admission compaction disabled');return this.#control.enableAdmissionIndex();}
+  compactAdmission(input:{id:string}){if(this.env.ADMISSION_COMPACTION_ENABLED!=='true')throw Error('admission compaction disabled');return this.#control.compactAdmission(input);}
   runningEpoch() { return this.#control.runningEpoch(); }
   fencedAbsentScheduler(input:{id:string;kind:string;capability:string;expectedEpoch:number}) { return this.#control.fencedAbsentScheduler(input); }
   fencedAbsentVault(input:{id:string;kind:string;capability:string;expectedEpoch:number}) { return this.#control.fencedAbsentVault(input); }
@@ -65,6 +67,11 @@ export class ControlState extends DurableObject<Env> {
   reconcileMigrationEvidence(input: {id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}) { return this.#control.reconcileMigrationEvidence(input); }
   acquireRestore(input: { id: string; expectedRevision: number; expectedDigest: string }) { return this.#control.acquireRestore(input); }
   assertRestore(input: { id: string; epoch: number }) { return this.#control.assertRestore(input); }
+}
+/** Restricted maintenance capability. It never activates or releases a lease. */
+export class V2AdmissionCompactor extends WorkerEntrypoint<Env>{
+  enable(){return this.env.CONTROL.getByName('control').enableAdmissionIndex();}
+  compact(input:{id:string}){return this.env.CONTROL.getByName('control').compactAdmission(input);}
 }
 /** Private admission capability; no restore lease access. */
 export class V2SchedulerAdmissions extends WorkerEntrypoint<Env> {

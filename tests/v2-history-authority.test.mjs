@@ -804,3 +804,140 @@ test('admission proof and completion use the authenticated row snapshot', async 
     f.storage.sql.exec=exec; await f.instance.assertScheduler(admission); f.storage.db.close();
   }
 });
+
+test('terminal admission compaction retains authenticated membership and retry semantics',async()=>{
+  const f=controlFixture(); f.config.indexKey=Buffer.alloc(32,13).toString('base64');f.instance=new V2OperationsControl(f.storage,f.archive,f.history,f.config);
+  await f.instance.bootstrap();await simulateVerifiedActivation(f);
+  const first={id:'compact-first',kind:'scheduler-start',capability:'cap:v1:'+'1'.repeat(64)};
+  const admitted=await f.instance.beginScheduler(first);await f.instance.finishScheduler(admitted);
+  const cancelled={id:'compact-cancelled',kind:'scheduler-start',capability:'cap:v1:'+'2'.repeat(64)};
+  assert.deepEqual(await f.instance.cancelScheduler(cancelled),{state:'cancelled',epoch:2});
+  await f.instance.pause();const beforeUpgrade=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+  await f.instance.enableAdmissionIndex();
+  assert.deepEqual(await f.instance.compactAdmission({id:first.id}),{compacted:true,quiescenceVerified:false});
+  assert.deepEqual(await f.instance.compactAdmission({id:cancelled.id}),{compacted:true,quiescenceVerified:false});
+  assert.deepEqual(await f.instance.compactAdmission({id:first.id}),{compacted:true,quiescenceVerified:false});
+  assert.equal(f.storage.sql.exec('SELECT COUNT(*) n FROM v2_control_admissions').toArray()[0].n,0);
+  assert.deepEqual(await f.instance.lookupScheduler(first),{state:'completed',epoch:2});
+  assert.deepEqual(await f.instance.lookupScheduler(cancelled),{state:'cancelled',epoch:2});
+  assert.deepEqual(await f.instance.lookupScheduler({id:'unused',kind:first.kind,capability:first.capability}),{state:'absent'});
+  await f.instance.finishScheduler(admitted);assert.deepEqual(await f.instance.cancelScheduler(cancelled),{state:'cancelled',epoch:2});
+  await assert.rejects(f.instance.fencedAbsentScheduler({...first,expectedEpoch:2}),/absence unavailable/);
+  await assert.rejects(f.instance.compactAdmission({id:'missing'}),/row unavailable/);
+  const after=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+  f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',beforeUpgrade);
+  await assert.rejects(f.instance.status(),/rollback|differs|missing/);
+  f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',after);
+  assert.deepEqual(await f.instance.lookupScheduler(first),{state:'completed',epoch:2});
+  const roots=[...f.archive.objects.keys()].filter(key=>key.startsWith('v2-admission-index/'));
+  const root=JSON.parse(after).indexRoot;const key=`v2-admission-index/control-one/${root.slice('hmac-sha256:v2:'.length)}.json`;
+  assert.ok(roots.includes(key));const original=f.archive.objects.get(key);f.archive.objects.set(key,original+' ');
+  await assert.rejects(f.instance.lookupScheduler(first),/node authentication|node size/);f.archive.objects.set(key,original);
+  f.storage.db.close();
+});
+
+test('compaction refuses active admissions, unresolved legacy owners and missing or reused index keys',async()=>{
+  const f=controlFixture();await f.instance.bootstrap();
+  await assert.rejects(f.instance.enableAdmissionIndex(),/key unavailable/);
+  f.config.indexKey=f.config.historyKey;await assert.rejects(f.instance.enableAdmissionIndex(),/distinct/);
+  f.config.indexKey=Buffer.alloc(32,13).toString('base64');await simulateVerifiedActivation(f);
+  const req={id:'active',kind:'scheduler-start',capability:'cap:v1:'+'3'.repeat(64)};await f.instance.beginScheduler(req);await f.instance.pause();
+  await assert.rejects(f.instance.enableAdmissionIndex(),/unavailable/);await assert.rejects(f.instance.compactAdmission({id:req.id}),/unavailable/);
+  f.storage.db.close();
+});
+
+test('compacted identifiers cannot be reused after an independently journaled resume',async()=>{
+ const f=controlFixture();f.config.indexKey=Buffer.alloc(32,13).toString('base64');f.instance=new V2OperationsControl(f.storage,f.archive,f.history,f.config);
+ await f.instance.bootstrap();await simulateVerifiedActivation(f);
+ const admissions=[];for(let i=0;i<18;i++){const request={id:`id-${String(i).padStart(2,'0')}`,kind:'scheduler-start',capability:'cap:v1:'+i.toString(16).padStart(64,'0')};const a=await f.instance.beginScheduler(request);await f.instance.finishScheduler(a);admissions.push(a);}
+ await f.instance.pause();await f.instance.enableAdmissionIndex();for(const a of admissions)await f.instance.compactAdmission({id:a.id});
+ for(const a of admissions){assert.deepEqual(await f.instance.lookupScheduler(a),{state:'completed',epoch:2});assert.deepEqual(await f.instance.reconcileScheduler(a),{state:'completed',epoch:2});}
+ const before=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state);
+ const fields=['cygnus.v2-operations.control-event.v3',f.config.controlId,f.config.targetNamespace,before.seq+1,before.head,'test-activation',{},[before.epoch+1,false,0,before.totalAdmissions,null,before.admissionSet,before.indexRoot,before.indexKeyId]];
+ const key=await crypto.subtle.importKey('raw',Buffer.from(historyKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);const digest='hmac-sha256:v2:'+hex(await crypto.subtle.sign('HMAC',key,enc.encode(JSON.stringify(fields))));
+ f.archive.objects.set(`v2-control/control-one/${String(before.seq+1).padStart(16,'0')}.json`,JSON.stringify([...fields,digest]));
+ f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',JSON.stringify({...before,seq:before.seq+1,epoch:before.epoch+1,maintenance:false,head:digest,lastBody:JSON.stringify([...fields,digest])}));
+ for(const a of admissions)await assert.rejects(f.instance.beginScheduler({...a,expectedEpoch:before.epoch+1}),/admission unavailable/);
+ const fresh={id:'new-one',kind:'scheduler-start',capability:'cap:v1:'+'f'.repeat(64),expectedEpoch:before.epoch+1};const opened=await f.instance.beginScheduler(fresh);await f.instance.finishScheduler(opened);
+ f.storage.db.close();
+});
+
+test('admission index key is pinned even before the first compaction',async()=>{
+ const f=controlFixture();f.config.indexKey=Buffer.alloc(32,13).toString('base64');f.instance=new V2OperationsControl(f.storage,f.archive,f.history,f.config);
+ await f.instance.bootstrap();await f.instance.enableAdmissionIndex();f.config.indexKey=Buffer.alloc(32,14).toString('base64');await assert.rejects(f.instance.status(),/key changed/);f.storage.db.close();
+});
+
+test('compaction reconciles exact retained writes but refuses a missing trie node',async()=>{
+ const f=controlFixture();f.config.indexKey=Buffer.alloc(32,13).toString('base64');f.instance=new V2OperationsControl(f.storage,f.archive,f.history,f.config);
+ await f.instance.bootstrap();await simulateVerifiedActivation(f);const req={id:'lost-ack',kind:'scheduler-start',capability:'cap:v1:'+'9'.repeat(64)};
+ const admission=await f.instance.beginScheduler(req);await f.instance.finishScheduler(admission);await f.instance.pause();await f.instance.enableAdmissionIndex();
+ const originalPut=f.archive.put,originalGet=f.archive.get;let lost=false,hide=false;
+ f.archive.put=async (key,body,options)=>{const result=await originalPut(key,body,options);if(!lost&&key.startsWith('v2-admission-index/')){lost=true;throw Error('lost node acknowledgement');}if(key.startsWith('v2-control/')&&key.endsWith('0000000000000006.json')){hide=true;throw Error('lost event acknowledgement');}return result;};
+ f.archive.get=async key=>{if(hide&&key.endsWith('0000000000000006.json')){hide=false;return null;}return originalGet(key);};
+ await assert.rejects(f.instance.compactAdmission({id:req.id}),/journal write unavailable/);
+ f.archive.put=originalPut;f.archive.get=originalGet;await f.instance.compactAdmission({id:req.id});
+ assert.deepEqual(await f.instance.lookupScheduler(req),{state:'completed',epoch:2});
+ const state=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state),rootKey=`v2-admission-index/control-one/${state.indexRoot.slice('hmac-sha256:v2:'.length)}.json`,saved=f.archive.objects.get(rootKey);
+ f.archive.objects.delete(rootKey);await assert.rejects(f.instance.lookupScheduler(req),/node missing/);await assert.rejects(f.instance.fencedAbsentScheduler({...req,expectedEpoch:2}),/node missing/);f.archive.objects.set(rootKey,saved);
+ assert.deepEqual(await f.instance.lookupScheduler(req),{state:'completed',epoch:2});f.storage.db.close();
+});
+
+test('compacted terminal retries recheck the independent journal after archive reads',async()=>{
+ const f=controlFixture();f.config.indexKey=Buffer.alloc(32,13).toString('base64');f.instance=new V2OperationsControl(f.storage,f.archive,f.history,f.config);
+ await f.instance.bootstrap();await simulateVerifiedActivation(f);const req={id:'terminal-finish',kind:'scheduler-start',capability:'cap:v1:'+'6'.repeat(64)},a=await f.instance.beginScheduler(req);await f.instance.finishScheduler(a);
+ const cancelled={id:'terminal-cancel',kind:'scheduler-start',capability:'cap:v1:'+'7'.repeat(64)};await f.instance.cancelScheduler(cancelled);await f.instance.pause();await f.instance.enableAdmissionIndex();await f.instance.compactAdmission({id:req.id});await f.instance.compactAdmission({id:cancelled.id});
+ const state=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state),nextKey=`v2-control/control-one/${String(state.seq+1).padStart(16,'0')}.json`,read=f.archive.get;
+ for(const operation of [()=>f.instance.finishScheduler(a),()=>f.instance.cancelScheduler(cancelled)]){
+  let inserted=false;f.archive.get=async key=>{const result=await read(key);if(!inserted&&key.startsWith('v2-admission-index/')){inserted=true;f.archive.objects.set(nextKey,'late event');}return result;};
+  await assert.rejects(operation(),/rollback|missing event/);f.archive.objects.delete(nextKey);
+ }
+ f.archive.get=read;await f.instance.finishScheduler(a);assert.deepEqual(await f.instance.cancelScheduler(cancelled),{state:'cancelled',epoch:2});f.storage.db.close();
+});
+
+test('compaction rejects an intervening admission without persisting a pending event',async()=>{
+ const f=controlFixture();f.config.indexKey=Buffer.alloc(32,13).toString('base64');f.instance=new V2OperationsControl(f.storage,f.archive,f.history,f.config);
+ await f.instance.bootstrap();await simulateVerifiedActivation(f);const req={id:'race-terminal',kind:'scheduler-start',capability:'cap:v1:'+'a'.repeat(64)},a=await f.instance.beginScheduler(req);await f.instance.finishScheduler(a);await f.instance.pause();await f.instance.enableAdmissionIndex();
+ const put=f.archive.put;let triggered=false;
+ f.archive.put=async (key,body,opts)=>{const result=await put(key,body,opts);if(!triggered&&key.startsWith('v2-admission-index/')){triggered=true;await f.instance.cancelScheduler({id:'intervening',kind:'scheduler-start',capability:'cap:v1:'+'b'.repeat(64)});}return result;};
+ await assert.rejects(f.instance.compactAdmission({id:req.id}),/state changed|admission set changed/);assert.equal(triggered,true);
+ const state=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state);assert.equal(state.pending,null);
+ f.archive.put=put;await f.instance.compactAdmission({id:req.id});assert.deepEqual(await f.instance.lookupScheduler(req),{state:'completed',epoch:2});f.storage.db.close();
+});
+
+test('index upgrade uses a distinct journal format and reconciles lost acknowledgement',async()=>{
+ const f=controlFixture();f.config.indexKey=Buffer.alloc(32,13).toString('base64');f.instance=new V2OperationsControl(f.storage,f.archive,f.history,f.config);await f.instance.bootstrap();
+ const put=f.archive.put,get=f.archive.get;let hide=false;
+ f.archive.put=async (key,body,opts)=>{const result=await put(key,body,opts);if(key.endsWith('0000000000000001.json')){hide=true;throw Error('ack lost');}return result;};
+ f.archive.get=async key=>{if(hide&&key.endsWith('0000000000000001.json')){hide=false;return null;}return get(key);};
+ await assert.rejects(f.instance.enableAdmissionIndex(),/journal write unavailable/);f.archive.put=put;f.archive.get=get;await f.instance.enableAdmissionIndex();
+ const state=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state);assert.equal(JSON.parse(state.lastBody)[0],'cygnus.v2-operations.control-event.v3');assert.equal(state.indexRoot,null);await f.instance.status();f.storage.db.close();
+});
+
+test('local admission proofs recheck for a late independent successor',async()=>{
+ for(const mode of ['begin','cancel','assert','reconcile']){
+  const f=controlFixture();await f.instance.bootstrap();await simulateVerifiedActivation(f);
+  const req={id:'local-'+mode,kind:mode==='reconcile'?'scheduler-v2-history-drain':'scheduler-start',capability:'cap:v1:'+'a'.repeat(64)};
+  let a;if(mode==='cancel')await f.instance.cancelScheduler(req);else a=await f.instance.beginScheduler(req);
+  if(mode==='reconcile')await f.instance.pause();
+  const state=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state),nextKey='v2-control/control-one/'+String(state.seq+1).padStart(16,'0')+'.json',head=f.archive.head;let injected=false;
+  f.archive.head=async key=>{const result=await head(key);if(!injected&&key===nextKey){injected=true;f.archive.objects.set(key,'late event');}return result;};
+  const call=mode==='begin'?()=>f.instance.beginScheduler({...req,expectedEpoch:a.epoch}):mode==='cancel'?()=>f.instance.cancelScheduler(req):mode==='assert'?()=>f.instance.assertScheduler(a):()=>f.instance.assertSchedulerReconcile(a);
+  await assert.rejects(call(),/rollback|missing event/);assert.equal(injected,true);f.archive.objects.delete(nextKey);f.archive.head=head;await call();f.storage.db.close();
+ }
+});
+
+
+test('the previous control implementation rejects the upgraded journal and restored old state',async()=>{
+ const source=await readFile(new URL('./fixtures/v2-operations-control-before-admission-index.ts',import.meta.url),'utf8');
+ const js=ts.transpileModule(source,options).outputText;
+ const {V2OperationsControl:Previous}=await import('data:text/javascript;base64,'+Buffer.from(js).toString('base64'));
+ const f=controlFixture();f.config.indexKey=Buffer.alloc(32,13).toString('base64');f.instance=new V2OperationsControl(f.storage,f.archive,f.history,f.config);
+ await f.instance.bootstrap();const before=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+ await f.instance.enableAdmissionIndex();const upgraded=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+ const old=new Previous(f.storage,f.archive,f.history,f.config);
+ await assert.rejects(old.status(),/current event differs/);
+ f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',before);
+ await assert.rejects(old.status(),/rollback|missing event/);
+ f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',upgraded);
+ await f.instance.status();f.storage.db.close();
+});
