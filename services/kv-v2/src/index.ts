@@ -2,7 +2,7 @@ import { WorkerEntrypoint } from 'cloudflare:workers';
 import { Vault, VAULT_SCHEMA } from '../../kv/src/index';
 import { signSecret, verifySecret } from '../../shared/integrity';
 import { targetIdentity, migrationBundleDigest, assertGenesisPrefix, type MigrationInput, type BoundMigrationProof } from '../../shared/v2-migration-target';
-import { vaultMigrationSchema, validateMigrationRows } from '../../shared/migration-inventory-schema';
+import { captureMigrationRows, vaultMigrationSchema, validateMigrationRows } from '../../shared/migration-inventory-schema';
 import { reconcileLegacySource, validateTargetIdentifiers } from '../../ledger-v2/src/reconcile-source';
 
 type Admission = { id: string; kind: string; epoch: number; capability: string };
@@ -1077,6 +1077,46 @@ export class VaultV2 extends Vault {
   // The legacy recovery APIs use a distinct authority and must not bypass v2.
   override async recordRotationReceipt(_input: {path:string;jobId:string;version:number;digest:string}): Promise<void> { fail('legacy receipt disabled'); }
   async migrationSnapshot(_input: {id:string;epoch:number;operationsBookmark:string}): Promise<{bookmark:string;snapshot:string}> { return fail('legacy migration source disabled'); }
+  /** Read-only, source-bundle-bound genesis observation under the held lease. */
+  async observeMigrationGenesis(input:MigrationInput & {nonce:string}):Promise<{kind:'ledger'|'vault';namespace:string;bundleDigest:string;leaseId:string;leaseEpoch:number;revision:0;digest:string;stateDigest:string;nonce:string;signature:string}> {
+    if(this.#inFlight || this.#issuerInFlight || this.#settling || this.#local()) fail('migration observation unavailable');
+    this.#inFlight=true;
+    try {
+      const env=this.#env(),proof=env.V2_MIGRATION_PROOF,archive=env.V2_VAULT_MIGRATION_ARCHIVE,history=env.V2_VAULT_HISTORY;
+      if(!proof || !archive || !history.assertMigrationReady || !input?.lease || !input.bundle || typeof input.nonce!=='string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(input.nonce) || input.bundle.fields?.names?.targetVaultNamespace!==env.V2_VAULT_NAMESPACE || await targetIdentity('vault',this.ctx.id.toString())!==env.V2_VAULT_NAMESPACE) fail('migration observation unavailable');
+      await proof.assertBound(input); reconcileLegacySource(input.bundle);validateTargetIdentifiers(input.bundle);
+      const actual=JSON.stringify(['cygnus.v2-vault-state.v1',captureMigrationRows(this.ctx.storage.sql,vaultMigrationSchema)]);
+      if(actual!==input.bundle.vaultSnapshot) fail('migration observation inventory differs');
+      const data=JSON.parse(input.bundle.vaultSnapshot) as [string,Array<[string,Array<Record<string,unknown>>]>], table=(name:string)=>data[1].find(([key])=>key===name)?.[1] ?? [];
+      if(table('versions').length>128) fail('migration observation item limit exceeded');
+      for(const row of table('versions')) {
+        const item=await this.env.ADAPTER.readVersion({itemId:row.item_id as string});
+        if(!await verifySecret(this.env.INTEGRITY_KEY,row.path as string,item.data,row.digest as string,row.version as number,row.item_id as string)) fail('migration item integrity differs');
+        const operation=table('operations').find(value=>value.path===row.path && value.version===row.version);
+        const receipt=operation && table('rotation_receipts').find(value=>value.operation_id===operation.operation_id && value.path===row.path && value.version===row.version);
+        if(receipt && !await verifySecret(this.env.INTEGRITY_KEY,row.path as string,item.data,receipt.digest as string,row.version as number,`rotation-receipt:${receipt.operation_id}`)) fail('migration receipt integrity differs');
+      }
+      const sql=this.ctx.storage.sql,bundleDigest=await migrationBundleDigest(input.bundle),lease=input.lease;
+      const noExtraState=()=>['v2_vault_genesis_intent','v2_vault_commit_intents','v2_write_intents','v2_ledger_intents','v2_issuer_receipt_intents'].every(table=>!sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).toArray().length);
+      if(!noExtraState()) fail('migration observation internal state differs');
+      const raw=Uint8Array.from(atob(env.V2_VAULT_STATE_KEY),c=>c.charCodeAt(0)),key=await crypto.subtle.importKey('raw',raw,{name:'HMAC',hash:'SHA-256'},false,['sign']);
+      const mac=await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(JSON.stringify(['cygnus.v2-vault-migration-lease.v1',env.V2_VAULT_NAMESPACE,lease.id,lease.epoch,lease.capability,bundleDigest])));
+      const verifier='hmac-sha256:v2:'+Array.from(new Uint8Array(mac),x=>x.toString(16).padStart(2,'0')).join('');
+      const marker=()=>sql.exec<{lease_id:string;lease_epoch:number;verifier:string;bundle_digest:string;phase:string;state_digest:string|null;authority_digest:string|null}>('SELECT lease_id,lease_epoch,verifier,bundle_digest,phase,state_digest,authority_digest FROM v2_migration_intent WHERE singleton=1').toArray()[0];
+      const first=marker(),head=this.#head(),digest=await this.#stateDigest(),remote=await history.current();
+      if(!first || first.phase!=='complete' || first.lease_id!==lease.id || first.lease_epoch!==lease.epoch || first.verifier!==verifier || first.bundle_digest!==bundleDigest || first.state_digest!==digest || !head || head.dirty || head.revision!==0 || head.state_digest!==digest || head.digest!==first.authority_digest || remote.revision!==0 || remote.digest!==head.digest || remote.stateDigest!==digest) fail('migration observation head differs');
+      const archiveKey=`v2-vault-migration/${encodeURIComponent(input.bundle.fields.names.migrationId)}/source.json`,body=JSON.stringify(['cygnus.v2-vault-migration-source.v1',env.V2_VAULT_NAMESPACE,bundleDigest,input.bundle.vaultSnapshot]);
+      await assertGenesisPrefix(archive,`v2-vault-migration/${encodeURIComponent(input.bundle.fields.names.migrationId)}/`,{key:archiveKey,body},false);
+      const ready=await this.#signRecoveryProof(['cygnus.v2-vault-migration-ready.v1',env.V2_VAULT_NAMESPACE,lease.id,lease.epoch,lease.capability,bundleDigest,digest]);
+      await history.assertMigrationReady({...input,proof:ready,stateDigest:digest});
+      const observation={kind:'vault' as const,namespace:env.V2_VAULT_NAMESPACE,bundleDigest,leaseId:lease.id,leaseEpoch:lease.epoch,revision:0 as const,digest:head.digest,stateDigest:digest,nonce:input.nonce};
+      const signature=await this.#signRecoveryProof(['cygnus.v2-migration.genesis-observation.v1',observation.kind,observation.namespace,observation.bundleDigest,observation.leaseId,observation.leaseEpoch,observation.revision,observation.digest,observation.stateDigest,observation.nonce]);
+      await proof.assertBound(input);
+      if(await targetIdentity('vault',this.ctx.id.toString())!==env.V2_VAULT_NAMESPACE || JSON.stringify(marker())!==JSON.stringify(first) || JSON.stringify(this.#head())!==JSON.stringify(head) || await this.#stateDigest()!==digest || JSON.stringify(await history.current())!==JSON.stringify(remote) || this.#local() || !noExtraState()) fail('migration observation changed');
+      return {...observation,signature};
+    } finally {this.#inFlight=false;}
+  }
+
   override async applyRestore(_input: { id: string }): Promise<void> { fail('legacy restore disabled'); }
   override async verifyRestore(_input: { id: string; operator: string; requestId: string }): Promise<void> { fail('legacy restore disabled'); }
   override async reapplyQuarantine(_input: { path: string; jobId: string; requestId: string; admissionId: string; epoch: number }): Promise<void> { fail('legacy recovery disabled'); }
@@ -1089,6 +1129,7 @@ export class VaultIdentityV2 extends WorkerEntrypoint<ProofEnv> {
 }
 export class VaultMigrationTargetV2 extends WorkerEntrypoint<ProofEnv> {
   bootstrapMigration(input:MigrationInput) { return this.env.VAULT.getByName('default').bootstrapMigration(input); }
+  observeMigrationGenesis(input:MigrationInput & {nonce:string}) { return this.env.VAULT.getByName('default').observeMigrationGenesis(input); }
 }
 /** Bind only to the private adapter's ordinary stage gate. */
 export class OrdinaryStageProof extends WorkerEntrypoint<ProofEnv> {

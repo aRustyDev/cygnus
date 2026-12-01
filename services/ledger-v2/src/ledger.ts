@@ -238,6 +238,36 @@ export class V2Ledger {
       return {imported:true,activationAuthorized:false};
     } finally {this.#busy=false;}
   }
+  /** Read-only, bundle-bound observation while the migration gate is held. */
+  async observeMigrationGenesis(input:MigrationInput & {nonce:string}):Promise<{kind:'ledger'|'vault';namespace:string;bundleDigest:string;leaseId:string;leaseEpoch:number;revision:0;digest:string;stateDigest:string;nonce:string;signature:string}> {
+    if(this.#busy) fail('operation in flight'); this.#busy=true;
+    try {
+      if(!this.migration || !this.history.assertMigrationReady || !input?.lease || !input.bundle || typeof input.nonce!=='string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(input.nonce) || input.bundle.fields?.names?.targetLedgerNamespace!==this.namespace || await this.migration.actualTargetIdentity()!==this.namespace) fail('migration observation unavailable');
+      await this.migration.proof.assertBound(input);
+      const plan=planLegacyLedgerImport(input.bundle); validateTargetIdentifiers(input.bundle);
+      const snapshot=JSON.parse(this.#snapshot()) as [string,Array<[string,Array<Record<string,unknown>>]>];
+      const expected:Record<string,Array<Record<string,unknown>>>={ledger_publications:plan.publications,ledger_deletions:plan.deletions,ledger_attempts:plan.attempts,ledger_quarantines:plan.quarantines,ledger_issuance_fences:[],ledger_capacity_reservations:[],ledger_operation_intents:[],ledger_absence_fences:[]};
+      for(const [table,rows] of snapshot[1]) {const ordered=(values:Array<Record<string,unknown>>)=>values.map(value=>JSON.stringify(value)).sort(); if(!Object.hasOwn(expected,table) || JSON.stringify(ordered(rows))!==JSON.stringify(ordered(expected[table]))) fail('migration observation inventory differs');}
+      const sql=this.storage.sql,bundleDigest=await migrationBundleDigest(input.bundle), lease=input.lease;
+      const noExtraState=()=>['ledger_genesis_intent','ledger_dirty_admission','ledger_completed_receipts'].every(table=>!sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).toArray().length);
+      if(!noExtraState()) fail('migration observation internal state differs');
+      const key=await crypto.subtle.importKey('raw',Uint8Array.from(atob(this.key),c=>c.charCodeAt(0)),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+      const mac=await crypto.subtle.sign('HMAC',key,enc.encode(JSON.stringify(['cygnus.v2-ledger-migration-lease.v1',this.namespace,lease.id,lease.epoch,lease.capability,bundleDigest])));
+      const verifier='hmac-sha256:v2:'+Array.from(new Uint8Array(mac),x=>x.toString(16).padStart(2,'0')).join('');
+      const marker=()=>sql.exec<{lease_id:string;lease_epoch:number;verifier:string;bundle_digest:string;phase:string;state_digest:string|null;authority_digest:string|null}>('SELECT lease_id,lease_epoch,verifier,bundle_digest,phase,state_digest,authority_digest FROM ledger_migration_intent WHERE id=1').toArray()[0];
+      const first=marker(), head=this.#head(), digest=await this.#digest(), remote=await this.history.current();
+      if(!first || first.phase!=='complete' || first.lease_id!==lease.id || first.lease_epoch!==lease.epoch || first.verifier!==verifier || first.bundle_digest!==bundleDigest || first.state_digest!==digest || !head || head.dirty || head.revision!==0 || head.state_digest!==digest || head.digest!==first.authority_digest || remote.revision!==0 || remote.digest!==head.digest || remote.stateDigest!==digest) fail('migration observation head differs');
+      await assertGenesisPrefix(this.archive,`v2-ledger-snapshots/${this.namespace}/`,{key:this.#archiveKey(0),body:this.#archiveBody(0,digest)},false);
+      const ready=await this.#proof(['cygnus.v2-ledger-migration-ready.v1',this.namespace,lease.id,lease.epoch,lease.capability,bundleDigest,digest]);
+      await this.history.assertMigrationReady({...input,proof:ready,stateDigest:digest});
+      const observation={kind:'ledger' as const,namespace:this.namespace,bundleDigest,leaseId:lease.id,leaseEpoch:lease.epoch,revision:0 as const,digest:head.digest,stateDigest:digest,nonce:input.nonce};
+      const signature=await this.#proof(['cygnus.v2-migration.genesis-observation.v1',observation.kind,observation.namespace,observation.bundleDigest,observation.leaseId,observation.leaseEpoch,observation.revision,observation.digest,observation.stateDigest,observation.nonce]);
+      await this.migration.proof.assertBound(input);
+      if(await this.migration.actualTargetIdentity()!==this.namespace || JSON.stringify(marker())!==JSON.stringify(first) || JSON.stringify(this.#head())!==JSON.stringify(head) || await this.#digest()!==digest || JSON.stringify(await this.history.current())!==JSON.stringify(remote) || !noExtraState()) fail('migration observation changed');
+      return {...observation,signature};
+    } finally {this.#busy=false;}
+  }
+
   async #stablePaused(admission: Admission): Promise<Head> {
     await this.gate.assertReconcile(admission);
     const h=this.#head();

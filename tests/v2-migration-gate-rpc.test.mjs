@@ -35,6 +35,15 @@ test('real v2 Operations migration lease is private, durable and non-activating'
     assert.equal((await call('MIGRATION','bindEvidence',{...lease,evidenceDigest:'hmac-sha256:v2:'+'f'.repeat(64)})).status,409);
     await mf.unsafeEvictDurableObject('control','ControlState',{name:'control'});
     assert.equal((await call('MIGRATION','assertEvidence',{...lease,evidenceDigest})).status,200);
+    // Signed migration evidence and a held lease are never release authority.
+    for (const method of ['release','activate','resume','unseal','clear','consumeRelease']) {
+      const forbidden=await call('MIGRATION',method,{...lease,evidenceDigest,attested:true});
+      assert.equal(forbidden.status,409,method);
+      assert.match(forbidden.body.error,/not a function|does not implement|not implemented|not found|not exist/i,method);
+    }
+    assert.equal((await call('MIGRATION','assertEvidence',{...lease,evidenceDigest})).status,200);
+    assert.equal((await call('ISSUER','begin',{id:'issuer-race',kind:'issuer-v2-dispatch',capability:'cap:v1:'+'9'.repeat(64)})).status,409);
+    assert.equal((await call('MIGRATION','acquire',{id:'different',capability,contextDigest})).status,409);
     const status=await call('RESTORE','status',{}); assert.equal(status.body.value.maintenance,true); assert.equal(status.body.value.restoreLease,null);
   } finally { await mf.dispose(); }
 });

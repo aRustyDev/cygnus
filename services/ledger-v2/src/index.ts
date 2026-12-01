@@ -10,7 +10,7 @@ type Role = 'vault'|'issuer'|'vaultRecovery'|'issuerRecovery'|'migration'|'histo
 type Rpc = {role:Role;method:string;input:unknown;mac:string};
 type Keys = {VAULT_RPC_KEY:string;ISSUER_RPC_KEY:string;VAULT_RECOVERY_RPC_KEY:string;ISSUER_RECOVERY_RPC_KEY:string;MIGRATION_RPC_KEY:string;HISTORY_RPC_KEY:string};
 const roleKeys:Record<Role,keyof Keys>={vault:'VAULT_RPC_KEY',issuer:'ISSUER_RPC_KEY',vaultRecovery:'VAULT_RECOVERY_RPC_KEY',issuerRecovery:'ISSUER_RECOVERY_RPC_KEY',migration:'MIGRATION_RPC_KEY',history:'HISTORY_RPC_KEY'};
-const roles:Record<Role,readonly string[]>={vault:['bootstrapEmpty','nextRevision','publicationHighWater','publicationRecord','preparePublication','completePublication','deletionStatus','deletionStatuses','prepareDeletion','completeDeletion','assertNeverIssued','fenceNeverIssued'],issuer:['nextRevision','publicationHighWater','reserveIssuerCapacity','claimIssue','recordReceipt','completeIssue'],vaultRecovery:['reconcileGenesis','reconcile','fenceAbsent','verifyCommittedBatch'],issuerRecovery:['reconcile','fenceAbsent'],migration:['bootstrapMigration'],history:['current','assertBootstrapReady','assertMigrationReady','bootstrapMigration','bootstrap','bootstrapReconcile','record','recordReconcile']};
+const roles:Record<Role,readonly string[]>={vault:['bootstrapEmpty','nextRevision','publicationHighWater','publicationRecord','preparePublication','completePublication','deletionStatus','deletionStatuses','prepareDeletion','completeDeletion','assertNeverIssued','fenceNeverIssued'],issuer:['nextRevision','publicationHighWater','reserveIssuerCapacity','claimIssue','recordReceipt','completeIssue'],vaultRecovery:['reconcileGenesis','reconcile','fenceAbsent','verifyCommittedBatch'],issuerRecovery:['reconcile','fenceAbsent'],migration:['bootstrapMigration','observeMigrationGenesis'],history:['current','assertBootstrapReady','assertMigrationReady','bootstrapMigration','bootstrap','bootstrapReconcile','record','recordReconcile']};
 function validKey(key:string):boolean {try{return /^[A-Za-z0-9+/]{43}=$/.test(key) && atob(key).length===32 && btoa(atob(key))===key;}catch{return false;}}
 function gate(vault:Proof,issuer:Proof):Gate {
   const select=(a:Admission)=>a?.kind==='vault-v2-mutation'?vault:a?.kind==='issuer-v2-dispatch'?issuer:null;
@@ -95,6 +95,12 @@ async function invoke(env:LedgerEnv,role:Role,method:string,input:unknown):Promi
 }
 export class LedgerMigrationTargetV2 extends WorkerEntrypoint<LedgerEnv> {
   bootstrapMigration(input:MigrationInput){return invoke(this.env,'migration','bootstrapMigration',input);}
+  observeMigrationGenesis(input:MigrationInput & {nonce:string}) {return invoke(this.env,'migration','observeMigrationGenesis',input);}
+}
+
+/** Private read-only authority cursor for migration observation. */
+export class LedgerHistoryReaderV2 extends WorkerEntrypoint<LedgerEnv> {
+  current() { return historyClient(this.env).current(); }
 }
 
 /** Private, capability-checked vault ledger surface. */

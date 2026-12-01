@@ -72,13 +72,17 @@ const {V2OperationsControl}=await import(controlUrl);
 const leaseSource=(await loadText('../services/v2-migration-lease/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.MigrationDOBase;').replace("'../../ledger-v2/src/migration-signer'",`'${url(signerJs)}'`).replace("'../../shared/v2-migration-rpc'",`'${migrationRpcUrl}'`);
 const {V2MigrationAdmin,V2MigrationProof,V2MigrationImportProof}=await import(url(compile(leaseSource)));
 const targetUrl=url(compile(await loadText('../services/shared/v2-migration-target.ts')));
-const ledgerSource=(await loadText('../services/ledger-v2/src/ledger.ts')).replace("'./reconcile-source'",`'${reconcileUrl}'`).replace("'../../shared/v2-migration-target'",`'${targetUrl}'`);
+const observationUrl=url(compile(await loadText('../services/shared/v2-migration-observation.ts')));
+const crossSource=(await loadText('../services/v2-cross-target-observation/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.MigrationDOBase;').replace("'../../shared/v2-migration-target'",`'${targetUrl}'`).replace("'../../shared/v2-migration-observation'",`'${observationUrl}'`);
+const {V2CrossTargetObservation}=await import(url(compile(crossSource)));
+
+const ledgerSource=(await loadText('../services/ledger-v2/src/ledger.ts')).replace("'./reconcile-source'",`'${reconcileUrl}'`).replace("'../../shared/v2-migration-target'",`'${targetUrl}'`).replace("'../../shared/v2-migration-observation'",`'${observationUrl}'`);
 const {V2Ledger}=await import(url(compile(ledgerSource)));
 const ledgerAuthoritySource=(await loadText('../services/ledger-v2/src/history-authority.ts')).replace("'../../shared/v2-migration-target'",`'${targetUrl}'`);
 const {V2LedgerAuthority}=await import(url(compile(ledgerAuthoritySource)));
 const vaultAuthoritySource=(await loadText('../services/shared/v2-vault-authority.ts')).replace("'./v2-migration-target'",`'${targetUrl}'`);
 const {V2VaultAuthority}=await import(url(compile(vaultAuthoritySource)));
-const kvV2Source=(await loadText('../services/kv-v2/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.MigrationDOBase;').replace("'../../kv/src/index'",`'${url(kvJs)}'`).replace("'../../shared/integrity'",`'${integrityUrl}'`).replace("'../../shared/v2-migration-target'",`'${targetUrl}'`).replace("'../../shared/migration-inventory-schema'",`'${schemaUrl}'`).replace("'../../ledger-v2/src/reconcile-source'",`'${reconcileUrl}'`);
+const kvV2Source=(await loadText('../services/kv-v2/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.MigrationDOBase;').replace("'../../kv/src/index'",`'${url(kvJs)}'`).replace("'../../shared/integrity'",`'${integrityUrl}'`).replace("'../../shared/v2-migration-target'",`'${targetUrl}'`).replace("'../../shared/migration-inventory-schema'",`'${schemaUrl}'`).replace("'../../ledger-v2/src/reconcile-source'",`'${reconcileUrl}'`).replace("'../../shared/v2-migration-observation'",`'${observationUrl}'`);
 const {VaultV2}=await import(url(compile(kvV2Source)));
 const targetPrivateKeys=await Promise.all(targetPairs.map(async pair=>Buffer.from(await crypto.subtle.exportKey('pkcs8',pair.privateKey)).toString('base64')));
 
@@ -292,6 +296,49 @@ test('nonempty signer uses a separately journaled target migration gate and exac
  assert.deepEqual(await vault.bootstrapMigration({lease,bundle}),{imported:true,activationAuthorized:false});
  assert.equal(vaultStore.db.prepare('SELECT count(*) n FROM versions').get().n,1);
  assert.equal(JSON.stringify([...vaultArchive.map.values()]).includes('never-return-this-secret'),false);
+ // Real source, bound lease, Ledger/Vault and independent authorities; no
+ // caller attestation is used and the observation cannot release anything.
+ const crossEnv={MIGRATION_PROOF:importProof,LEDGER_PUBLIC_KEY:targetPublicKeys[0],VAULT_PUBLIC_KEY:targetPublicKeys[1],
+   LEDGER_IDENTITY:{async targetIdentity(){return targetIdentity('ledger','3'.repeat(64));}},VAULT_IDENTITY:{async targetIdentity(){return targetIdentity('vault','4'.repeat(64));}},
+   LEDGER_TARGET:{observeMigrationGenesis:input=>ledger.observeMigrationGenesis(input)},VAULT_TARGET:{observeMigrationGenesis:input=>vault.observeMigrationGenesis(input)},
+   LEDGER_HISTORY:{current:()=>ledgerHistory.current()},VAULT_HISTORY:{current:()=>vaultHistory.current()}};
+ const observer=new V2CrossTargetObservation({},crossEnv), request={lease,bundle,nonce:'observation-one'};
+ const beforeLedger=Buffer.from(ledgerStore.db.serialize()),beforeVault=Buffer.from(vaultStore.db.serialize());
+ const observation=await observer.observe(request);
+ assert.equal(observation.sourceLeaseObserved,true);assert.equal(observation.topologyVerified,false);assert.equal(observation.revocationVerified,false);assert.equal(observation.activationAuthorized,false);
+ assert.equal(observation.ledger.namespace,names.targetLedgerNamespace);assert.equal(observation.vault.namespace,names.targetVaultNamespace);
+ assert.deepEqual(Buffer.from(ledgerStore.db.serialize()),beforeLedger);assert.deepEqual(Buffer.from(vaultStore.db.serialize()),beforeVault);
+ // Rows outside the authenticated business snapshot must not be mistaken for a clean genesis.
+ const extraLedger=[
+  ['ledger_genesis_intent',"INSERT INTO ledger_genesis_intent VALUES (1,'a','kind',1,'v','d')"],
+  ['ledger_dirty_admission',"INSERT INTO ledger_dirty_admission VALUES (1,'a','kind',1,'v',NULL,NULL,'mutation')"],
+  ['ledger_completed_receipts',"INSERT INTO ledger_completed_receipts VALUES ('a','kind',1,'v',0,'d','s','genesis',NULL,NULL)"],
+ ];
+ const extraVault=[
+  ['v2_vault_genesis_intent',"INSERT INTO v2_vault_genesis_intent VALUES (1,'a',1,'d','p')"],
+  ['v2_vault_commit_intents',"INSERT INTO v2_vault_commit_intents VALUES (1,'a',0,'d','s','i')"],
+  ['v2_write_intents',"INSERT INTO v2_write_intents VALUES (1,'a','p','o',NULL,'d',0,'h','t')"],
+  ['v2_ledger_intents',"INSERT INTO v2_ledger_intents VALUES ('a',1,'s','o','d','pending')"],
+  ['v2_issuer_receipt_intents',"INSERT INTO v2_issuer_receipt_intents VALUES (1,'a',1,'c','p','j',1,'d',0,'h','mode')"],
+ ];
+ for(const [store,entries] of [[ledgerStore,extraLedger],[vaultStore,extraVault]]) for(const [table,insert] of entries) {
+   store.db.prepare(insert).run();await assert.rejects((store===ledgerStore?ledger:vault).observeMigrationGenesis(request),/internal state differs/);store.db.prepare(`DELETE FROM ${table}`).run();
+ }
+ const originalReady=ledgerHistory.assertMigrationReady.bind(ledgerHistory);
+ ledgerHistory.assertMigrationReady=async value=>{await originalReady(value);ledgerStore.db.prepare(extraLedger[1][1]).run();};
+ await assert.rejects(ledger.observeMigrationGenesis(request),/observation changed/);ledgerStore.db.prepare(`DELETE FROM ${extraLedger[1][0]}`).run();ledgerHistory.assertMigrationReady=originalReady;
+ const vaultReady=vaultHistory.assertMigrationReady.bind(vaultHistory);
+ vaultHistory.assertMigrationReady=async value=>{await vaultReady(value);vaultStore.db.prepare(extraVault[2][1]).run();};
+ await assert.rejects(vault.observeMigrationGenesis(request),/observation changed/);vaultStore.db.prepare(`DELETE FROM ${extraVault[2][0]}`).run();vaultHistory.assertMigrationReady=vaultReady;
+ const idBinding=crossEnv.VAULT_IDENTITY;crossEnv.VAULT_IDENTITY={async targetIdentity(){return 'sha256:'+'f'.repeat(64);}};
+ await assert.rejects(observer.observe(request),/unavailable/);crossEnv.VAULT_IDENTITY=idBinding;
+ const originalHistory=crossEnv.LEDGER_HISTORY;crossEnv.LEDGER_HISTORY={async current(){return {...await ledgerHistory.current(),revision:1};}};
+ await assert.rejects(observer.observe(request),/unavailable/);crossEnv.LEDGER_HISTORY=originalHistory;
+ const ledgerBinding=crossEnv.LEDGER_TARGET;crossEnv.LEDGER_TARGET={async observeMigrationGenesis(value){return {...await ledger.observeMigrationGenesis(value),signature:'ecdsa-p256-sha256:'+'0'.repeat(128)};}};
+ await assert.rejects(observer.observe(request),/unavailable/);crossEnv.LEDGER_TARGET=ledgerBinding;
+ await assert.rejects(observer.observe({...request,bundle:{...bundle,vaultSnapshot:bundle.vaultSnapshot+' '}}),/unavailable/);
+ const originalItem=source.items.get('operation-one');source.items.set('operation-one',{value:'tampered'});
+ await assert.rejects(observer.observe(request),/integrity/);source.items.set('operation-one',originalItem);
  assert.equal((await gate.status()).maintenance,true);
  source.state.finishRecovery({id:source.config.sourceLease.id});
  await assert.rejects(proof.assertMigration({...lease,names}),/fence|unavailable/);
