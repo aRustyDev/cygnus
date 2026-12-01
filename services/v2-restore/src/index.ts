@@ -236,6 +236,21 @@ export class RestoreCoordinator extends DurableObject<Env> {
     await this.#held(state);
     if (JSON.stringify(this.#active()) !== JSON.stringify(state)) throw new Error('restore state changed');
   }
+  /** Journal-verified operation context for a separate read-only verifier. */
+  async verifierCapture(input:{id:string}):Promise<PitrCapture & {baseline:string;undo:string;undoOf:string|null;schedulerObjectId:string;restoreAuthorized:false;activationAuthorized:false}> {
+    const state=this.#active();
+    if(!input || !uuid(input.id) || !state || state.id!==input.id || state.phase!=='undo_recorded' || !state.baseline || !state.undo) throw new Error('restore verification capture unavailable');
+    const schedulerObjectId=this.env.EXPECTED_SCHEDULER_OBJECT_ID;
+    if(typeof schedulerObjectId!=='string' || !/^[0-9a-f]{64}$/.test(schedulerObjectId)) throw new Error('conflict: expected Scheduler identity unavailable');
+    const capture=this.#capture(state);
+    await this.#held(state);
+    await this.#journal().assertUndo(capture,state.baseline,state.undo);
+    await this.#held(state);
+    await this.#journal().assertUndo(capture,state.baseline,state.undo);
+    await this.#held(state);
+    if(JSON.stringify(this.#active())!==JSON.stringify(state) || this.env.EXPECTED_SCHEDULER_OBJECT_ID!==schedulerObjectId) throw new Error('restore state changed');
+    return {...capture,baseline:state.baseline,undo:state.undo,undoOf:state.undoOf,schedulerObjectId,restoreAuthorized:false,activationAuthorized:false};
+  }
   async recordRestoreVerified(_input: { id: string; bookmark: string }): Promise<void> {
     // A Scheduler-provided bookmark is not independent proof that PITR crossed
     // its marker or that the authenticated history check actually ran. Until a
@@ -372,4 +387,10 @@ export default { fetch(): Response { return new Response('Not Found', { status: 
 export class RestoreEvidence extends WorkerEntrypoint<Env> {
   #state() { return this.env.RESTORE.getByName('restore'); }
   frozen(input: { id: string }) { return this.#state().frozenEvidence(input); }
+}
+
+/** Separate verifier binding: capture inspection only, no recovery authority. */
+export class RestoreVerifierCapture extends WorkerEntrypoint<Env> {
+  #state() { return this.env.RESTORE.getByName('restore'); }
+  capture(input:{id:string}) { return this.#state().verifierCapture(input); }
 }
