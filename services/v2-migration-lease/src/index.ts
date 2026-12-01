@@ -9,7 +9,7 @@ type SourceState = {epoch:number;bookmark:string;end:number;maintenance:true;out
 type GateInput = Lease & {contextDigest:string};
 interface Env {
   MIGRATION_NAMES:string; SOURCE_LEASE_ID:string; SOURCE_LEASE_EPOCH:string; CONTEXT_KEY:string; SIGNER_KEY_ID:string; SIGNER_PUBLIC_KEY:string; TARGET_LEDGER_PUBLIC_KEY:string; TARGET_VAULT_PUBLIC_KEY:string;
-  GATE: {acquire(input:{id:string;capability:string;contextDigest:string}):Promise<{id:string;epoch:number}>; assert(input:GateInput):Promise<{id:string;epoch:number}>; bindEvidence(input:GateInput & {evidenceDigest:string}):Promise<void>; reconcileEvidence(input:GateInput & {evidenceDigest:string}):Promise<void>; assertEvidence(input:GateInput & {evidenceDigest:string}):Promise<void>};
+  GATE: {acquire(input:{id:string;capability:string;contextDigest:string}):Promise<{id:string;epoch:number}>; assert(input:GateInput):Promise<{id:string;epoch:number}>; bindEvidence(input:GateInput & {evidenceDigest:string}):Promise<void>; reconcileEvidence(input:GateInput & {evidenceDigest:string}):Promise<void>; assertEvidence(input:GateInput & {evidenceDigest:string}):Promise<void>; assertRetirementEvidence(input:GateInput & {evidenceDigest:string}):Promise<void>};
   SOURCE_OPS: {sourceIdentity():Promise<string>;sourceState(input:SourceLease):Promise<SourceState>;vaultLedgerSnapshot(input:SourceLease & {bookmark:string}):Promise<string>;vaultLedgerArchive(input:SourceLease & {bookmark:string}):Promise<string>};
   SOURCE_VAULT: {sourceIdentity():Promise<string>;capture(input:SourceLease & {operationsBookmark:string}):Promise<{bookmark:string;snapshot:string}>};
   TARGET_LEDGER_IDENTITY: {targetIdentity():Promise<string>}; TARGET_VAULT_IDENTITY:{targetIdentity():Promise<string>};
@@ -122,6 +122,14 @@ class MigrationLeaseService {
     const result=await this.#validate(input); await this.env.GATE.assertEvidence({...result.gate,evidenceDigest:result.evidenceDigest});
     await this.assertMigration({...input.lease,names:config(this.env).names});
   }
+  /** Historical post-retirement proof; does not prove current source or authorize release. */
+  async assertRetiredBound(input:{lease:Lease;bundle:SignedMigrationBundle}):Promise<void> {
+    if(!input || !input.bundle) fail();validLease(input.lease);assertMigrationRpcFits(input);
+    const ctx=await this.#context();
+    if(!await verifyMigrationBundle(this.env.SIGNER_PUBLIC_KEY,{names:ctx.names,sourceLease:ctx.sourceLease,targetLeaseId:input.lease.id,targetLeaseEpoch:input.lease.epoch},input.bundle)) fail();
+    const evidenceDigest=await commit(this.env.CONTEXT_KEY,['cygnus.v2-migration.bound-bundle.v1',input.bundle]);
+    await this.env.GATE.assertRetirementEvidence({...input.lease,contextDigest:ctx.digest,evidenceDigest});
+  }
   async assertTargetKey(input:{lease:Lease;bundle:SignedMigrationBundle;kind:'ledger'|'vault';publicKey:string}):Promise<void> {
     if(input?.kind!=='ledger' && input?.kind!=='vault') fail();
     const ctx=await this.#context();
@@ -138,6 +146,10 @@ export class V2MigrationProof extends WorkerEntrypoint<Env> {
 export class V2MigrationImportProof extends WorkerEntrypoint<Env> {
   assertBound(input:{lease:Lease;bundle:SignedMigrationBundle}) { return new MigrationLeaseService(this.env).assertBound(input); }
   assertTargetKey(input:{lease:Lease;bundle:SignedMigrationBundle;kind:'ledger'|'vault';publicKey:string}) { return new MigrationLeaseService(this.env).assertTargetKey(input); }
+}
+/** Proves only the previously bound signed bundle and still-held target gate. */
+export class V2RetiredMigrationProof extends WorkerEntrypoint<Env> {
+  assertRetiredBound(input:{lease:Lease;bundle:SignedMigrationBundle}) { return new MigrationLeaseService(this.env).assertRetiredBound(input); }
 }
 /** Private operator service. It cannot release a lease or activate a target. */
 export class V2MigrationAdmin extends WorkerEntrypoint<Env> {

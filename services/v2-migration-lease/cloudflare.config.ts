@@ -3,7 +3,7 @@ import { bindings, defineConfig, exports } from 'cf/config';
 // target identity adapters must independently prove the actual bound objects.
 export default defineConfig({ worker: {
   name:'cygnus-v2-migration-lease-unconfigured', entrypoint:'./src/index.ts', compatibilityDate:'2026-11-30', workersDev:false, previewUrls:false,
-  exports:{V2MigrationProof:exports.worker(), V2MigrationImportProof:exports.worker(), V2MigrationAdmin:exports.worker()},
+  exports:{V2MigrationProof:exports.worker(), V2MigrationImportProof:exports.worker(), V2RetiredMigrationProof:exports.worker(), V2MigrationAdmin:exports.worker()},
   env:{
     GATE:bindings.worker({worker:'cygnus-v2-control-unconfigured',exportName:'V2MigrationGate'}),
     SOURCE_OPS:bindings.worker({worker:'cygnus-v1-source-ops-unconfigured',exportName:'OperationsMigration'}),

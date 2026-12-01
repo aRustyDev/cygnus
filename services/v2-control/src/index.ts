@@ -1,16 +1,21 @@
 import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
 import { V2OperationsControl, type SchedulerAdmission } from '../../shared/v2-operations-control';
+import type { SignedMigrationBundle } from '../../ledger-v2/src/migration-signer';
+type LegacyInput={lease:{id:string;epoch:number;capability:string};bundle:SignedMigrationBundle;retirementId:string;offset:number};
 
 interface Env {
   CONTROL: DurableObjectNamespace<ControlState>; CONTROL_ARCHIVE: R2Bucket; CONTROL_ID: string; TARGET_NAMESPACE: string; HISTORY_KEY: string; ADMISSION_KEY: string;
   HISTORY: { current(): Promise<{ revision: number; digest: string; anchorId: string; restoreAuthorized: false }> };
+  RETIRED_PROOF:{assertRetiredBound(input:{lease:LegacyInput['lease'];bundle:SignedMigrationBundle}):Promise<void>};
+  RETIREMENT_WITNESS:{observe(input:{retirementId:string;bundle:SignedMigrationBundle}):Promise<{observed:true;unresolvedAdmissions:number;topologyVerified:false;quiescenceVerified:false;externalWriterFenceVerified:false;credentialFenceVerified:false;currentSourceVerified:false;restoreAuthorized:false;importAuthorized:false;activationAuthorized:false}>};
 }
 export class ControlState extends DurableObject<Env> {
   #control: V2OperationsControl;
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.#control = new V2OperationsControl(ctx.storage, env.CONTROL_ARCHIVE, env.HISTORY,
-      { controlId: env.CONTROL_ID, targetNamespace: env.TARGET_NAMESPACE, historyKey: env.HISTORY_KEY, admissionKey: env.ADMISSION_KEY });
+      { controlId: env.CONTROL_ID, targetNamespace: env.TARGET_NAMESPACE, historyKey: env.HISTORY_KEY, admissionKey: env.ADMISSION_KEY },
+      {assertRetiredBound:input=>env.RETIRED_PROOF.assertRetiredBound(input),observe:input=>env.RETIREMENT_WITNESS.observe(input)});
   }
   bootstrap() { return this.#control.bootstrap(); }
   runningEpoch() { return this.#control.runningEpoch(); }
@@ -50,6 +55,8 @@ export class ControlState extends DurableObject<Env> {
   assertMigration(input: {id:string;capability:string;contextDigest:string;epoch?:number}) { return this.#control.assertMigration(input); }
   bindMigrationEvidence(input: {id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}) { return this.#control.bindMigrationEvidence(input); }
   assertMigrationEvidence(input: {id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}) { return this.#control.assertMigrationEvidence(input); }
+  assertRetirementEvidence(input: {id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}) { return this.#control.assertRetirementEvidence(input); }
+  importLegacyAdmissions(input:LegacyInput) { return this.#control.importLegacyAdmissions(input); }
   reconcileMigrationEvidence(input: {id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}) { return this.#control.reconcileMigrationEvidence(input); }
   acquireRestore(input: { id: string; expectedRevision: number; expectedDigest: string }) { return this.#control.acquireRestore(input); }
   assertRestore(input: { id: string; epoch: number }) { return this.#control.assertRestore(input); }
@@ -117,7 +124,12 @@ export class V2MigrationGate extends WorkerEntrypoint<Env> {
   assert(input: {id:string;capability:string;contextDigest:string;epoch?:number}) { return this.#state().assertMigration(input); }
   bindEvidence(input: {id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}) { return this.#state().bindMigrationEvidence(input); }
   assertEvidence(input: {id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}) { return this.#state().assertMigrationEvidence(input); }
+  assertRetirementEvidence(input: {id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}) { return this.#state().assertRetirementEvidence(input); }
   reconcileEvidence(input: {id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}) { return this.#state().reconcileMigrationEvidence(input); }
+}
+/** Bounded metadata staging only. No activation, release, or resolution. */
+export class V2LegacyAdmissionImport extends WorkerEntrypoint<Env> {
+  stage(input:LegacyInput) { return this.env.CONTROL.getByName('control').importLegacyAdmissions(input); }
 }
 /** Isolated restore fence; no method can activate or release the lease. */
 export class V2OperationsRestore extends WorkerEntrypoint<Env> {

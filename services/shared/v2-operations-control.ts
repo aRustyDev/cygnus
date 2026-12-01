@@ -1,4 +1,5 @@
 import type { AuthorityArchive, AuthorityStorage } from './v2-history-authority';
+import type { SignedMigrationBundle } from '../ledger-v2/src/migration-signer';
 
 const DOMAIN = 'cygnus.v2-operations.control-event.v2';
 const MAX_ADMISSION_ROWS = 4096, MAX_ADMISSION_BYTES = 1024 * 1024;
@@ -8,15 +9,19 @@ const tag = /^hmac-sha256:v2:[0-9a-f]{64}$/;
 const tagged=(value:unknown):value is string=>typeof value==='string' && tag.test(value);
 export type SchedulerAdmission = { id: string; epoch: number; kind: string; capability: string };
 type Lease = { id: string; epoch: number; revision: number; digest: string; anchorId: string; kind?: 'migration'; contextDigest?: string; migrationVerifier?: string; evidenceDigest?: string };
-type Action = { kind: 'initialize' | 'begin' | 'finish' | 'cancel' | 'pause' | 'restore' | 'migration' | 'migration-evidence'; id?: string; admissionKind?: string; owner?: string; admissionEpoch?: number; verifier?: string; restoreId?: string; restoreEpoch?: number; revision?: number; digest?: string; anchorId?: string; contextDigest?: string; evidenceDigest?: string };
+type Action = { kind: 'initialize' | 'begin' | 'finish' | 'cancel' | 'pause' | 'restore' | 'migration' | 'migration-evidence' | 'legacy-import'; id?: string; admissionKind?: string; owner?: string; admissionEpoch?: number; verifier?: string; restoreId?: string; restoreEpoch?: number; revision?: number; digest?: string; anchorId?: string; contextDigest?: string; evidenceDigest?: string; legacyRows?:AdmissionRow[] };
 type State = { seq: number; epoch: number; maintenance: boolean; outstanding: number; totalAdmissions: number; admissionSet: string; head: string; lastBody: string; pending: Action | null; lease: Lease | null };
 interface History { current(): Promise<{ revision: number; digest: string; anchorId: string; restoreAuthorized: false }> }
 interface Config { controlId: string; targetNamespace: string; historyKey: string; admissionKey: string }
+type LegacyBundle=SignedMigrationBundle;
+type LegacyInput={lease:{id:string;epoch:number;capability:string};bundle:LegacyBundle;retirementId:string;offset:number};
+interface LegacyProofs {assertRetiredBound(input:{lease:LegacyInput['lease'];bundle:LegacyBundle}):Promise<void>; observe(input:{retirementId:string;bundle:LegacyBundle}):Promise<{observed:true;unresolvedAdmissions:number;topologyVerified:false;quiescenceVerified:false;externalWriterFenceVerified:false;credentialFenceVerified:false;currentSourceVerified:false;restoreAuthorized:false;importAuthorized:false;activationAuthorized:false}>}
 function fail(message: string): never { throw new Error(`v2 operations control: ${message}`); }
 const ident = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value);
 const OWNER = 'scheduler-v2';
 const ISSUER_OWNER = 'issuer-v2';
 const VAULT_OWNER = 'vault-v2';
+const LEGACY_DONE = 'legacy-v1-completed', LEGACY_UNRESOLVED = 'legacy-v1-unresolved';
 const VAULT_KIND = 'vault-v2-mutation';
 const ISSUER_KIND = 'issuer-v2-dispatch';
 const SCHEDULER_KINDS = new Set(['scheduler-configure', 'scheduler-activate', 'scheduler-acknowledge', 'scheduler-disable', 'scheduler-start', 'scheduler-quarantine',
@@ -52,7 +57,7 @@ async function verifyHmac(secret:string,fields:unknown[],value:string):Promise<b
  * Its R2 bucket, binding and signing key must be protected independently.
  */
 export class V2OperationsControl {
-  constructor(private storage: AuthorityStorage, private archive: AuthorityArchive, private history: History, private config: Config) {
+  constructor(private storage: AuthorityStorage, private archive: AuthorityArchive, private history: History, private config: Config, private legacy?:LegacyProofs) {
     if (!ident(config.controlId) || typeof config.targetNamespace !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(config.targetNamespace)) fail('invalid configuration');
     const historyBytes = decodeKey(config.historyKey), admissionBytes = decodeKey(config.admissionKey);
     if (historyBytes.every((byte, index) => byte === admissionBytes[index])) fail('admission key must be distinct');
@@ -74,7 +79,7 @@ export class V2OperationsControl {
     try { state = JSON.parse(row.state) as State; } catch { return fail('invalid state'); }
     if (!state || !Number.isSafeInteger(state.seq) || state.seq < 0 || !Number.isSafeInteger(state.epoch) || state.epoch < 1 ||
         typeof state.maintenance !== 'boolean' || !Number.isSafeInteger(state.outstanding) || state.outstanding < 0 || !Number.isSafeInteger(state.totalAdmissions) || state.totalAdmissions < state.outstanding || !tagged(state.admissionSet) || !tagged(state.head) || typeof state.lastBody !== 'string' || state.lastBody.length > 32768 ||
-        (state.pending !== null && (!state.pending || !['initialize', 'begin', 'finish', 'cancel', 'pause', 'restore', 'migration', 'migration-evidence'].includes(state.pending.kind))) ||
+        (state.pending !== null && (!state.pending || !['initialize', 'begin', 'finish', 'cancel', 'pause', 'restore', 'migration', 'migration-evidence', 'legacy-import'].includes(state.pending.kind))) ||
         (state.lease !== null && (!state.lease || !ident(state.lease.id) || !Number.isSafeInteger(state.lease.epoch) || state.lease.epoch !== state.epoch ||
           !Number.isSafeInteger(state.lease.revision) || state.lease.revision < 1 || !tagged(state.lease.digest) || !ident(state.lease.anchorId) || (state.lease.kind !== undefined && (state.lease.kind !== 'migration' || !tagged(state.lease.contextDigest ?? '') || !tagged(state.lease.migrationVerifier ?? '') || (state.lease.evidenceDigest !== undefined && !tagged(state.lease.evidenceDigest)))) || !state.maintenance || state.outstanding !== 0))) fail('invalid state');
     return state;
@@ -109,7 +114,7 @@ export class V2OperationsControl {
     return admissions;
   }
   private outstanding(): number {
-    if (this.storage.sql.exec('SELECT id FROM v2_control_admissions WHERE completed NOT IN (0,1,2) OR typeof(completed) != \'integer\' OR typeof(epoch) != \'integer\' OR epoch < 1 OR owner NOT IN (?, ?, ?) OR typeof(verifier) != \'text\' LIMIT 1', OWNER, ISSUER_OWNER, VAULT_OWNER).toArray().length) fail('invalid admissions');
+    if (this.storage.sql.exec('SELECT id FROM v2_control_admissions WHERE completed NOT IN (0,1,2) OR typeof(completed) != \'integer\' OR typeof(epoch) != \'integer\' OR epoch < 1 OR owner NOT IN (?, ?, ?, ?, ?) OR typeof(verifier) != \'text\' LIMIT 1', OWNER, ISSUER_OWNER, VAULT_OWNER, LEGACY_DONE, LEGACY_UNRESOLVED).toArray().length) fail('invalid admissions');
     const rows = this.storage.sql.exec('SELECT COUNT(*) AS n FROM v2_control_admissions WHERE completed=0').toArray() as Array<{ n: number }>;
     if (rows.length !== 1 || !Number.isSafeInteger(rows[0].n) || rows[0].n < 0) fail('invalid admissions');
     return rows[0].n;
@@ -121,7 +126,8 @@ export class V2OperationsControl {
   }
   private admissionRows(): AdmissionRow[] {
     const rows = this.storage.sql.exec(`SELECT id,epoch,kind,owner,verifier,completed FROM v2_control_admissions ORDER BY id COLLATE BINARY LIMIT ${MAX_ADMISSION_ROWS + 1}`).toArray() as AdmissionRow[];
-    if (rows.length > MAX_ADMISSION_ROWS || rows.some(row => !ident(row.id) || !Number.isSafeInteger(row.epoch) || row.epoch < 1 || !ownerKindValid(row.owner, row.kind) || !tagged(row.verifier) || ![0,1,2].includes(row.completed))) fail('invalid or oversized admissions');
+    if (rows.length > MAX_ADMISSION_ROWS || rows.some(row => !ident(row.id) || !Number.isSafeInteger(row.epoch) || row.epoch < 1 ||
+      (!(row.owner===LEGACY_DONE || row.owner===LEGACY_UNRESOLVED) ? !ownerKindValid(row.owner,row.kind) : typeof row.kind!=='string' || !row.kind || row.kind.length>256 || row.completed!==2) || !tagged(row.verifier) || ![0,1,2].includes(row.completed))) fail('invalid or oversized admissions');
     if (encoder.encode(JSON.stringify(rows)).byteLength > MAX_ADMISSION_BYTES) fail('admission set exceeds bound');
     return rows;
   }
@@ -132,6 +138,7 @@ export class V2OperationsControl {
   private projectAdmissions(rows: AdmissionRow[], action: Action): AdmissionRow[] {
     const next = rows.map(row => ({...row}));
     if (action.kind === 'begin' || action.kind === 'cancel') next.push({id:action.id!,epoch:action.admissionEpoch!,kind:action.admissionKind!,owner:action.owner!,verifier:action.verifier!,completed:action.kind === 'begin' ? 0 : 2});
+    else if (action.kind==='legacy-import') next.push(...action.legacyRows!.map(row=>({...row})));
     else if (action.kind === 'finish') {const row=next.find(item => item.id===action.id);if(!row || row.completed!==0) fail('admission unavailable');row.completed=1;}
     next.sort((a,b)=>a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
     if(next.length>MAX_ADMISSION_ROWS || encoder.encode(JSON.stringify(next)).byteLength>MAX_ADMISSION_BYTES) fail('admission set exceeds bound');
@@ -155,6 +162,7 @@ export class V2OperationsControl {
     if (action.kind === 'begin') { next.outstanding++; next.totalAdmissions++; }
     else if (action.kind === 'finish') next.outstanding--;
     else if (action.kind === 'cancel') next.totalAdmissions++;
+    else if (action.kind === 'legacy-import') next.totalAdmissions+=action.legacyRows!.length;
     else if (action.kind === 'pause') { next.maintenance = true; next.epoch++; }
     else if (action.kind === 'restore') next.lease = { id: action.id!, epoch: state.epoch, revision: action.revision!, digest: action.digest!, anchorId: action.anchorId! };
     else if (action.kind === 'migration') next.lease = { id:action.id!, epoch:state.epoch, revision:action.revision!, digest:action.digest!, anchorId:action.anchorId!, kind:'migration', contextDigest:action.contextDigest!, migrationVerifier:action.verifier! };
@@ -225,6 +233,11 @@ export class V2OperationsControl {
       if (!state.maintenance || state.lease || state.outstanding !== 0 || this.outstanding() !== 0 || !ident(action.id) || !Number.isSafeInteger(action.revision) || !tagged(action.digest ?? '') || !ident(action.anchorId) || !tagged(action.contextDigest ?? '') || !tagged(action.verifier ?? '')) fail('migration lease unavailable');
     } else if (action.kind === 'migration-evidence') {
       if (!state.maintenance || state.outstanding !== 0 || state.lease?.kind !== 'migration' || state.lease.id !== action.id || state.lease.evidenceDigest !== undefined || !tagged(action.evidenceDigest ?? '')) fail('migration evidence unavailable');
+    } else if (action.kind==='legacy-import') {
+      const batch=action.legacyRows;
+      if(!state.maintenance || state.outstanding!==0 || state.lease?.kind!=='migration' || !state.lease.evidenceDigest || state.lease.id!==action.id || !Array.isArray(batch) || !batch.length || batch.length>8 ||
+        batch.some(row=>!ident(row.id)||!Number.isSafeInteger(row.epoch)||row.epoch<1||typeof row.kind!=='string'||!row.kind||row.kind.length>256||![LEGACY_DONE,LEGACY_UNRESOLVED].includes(row.owner)||row.completed!==2||!tagged(row.verifier)) ||
+        new Set(batch.map(row=>row.id)).size!==batch.length || batch.some(row=>this.storage.sql.exec('SELECT id FROM v2_control_admissions WHERE id=?',row.id).toArray().length) || !Number.isSafeInteger(state.totalAdmissions+batch.length)) fail('legacy import unavailable');
     } else fail('invalid control event');
   }
   private async advance(action: Action): Promise<State> {
@@ -261,6 +274,8 @@ export class V2OperationsControl {
         if (!this.storage.sql.exec('UPDATE v2_control_admissions SET completed=1 WHERE id=? AND epoch=? AND kind=? AND owner=? AND verifier=? AND completed=0 RETURNING id', action.id!, action.admissionEpoch!, action.admissionKind!, action.owner!, action.verifier!).toArray().length) fail('admission unavailable');
       } else if (action.kind === 'cancel') {
         this.storage.sql.exec('INSERT INTO v2_control_admissions VALUES (?, ?, ?, ?, ?, 2)', action.id!, before.epoch, action.admissionKind!, action.owner!, action.verifier!);
+      } else if(action.kind==='legacy-import') {
+        for(const row of action.legacyRows!) this.storage.sql.exec('INSERT INTO v2_control_admissions VALUES (?, ?, ?, ?, ?, ?)',row.id,row.epoch,row.kind,row.owner,row.verifier,row.completed);
       } else if (action.kind === 'pause') {
         // State projection is committed together with the immutable event.
       } else {
@@ -270,9 +285,10 @@ export class V2OperationsControl {
       this.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1', JSON.stringify(next)); return next;
     });
   }
-  async status(): Promise<{ epoch: number; maintenance: boolean; outstanding: number; restoreLease: Lease | null }> {
+  async status(): Promise<{ epoch: number; maintenance: boolean; outstanding: number; restoreLease: Lease | null; migrationActive?:true; legacyUnresolved?:number; quiescenceVerified?:false }> {
     const state = this.read(); if (!state) fail('not bootstrapped'); await this.stable(state);
-    return { epoch: state.epoch, maintenance: state.maintenance, outstanding: this.outstanding(), restoreLease: state.lease?.kind === 'migration' ? null : state.lease };
+    const unresolved=this.admissionRows().filter(row=>row.owner===LEGACY_UNRESOLVED).length;
+    return { epoch: state.epoch, maintenance: state.maintenance, outstanding: this.outstanding(), restoreLease: state.lease?.kind === 'migration' ? null : state.lease,...(state.lease?.kind==='migration'?{migrationActive:true as const,legacyUnresolved:unresolved,quiescenceVerified:false as const}:unresolved?{legacyUnresolved:unresolved,quiescenceVerified:false as const}:{}) };
   }
   private async begin(owner: string, input: { id: string; kind: string; capability: string; expectedEpoch:number }): Promise<SchedulerAdmission> {
     if (!input || !ident(input.id) || !ownerKindValid(owner, input.kind) || typeof input.capability !== 'string' || !capabilityPattern.test(input.capability) || !Number.isSafeInteger(input.expectedEpoch) || input.expectedEpoch < 1) fail('invalid admission');
@@ -505,6 +521,50 @@ export class V2OperationsControl {
     await this.assertMigration(input); const state=this.read();
     if(!state || state.lease?.kind!=='migration' || state.lease.evidenceDigest!==input.evidenceDigest) fail('migration evidence unavailable');
     this.same(state);
+  }
+
+  /** Read-only proof permits an exact pending legacy event to be reconciled. */
+  async assertRetirementEvidence(input:{id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}):Promise<void> {
+    const state=this.read();if(!state) fail('migration evidence unavailable');
+    if(!state.pending) return this.assertMigrationEvidence(input);
+    if(state.pending.kind!=='legacy-import' || !state.maintenance || state.outstanding!==0 || state.lease?.kind!=='migration' || state.lease.id!==input.id || state.lease.epoch!==input.epoch || state.lease.contextDigest!==input.contextDigest || state.lease.evidenceDigest!==input.evidenceDigest || !capabilityPattern.test(input.capability)) fail('migration evidence unavailable');
+    const fields=['cygnus.v2-operations.migration-lease.v1',this.config.controlId,this.config.targetNamespace,input.id,input.epoch,input.capability,input.contextDigest];
+    if(!await verifyHmac(this.config.admissionKey,fields,state.lease.migrationVerifier!)) fail('migration evidence unavailable');
+    const admissions=await this.verifyCurrent(state),history=await this.history.current();
+    if(!history || history.restoreAuthorized!==false || history.revision!==state.lease.revision || history.digest!==state.lease.digest || history.anchorId!==state.lease.anchorId || await this.archive.head(this.key(state.seq+2))) fail('migration evidence unavailable');
+    this.sameRows(state,admissions);
+  }
+
+  /** Stages legacy IDs as permanently unusable rows under the held gate.
+   * The unresolved owner is not a statement that the v1 request stopped. */
+  async importLegacyAdmissions(input:LegacyInput):Promise<{nextOffset:number;total:number;unresolved:number;complete:boolean;quiescenceVerified:false;activationAuthorized:false}> {
+    try {input=structuredClone(input);} catch {return fail('legacy import unavailable');}
+    if(!this.legacy || !input || !input.lease || !ident(input.lease.id) || !Number.isSafeInteger(input.lease.epoch) || input.lease.epoch<1 || !capabilityPattern.test(input.lease.capability) || typeof input.retirementId!=='string' || !/^[0-9a-f-]{36}$/i.test(input.retirementId) || !Number.isSafeInteger(input.offset) || input.offset<0 || !input.bundle || typeof input.bundle.operationsSnapshot!=='string' || encoder.encode(input.bundle.operationsSnapshot).byteLength>2_000_000 || !/^sha256:[0-9a-f]{64}$/.test(input.bundle.fields?.operationsDigest)) fail('legacy import unavailable');
+    const proof={lease:input.lease,bundle:input.bundle};
+    const assertProof=async()=>{
+      await this.legacy!.assertRetiredBound(proof);
+      const result=await this.legacy!.observe({retirementId:input.retirementId,bundle:input.bundle});
+      if(!result || result.observed!==true || result.unresolvedAdmissions!==1 || result.topologyVerified!==false || result.quiescenceVerified!==false || result.externalWriterFenceVerified!==false || result.credentialFenceVerified!==false || result.currentSourceVerified!==false || result.restoreAuthorized!==false || result.importAuthorized!==false || result.activationAuthorized!==false) fail('legacy import proof unavailable');
+    };
+    await assertProof();
+    let inventory:unknown;try{inventory=JSON.parse(input.bundle.operationsSnapshot);}catch{return fail('legacy inventory unavailable');}
+    if(!Array.isArray(inventory) || inventory.length!==2 || inventory[0]!=='cygnus.v1-ledger-inventory.v1' || JSON.stringify(inventory)!==input.bundle.operationsSnapshot || !Array.isArray(inventory[1])) fail('legacy inventory unavailable');
+    const table=inventory[1].filter((x:unknown)=>Array.isArray(x)&&x[0]==='admissions');
+    if(table.length!==1 || !Array.isArray(table[0][1]) || table[0][1].length>1000) fail('legacy inventory unavailable');
+    const source=table[0][1] as Array<{id:string;epoch:number;kind:string;completed:number}>;
+    if(source.some((r,i)=>!r || !ident(r.id) || !Number.isSafeInteger(r.epoch) || r.epoch<1 || typeof r.kind!=='string' || !r.kind || r.kind.length>256 || ![0,1].includes(r.completed) || (i>0 && source[i-1].id>=r.id)) || source.filter(r=>r.completed===0).length!==1) fail('legacy inventory unavailable');
+    const expected:AdmissionRow[]=[];
+    for(const r of source) expected.push({id:r.id,epoch:r.epoch,kind:r.kind,owner:r.completed===0?LEGACY_UNRESOLVED:LEGACY_DONE,verifier:await hmac(this.config.admissionKey,['cygnus.v2-operations.legacy-admission.v1',this.config.controlId,this.config.targetNamespace,input.lease.id,input.lease.epoch,input.retirementId,input.bundle.fields.operationsDigest,r]),completed:2});
+    const state=this.read();if(!state || state.lease?.kind!=='migration' || state.lease.id!==input.lease.id || state.lease.epoch!==input.lease.epoch) fail('legacy import unavailable');
+    const existing=this.admissionRows();
+    if(existing.some(r=>![LEGACY_DONE,LEGACY_UNRESOLVED].includes(r.owner)) || existing.length>expected.length || JSON.stringify(existing)!==JSON.stringify(expected.slice(0,existing.length)) || input.offset>existing.length || input.offset>expected.length || (input.offset%8!==0 && input.offset!==expected.length)) fail('legacy import prefix differs');
+    const end=Math.min(input.offset+8,expected.length);
+    if(input.offset===existing.length && end>input.offset) {
+      await this.advance({kind:'legacy-import',id:input.lease.id,legacyRows:expected.slice(input.offset,end)});
+    } else if(end>existing.length) fail('legacy import offset differs');
+    await assertProof();
+    const after=this.read();if(!after || after.pending || JSON.stringify(this.admissionRows())!==JSON.stringify(expected.slice(0,Math.max(existing.length,end)))) fail('legacy import changed');
+    return {nextOffset:end,total:expected.length,unresolved:1,complete:end===expected.length,quiescenceVerified:false,activationAuthorized:false};
   }
 
   async acquireRestore(input: { id: string; expectedRevision: number; expectedDigest: string }): Promise<Lease> {

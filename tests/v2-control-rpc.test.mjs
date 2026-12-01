@@ -108,3 +108,31 @@ test('real v2 control Worker enforces exclusive capability admissions over RPC',
     assert.deepEqual((await call('RESTORE','assertRestore',{id:lease.id,epoch:lease.epoch})).body.value,lease);
   } finally { await mf.dispose(); }
 });
+
+test('real v2 control stages legacy tombstones through a reentrant gate proof over RPC',async()=>{
+ const opts={compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}},load=async file=>ts.transpileModule(await readFile(new URL(file,import.meta.url),'utf8'),opts).outputText;
+ const main=(await load('../services/v2-control/src/index.ts')).replace("'../../shared/v2-operations-control'","'../../shared/v2-operations-control.js'");
+ const ctx='hmac-sha256:v2:'+'c'.repeat(64),evidence='hmac-sha256:v2:'+'d'.repeat(64),capability='cap:v1:'+'a'.repeat(64),lease={id:'lease',epoch:1,capability};
+ const sourceRows=Array.from({length:17},(_,i)=>({id:'legacy-'+String(i).padStart(2,'0'),epoch:1,kind:'old',completed:1}));sourceRows.push({id:'source-migration',epoch:2,kind:'scheduler-history-recovery',completed:0});
+ const bundle={fields:{operationsDigest:'sha256:'+'1'.repeat(64)},operationsSnapshot:JSON.stringify(['cygnus.v1-ledger-inventory.v1',[['admissions',sourceRows]]])};
+ const proof=`import {WorkerEntrypoint} from 'cloudflare:workers';export class Proof extends WorkerEntrypoint{async assertRetiredBound(x){if(JSON.stringify(x.bundle)!==this.env.BUNDLE)throw Error('bundle');await this.env.GATE.assertRetirementEvidence({...x.lease,contextDigest:this.env.CONTEXT,evidenceDigest:this.env.EVIDENCE});}} export class Witness extends WorkerEntrypoint{observe(x){if(JSON.stringify(x.bundle)!==this.env.BUNDLE)throw Error('bundle');return {observed:true,unresolvedAdmissions:1,topologyVerified:false,quiescenceVerified:false,externalWriterFenceVerified:false,credentialFenceVerified:false,currentSourceVerified:false,restoreAuthorized:false,importAuthorized:false,activationAuthorized:false};}} export class History extends WorkerEntrypoint{current(){return {revision:1,digest:'hmac-sha256:v2:'+'e'.repeat(64),anchorId:'anchor',restoreAuthorized:false};}} export default {fetch(){return new Response(null,{status:404})}};`;
+ const client=`export default {async fetch(req,env){const x=await req.json();try{return Response.json({ok:true,result:await env[x.binding][x.method](x.input)});}catch(e){return Response.json({ok:false,error:String(e)});}}};`;
+ const mf=new Miniflare(convertV4MiniflareOptions({unsafeInspectDurableObjects:true,workers:[
+  {name:'proof',compatibilityDate:'2026-11-30',modules:true,script:proof,bindings:{BUNDLE:JSON.stringify(bundle),CONTEXT:ctx,EVIDENCE:evidence},serviceBindings:{GATE:{name:'control',entrypoint:'V2MigrationGate'}}},
+  {name:'control',compatibilityDate:'2026-11-30',modules:[{type:'ESModule',path:'services/v2-control/src/index.js',contents:main},{type:'ESModule',path:'services/shared/v2-operations-control.js',contents:await load('../services/shared/v2-operations-control.ts')}],durableObjects:{CONTROL:{className:'ControlState',useSQLite:true}},r2Buckets:{CONTROL_ARCHIVE:'archive'},bindings:{CONTROL_ID:'control',TARGET_NAMESPACE:'sha256:'+'b'.repeat(64),HISTORY_KEY:Buffer.alloc(32,11).toString('base64'),ADMISSION_KEY:Buffer.alloc(32,12).toString('base64')},serviceBindings:{HISTORY:{name:'proof',entrypoint:'History'},RETIRED_PROOF:{name:'proof',entrypoint:'Proof'},RETIREMENT_WITNESS:{name:'proof',entrypoint:'Witness'}}},
+  {name:'client',compatibilityDate:'2026-11-30',modules:true,script:client,serviceBindings:{BOOT:{name:'control',entrypoint:'V2OperationsBootstrap'},GATE:{name:'control',entrypoint:'V2MigrationGate'},IMPORT:{name:'control',entrypoint:'V2LegacyAdmissionImport'},RESTORE:{name:'control',entrypoint:'V2OperationsRestore'}}},
+ ]}));
+ try{
+  const worker=await mf.getWorker('client'),call=async(binding,method,input)=>await (await worker.fetch('http://local/',{method:'POST',body:JSON.stringify({binding,method,input})})).json();
+  assert.equal((await call('BOOT','bootstrap',{})).ok,true);
+  assert.equal((await call('GATE','acquire',{id:lease.id,capability,contextDigest:ctx})).ok,true);
+  assert.equal((await call('GATE','bindEvidence',{...lease,contextDigest:ctx,evidenceDigest:evidence})).ok,true);
+  const request={lease,bundle,retirementId:'11111111-1111-4111-8111-111111111111',offset:0};
+  const first=await call('IMPORT','stage',request);assert.equal(first.ok,true,first.error);assert.equal(first.result.nextOffset,8);assert.equal(first.result.activationAuthorized,false);
+  const partial=await call('RESTORE','status',{});assert.equal(partial.result.quiescenceVerified,false);assert.equal(partial.result.migrationActive,true);
+  await mf.unsafeEvictDurableObject('control','ControlState',{name:'control'});assert.deepEqual(await call('IMPORT','stage',request),first);
+  let offset=first.result.nextOffset,last=first.result;while(offset<first.result.total){const result=await call('IMPORT','stage',{...request,offset});assert.equal(result.ok,true,result.error);last=result.result;offset=last.nextOffset;}
+  assert.equal(last.complete,true);assert.equal(last.unresolved,1);const status=await call('RESTORE','status',{});assert.equal(status.result.legacyUnresolved,1);assert.equal(status.result.quiescenceVerified,false);
+  for(const method of ['activate','release','resolve'])assert.equal((await call('IMPORT',method,request)).ok,false);
+ } finally {await mf.dispose();}
+});

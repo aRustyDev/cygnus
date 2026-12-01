@@ -18,7 +18,7 @@ const integrityUrl=url(compile(await loadText('../services/shared/integrity.ts')
 globalThis.MigrationDOBase=class{constructor(ctx,env){this.ctx=ctx;this.env=env;}};
 const replaceWorkers=source=>source.replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';",'const DurableObject=globalThis.MigrationDOBase;const WorkerEntrypoint=globalThis.MigrationDOBase;');
 const opsJs=compile(replaceWorkers((await loadText('../services/operations/src/index.ts')).replace("'../../shared/migration-inventory-schema'",`'${schemaUrl}'`)));
-const {OperationsState,OperationsMigration}=await import(url(opsJs));
+const {OperationsState,OperationsMigration,OperationsRetiredMigration}=await import(url(opsJs));
 const kvJs=compile(replaceWorkers((await loadText('../services/kv/src/index.ts')).replace("'../../shared/integrity'",`'${integrityUrl}'`).replace("'../../shared/v2-source-manifest'",JSON.stringify(new URL('../services/shared/v2-source-manifest.ts',import.meta.url).href)).replace("'../../shared/migration-inventory-schema'",`'${schemaUrl}'`)));
 const {Vault,default:KV,VaultMigrationSource}=await import(url(kvJs));
 const keyPair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
@@ -72,7 +72,7 @@ const {V2OperationsControl: NativeControl}=await import(controlUrl);
 // Synthetic fixture defaults; production requires an explicit persisted epoch.
 class V2OperationsControl extends NativeControl { beginScheduler(x){return super.beginScheduler({...x,expectedEpoch:x.expectedEpoch??2});} beginVault(x){return super.beginVault({...x,expectedEpoch:x.expectedEpoch??2});} beginIssuer(x){return super.beginIssuer({...x,expectedEpoch:x.expectedEpoch??2});} }
 const leaseSource=(await loadText('../services/v2-migration-lease/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.MigrationDOBase;').replace("'../../ledger-v2/src/migration-signer'",`'${url(signerJs)}'`).replace("'../../shared/v2-migration-rpc'",`'${migrationRpcUrl}'`);
-const {V2MigrationAdmin,V2MigrationProof,V2MigrationImportProof}=await import(url(compile(leaseSource)));
+const {V2MigrationAdmin,V2MigrationProof,V2MigrationImportProof,V2RetiredMigrationProof}=await import(url(compile(leaseSource)));
 const targetUrl=url(compile(await loadText('../services/shared/v2-migration-target.ts')));
 const observationUrl=url(compile(await loadText('../services/shared/v2-migration-observation.ts')));
 const crossSource=(await loadText('../services/v2-cross-target-observation/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.MigrationDOBase;').replace("'../../shared/v2-migration-target'",`'${targetUrl}'`).replace("'../../shared/v2-migration-observation'",`'${observationUrl}'`);
@@ -94,7 +94,7 @@ test('nonempty signer uses a separately journaled target migration gate and exac
  const controlConfig={controlId:'migration-control',targetNamespace:names.targetLedgerNamespace,historyKey:Buffer.alloc(32,31).toString('base64'),admissionKey:Buffer.alloc(32,32).toString('base64')};
  const history={async current(){return {revision:1,digest:'hmac-sha256:v2:'+'e'.repeat(64),anchorId:'anchor',restoreAuthorized:false};}};
  let gate=new V2OperationsControl(targetStorage,targetArchive,history,controlConfig); await gate.bootstrap();
- const gateBinding={acquire:x=>gate.acquireMigration(x),assert:x=>gate.assertMigration(x),bindEvidence:x=>gate.bindMigrationEvidence(x),reconcileEvidence:x=>gate.reconcileMigrationEvidence(x),assertEvidence:x=>gate.assertMigrationEvidence(x)};
+ const gateBinding={acquire:x=>gate.acquireMigration(x),assert:x=>gate.assertMigration(x),bindEvidence:x=>gate.bindMigrationEvidence(x),reconcileEvidence:x=>gate.reconcileMigrationEvidence(x),assertEvidence:x=>gate.assertMigrationEvidence(x),assertRetirementEvidence:x=>gate.assertRetirementEvidence(x)};
  const env={MIGRATION_NAMES:JSON.stringify(names),SOURCE_LEASE_ID:source.config.sourceLease.id,SOURCE_LEASE_EPOCH:String(source.config.sourceLease.epoch),CONTEXT_KEY:Buffer.alloc(32,33).toString('base64'),SIGNER_KEY_ID:'signer-key-one',SIGNER_PUBLIC_KEY:publicKey,TARGET_LEDGER_PUBLIC_KEY:targetPublicKeys[0],TARGET_VAULT_PUBLIC_KEY:targetPublicKeys[1],GATE:gateBinding,SOURCE_OPS:source.operationsMigration,SOURCE_VAULT:source.vaultSource,TARGET_LEDGER_IDENTITY:{async targetIdentity(){return names.targetLedgerNamespace;}},TARGET_VAULT_IDENTITY:{async targetIdentity(){return names.targetVaultNamespace;}}};
  const admin=new V2MigrationAdmin({},env),proof=new V2MigrationProof({},env),importProof=new V2MigrationImportProof({},env);
  const initialJournalSize=targetArchive.map.size;
@@ -166,7 +166,8 @@ test('nonempty signer uses a separately journaled target migration gate and exac
  assert.deepEqual(await admin.acquire({id:lease.id,capability:lease.capability}),opened);
  await assert.rejects(gate.beginVault({id:'writer',kind:'vault-v2-mutation',capability:'cap:v1:'+'b'.repeat(64)}),/admission unavailable/);
  await assert.rejects(gate.assertRestore({id:lease.id,epoch:lease.epoch}),/restore lease unavailable/);
- const signer=new V2MigrationSigner(source.operationsMigration,source.vaultSource,proof,archive(),{...source.config,targetLease:lease});
+ for(let i=0;i<17;i++)source.opStore.db.prepare('INSERT INTO admissions VALUES (?,1,?,1)').run('legacy-'+String(i).padStart(2,'0'),'old-writer');
+ const migrationAnchor=archive(),signer=new V2MigrationSigner(source.operationsMigration,source.vaultSource,proof,migrationAnchor,{...source.config,targetLease:lease});
  const bundle=await signer.capture();
  assert.equal(JSON.stringify(bundle).includes('never-return-this-secret'),false);
  // An oversized legacy bundle must not bind any new control event, even if
@@ -342,8 +343,50 @@ test('nonempty signer uses a separately journaled target migration gate and exac
  const originalItem=source.items.get('operation-one');source.items.set('operation-one',{value:'tampered'});
  await assert.rejects(observer.observe(request),/integrity/);source.items.set('operation-one',originalItem);
  assert.equal((await gate.status()).maintenance,true);
- source.state.finishRecovery({id:source.config.sourceLease.id});
- await assert.rejects(proof.assertMigration({...lease,names}),/fence|unavailable/);
+ const retirementId='11111111-1111-4111-8111-111111111111';
+ await source.state.retire({id:retirementId,expectedAdmissionIds:[source.config.sourceLease.id],reason:'cutover',operator:'operator',requestId:'request',confirm:true});
+ const retiredProof=new V2RetiredMigrationProof({},env);
+ const retiredSource=new OperationsRetiredMigration({}, {OPERATIONS:{getByName:()=>source.state,idFromName:()=>({toString:()=> '1'.repeat(64)})}});
+ const witnessCode=compile((await loadText('../services/v2-retirement-witness/src/witness.ts')).replace("'../../ledger-v2/src/migration-signer'",`'${url(signerJs)}'`).replace("'../../shared/migration-inventory-schema'",`'${schemaUrl}'`));
+ const {observeRetirement}=await import(url(witnessCode)),witnessPair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+ const witnessConfig={expected:{names,sourceLease:source.config.sourceLease,targetLeaseId:lease.id,targetLeaseEpoch:lease.epoch},prePublicKey:publicKey,publicKey:Buffer.from(await crypto.subtle.exportKey('spki',witnessPair.publicKey)).toString('base64'),privateKey:Buffer.from(await crypto.subtle.exportKey('pkcs8',witnessPair.privateKey)).toString('base64'),commitKey:Buffer.alloc(32,55).toString('base64')};
+ const witnessJournal=archive(),anchorReader={async readAnchor({migrationId}){const value=migrationAnchor.map.get(`v2-migration-anchors/${encodeURIComponent(migrationId)}.json`);if(!value)throw Error('missing');return value;}};
+ const legacyDeps={assertRetiredBound:x=>retiredProof.assertRetiredBound(x),observe:x=>observeRetirement(x,retiredSource,anchorReader,witnessJournal,witnessConfig)};
+ gate=new V2OperationsControl(targetStorage,targetArchive,history,controlConfig,legacyDeps);
+ const requestImport={lease,bundle,retirementId,offset:0};
+ assert.equal((await gate.status()).migrationActive,true);assert.equal((await gate.status()).quiescenceVerified,false);
+ await assert.rejects(gate.importLegacyAdmissions({...requestImport,lease:{...lease,capability:'cap:v1:'+'b'.repeat(64)}}),/unavailable/);
+ let unblock,arrived;const entered=new Promise(resolve=>arrived=resolve),blocked=new Promise(resolve=>unblock=resolve);
+ const blockedDeps={...legacyDeps,async assertRetiredBound(x){arrived();await blocked;return legacyDeps.assertRetiredBound(x);}};
+ gate=new V2OperationsControl(targetStorage,targetArchive,history,controlConfig,blockedDeps);
+ const mutated={...requestImport,lease:{...lease,capability:'cap:v1:'+'b'.repeat(64)}};
+ const pendingMutation=gate.importLegacyAdmissions(mutated);await entered;mutated.lease.capability=lease.capability;unblock();await assert.rejects(pendingMutation,/unavailable/);
+ gate=new V2OperationsControl(targetStorage,targetArchive,history,controlConfig,legacyDeps);
+ let loseLegacy=true;const archiveGet=targetArchive.get;
+ targetArchive.get=async key=>{if(loseLegacy && key.endsWith('0000000000000003.json')){loseLegacy=false;return null;}return archiveGet.call(targetArchive,key);};
+ await assert.rejects(gate.importLegacyAdmissions(requestImport),/journal write unavailable/);
+ gate=new V2OperationsControl(targetStorage,targetArchive,history,controlConfig,legacyDeps);
+ await assert.rejects(gate.importLegacyAdmissions({...requestImport,bundle:{...bundle,operationsSnapshot:bundle.operationsSnapshot+' '}}),/unavailable/);
+ await assert.rejects(gate.importLegacyAdmissions({...requestImport,offset:8}),/prefix|offset/);
+ const first=await gate.importLegacyAdmissions(requestImport);assert.equal(first.nextOffset,8);assert.equal(first.quiescenceVerified,false);assert.equal(first.activationAuthorized,false);
+ assert.equal((await gate.status()).migrationActive,true);assert.equal((await gate.status()).quiescenceVerified,false);
+ assert.deepEqual(await gate.importLegacyAdmissions(requestImport),first);
+ await assert.rejects(gate.importLegacyAdmissions({...requestImport,offset:9}),/prefix|offset/);
+ const competing=await Promise.allSettled([gate.importLegacyAdmissions({...requestImport,offset:8}),gate.importLegacyAdmissions({...requestImport,offset:8})]);
+ assert.ok(competing.some(x=>x.status==='fulfilled'));assert.equal(targetStorage.db.prepare('SELECT count(*) AS n FROM v2_control_admissions').get().n,16);
+ let offset=first.nextOffset,last=first;
+ while(offset<first.total){last=await gate.importLegacyAdmissions({...requestImport,offset});offset=last.nextOffset;}
+ assert.equal(last.complete,true);assert.equal(last.unresolved,1);
+ const imported=targetStorage.db.prepare('SELECT id,owner,completed FROM v2_control_admissions ORDER BY id').all();
+ assert.equal(imported.length,first.total);assert.equal(imported.filter(x=>x.owner==='legacy-v1-unresolved').length,1);
+ assert.equal(imported.find(x=>x.owner==='legacy-v1-unresolved').id,'source-migration');assert.ok(imported.every(x=>x.completed===2));
+ assert.equal((await gate.status()).legacyUnresolved,1);assert.equal((await gate.status()).quiescenceVerified,false);
+ targetStorage.db.prepare("UPDATE v2_control_admissions SET kind='altered' WHERE id='legacy-00'").run();
+ await assert.rejects(gate.importLegacyAdmissions(requestImport),/admission set differs/);
+ targetStorage.db.prepare("UPDATE v2_control_admissions SET kind='old-writer' WHERE id='legacy-00'").run();
+ await assert.rejects(gate.cancelScheduler({id:'legacy-00',kind:'scheduler-start',capability:'cap:v1:'+'f'.repeat(64)}),/unavailable/);
+ assert.deepEqual(await gate.importLegacyAdmissions({...requestImport,offset:last.nextOffset===first.total?Math.floor((first.total-1)/8)*8:0}),last);
+ await assert.rejects(proof.assertMigration({...lease,names}),/fence|unavailable|retired/);
  assert.equal((await gate.status()).maintenance,true);
 });
 
