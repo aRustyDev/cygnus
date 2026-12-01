@@ -40,7 +40,7 @@ test('bridge cutover detects each registered token outbox', async () => {
 test('JWT claims, expiry and token revocation control access', async () => {
   let epoch = 1;
   const registered = new Set();
-  const OPERATIONS = { status: async () => ({ epoch }), begin: async () => {}, finish: async () => {}, registerToken: async ({id}) => { registered.add(id); }, registerExistingToken: async ({id}) => registered.has(id), hasRegisteredToken: async ({id}) => registered.has(id), endTokenWrite: async () => {}, removeTokenIfIdle: async () => true };
+  const OPERATIONS = { status: async () => ({ epoch, maintenance:false }), begin: async () => {}, finish: async () => {}, registerToken: async ({id}) => { registered.add(id); }, registerExistingToken: async ({id}) => registered.has(id), hasRegisteredToken: async ({id}) => registered.has(id), endTokenWrite: async () => {}, removeTokenIfIdle: async () => true };
   const records = new Map();
   const events = new Map();
   let failAfterRecord = false;
@@ -112,7 +112,7 @@ test('unknown bearer lookups and revocations do not instantiate token objects', 
     idFromName: name => ({ toString: () => name }),
     get: () => { instantiated++; throw Error('unexpected token object'); },
   };
-  const OPERATIONS = { hasRegisteredToken: async () => { if (unavailable) throw Error('registry unavailable'); return false; } };
+  const OPERATIONS = { status:async()=>({epoch:1,maintenance:false}),hasRegisteredToken: async () => { if (unavailable) throw Error('registry unavailable'); return false; } };
   const identity = new Identity({}, { TOKENS, OPERATIONS });
   for (let i = 0; i < 50; i++) {
     const token = `hvs.${i.toString(16).padStart(64, '0')}`;
@@ -124,10 +124,26 @@ test('unknown bearer lookups and revocations do not instantiate token objects', 
   await assert.rejects(identity.lookup(`hvs.${'a'.repeat(64)}`), /registry unavailable/);
   await assert.rejects(identity.revoke(`hvs.${'a'.repeat(64)}`), /registry unavailable/);
   assert.equal(instantiated, 0);
-  const oldOperations = new Identity({}, { TOKENS, OPERATIONS: {} });
+  const oldOperations = new Identity({}, { TOKENS, OPERATIONS: {status:async()=>({epoch:1,maintenance:false})} });
   await assert.rejects(oldOperations.lookup(`hvs.${'b'.repeat(64)}`), /hasRegisteredToken/);
   await assert.rejects(oldOperations.revoke(`hvs.${'b'.repeat(64)}`), /hasRegisteredToken/);
   assert.equal(instantiated, 0, 'an older Operations version must fail closed');
+});
+
+test('bearer lookup fails closed on maintenance and on a pause during object lookup',async()=>{
+ globalThis.IndexOperationsBase=class{constructor(ctx,env){this.ctx=ctx;this.env=env;}};
+ const {OperationsState}=await load('../services/operations/src/index.ts',source=>source.replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';",'const DurableObject=globalThis.IndexOperationsBase, WorkerEntrypoint=globalThis.IndexOperationsBase;'));
+ const db=new DatabaseSync(':memory:'),storage={transactionSync(fn){db.exec('BEGIN');try{const x=fn();db.exec('COMMIT');return x;}catch(e){db.exec('ROLLBACK');throw e;}},sql:{exec(query,...args){const stmt=db.prepare(query),rows=stmt.columns().length?stmt.all(...args):(stmt.run(...args),[]);return {toArray:()=>rows,one:()=>rows[0]};}}};
+ const control=new OperationsState({storage,blockConcurrencyWhile:fn=>fn()},{}),tokenId='a'.repeat(64);
+ control.begin({id:'registry-writer',kind:'identity-issue'});control.registerToken({id:tokenId,admissionId:'registry-writer'});control.endTokenWrite({id:tokenId,admissionId:'registry-writer'});control.finish({id:'registry-writer'});
+ let gets=0,release,started;
+ const entered=new Promise(resolve=>started=resolve),blocked=new Promise(resolve=>release=resolve);
+ const OPERATIONS={async status(){return control.status();},async hasRegisteredToken(input){return control.hasRegisteredToken(input);}};
+ const TOKENS={idFromName:()=>({toString:()=>tokenId}),get(){gets++;return {async lookup(){started();await blocked;return {role:'ops',subject:'worker',expiresAt:Date.now()+60000,epoch:1};}};}};
+ const identity=new Identity({}, {OPERATIONS,TOKENS}),token=`hvs.${'a'.repeat(64)}`;
+ const pending=identity.lookup(token);await entered;control.pause();release();assert.equal(await pending,null);
+ assert.equal(await identity.lookup(token),null);assert.equal(gets,1);
+ const invalid=new Identity({}, {OPERATIONS:{async status(){return {epoch:NaN,maintenance:false};}},TOKENS});assert.equal(await invalid.lookup(token),null);assert.equal(gets,1);
 });
 
 test('late reads and rejected revocations leave an empty token object empty', async () => {

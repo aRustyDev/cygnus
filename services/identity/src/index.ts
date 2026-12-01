@@ -258,12 +258,18 @@ export default class IdentityWorker extends WorkerEntrypoint<Env> {
 
   async lookup(token: string): Promise<Identity | null> {
     if (!/^hvs\.[0-9a-f]{64}$/.test(token)) return null;
+    // A retired or paused source must not authenticate even if a restored or
+    // orphaned token happens to carry its current epoch. The second check
+    // detects maintenance entered while registry and object reads were in flight.
+    const before = await this.env.OPERATIONS.status();
+    if (!before || before.maintenance !== false || !Number.isSafeInteger(before.epoch) || before.epoch < 1) return null;
     const id = this.env.TOKENS.idFromName(await digest(token));
     // The registry is established before issue commits. Avoid constructing a
     // persistent TokenRecord for every arbitrary, unauthenticated token.
     if (await this.env.OPERATIONS.hasRegisteredToken({ id: id.toString() }) !== true) return null;
     const identity = await this.env.TOKENS.get(id).lookup();
-    if (!identity || identity.epoch !== (await this.env.OPERATIONS.status()).epoch) return null;
+    const after = await this.env.OPERATIONS.status();
+    if (!identity || !after || after.maintenance !== false || after.epoch !== before.epoch || identity.epoch !== before.epoch) return null;
     return identity;
   }
 
