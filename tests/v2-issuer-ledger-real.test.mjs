@@ -78,11 +78,12 @@ test('real issuer and ledger execute capacity, claim, receipt and completion wit
  const issuerJs=ts.transpileModule(issuerRaw,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;
  const {V2Issuer}=await import(`data:text/javascript;base64,${Buffer.from(issuerJs).toString('base64')}`);
  let receipt=null;
- const ienv={ISSUER_ENABLED:'true',INTEGRITY_KEY:Buffer.alloc(32,3).toString('base64'),CLOUDFLARE_API_TOKEN:'not-a-real-token',ALLOWED_PROBE_HOSTS:'probe.example',V2_LEDGER:ledger,V2_ISSUER_PROOF:{assertEpoch:a=>control.assertIssuer(a)},SCHEDULER_PROOF:{async assertIssuance(){}},
+ const ienv={ISSUER_GATE_PROOF:{async assert(){},async consume(){}},ISSUER_ENABLED:'true',INTEGRITY_KEY:Buffer.alloc(32,3).toString('base64'),CLOUDFLARE_API_TOKEN:'not-a-real-token',ALLOWED_PROBE_HOSTS:'probe.example',V2_LEDGER:ledger,V2_ISSUER_PROOF:{assertEpoch:a=>control.assertIssuer(a)},SCHEDULER_PROOF:{async assertIssuance(){}},
   RECEIPT_INTENTS:{prepare:i=>new Dispatch({storage:ds},env).prepareReceiptIntent(i),acknowledge:i=>new Dispatch({storage:ds},env).acknowledgeReceiptIntent(i)},
   LEDGER_INTENTS:{prepare:i=>new Dispatch({storage:ds},env).prepareLedgerIntent(i),acknowledge:i=>new Dispatch({storage:ds},env).acknowledgeLedgerIntent(i)},
   RECEIPTS:{async recordIssuerReceipt(i){await control.assertIssuer(i.admission);receipt=i.digest;}},ADAPTER:{async ensureReady(){}},V2_STAGE:{async stage(){assert.ok(receipt);stages++;return {itemId:'item'};}}};
- env.GUARDED_ISSUER={issue:x=>new V2Issuer({},ienv).issue(x)};
+ // This in-process ledger test uses a synthetic gate; the composed RPC tests exercise the real gate.
+ env.GUARDED_ISSUER={issue:x=>new V2Issuer({},ienv).issue({...x,gateProof:{gate:{jobId:x.issuance.jobId,generation:1,epoch:1},signature:'hmac-sha256:v2:'+'f'.repeat(64)}})};
  const jobId='11111111-1111-4111-8111-111111111111',input={jobId,path:'path',version:1,accountId:'a'.repeat(32),serviceTokenId:'b'.repeat(36),probeUrl:'https://probe.example/',previousExpiresAt:Date.now()+3600000,refreshSeconds:300};
  const original=globalThis.fetch;globalThis.fetch=async(_url,options)=>{if(options.method==='GET')return Response.json({success:true,result:{id:input.serviceTokenId,enabled:true,duration:'forever'}});posts++;return Response.json({success:true,result:{client_id:'id',client_secret:'secret'}});};
  try {

@@ -11,7 +11,7 @@ const rawSource = (await readFile(new URL('../services/issuer-gate/src/index.ts'
 const source = rawSource.replace('  #activate(', '  activate(').replace('  async #completeRestore(', '  async completeRestore(')
   .replace('  async #reconcileRestoreCompletion(', '  async reconcileRestoreCompletion(');
 const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-const { IssuanceGate, IssuanceGateAdmin, GuardedIssuer, GuardedIssuerV2, default: worker } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+const { IssuanceGate, IssuanceGateAdmin, GuardedIssuer, GuardedIssuerV2, IssuerGateProof, default: worker } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 const rawJs = ts.transpileModule(rawSource, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
 const rawExports = await import(`data:text/javascript;base64,${Buffer.from(rawJs).toString('base64')}`);
 
@@ -31,7 +31,7 @@ function fixture() {
   } }, transactionSync(fn) { db.exec('BEGIN'); try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; } } };
   const gate = new IssuanceGate({ storage }, {});
   let calls = 0;
-  const env = { ISSUER_GENERATION: '1', GATE: { getByName: () => gate }, PROVIDER: { issue: async () => { calls++; return validResult; },
+  const env = { ISSUER_GATE_PROOF_KEY:Buffer.alloc(32,33).toString('base64'), ISSUER_GENERATION: '1', GATE: { getByName: () => gate }, PROVIDER: { issue: async () => { calls++; return validResult; },
     verify: async () => ({ digest: 'test' }), inspectToken: async () => ({ createdAt: 'test', expiresAt: null }) } };
   const issuer = new GuardedIssuer({}, env), admin = new IssuanceGateAdmin({}, env);
   return { db, storage, gate, env, issuer, admin, calls: () => calls };
@@ -356,7 +356,7 @@ test('v2 guarded issuer holds separate gate admission and forwards the exact cap
     const held = { id: `issuer:${jobId}`, kind: 'issuer-v2-dispatch', epoch: 4, capability: 'cap:v1:' + 'a'.repeat(64) };
     let checks = 0, calls = 0;
     f.env.V2_ISSUER_PROOF = { async assertEpoch(admission) { assert.deepEqual(admission, held); checks++; } };
-    f.env.PROVIDER_V2 = { async issue(request) { assert.deepEqual(request, { issuance: input, admission: held }); calls++; return validResult; } };
+    f.env.PROVIDER_V2 = { async issue(request) { assert.deepEqual(request.issuance,input);assert.deepEqual(request.admission,held);const proof=new IssuerGateProof({},f.env);await proof.assert(request);await proof.consume(request);calls++;return validResult; } };
     const issuer = new GuardedIssuerV2({}, f.env);
     assert.deepEqual(await issuer.issue({ issuance: input, admission: held }), validResult);
     assert.equal(checks, 2); assert.equal(calls, 1);
@@ -375,4 +375,38 @@ test('v2 guarded issuer leaves gate admission outstanding on uncertain provider 
     assert.equal(f.gate.status().outstanding, 1);
     assert.equal(f.admin.pause().drained, false);
   } finally { f.db.close(); }
+});
+
+test('v2 gate proof binds the full issuance and Operations admission and consumes once',async()=>{
+ const f=fixture();try{f.gate.activate({id:activationId,expectedGeneration:0,expectedEpoch:0});const held={id:`issuer:${jobId}`,kind:'issuer-v2-dispatch',epoch:4,capability:'cap:v1:'+'a'.repeat(64)};f.env.V2_ISSUER_PROOF={async assertEpoch(){}};const proof=new IssuerGateProof({},f.env);let captured;
+ f.env.PROVIDER_V2={async issue(request){captured=request;await proof.assert(request);for(const altered of [
+  {...request,issuance:{...input,path:'other'}},
+  {...request,issuance:{...input,serviceTokenId:'c'.repeat(36)}},
+  {...request,issuance:{...input,previousExpiresAt:input.previousExpiresAt-1}},
+  {...request,issuance:{...input,jobId:anotherJob},admission:{...held,id:`issuer:${anotherJob}`}},
+  {...request,admission:{...held,capability:'cap:v1:'+'b'.repeat(64)}},
+  {...request,admission:{...held,epoch:5}},
+  {...request,gateProof:{...request.gateProof,signature:'hmac-sha256:v2:'+'0'.repeat(64)}},
+ ]) await assert.rejects(proof.consume(altered),/invalid issuer gate proof/);
+ const results=await Promise.allSettled([proof.consume(request),proof.consume(request)]);assert.equal(results.filter(x=>x.status==='fulfilled').length,1);assert.equal(results.filter(x=>x.status==='rejected').length,1);return validResult;}};
+ assert.deepEqual(await new GuardedIssuerV2({},f.env).issue({issuance:input,admission:held}),validResult);
+ await assert.rejects(proof.consume(captured),/fenced|consumed/);assert.equal(f.gate.status().outstanding,0);
+ }finally{f.db.close();}
+});
+
+test('a consumed provider call remains outstanding after pause until the delegate completes',async()=>{
+ const f=fixture();try{f.gate.activate({id:activationId,expectedGeneration:0,expectedEpoch:0});const held={id:`issuer:${jobId}`,kind:'issuer-v2-dispatch',epoch:4,capability:'cap:v1:'+'a'.repeat(64)};f.env.V2_ISSUER_PROOF={async assertEpoch(){}};const proof=new IssuerGateProof({},f.env);let entered,release;const atProvider=new Promise(r=>entered=r),wait=new Promise(r=>release=r);
+ f.env.PROVIDER_V2={async issue(request){await proof.consume(request);entered();await wait;return validResult;}};
+ const pending=new GuardedIssuerV2({},f.env).issue({issuance:input,admission:held});await atProvider;assert.equal(f.gate.status().outstanding,1);const paused=f.admin.pause();assert.equal(paused.drained,false);assert.equal(paused.outstanding,1);release();assert.deepEqual(await pending,validResult);assert.equal(f.gate.status().drained,true);
+ }finally{f.db.close();}
+});
+
+test('missing gate key fails before allocating an issuance admission',async()=>{
+ const f=fixture();try{f.gate.activate({id:activationId,expectedGeneration:0,expectedEpoch:0});f.env.ISSUER_GATE_PROOF_KEY='';f.env.V2_ISSUER_PROOF={async assertEpoch(){}};const held={id:`issuer:${jobId}`,kind:'issuer-v2-dispatch',epoch:4,capability:'cap:v1:'+'a'.repeat(64)};await assert.rejects(new GuardedIssuerV2({},f.env).issue({issuance:input,admission:held}),/key unavailable/);assert.equal(f.gate.status().outstanding,0);}finally{f.db.close();}
+});
+
+test('deterministically invalid v2 proof inputs do not allocate an admission',async()=>{
+ const f=fixture();try{f.gate.activate({id:activationId,expectedGeneration:0,expectedEpoch:0});f.env.V2_ISSUER_PROOF={async assertEpoch(){}};const issuer=new GuardedIssuerV2({},f.env),held={id:`issuer:${jobId}`,kind:'issuer-v2-dispatch',epoch:4,capability:'cap:v1:'+'a'.repeat(64)};
+ for(const request of [{issuance:{...input,unexpected:'x'.repeat(33000)},admission:held},{issuance:input,admission:{...held,capability:'bad'}},{issuance:input,admission:{...held,extra:'unexpected'}},{issuance:{...input,accountId:'bad'},admission:held},{issuance:{...input,refreshSeconds:0},admission:held},{issuance:{...input,probeUrl:'http://example.com'},admission:held},{issuance:{...input,previousExpiresAt:0},admission:held},{issuance:{...input,previousExpiresAt:8640000000000001},admission:held}]) {await assert.rejects(issuer.issue(request),/invalid issuer gate proof/);assert.equal(f.gate.status().outstanding,0);}
+ }finally{f.db.close();}
 });

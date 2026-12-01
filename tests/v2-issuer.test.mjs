@@ -11,10 +11,12 @@ const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind
 const { V2Issuer } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 const jobId = '11111111-1111-4111-8111-111111111111';
 const held = { id: `issuer:${jobId}`, kind: 'issuer-v2-dispatch', epoch: 3, capability: 'cap:v1:' + 'a'.repeat(64) };
+const gateProof={gate:{jobId,generation:1,epoch:1},signature:'hmac-sha256:v2:'+'f'.repeat(64)};
 const input = { jobId, path: 'stage/test', version: 1, accountId: 'a'.repeat(32), serviceTokenId: 'b'.repeat(36), probeUrl: 'https://probe.example/', previousExpiresAt: Date.now() + 3_600_000, refreshSeconds: 300 };
 function fixture() {
   const events = []; let revision = 0, failReceipt = false, rejectProof = false, failArchive = false, failClaim = false, failAck = null;
   const env = { ISSUER_ENABLED: 'true', INTEGRITY_KEY: Buffer.alloc(32, 5).toString('base64'), CLOUDFLARE_API_TOKEN: 'unused', ALLOWED_PROBE_HOSTS: 'probe.example',
+    ISSUER_GATE_PROOF:{async assert(){},async consume(){}},
     V2_ISSUER_PROOF: { async assertEpoch(a) { events.push('assert'); assert.deepEqual(a, held); if (rejectProof) throw Error('admission fenced'); } },
     SCHEDULER_PROOF: { async assertIssuance(value) {assert.deepEqual(value.admission,held);assert.equal(value.issuance.jobId,jobId);} },
     RECEIPT_INTENTS: { async prepare(i) { assert.deepEqual(i.admission,held); events.push('prepare:vault-receipt'); }, async acknowledge(i) { assert.deepEqual(i.admission,held); events.push('ack:vault-receipt'); } },
@@ -33,14 +35,14 @@ test('direct issuer calls require the Scheduler epoch proof before any provider 
     const f=fixture();let checks=0,posts=0;
     f.env.SCHEDULER_PROOF={async assertIssuance(){if(++checks===rejectAt)throw Error('stale scheduler claim');}};
     globalThis.fetch=async (url,options)=>{if(options.method==='POST')posts++;return providerFetch(f.events)(url,options);};
-    try {await assert.rejects(f.issuer.issue({issuance:input,admission:held}),/stale scheduler claim/);assert.equal(posts,0);}
+    try {await assert.rejects(f.issuer.issue({issuance:input,admission:held,gateProof}),/stale scheduler claim/);assert.equal(posts,0);}
     finally {globalThis.fetch=original;}
   }
 });
 test('issuer passes held capability into journalled receipt before staging provider response', async () => {
   const f = fixture(), original = globalThis.fetch; globalThis.fetch = providerFetch(f.events);
   try {
-    const result = await f.issuer.issue({ issuance: input, admission: held });
+    const result = await f.issuer.issue({ issuance: input, admission: held, gateProof });
     assert.equal(result.itemId, 'item'); assert.match(result.digest, /^hmac-sha256:v2:/);
     assert.ok(f.events.indexOf('provider') < f.events.indexOf('receipt'));
     assert.ok(f.events.indexOf('receipt') < f.events.indexOf('archive'));
@@ -50,14 +52,14 @@ test('issuer passes held capability into journalled receipt before staging provi
 });
 test('uncertain receipt acknowledgement never stages the provider response', async () => {
   const f = fixture(), original = globalThis.fetch; globalThis.fetch = providerFetch(f.events); f.failReceipt();
-  try { await assert.rejects(f.issuer.issue({ issuance: input, admission: held }), /receipt unknown/); assert.ok(f.events.includes('provider')); assert.ok(!f.events.includes('stage')); assert.ok(!f.events.includes('settled')); }
+  try { await assert.rejects(f.issuer.issue({ issuance: input, admission: held, gateProof }), /receipt unknown/); assert.ok(f.events.includes('provider')); assert.ok(!f.events.includes('stage')); assert.ok(!f.events.includes('settled')); }
   finally { globalThis.fetch = original; }
 });
 test('wrong or fenced capability prevents the provider call', async () => {
   const f = fixture(), original = globalThis.fetch; globalThis.fetch = providerFetch(f.events);
   try {
     await assert.rejects(f.issuer.issue({ issuance: input, admission: { ...held, id: 'issuer:other' } }), /invalid issuer admission/);
-    f.rejectProof(); await assert.rejects(f.issuer.issue({ issuance: input, admission: held }), /admission fenced/);
+    f.rejectProof(); await assert.rejects(f.issuer.issue({ issuance: input, admission: held, gateProof }), /admission fenced/);
     assert.ok(!f.events.includes('provider'));
   } finally { globalThis.fetch = original; }
 });
@@ -70,17 +72,17 @@ test('unsupported issuer job IDs are rejected before the provider is contacted',
 
 test('ambiguous independent issuer claim prevents any provider call', async () => {
   const f = fixture(), original = globalThis.fetch; globalThis.fetch = providerFetch(f.events); f.failClaim();
-  try { await assert.rejects(f.issuer.issue({ issuance: input, admission: held }), /claim outcome unknown/); assert.ok(!f.events.includes('provider')); assert.ok(!f.events.includes('stage')); }
+  try { await assert.rejects(f.issuer.issue({ issuance: input, admission: held, gateProof }), /claim outcome unknown/); assert.ok(!f.events.includes('provider')); assert.ok(!f.events.includes('stage')); }
   finally { globalThis.fetch = original; }
 });
 test('ambiguous independent receipt archive prevents staging', async () => {
   const f = fixture(), original = globalThis.fetch; globalThis.fetch = providerFetch(f.events); f.failArchive();
-  try { await assert.rejects(f.issuer.issue({ issuance: input, admission: held }), /archive outcome unknown/); assert.ok(f.events.includes('receipt')); assert.ok(!f.events.includes('stage')); assert.ok(!f.events.includes('settled')); }
+  try { await assert.rejects(f.issuer.issue({ issuance: input, admission: held, gateProof }), /archive outcome unknown/); assert.ok(f.events.includes('receipt')); assert.ok(!f.events.includes('stage')); assert.ok(!f.events.includes('settled')); }
   finally { globalThis.fetch = original; }
 });
 test('isolated issuer defaults closed', async () => {
   const f = fixture(); f.env.ISSUER_ENABLED = 'false';
-  await assert.rejects(f.issuer.issue({ issuance: input, admission: held }), /issuer disabled/);
+  await assert.rejects(f.issuer.issue({ issuance: input, admission: held, gateProof }), /issuer disabled/);
   assert.equal(f.events.length, 0);
 });
 
@@ -88,7 +90,7 @@ test('a lost ledger intent acknowledgement never repeats provider or staging ste
   for (const step of ['capacity','claim','receipt','complete']) {
     const f = fixture(), original = globalThis.fetch; globalThis.fetch = providerFetch(f.events); f.failAck(step);
     try {
-      await assert.rejects(f.issuer.issue({ issuance:input, admission:held }), /intent ack unknown/);
+      await assert.rejects(f.issuer.issue({ issuance:input, admission:held, gateProof }), /intent ack unknown/);
       assert.equal(f.events.filter(x=>x==='provider').length, ['capacity','claim'].includes(step)?0:1, step);
       assert.equal(f.events.filter(x=>x==='stage').length, step==='complete'?1:0, step);
     } finally { globalThis.fetch = original; }
@@ -103,7 +105,7 @@ test('grace is rechecked after a slow ledger claim and before provider rotation'
   const claim=f.env.V2_LEDGER.claimIssue;
   f.env.V2_LEDGER.claimIssue=async value=>{const result=await claim(value);now+=300_000;return result;};
   try {
-    await assert.rejects(f.issuer.issue({issuance,admission:held}), /grace period/);
+    await assert.rejects(f.issuer.issue({issuance,admission:held,gateProof}), /grace period/);
     assert.equal(posts,0);assert.ok(f.events.includes('claim'));assert.ok(f.events.includes('ack:claim'));
     assert.ok(!f.events.includes('stage'));assert.ok(!f.events.includes('settled'));
   } finally {Date.now=originalNow;globalThis.fetch=originalFetch;}
@@ -114,7 +116,7 @@ test('a slow final Scheduler proof cannot consume the consumer grace window', as
   const issuance={...input,previousExpiresAt:now+600_000,refreshSeconds:300};Date.now=()=>now;
   f.env.SCHEDULER_PROOF={async assertIssuance(){if(++checks===2)now+=300_000;}};
   globalThis.fetch=async(_url,options)=>{if(options.method==='POST')posts++;return Response.json({success:true,result:{id:issuance.serviceTokenId,enabled:true,duration:'forever'}});};
-  try {await assert.rejects(f.issuer.issue({issuance,admission:held}),/grace period/);assert.equal(posts,0);assert.equal(checks,2);}
+  try {await assert.rejects(f.issuer.issue({issuance,admission:held,gateProof}),/grace period/);assert.equal(posts,0);assert.equal(checks,2);}
   finally {Date.now=originalNow;globalThis.fetch=originalFetch;}
 });
 
@@ -124,7 +126,7 @@ test('issuer persists the exact receipt commitment before Vault and stops on unc
     let prepared=false;
     f.env.RECEIPT_INTENTS={async prepare(input){f.events.push('prepare:vault-receipt');assert.equal(input.jobId,jobId);assert.equal(input.path,inputPath());assert.match(input.digest,/^hmac-sha256:v2:/);prepared=true;if(failing==='prepare')throw Error('receipt intent unavailable');},async acknowledge(input){assert.equal(prepared,true);f.events.push('ack:vault-receipt');if(failing==='acknowledge')throw Error('receipt intent unavailable');}};
     try {
-      await assert.rejects(f.issuer.issue({issuance:input,admission:held}),/receipt intent unavailable/);
+      await assert.rejects(f.issuer.issue({issuance:input,admission:held,gateProof}),/receipt intent unavailable/);
       assert.equal(f.events.filter(x=>x==='provider').length,1);
       assert.equal(f.events.includes('stage'),false);
       assert.equal(f.events.includes('archive'),false);
@@ -132,4 +134,21 @@ test('issuer persists the exact receipt commitment before Vault and stops on unc
     } finally {globalThis.fetch=original;}
   }
   function inputPath(){return input.path;}
+});
+
+test('direct issuer requires gate proof before provider and refuses failed consume',async()=>{
+ const f=fixture(),original=globalThis.fetch;let posts=0;globalThis.fetch=async (url,options)=>{if(options.method==='POST')posts++;return providerFetch(f.events)(url,options);};
+ try{await assert.rejects(f.issuer.issue({issuance:input,admission:held}),/gate proof/);assert.equal(posts,0);f.env.ISSUER_GATE_PROOF.consume=async()=>{throw Error('gate fenced')};await assert.rejects(f.issuer.issue({issuance:input,admission:held,gateProof}),/gate fenced/);assert.equal(posts,0);}finally{globalThis.fetch=original;}
+});
+
+test('gate consumption that outlasts the refresh grace never posts',async()=>{
+ const f=fixture(),original=globalThis.fetch,now=Date.now;let elapsed=0,posts=0;Date.now=()=>now()+elapsed;globalThis.fetch=async(url,options)=>{if(options.method==='POST')posts++;return providerFetch(f.events)(url,options);};
+ f.env.ISSUER_GATE_PROOF.consume=async()=>{elapsed=3600000;};
+ try{await assert.rejects(f.issuer.issue({issuance:input,admission:held,gateProof}),/grace period/);assert.equal(posts,0);}finally{Date.now=now;globalThis.fetch=original;}
+});
+
+test('Operations pause during gate consumption prevents provider POST',async()=>{
+ const f=fixture(),original=globalThis.fetch;let posts=0;globalThis.fetch=async(url,options)=>{if(options.method==='POST')posts++;return providerFetch(f.events)(url,options);};
+ f.env.ISSUER_GATE_PROOF.consume=async()=>{f.rejectProof();};
+ try{await assert.rejects(f.issuer.issue({issuance:input,admission:held,gateProof}),/admission fenced/);assert.equal(posts,0);}finally{globalThis.fetch=original;}
 });

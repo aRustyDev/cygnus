@@ -2,6 +2,7 @@ import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
 import type { Issuance } from '../../issuer/src/index';
 
 type Admission = { jobId: string; generation: number; epoch: number };
+type GateProof = { gate: Admission; signature: string };
 type IssuerAdmission = { id: string; kind: 'issuer-v2-dispatch'; epoch: number; capability: string };
 type GateStatus = { generation: number; epoch: number; paused: boolean; outstanding: number; drained: boolean };
 interface Env {
@@ -14,12 +15,13 @@ interface Env {
     inspectToken(input: { accountId: string; serviceTokenId: string }): Promise<{ createdAt: string; expiresAt: string | null }>;
   };
   PROVIDER_V2: {
-    issue(input: { issuance: Issuance; admission: IssuerAdmission }): Promise<{ itemId: string; digest: string }>;
+    issue(input: { issuance: Issuance; admission: IssuerAdmission; gateProof: GateProof }): Promise<{ itemId: string; digest: string }>;
     verify(input: Issuance, itemId: string): Promise<{ digest: string }>;
     inspectToken(input: { accountId: string; serviceTokenId: string }): Promise<{ createdAt: string; expiresAt: string | null }>;
   };
   V2_ISSUER_PROOF: { assertEpoch(input: IssuerAdmission): Promise<void> };
   ISSUER_GENERATION: string;
+  ISSUER_GATE_PROOF_KEY: string;
   RESTORE_TARGET_NAMESPACE: string;
   RESTORE_HISTORY_KEY_ID: string;
   RESTORE_HISTORY_PUBLIC_KEY: string;
@@ -33,7 +35,7 @@ const safeLimit = 9007199254740991;
 // These expressions are also used as partial-index predicates so checking for
 // corrupt rows does not scan an ever-growing valid admission history.
 const invalidUuid = (column: string) => `(typeof(${column}) != 'text' OR length(${column}) != 36 OR ${column} != lower(${column}) OR substr(${column}, 9, 1) != '-' OR substr(${column}, 14, 1) != '-' OR substr(${column}, 19, 1) != '-' OR substr(${column}, 24, 1) != '-' OR length(replace(${column}, '-', '')) != 32 OR replace(${column}, '-', '') GLOB '*[^0-9a-f]*')`;
-const invalidAdmission = `(${invalidUuid('job_id')} OR typeof(generation) != 'integer' OR generation < 1 OR generation > ${safeLimit} OR typeof(epoch) != 'integer' OR epoch < 1 OR epoch > ${safeLimit} OR typeof(completed) != 'integer' OR completed NOT IN (0, 1))`;
+const invalidAdmission = `(${invalidUuid('job_id')} OR typeof(generation) != 'integer' OR generation < 1 OR generation > ${safeLimit} OR typeof(epoch) != 'integer' OR epoch < 1 OR epoch > ${safeLimit} OR typeof(completed) != 'integer' OR completed NOT IN (0, 1, 2))`;
 const invalidActivation = `(${invalidUuid('id')} OR typeof(expected_generation) != 'integer' OR expected_generation < 0 OR expected_generation >= ${safeLimit} OR typeof(expected_epoch) != 'integer' OR expected_epoch < 0 OR expected_epoch >= ${safeLimit} OR typeof(generation) != 'integer' OR generation != expected_generation + 1 OR generation > ${safeLimit})`;
 const invalidRestore = `(${invalidUuid('id')} OR typeof(generation) != 'integer' OR generation < 0 OR generation > ${safeLimit} OR typeof(epoch) != 'integer' OR epoch < 0 OR epoch > ${safeLimit} OR typeof(target) != 'text' OR length(target) != 32 OR target GLOB '*[^0-9a-f]*' OR typeof(selected) != 'text' OR length(selected) < 1 OR length(selected) > 1024 OR typeof(before_bookmark) != 'text' OR length(before_bookmark) < 1 OR length(before_bookmark) > 1024 OR state NOT IN ('held', 'completed') OR (state = 'held' AND evidence_digest IS NOT NULL) OR (state = 'completed' AND (typeof(evidence_digest) != 'text' OR length(evidence_digest) != 64 OR evidence_digest GLOB '*[^0-9a-f]*')) OR (release_claim IS NULL) != (release_digest IS NULL) OR (release_claim IS NULL) != (release_id IS NULL) OR (release_digest IS NOT NULL AND (typeof(release_claim) != 'text' OR length(release_claim) > 8192 OR ${invalidUuid('release_id')} OR typeof(release_digest) != 'text' OR length(release_digest) != 71 OR substr(release_digest, 1, 7) != 'sha256:' OR substr(release_digest, 8) GLOB '*[^0-9a-f]*')) OR (state = 'completed' AND release_claim IS NULL)) `;
 type RestoreLease = { id: string; generation: number; epoch: number; target: string; selected: string; before_bookmark: string; state: string; evidence_digest: string | null; release_claim: string | null; release_digest: string | null; release_id: string | null };
@@ -126,7 +128,7 @@ export class IssuanceGate extends DurableObject<Env> {
     super(ctx, env);
     const tables = ['issuer_gate', 'issuer_gate_admissions', 'issuer_gate_activations', 'issuer_gate_restores'];
     const indexDefinitions: Record<string, string> = {
-      issuer_gate_outstanding: 'CREATE INDEX issuer_gate_outstanding ON issuer_gate_admissions(job_id) WHERE completed = 0',
+      issuer_gate_outstanding: 'CREATE INDEX issuer_gate_outstanding ON issuer_gate_admissions(job_id) WHERE completed IN (0, 2)',
       issuer_gate_invalid_admission: `CREATE INDEX issuer_gate_invalid_admission ON issuer_gate_admissions(job_id) WHERE ${invalidAdmission}`,
       issuer_gate_invalid_activation: `CREATE INDEX issuer_gate_invalid_activation ON issuer_gate_activations(id) WHERE ${invalidActivation}`,
       issuer_gate_admission_generation: 'CREATE INDEX issuer_gate_admission_generation ON issuer_gate_admissions(generation DESC)',
@@ -189,8 +191,8 @@ export class IssuanceGate extends DurableObject<Env> {
     const activationGeneration = this.ctx.storage.sql.exec<{ generation: number }>('SELECT generation FROM issuer_gate_activations ORDER BY generation DESC LIMIT 1').toArray()[0]?.generation ?? 0;
     const activationEpoch = this.ctx.storage.sql.exec<{ expected_epoch: number }>('SELECT expected_epoch FROM issuer_gate_activations ORDER BY expected_epoch DESC LIMIT 1').toArray()[0]?.expected_epoch ?? -1;
     if (maxGeneration > state.generation || maxEpoch > state.epoch || activationGeneration !== state.generation || activationEpoch >= state.epoch) throw new Error('issuer gate history state invalid');
-    const outstanding = this.ctx.storage.sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM issuer_gate_admissions WHERE completed = 0').toArray()[0].count;
-    if (!integer(outstanding) || this.ctx.storage.sql.exec('SELECT job_id FROM issuer_gate_admissions WHERE completed = 0 AND (generation != ? OR (? = 0 AND epoch != ?) OR (? = 1 AND epoch >= ?)) LIMIT 1', state.generation, state.paused, state.epoch, state.paused, state.epoch).toArray().length) throw new Error('issuer gate admission state invalid');
+    const outstanding = this.ctx.storage.sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM issuer_gate_admissions WHERE completed IN (0, 2)').toArray()[0].count;
+    if (!integer(outstanding) || this.ctx.storage.sql.exec('SELECT job_id FROM issuer_gate_admissions WHERE completed IN (0, 2) AND (generation != ? OR (? = 0 AND epoch != ?) OR (? = 1 AND epoch >= ?)) LIMIT 1', state.generation, state.paused, state.epoch, state.paused, state.epoch).toArray().length) throw new Error('issuer gate admission state invalid');
     const held = this.ctx.storage.sql.exec<RestoreLease>("SELECT * FROM issuer_gate_restores WHERE state = 'held'").toArray();
     if (held.length > 1 || (held.length === 1 && (state.paused !== 1 || outstanding !== 0 || held[0].generation !== state.generation || held[0].epoch !== state.epoch))) throw new Error('issuer gate restore state invalid');
     if (held[0]?.release_claim) {
@@ -361,6 +363,17 @@ export class IssuanceGate extends DurableObject<Env> {
         admission.generation !== input.generation || admission.epoch !== input.epoch) throw new Error('issuer gate fenced');
   }
 
+  /** Atomically consumes the gate permission before a provider POST. */
+  consume(input:Admission):void {
+    if(!input || !uuid(input.jobId) || !integer(input.generation) || !integer(input.epoch)) throw new Error('invalid issuer gate admission');
+    this.ctx.storage.transactionSync(()=>{this.assertAdmission(input);const rows=this.ctx.storage.sql.exec('UPDATE issuer_gate_admissions SET completed=2 WHERE job_id=? AND generation=? AND epoch=? AND completed=0 RETURNING job_id',input.jobId.toLowerCase(),input.generation,input.epoch).toArray();if(rows.length!==1)throw new Error('issuer gate permission already consumed');this.status();});
+  }
+  /** Complete only a consumed v2 provider call. */
+  completeV2(input:Admission):void {
+    if(!input || !uuid(input.jobId) || !integer(input.generation) || !integer(input.epoch)) throw new Error('invalid issuer gate admission');
+    this.ctx.storage.transactionSync(()=>{this.status();const rows=this.ctx.storage.sql.exec('UPDATE issuer_gate_admissions SET completed=1 WHERE job_id=? AND generation=? AND epoch=? AND completed=2 RETURNING job_id',input.jobId.toLowerCase(),input.generation,input.epoch).toArray();if(rows.length!==1)throw new Error('conflict: issuer gate consumption unavailable');this.status();});
+  }
+
   // Called only after the delegate returns success. An RPC failure before this
   // point leaves the admission outstanding; an ordinary retry cannot reissue.
   complete(input: Admission): void {
@@ -411,22 +424,57 @@ export class GuardedIssuer extends WorkerEntrypoint<Env> {
   inspectToken(input: { accountId: string; serviceTokenId: string }) { return this.env.PROVIDER.inspectToken(input); }
 }
 
+const gateProofDomain='cygnus.issuer-gate.provider-proof.v1';
+const proofTag=/^hmac-sha256:v2:[0-9a-f]{64}$/;
+function proofFields(issuance:Issuance,admission:IssuerAdmission,gate:Admission):unknown[] {
+  if(!issuance || typeof issuance!=='object' || Array.isArray(issuance) || !uuid(issuance.jobId) || !admission || Object.keys(admission).sort().join(',')!=='capability,epoch,id,kind' || admission.kind!=='issuer-v2-dispatch' || admission.id!==`issuer:${issuance.jobId}` || !integer(admission.epoch) || admission.epoch<1 || typeof admission.capability!=='string' || !/^cap:v1:[0-9a-f]{64}$/.test(admission.capability) || !gate || Object.keys(gate).sort().join(',')!=='epoch,generation,jobId' || gate.jobId!==issuance.jobId.toLowerCase() || !integer(gate.generation) || gate.generation<1 || !integer(gate.epoch) || gate.epoch<1) throw new Error('invalid issuer gate proof');
+  if(typeof issuance.path!=='string'||!issuance.path||issuance.path.length>512||!Number.isSafeInteger(issuance.version)||issuance.version<1||typeof issuance.accountId!=='string'||!/^[0-9a-f]{32}$/i.test(issuance.accountId)||typeof issuance.serviceTokenId!=='string'||!/^[0-9a-f-]{36}$/i.test(issuance.serviceTokenId)||typeof issuance.probeUrl!=='string'||issuance.probeUrl.length>2048||!Number.isSafeInteger(issuance.previousExpiresAt)||!Number.isSafeInteger(issuance.refreshSeconds)||issuance.refreshSeconds<1) throw new Error('invalid issuer gate proof');
+  try {const url=new URL(issuance.probeUrl);if(url.protocol!=='https:'||url.username||url.password||url.port) throw new Error();}catch{throw new Error('invalid issuer gate proof');}
+  if(!Number.isFinite(new Date(issuance.previousExpiresAt).getTime()))throw new Error('invalid issuer gate proof');
+  const payload=JSON.stringify(issuance);if(typeof payload!=='string'||new TextEncoder().encode(payload).length>32768) throw new Error('invalid issuer gate proof');
+  return [gateProofDomain,gate.jobId,gate.generation,gate.epoch,admission.id,admission.kind,admission.epoch,admission.capability,payload];
+}
+async function proofKey(secret:string,usage:KeyUsage[]):Promise<CryptoKey> {
+  if(typeof secret!=='string'||!/^[A-Za-z0-9+/]{43}=$/.test(secret)) throw new Error('issuer gate proof key unavailable');const raw=atob(secret);if(raw.length!==32||btoa(raw)!==secret)throw new Error('issuer gate proof key unavailable');return crypto.subtle.importKey('raw',Uint8Array.from(raw,c=>c.charCodeAt(0)),{name:'HMAC',hash:'SHA-256'},false,usage);
+}
+async function mintProof(secret:string,issuance:Issuance,admission:IssuerAdmission,gate:Admission):Promise<GateProof> {
+  const key=await proofKey(secret,['sign']),bytes=await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(JSON.stringify(proofFields(issuance,admission,gate))));return {gate,signature:'hmac-sha256:v2:'+Array.from(new Uint8Array(bytes),x=>x.toString(16).padStart(2,'0')).join('')};
+}
+/** Proof and one-shot consumption are separate; only the issuer binds this entrypoint. */
+export class IssuerGateProof extends WorkerEntrypoint<Env> {
+  async #verify(input:{issuance:Issuance;admission:IssuerAdmission;gateProof:GateProof}):Promise<Admission> {
+    const source=input?.gateProof;if(!source || Object.keys(source).sort().join(',')!=='gate,signature' || typeof source.signature!=='string'||!proofTag.test(source.signature)||!source.gate)throw new Error('invalid issuer gate proof');
+    const proof={gate:{...source.gate},signature:source.signature};
+    const fields=proofFields(input.issuance,input.admission,proof.gate),key=await proofKey(this.env.ISSUER_GATE_PROOF_KEY,['verify']),signature=Uint8Array.from(proof.signature.slice('hmac-sha256:v2:'.length).match(/../g)!,x=>parseInt(x,16));
+    if(!await crypto.subtle.verify('HMAC',key,signature,new TextEncoder().encode(JSON.stringify(fields))))throw new Error('invalid issuer gate proof');return proof.gate;
+  }
+  async assert(input:{issuance:Issuance;admission:IssuerAdmission;gateProof:GateProof}):Promise<void>{const gate=await this.#verify(input);await this.env.GATE.getByName('issuance').assertAdmission(gate);}
+  async consume(input:{issuance:Issuance;admission:IssuerAdmission;gateProof:GateProof}):Promise<void>{const gate=await this.#verify(input);await this.env.GATE.getByName('issuance').consume(gate);}
+}
+
 /** Dedicated v2 facade: only the dispatch Worker receives this binding. */
 export class GuardedIssuerV2 extends WorkerEntrypoint<Env> {
   async issue(input: { issuance: Issuance; admission: IssuerAdmission }): Promise<{ itemId: string; digest: string }> {
     if (!input || !input.issuance || !uuid(input.issuance.jobId) || !input.admission || input.admission.kind !== 'issuer-v2-dispatch' ||
         input.admission.id !== `issuer:${input.issuance.jobId}` || !/^[1-9][0-9]{0,15}$/.test(this.env.ISSUER_GENERATION)) throw new Error('invalid issuer gate request');
+    input={issuance:structuredClone(input.issuance),admission:{...input.admission}};
     const generation = Number(this.env.ISSUER_GENERATION);
     if (!Number.isSafeInteger(generation)) throw new Error('invalid issuer gate generation');
+    await proofKey(this.env.ISSUER_GATE_PROOF_KEY,['sign']);
+    proofFields(input.issuance,input.admission,{jobId:input.issuance.jobId.toLowerCase(),generation,epoch:1});
+    const graceDeadline=Date.now()+(input.issuance.refreshSeconds+30)*1000;
+    if(!Number.isSafeInteger(graceDeadline)||input.issuance.previousExpiresAt<=graceDeadline)throw new Error('invalid issuer gate proof');
     await this.env.V2_ISSUER_PROOF.assertEpoch(input.admission);
     const gate = this.env.GATE.getByName('issuance');
     const gateAdmission = await gate.begin({ jobId: input.issuance.jobId, generation });
     await gate.assertAdmission(gateAdmission);
     await this.env.V2_ISSUER_PROOF.assertEpoch(input.admission);
-    const result = await this.env.PROVIDER_V2.issue(input);
+    const gateProof=await mintProof(this.env.ISSUER_GATE_PROOF_KEY,input.issuance,input.admission,gateAdmission);
+    await gate.assertAdmission(gateAdmission);
+    const result = await this.env.PROVIDER_V2.issue({...input,gateProof});
     if (!result || typeof result.itemId !== 'string' || !result.itemId || result.itemId.length > 512 ||
         typeof result.digest !== 'string' || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(result.digest)) throw new Error('issuer gate delegate result invalid');
-    await gate.complete(gateAdmission);
+    await gate.completeV2(gateAdmission);
     return result;
   }
   verify(input: Issuance, itemId: string) { return this.env.PROVIDER_V2.verify(input, itemId); }

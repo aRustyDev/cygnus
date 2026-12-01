@@ -7,8 +7,10 @@ interface Adapter {
   readVersion(input: { itemId: string }): Promise<{ data: Record<string, unknown> }>;
 }
 type LedgerStep = 'capacity' | 'claim' | 'receipt' | 'complete';
+type GateProof = { gate:{jobId:string;generation:number;epoch:number};signature:string };
 type IssuerAdmission = { id: string; kind: 'issuer-v2-dispatch'; epoch: number; capability: string };
 interface Env {
+  ISSUER_GATE_PROOF: { assert(input:{issuance:Issuance;admission:IssuerAdmission;gateProof:GateProof}):Promise<void>; consume(input:{issuance:Issuance;admission:IssuerAdmission;gateProof:GateProof}):Promise<void> };
   V2_ISSUER_PROOF: { assertEpoch(input: IssuerAdmission): Promise<void> };
   SCHEDULER_PROOF: { assertIssuance(input:{admission:IssuerAdmission;issuance:Issuance}):Promise<void> };
   ISSUER_ENABLED: string;
@@ -85,10 +87,13 @@ export class V2Issuer extends WorkerEntrypoint<Env> {
     return { createdAt: token.created_at!, expiresAt: Number.isFinite(expires) ? token.expires_at! : null };
   }
 
-  async issue(request: { issuance: Issuance; admission: IssuerAdmission }): Promise<{ itemId: string; digest: string }> {
+  async issue(request: { issuance: Issuance; admission: IssuerAdmission; gateProof: GateProof }): Promise<{ itemId: string; digest: string }> {
     if (this.env.ISSUER_ENABLED !== 'true') throw new Error('conflict: v2 issuer disabled');
     if (!request || !request.issuance || typeof request.issuance.jobId !== 'string' || !/^[A-Za-z0-9-]{1,121}$/.test(request.issuance.jobId) || !request.admission || request.admission.kind !== 'issuer-v2-dispatch' || request.admission.id !== `issuer:${request.issuance.jobId}`) throw new Error('invalid issuer admission');
-    const { issuance: input, admission: issuerAdmission } = request;
+    const input=structuredClone(request.issuance),issuerAdmission={...request.admission},gateProof=request.gateProof && {gate:{...request.gateProof.gate},signature:request.gateProof.signature};
+    if(!gateProof || !gateProof.gate || typeof gateProof.signature!=='string') throw new Error('invalid issuer gate proof');
+    const gated={issuance:input,admission:issuerAdmission,gateProof};
+    await this.env.ISSUER_GATE_PROOF.assert(gated);
     await this.env.V2_ISSUER_PROOF.assertEpoch(issuerAdmission);
     await this.env.SCHEDULER_PROOF.assertIssuance({admission:issuerAdmission,issuance:input});
     if (!/^[0-9a-f]{32}$/i.test(input.accountId) || !/^[0-9a-f-]{36}$/i.test(input.serviceTokenId) ||
@@ -144,6 +149,9 @@ export class V2Issuer extends WorkerEntrypoint<Env> {
     // remaining grace period. The claim stays fenced on this failure.
     if (input.previousExpiresAt <= Date.now() + (input.refreshSeconds + 30) * 1000) throw new Error('issuer grace period does not cover consumer refresh interval');
     await this.env.SCHEDULER_PROOF.assertIssuance({admission:issuerAdmission,issuance:input});
+    await this.env.V2_ISSUER_PROOF.assertEpoch(issuerAdmission);
+    if (input.previousExpiresAt <= Date.now() + (input.refreshSeconds + 30) * 1000) throw new Error('issuer grace period does not cover consumer refresh interval');
+    await this.env.ISSUER_GATE_PROOF.consume(gated);
     await this.env.V2_ISSUER_PROOF.assertEpoch(issuerAdmission);
     if (input.previousExpiresAt <= Date.now() + (input.refreshSeconds + 30) * 1000) throw new Error('issuer grace period does not cover consumer refresh interval');
     const response = await fetch(endpoint, {

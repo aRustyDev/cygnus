@@ -6,6 +6,7 @@ export default defineConfig({ worker: {
   compatibilityFlags: ['global_fetch_strictly_public'], workersDev: false, previewUrls: false,
   exports: { V2Issuer: exports.worker() },
   env: {
+    ISSUER_GATE_PROOF: bindings.worker({ worker: 'cygnus-v2-issuer-gate-unconfigured', exportName: 'IssuerGateProof' }),
     V2_ISSUER_PROOF: bindings.worker({ worker: 'cygnus-v2-control-unconfigured', exportName: 'V2IssuerProof' }),
     SCHEDULER_PROOF: bindings.worker({ worker: 'cygnus-v2-scheduler-unconfigured', exportName: 'SchedulerV2IssuerProof' }),
     ISSUER_ENABLED: bindings.text('false'),
