@@ -40,6 +40,11 @@ export class ControlState extends DurableObject<Env> {
   reconcileVault(input: {id:string;kind:string;capability:string;restoreId?:string;restoreEpoch?:number}) { return this.#control.reconcileVault(input); }
   status() { return this.#control.status(); }
   pause() { return this.#control.pause(); }
+  acquireMigration(input: {id:string;capability:string;contextDigest:string}) { return this.#control.acquireMigration(input); }
+  assertMigration(input: {id:string;capability:string;contextDigest:string;epoch?:number}) { return this.#control.assertMigration(input); }
+  bindMigrationEvidence(input: {id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}) { return this.#control.bindMigrationEvidence(input); }
+  assertMigrationEvidence(input: {id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}) { return this.#control.assertMigrationEvidence(input); }
+  reconcileMigrationEvidence(input: {id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}) { return this.#control.reconcileMigrationEvidence(input); }
   acquireRestore(input: { id: string; expectedRevision: number; expectedDigest: string }) { return this.#control.acquireRestore(input); }
   assertRestore(input: { id: string; epoch: number }) { return this.#control.assertRestore(input); }
 }
@@ -90,6 +95,15 @@ export class V2VaultAdmissions extends WorkerEntrypoint<Env> {
 export class V2VaultProof extends WorkerEntrypoint<Env> {
   assertEpoch(input: SchedulerAdmission) { return this.env.CONTROL.getByName('control').assertVault(input); }
   assertReconcile(input: SchedulerAdmission) { return this.env.CONTROL.getByName('control').assertVaultReconcile(input); }
+}
+/** Private, separately scoped migration gate. No restore or release methods. */
+export class V2MigrationGate extends WorkerEntrypoint<Env> {
+  #state() { return this.env.CONTROL.getByName('control'); }
+  acquire(input: {id:string;capability:string;contextDigest:string}) { return this.#state().acquireMigration(input); }
+  assert(input: {id:string;capability:string;contextDigest:string;epoch?:number}) { return this.#state().assertMigration(input); }
+  bindEvidence(input: {id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}) { return this.#state().bindMigrationEvidence(input); }
+  assertEvidence(input: {id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}) { return this.#state().assertMigrationEvidence(input); }
+  reconcileEvidence(input: {id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}) { return this.#state().reconcileMigrationEvidence(input); }
 }
 /** Isolated restore fence; no method can activate or release the lease. */
 export class V2OperationsRestore extends WorkerEntrypoint<Env> {

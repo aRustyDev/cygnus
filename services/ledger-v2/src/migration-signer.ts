@@ -18,10 +18,13 @@ export interface MigrationVault { sourceIdentity():Promise<string>; capture(inpu
 export interface MigrationTargetLease { assertMigration(input:TargetLease & {names:Names}):Promise<void> }
 export interface AnchorArchive {put(key:string,body:string,options:{onlyIf:Headers}):Promise<unknown>;get(key:string):Promise<{size:number;text():Promise<string>}|null>}
 export interface SignerConfig { names:Names;sourceLease:SourceLease;targetLease:TargetLease;privateKey:string;publicKey:string }
-const encoder=new TextEncoder(), id=/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/, namespace=/^sha256:[0-9a-f]{64}$/, signature=/^ecdsa-p256-sha256:[0-9a-f]{128}$/;
+const encoder=new TextEncoder(), idPattern=/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/, namespacePattern=/^sha256:[0-9a-f]{64}$/, signaturePattern=/^ecdsa-p256-sha256:[0-9a-f]{128}$/;
+const id=(value:unknown):value is string=>typeof value==='string' && idPattern.test(value);
+const namespace=(value:unknown):value is string=>typeof value==='string' && namespacePattern.test(value);
+const signature=(value:unknown):value is string=>typeof value==='string' && signaturePattern.test(value);
 function fail(reason:string):never { throw new Error(`v2 migration signer: ${reason}`); }
 function validateNames(n:Names):void {
-  if (!n || JSON.stringify(Object.keys(n).sort())!==JSON.stringify(['migrationId','sourceOpsNamespace','sourceVaultNamespace','targetLedgerNamespace','targetVaultNamespace'].sort()) || typeof n.migrationId!=='string' || !id.test(n.migrationId) || !namespace.test(n.sourceOpsNamespace) || !namespace.test(n.sourceVaultNamespace) || !namespace.test(n.targetLedgerNamespace) || !namespace.test(n.targetVaultNamespace) ||
+  if (!n || JSON.stringify(Object.keys(n).sort())!==JSON.stringify(['migrationId','sourceOpsNamespace','sourceVaultNamespace','targetLedgerNamespace','targetVaultNamespace'].sort()) || typeof n.migrationId!=='string' || !id(n.migrationId) || !namespace(n.sourceOpsNamespace) || !namespace(n.sourceVaultNamespace) || !namespace(n.targetLedgerNamespace) || !namespace(n.targetVaultNamespace) ||
       new Set([n.sourceOpsNamespace,n.sourceVaultNamespace,n.targetLedgerNamespace,n.targetVaultNamespace]).size!==4) fail('invalid identities');
 }
 function validatePosition(s:SourceState,lease:SourceLease):void {
@@ -52,8 +55,8 @@ export class V2MigrationSigner {
   #busy=false;
   constructor(private source:MigrationOperations,private vault:MigrationVault,private target:MigrationTargetLease,private archive:AnchorArchive,private config:SignerConfig) {
     validateNames(config.names);
-    if (!config.sourceLease || !id.test(config.sourceLease.id) || !Number.isSafeInteger(config.sourceLease.epoch) || config.sourceLease.epoch<1 ||
-        !config.targetLease || !id.test(config.targetLease.id) || !Number.isSafeInteger(config.targetLease.epoch) || config.targetLease.epoch<1 || !/^cap:v1:[0-9a-f]{64}$/.test(config.targetLease.capability)) fail('invalid lease');
+    if (!config.sourceLease || !id(config.sourceLease.id) || !Number.isSafeInteger(config.sourceLease.epoch) || config.sourceLease.epoch<1 ||
+        !config.targetLease || !id(config.targetLease.id) || !Number.isSafeInteger(config.targetLease.epoch) || config.targetLease.epoch<1 || typeof config.targetLease.capability!=='string' || !/^cap:v1:[0-9a-f]{64}$/.test(config.targetLease.capability)) fail('invalid lease');
     bytes(config.privateKey);bytes(config.publicKey);
     this.config={names:{...config.names},sourceLease:{...config.sourceLease},targetLease:{...config.targetLease},privateKey:config.privateKey,publicKey:config.publicKey};
   }
@@ -105,7 +108,7 @@ export class V2MigrationSigner {
       const savedText=await archived.text();
       if (encoder.encode(savedText).byteLength!==archived.size) fail('anchor unavailable');
       let saved:unknown;try {saved=JSON.parse(savedText);} catch {return fail('anchor invalid');}
-      if (!Array.isArray(saved) || saved.length!==payload(fields).length+1 || JSON.stringify(saved)!==savedText || JSON.stringify(saved.slice(0,-1))!==JSON.stringify(payload(fields)) || typeof saved.at(-1)!=='string' || !signature.test(saved.at(-1))) fail('anchor differs');
+      if (!Array.isArray(saved) || saved.length!==payload(fields).length+1 || JSON.stringify(saved)!==savedText || JSON.stringify(saved.slice(0,-1))!==JSON.stringify(payload(fields)) || typeof saved.at(-1)!=='string' || !signature(saved.at(-1))) fail('anchor differs');
       const archivedSignature=saved.at(-1) as string;
       const signatureBytes=Uint8Array.from(archivedSignature.slice('ecdsa-p256-sha256:'.length).match(/../g)!,x=>parseInt(x,16));
       if (!await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},verificationKey,signatureBytes,encoder.encode(JSON.stringify(payload(fields))))) fail('anchor invalid');
@@ -121,8 +124,9 @@ export class V2MigrationSigner {
 export async function verifyMigrationBundle(publicKey:string,expected:{names:Names;sourceLease:SourceLease;targetLeaseId:string;targetLeaseEpoch:number},bundle:SignedMigrationBundle):Promise<boolean> {
   try {
     validateNames(expected.names);
+    if (!expected.sourceLease || !id(expected.sourceLease.id) || !Number.isSafeInteger(expected.sourceLease.epoch) || expected.sourceLease.epoch<1 || !id(expected.targetLeaseId) || !Number.isSafeInteger(expected.targetLeaseEpoch) || expected.targetLeaseEpoch<1) return false;
     if (!bundle || JSON.stringify(Object.keys(bundle).sort())!==JSON.stringify(['fields','operationsSnapshot','operationsArchive','vaultSnapshot','signature'].sort()) || !bundle.fields || JSON.stringify(Object.keys(bundle.fields).sort())!==JSON.stringify(['names','sourceLease','targetLeaseId','targetLeaseEpoch','operationsBookmark','vaultBookmark','operationsDigest','archiveDigest','vaultDigest'].sort()) ||
-      JSON.stringify(Object.keys(bundle.fields.sourceLease ?? {}).sort())!==JSON.stringify(['id','epoch'].sort()) || !signature.test(bundle.signature) || JSON.stringify(bundle.fields.names)!==JSON.stringify(expected.names) || JSON.stringify(bundle.fields.sourceLease)!==JSON.stringify(expected.sourceLease) || bundle.fields.targetLeaseId!==expected.targetLeaseId || bundle.fields.targetLeaseEpoch!==expected.targetLeaseEpoch ||
+      JSON.stringify(Object.keys(bundle.fields.sourceLease ?? {}).sort())!==JSON.stringify(['id','epoch'].sort()) || !signature(bundle.signature) || JSON.stringify(bundle.fields.names)!==JSON.stringify(expected.names) || JSON.stringify(bundle.fields.sourceLease)!==JSON.stringify(expected.sourceLease) || bundle.fields.targetLeaseId!==expected.targetLeaseId || bundle.fields.targetLeaseEpoch!==expected.targetLeaseEpoch ||
       typeof bundle.fields.operationsBookmark!=='string' || !bundle.fields.operationsBookmark || bundle.fields.operationsBookmark.length>1024 || typeof bundle.fields.vaultBookmark!=='string' || !bundle.fields.vaultBookmark || bundle.fields.vaultBookmark.length>1024) return false;
     if (bundle.fields.operationsDigest!==await digest(bundle.operationsSnapshot) || bundle.fields.archiveDigest!==await digest(bundle.operationsArchive) || bundle.fields.vaultDigest!==await digest(bundle.vaultSnapshot)) return false;
     const reconciled=reconcileLegacySource(bundle);
