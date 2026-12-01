@@ -29,7 +29,7 @@ test('real Rotation facade configures and acknowledges via the v2 Scheduler', as
   const state={phase:'imported',anchor,receipt,evidence,authorityDigest:genesis,revision:2,previous:finalCommitment,snapshot:'{}',cursor:0};
   const fakeHistory=`import {WorkerEntrypoint} from 'cloudflare:workers'; let revision=2,digest=${JSON.stringify(genesis)}; const source=${JSON.stringify(base.sourceNamespace)},target=${JSON.stringify(base.targetNamespace)},migration=${JSON.stringify(base.migrationId)},baseCommitment=${JSON.stringify(finalCommitment)},key=${JSON.stringify(historyKey)}; export class History extends WorkerEntrypoint { current(){return {revision,digest,anchorId:'anchor-one',restoreAuthorized:false};} async recordSchedulerDelta(input){ if(input.revision!==revision+1) throw Error('revision'); const fields=['cygnus.scheduler-history.authority-event.v1',source,target,migration,'anchor-one',2,baseCommitment,input.revision,digest,input.delta]; const raw=Uint8Array.from(atob(key),c=>c.charCodeAt(0)),k=await crypto.subtle.importKey('raw',raw,{name:'HMAC',hash:'SHA-256'},false,['sign']),bytes=await crypto.subtle.sign('HMAC',k,new TextEncoder().encode(JSON.stringify(fields))); digest='hmac-sha256:v2:'+Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,'0')).join(''); revision=input.revision; return {revision,digest};} } export default {fetch(){return new Response('test')}};`;
   const fakeKV=`import {WorkerEntrypoint} from 'cloudflare:workers'; export class KV extends WorkerEntrypoint {markManaged(){}} export default {fetch(){return new Response('test')}};`;
-  const client=`export default {async fetch(req,env){const {binding,method,input}=await req.json();try{return Response.json({value:(await env[binding][method](input))??null});}catch(e){return Response.json({error:String(e)},{status:409});}}}`;
+  const client=`export default {async fetch(req,env){const {binding,method,input}=await req.json();try{return Response.json({value:(await env[binding][method](...(Array.isArray(input)?input:[input])))??null});}catch(e){return Response.json({error:String(e)},{status:409});}}}`;
   const control=(await load('../services/v2-control/src/index.ts')).replace("'../../shared/v2-operations-control'","'../../shared/v2-operations-control.js'");
   let scheduler=(await load('../services/rotation-v2/src/index.ts')).replace("'../../rotation/src/index'","'../../rotation/src/index.js'").replace("'../../shared/scheduler-history-receipt'","'../../shared/scheduler-history-receipt.js'").replace("'../../shared/scheduler-history-v2'","'../../shared/scheduler-history-v2.js'").replace("'../../shared/scheduler-history-target'","'../../shared/scheduler-history-target.js'");
   scheduler += "\nexport { default as TestRotationFacade } from '../../rotation/src/index.js';";
@@ -60,6 +60,13 @@ test('real Rotation facade configures and acknowledges via the v2 Scheduler', as
     assert.equal((await sql.exec('SELECT COUNT(*) AS n FROM v2_scheduler_outbox'))[0].n,0);
     assert.equal((await sql.exec('SELECT revision FROM history_revision'))[0].revision,4);
     const duplicate=await call('FACADE','configure',{...config,path:'access/duplicate'}); assert.equal(duplicate.status,409);
+    assert.equal((await sql.exec('SELECT COUNT(*) AS n FROM v2_scheduler_admission'))[0].n,0);
+    const first={...config,path:'access/reuse-one',serviceTokenId:'c'.repeat(36)};
+    const second={...config,path:'access/reuse-two',serviceTokenId:'d'.repeat(36)};
+    assert.equal((await call('FACADE','configure',[first,'reuse-request'])).status,200);
+    const reused=await call('FACADE','configure',[second,'reuse-request']);
+    assert.equal(reused.status,409);assert.match(reused.body.error,/audit event ID already used/);
+    assert.equal((await sql.exec('SELECT COUNT(*) AS n FROM schedules WHERE path=?',second.path))[0].n,0);
     assert.equal((await sql.exec('SELECT COUNT(*) AS n FROM v2_scheduler_admission'))[0].n,0);
     await sql.exec('UPDATE v2_scheduler_control SET ready=0');
     await sql.exec('INSERT INTO adoption VALUES (?,?,?,?,?,?)',config.path,5,'old-job',9000,JSON.stringify(config.consumers),'[]');

@@ -176,6 +176,29 @@ test('local duplicate and denied acknowledgement release admissions after transa
   f.db.close();
 });
 
+test('reused audit IDs roll back the whole mutation, even when the visible event matches', async () => {
+  const f=await readyFixture();
+  try {
+    await f.scheduler.configure(config,'reused-request');
+    const before=f.db.prepare('SELECT revision FROM history_revision').get().revision;
+    const other={...config,path:'access/other',serviceTokenId:'c'.repeat(36)};
+    await assert.rejects(f.scheduler.configure(other,'reused-request'),/audit event ID already used/);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM schedules WHERE path=?').get(other.path).n,0);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM pending_schedules WHERE path=?').get(other.path).n,0);
+    assert.equal(f.db.prepare('SELECT revision FROM history_revision').get().revision,before);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_scheduler_dirty').get().n,0);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_scheduler_admission').get().n,0);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM audit_outbox').get().n,1);
+    // The audit envelope does not contain the configuration, so an identical
+    // visible event cannot justify accepting a different same-path mutation.
+    await assert.rejects(f.scheduler.configure({...config,intervalSeconds:9000},'reused-request'),/audit event ID already used/);
+    assert.equal(JSON.parse(f.db.prepare('SELECT config FROM schedules WHERE path=?').get(config.path).config).intervalSeconds,config.intervalSeconds);
+    assert.equal(f.db.prepare('SELECT revision FROM history_revision').get().revision,before);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_scheduler_admission').get().n,0);
+    await f.scheduler.configure(other,'unique-request');
+  } finally {f.db.close();}
+});
+
 test('stale ready snapshots cannot serve observations and routine read failures release the read admission', async () => {
   const f = await readyFixture();
   assert.ok(await f.scheduler.getSchedule('access/item-00'));

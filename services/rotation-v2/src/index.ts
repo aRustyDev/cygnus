@@ -50,6 +50,10 @@ const RESTORE_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const MAX_BOOTSTRAP_REVISIONS = 4096;
 const MAX_BOOTSTRAP_SNAPSHOT = 512 * 1024;
 type Bootstrap = { anchor: string; receipt: string; evidence: VerifiedMigrationEvidence; authorityDigest: string; phase: 'verifying' | 'importing' | 'imported'; revision: number; previous: string | null; snapshot: string | null; cursor: number; historyGuard?: {id:string;operation:string} };
+// Only thrown synchronously inside the mutation transaction after detecting
+// an already retained audit ID; the transaction must roll back completely.
+const auditCollisions = new WeakSet<object>();
+function auditCollision(): Error { const error=new Error('conflict: scheduler audit event ID already used');auditCollisions.add(error);return error; }
 
 function createAdmissionCapability(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
@@ -552,7 +556,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
       catch (cause) {
         // Only explicit in-process checks inside a rolled-back SQLite
         // transaction are known to have no mutation or provider side effect.
-        if (isSchedulerRejection(cause)) await this.#finishAdmission(admission);
+        if (isSchedulerRejection(cause) || (typeof cause==='object' && cause!==null && auditCollisions.has(cause))) await this.#finishAdmission(admission);
         throw cause;
       }
       await this.#finishAdmission(admission);
@@ -684,7 +688,12 @@ export class RotationSchedulerV2 extends RotationScheduler {
     if (dirty.length > MAX_CHANGES) throw new Error('conflict: v2 scheduler change limit exceeded');
     if (!historyChanged && dirty.length) throw new Error('conflict: v2 scheduler unrecorded changes');
     const event = { requestId, path, phase, ...(jobId ? { jobId } : {}) };
-    sql.exec('INSERT OR IGNORE INTO audit_outbox(id, event) VALUES (?, ?)', `${requestId}:${phase}`, JSON.stringify(event));
+    // A retained ID cannot be reused even for an identical event: the event
+    // omits details such as a schedule's configuration and cannot establish
+    // that a second request is an exact replay of the first mutation.
+    const eventId=`${requestId}:${phase}`;
+    if(sql.exec('SELECT id FROM audit_outbox WHERE id=?',eventId).toArray().length) throw auditCollision();
+    sql.exec('INSERT INTO audit_outbox(id, event) VALUES (?, ?)',eventId,JSON.stringify(event));
     if (!historyChanged) return;
     const previous = sql.exec<{ revision: number }>('SELECT revision FROM history_revision WHERE id = 1').toArray()[0];
     if (!previous || !Number.isSafeInteger(previous.revision) || previous.revision < 0 || !Number.isSafeInteger(previous.revision + 1)) throw new Error('conflict: invalid v2 revision');
