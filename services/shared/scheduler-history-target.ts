@@ -22,7 +22,7 @@ interface TargetConfig { sourceNamespace: string; targetNamespace: string; migra
 type StoredConfig = VerifiedMigrationEvidence;
 type State = { config: StoredConfig; phase: 'segments' | 'indexing' | 'indexed'; revision: number; previous: string | null; pending: string | null; jobCount: number; cursor: number };
 type JobRow = { id: string; path: string; state: string; job: string };
-type Snapshot = { schedules: unknown[]; pendingSchedules: unknown[]; jobs: JobRow[]; adoption: unknown[] };
+export type Snapshot = { schedules: unknown[]; pendingSchedules: unknown[]; jobs: JobRow[]; adoption: unknown[] };
 type IndexRow = { job_id: string; revision: number; ordinal: number; identity_tag: string; payload_tag: string; segment_commitment: string; previous_commitment: string | null };
 
 function fail(message: string): never { throw new Error(`scheduler history target: ${message}`); }
@@ -30,7 +30,7 @@ function byteLength(value: string): number { return encoder.encode(value).byteLe
 
 // The legacy snapshot is JSON produced by the Scheduler, with inner job JSON
 // stored as a string. Bound structural amplification before JSON.parse.
-function parseSnapshot(value: string): Snapshot {
+export function parseSnapshot(value: string): Snapshot {
   if (typeof value !== 'string' || value.length > MAX_SNAPSHOT_BYTES || byteLength(value) > MAX_SNAPSHOT_BYTES) fail('snapshot oversized');
   let quoted = false, escaped = false, depth = 0, structural = 0;
   for (const char of value) {

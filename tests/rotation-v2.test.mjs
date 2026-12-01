@@ -1,0 +1,456 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { readFile } from 'node:fs/promises';
+import ts from 'typescript';
+
+const options = { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } };
+const load = async file => ts.transpileModule(await readFile(new URL(file, import.meta.url), 'utf8'), options).outputText;
+const url = code => `data:text/javascript;base64,${Buffer.from(code).toString('base64')}`;
+const codecUrl = url(await load('../services/shared/scheduler-history-v2.ts'));
+const receiptUrl = url(await load('../services/shared/scheduler-history-receipt.ts'));
+const targetUrl = url((await load('../services/shared/scheduler-history-target.ts')).replace("'./scheduler-history-v2'", `'${codecUrl}'`).replace("'./scheduler-history-receipt'", `'${receiptUrl}'`));
+globalThis.V2TestBase = class { constructor(ctx, env) { this.ctx = ctx; this.env = env; } };
+const base = (await load('../services/rotation/src/index.ts')).replace("import { DurableObject, WorkerEntrypoint, WorkflowEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.V2TestBase, WorkerEntrypoint = globalThis.V2TestBase, WorkflowEntrypoint = globalThis.V2TestBase;');
+const baseUrl = url(base);
+const code = (await load('../services/rotation-v2/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';", 'const WorkerEntrypoint = globalThis.V2TestBase;')
+  .replace("'../../rotation/src/index'", `'${baseUrl}'`).replace("'../../shared/scheduler-history-receipt'", `'${receiptUrl}'`)
+  .replace("'../../shared/scheduler-history-v2'", `'${codecUrl}'`).replace("'../../shared/scheduler-history-target'", `'${targetUrl}'`);
+const { RotationSchedulerV2 } = await import(url(code));
+const { createSchedulerHistorySegment } = await import(codecUrl);
+const encoder = new TextEncoder(), hex = input => Buffer.from(input).toString('hex');
+const key = Buffer.alloc(32, 71).toString('base64');
+const baseId = { sourceNamespace: 'sha256:' + 'a'.repeat(64), targetNamespace: 'sha256:' + 'b'.repeat(64), migrationId: 'migration-one', epoch: 3, keyId: 'key-one' };
+
+async function proof(end, finalCommitment) {
+  const anchorPair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const receiptPair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const macKey = await crypto.subtle.importKey('raw', Buffer.from(key, 'base64'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const mac = async fields => 'hmac-sha256:v2:' + hex(await crypto.subtle.sign('HMAC', macKey, encoder.encode(JSON.stringify(fields))));
+  const keyCommitment = await mac(['cygnus.scheduler-migration.history-key-commitment.v1', baseId.sourceNamespace, baseId.targetNamespace, baseId.migrationId, baseId.keyId]);
+  const fields = ['cygnus.scheduler-migration.high-water-anchor.v1', 'anchor-one', 'anchor-key', baseId.sourceNamespace, baseId.targetNamespace, baseId.migrationId, baseId.epoch, baseId.keyId, keyCommitment, end, 'ops-bookmark', 'scheduler-bookmark', 'admission'];
+  const sign = async (pair, input) => 'ecdsa-p256-sha256:' + hex(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, pair.privateKey, encoder.encode(JSON.stringify(input))));
+  const anchorSignature = await sign(anchorPair, fields);
+  const receiptFields = ['cygnus.scheduler-migration.completion-receipt.v1', 'anchor-one', baseId.sourceNamespace, baseId.targetNamespace, baseId.migrationId, baseId.epoch, baseId.keyId, end, finalCommitment, anchorSignature, 'receipt-key'];
+  const anchor = JSON.stringify([...fields, anchorSignature]), receipt = JSON.stringify([...receiptFields, await sign(receiptPair, receiptFields)]);
+  const genesis = await mac(['cygnus.scheduler-history.authority-event.v1', 'genesis', baseId.sourceNamespace, baseId.targetNamespace, baseId.migrationId, 'anchor-one', end, finalCommitment, anchor, receipt]);
+  return { anchor, receipt, genesis, finalCommitment,
+    anchorPublic: Buffer.from(await crypto.subtle.exportKey('spki', anchorPair.publicKey)).toString('base64'), receiptPublic: Buffer.from(await crypto.subtle.exportKey('spki', receiptPair.publicKey)).toString('base64') };
+}
+
+async function sqlFixture() {
+  const db = new DatabaseSync(':memory:');
+  const storage = { sql: { exec(query, ...bindings) { const statement = db.prepare(query); const rows = statement.columns().length ? statement.all(...bindings) : (statement.run(...bindings), []); return { toArray: () => rows }; } },
+    transactionSync(fn) { db.exec('BEGIN'); try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; } },
+    async list() { return new Map(); }, async getAlarm() { return null; }, async setAlarm() {}, async sync() {}, async getCurrentBookmark() { return 'z'; }, async onNextSessionRestoreBookmark() { return 'undo'; } };
+  const calls = [], admissions = new Map(), env = { V2_OPERATIONS: { async begin({ id, kind, capability }) { assert.match(capability, /^cap:v1:[0-9a-f]{64}$/); calls.push(['begin', id]); const value={id,kind,epoch:1,capability}; admissions.set(id,{...value,state:'active'}); return value; }, async assertEpoch(input) { assert.match(input.capability, /^cap:v1:[0-9a-f]{64}$/); calls.push(['assert', input.id]); }, async finish(input) { assert.match(input.capability, /^cap:v1:[0-9a-f]{64}$/); calls.push(['finish', input.id]); admissions.get(input.id).state='completed'; }, async reconcile(input) { const row=admissions.get(input.id); if (!row) return {state:'absent'}; assert.equal(input.capability,row.capability); return {state:row.state,epoch:row.epoch}; } },
+    DELTA_AUTHORITY: { async recordSchedulerDelta(input) { calls.push(['record', input]); return { revision: input.revision, digest: 'hmac-sha256:v2:' + 'd'.repeat(64) }; } }, RESTORE_CONTROL: {} };
+  let init; const ctx = { storage, blockConcurrencyWhile(fn) { init = fn(); }, abort(reason) { throw new Error(reason); } };
+  const scheduler = new RotationSchedulerV2(ctx, env); await init;
+  return { db, storage, env, calls, scheduler };
+}
+
+const config = { path: 'access/test', accountId: 'a'.repeat(32), serviceTokenId: 'b'.repeat(36), probeUrl: 'https://probe.example.com', intervalSeconds: 8000, graceSeconds: 4000, refreshSeconds: 600, consumers: [{ role: 'reader', subject: 'consumer' }] };
+
+test('interrupted fresh initialization rolls back every schema change and can restart', async () => {
+  // Each SQL statement in the atomic initialization can fail independently.
+  for (let failAt = 1; failAt <= 28; failAt++) {
+    const db = new DatabaseSync(':memory:');
+    let count = 0, injecting = true, inTransaction = false;
+    const storage = {
+      sql: { exec(query, ...bindings) {
+        if (injecting && inTransaction && ++count === failAt) throw new Error('injected initialization failure');
+        const statement = db.prepare(query);
+        const rows = statement.columns().length ? statement.all(...bindings) : (statement.run(...bindings), []);
+        return { toArray: () => rows };
+      } },
+      async list() { return new Map(); }, async getAlarm() { return null; },
+      transactionSync(fn) {
+        db.exec('BEGIN'); inTransaction = true;
+        try { const result = fn(); db.exec('COMMIT'); return result; }
+        catch (error) { db.exec('ROLLBACK'); throw error; }
+        finally { inTransaction = false; }
+      },
+    };
+    const before = db.serialize();
+    let init; const ctx = { storage, blockConcurrencyWhile(fn) { init = fn(); } };
+    new RotationSchedulerV2(ctx, {}); await assert.rejects(init, /injected initialization failure/);
+    assert.deepEqual(db.serialize(), before);
+    injecting = false;
+    const restarted = new RotationSchedulerV2(ctx, {}); await init;
+    assert.throws(() => restarted.historyState(), /not bootstrapped/);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sqlite_schema WHERE type = 'trigger' AND name LIKE 'v2_%'").get().n, 12);
+    db.close();
+  }
+});
+
+test('v2 starts closed and v1 state cannot be adopted as a v2 namespace', async () => {
+  const f = await sqlFixture();
+  await assert.rejects(f.scheduler.configure(config), /not bootstrapped/);
+  assert.throws(() => f.scheduler.historyState(), /not bootstrapped/);
+  assert.throws(() => f.scheduler.historyCapacity(), /not bootstrapped/);
+  await assert.rejects(f.scheduler.auditEvents(), /not bootstrapped/);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM schedules').get().n, 0);
+  for (const { name } of f.db.prepare("SELECT name FROM sqlite_schema WHERE type = 'trigger' AND name LIKE 'v2_%'").all()) f.db.exec(`DROP TRIGGER ${name}`);
+  f.db.exec('DROP TABLE v2_scheduler_control; DROP TABLE v2_scheduler_dirty; DROP TABLE v2_scheduler_outbox; DROP TABLE v2_scheduler_bootstrap');
+  f.db.prepare('INSERT INTO schedules(path, config, next_due) VALUES (?, ?, ?)').run(config.path, JSON.stringify(config), 1);
+  const before = f.db.serialize();
+  let init; new RotationSchedulerV2({ storage: f.storage, blockConcurrencyWhile(fn) { init = fn(); } }, f.env); await assert.rejects(init, /new empty namespace/);
+  assert.deepEqual(f.db.serialize(), before);
+  f.db.close();
+});
+
+test('a partially missing trigger schema is not repaired after reopening', async () => {
+  const f = await sqlFixture();
+  f.db.exec('DROP TRIGGER v2_jobs_update');
+  const before = f.db.serialize();
+  let init; new RotationSchedulerV2({ storage: f.storage, blockConcurrencyWhile(fn) { init = fn(); } }, f.env); await assert.rejects(init, /schema incomplete/);
+  assert.deepEqual(f.db.serialize(), before);
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM sqlite_schema WHERE name = 'v2_jobs_update'").get().n, 0);
+  f.db.close();
+});
+
+test('actual scheduler mutations atomically emit ordered bounded row deltas and authority receipts', async () => {
+  const f = await readyFixture();
+  // Only the fixture directly simulates a future independently verified activation.
+  f.storage.sql.exec('UPDATE v2_scheduler_control SET ready = 1 WHERE id = 1');
+  await f.scheduler.configure(config, 'configure');
+  await f.scheduler.drainHistory();
+  await f.scheduler.activate(config, 'activate');
+  await f.scheduler.drainHistory();
+  const records = f.calls.filter(call => call[0] === 'record');
+  const deltas = records.map(([, item]) => JSON.parse(item.delta));
+  assert.deepEqual(deltas[0].changes.map(row => [row.table, row.op, row.key]), [['schedules','upsert',config.path], ['pending_schedules','upsert',config.path]]);
+  assert.deepEqual(deltas[1].changes.map(row => [row.table, row.op]), [['pending_schedules','delete']]);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM history_outbox').get().n, 0);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_scheduler_outbox').get().n, 0);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_scheduler_dispatch').get().n, 0);
+  assert.equal(f.db.prepare('SELECT acknowledged_revision AS n FROM v2_scheduler_control').get().n, 4);
+  assert.deepEqual(records.map(([, item]) => item.revision), [3,4]);
+  assert.ok(records.every(([, item]) => item.admission.id && item.admission.epoch === 1 && item.admission.kind === 'scheduler-v2-history-drain' && /^cap:v1:[0-9a-f]{64}$/.test(item.admission.capability)));
+  await assert.rejects(f.scheduler.start(config.path), /issuer dispatch unavailable/);
+  await assert.rejects(f.scheduler.claimIssuer('job'), /issuer dispatch unavailable/);
+  f.db.close();
+});
+
+test('a restored ready snapshot cannot mutate or dispatch against a newer authority', async () => {
+  const f = await readyFixture();
+  await f.scheduler.configure(config, 'configure'); await f.scheduler.drainHistory();
+  f.db.prepare('UPDATE history_revision SET revision = 2').run();
+  f.db.prepare('UPDATE v2_scheduler_control SET acknowledged_revision = 2, acknowledged_digest = ?').run(f.evidence.genesis);
+  const before = f.db.prepare('SELECT config FROM schedules WHERE path = ?').get(config.path).config;
+  await assert.rejects(f.scheduler.configure({ ...config, intervalSeconds: 9000 }, 'stale'), /authority diverged/);
+  await assert.rejects(f.scheduler.start(config.path), /issuer dispatch unavailable/);
+  await assert.rejects(f.scheduler.startDue(config.path), /issuer dispatch unavailable/);
+  await assert.rejects(f.scheduler.claimIssuer('old-job'), /issuer dispatch unavailable/);
+  assert.equal(f.db.prepare('SELECT config FROM schedules WHERE path = ?').get(config.path).config, before);
+  f.db.close();
+});
+
+test('v2 acknowledgement mutation uses private adoption access without nested read admission', async () => {
+  const f = await readyFixture();
+  f.storage.sql.exec('UPDATE v2_scheduler_control SET ready=0');
+  f.storage.sql.exec('INSERT INTO adoption VALUES (?,?,?,?,?,?)',config.path,5,'old-job',9000,JSON.stringify(config.consumers),'[]');
+  f.storage.sql.exec('UPDATE v2_scheduler_control SET ready=1');
+  const result = await f.scheduler.acknowledge({path:config.path,version:5,role:'reader',subject:'consumer',requestId:'ack'});
+  assert.equal(result.acknowledgements.length,1);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_scheduler_outbox').get().n,0);
+  assert.equal(f.calls.filter(call => call[0] === 'begin').length,2);
+  f.db.close();
+});
+
+test('local duplicate and denied acknowledgement release admissions after transaction rollback', async () => {
+  const f = await readyFixture();
+  await f.scheduler.configure(config, 'configure');
+  await f.scheduler.activate(config, 'activate');
+  await assert.rejects(f.scheduler.configure({...config,path:'access/duplicate'}, 'duplicate'), /service token already has/);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_scheduler_admission').get().n,0);
+  f.storage.sql.exec('UPDATE v2_scheduler_control SET ready=0');
+  f.storage.sql.exec('INSERT INTO adoption VALUES (?,?,?,?,?,?)',config.path,5,'old-job',9000,JSON.stringify(config.consumers),'[]');
+  f.storage.sql.exec('UPDATE v2_scheduler_control SET ready=1');
+  await assert.rejects(f.scheduler.acknowledge({path:config.path,version:5,role:'reader',subject:'wrong',requestId:'denied'}), /forbidden/);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_scheduler_admission').get().n,0);
+  const adoption = await f.scheduler.acknowledge({path:config.path,version:5,role:'reader',subject:'consumer',requestId:'allowed'});
+  assert.equal(adoption.acknowledgements.length,1);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_scheduler_outbox').get().n,0);
+  f.db.close();
+});
+
+test('stale ready snapshots cannot serve observations and routine read failures release the read admission', async () => {
+  const f = await readyFixture();
+  assert.ok(await f.scheduler.getSchedule('access/item-00'));
+  await f.scheduler.configure(config, 'configure'); await f.scheduler.drainHistory();
+  f.db.prepare('UPDATE history_revision SET revision = 2').run();
+  f.db.prepare('UPDATE v2_scheduler_control SET acknowledged_revision = 2, acknowledged_digest = ?').run(f.evidence.genesis);
+  for (const read of [() => f.scheduler.getSchedule(config.path), () => f.scheduler.get('job'), () => f.scheduler.due(), () => f.scheduler.active(), () => f.scheduler.adoptionDeadlines(), () => f.scheduler.auditEvents()]) {
+    await assert.rejects(read(), /authority diverged/);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_scheduler_admission').get().n, 0);
+  }
+  assert.throws(() => f.scheduler.adoption(config.path), /synchronous adoption unavailable/);
+  assert.throws(() => f.scheduler.historyCapacity(), /synchronous capacity unavailable/);
+  assert.throws(() => f.scheduler.historyState(), /synchronous history unavailable/);
+  f.db.close();
+});
+
+test('external conflict-shaped mutation failures never release an uncertain admission', async () => {
+  const f = await readyFixture();
+  f.env.DELTA_AUTHORITY.current = async () => { throw new Error('conflict: externally uncertain'); };
+  await assert.rejects(f.scheduler.configure(config, 'failure'), /externally uncertain/);
+  assert.equal(f.calls.filter(call => call[0] === 'finish').length, 0);
+  assert.equal(f.db.prepare('SELECT phase FROM v2_scheduler_admission').get().phase, 'active');
+  f.db.close();
+});
+
+test('issuer proof checks held issuer admission and rejects rolled-back ready head', async () => {
+  const f = await readyFixture(); let checks = 0;
+  const admission = {id:'issuer-id', kind:'issuer-v2-dispatch', epoch:1, capability:'cap:v1:'+'1'.repeat(64)};
+  f.env.V2_ISSUER_PROOF = { async assertEpoch(input) { assert.deepEqual(input, admission); checks++; } };
+  await f.scheduler.assertIssuerHead(admission); assert.equal(checks,2);
+  await assert.rejects(f.scheduler.assertIssuerHead({...admission,kind:'scheduler-start'}), /invalid v2 issuer/);
+  await f.scheduler.configure(config, 'configure');
+  f.storage.sql.exec("INSERT INTO v2_scheduler_outbox VALUES (4,'{}')");
+  await assert.rejects(f.scheduler.assertIssuerHead(admission), /requires reconciliation/);
+  f.storage.sql.exec('DELETE FROM v2_scheduler_outbox');
+  f.db.prepare('UPDATE history_revision SET revision = 2').run();
+  f.db.prepare('UPDATE v2_scheduler_control SET acknowledged_revision = 2, acknowledged_digest = ?').run(f.evidence.genesis);
+  await assert.rejects(f.scheduler.assertIssuerHead(admission), /authority diverged/);
+  f.db.close();
+});
+
+test('issuer request proof binds exact claimed job and versioned reservation', async () => {
+  const f = await readyFixture();
+  const admission = {id:'issuer-id', kind:'issuer-v2-dispatch', epoch:1, capability:'cap:v1:'+'1'.repeat(64)};
+  f.env.V2_ISSUER_PROOF = { async assertEpoch(input) { assert.deepEqual(input, admission); } };
+  let proofs = 0;
+  f.env.ISSUER_RESERVATION_PROOF = { async assertReservation(input) { proofs++; assert.deepEqual(input, {admission,path:config.path,operationId:'job-1',version:42}); } };
+  const job = {...config, jobId:'job-1', state:'issuing', createdAt:1, previousExpiresAt:5000};
+  const issuance = {jobId:job.jobId,path:job.path,accountId:job.accountId,serviceTokenId:job.serviceTokenId,probeUrl:job.probeUrl,previousExpiresAt:job.previousExpiresAt,refreshSeconds:job.refreshSeconds,version:42};
+  f.storage.sql.exec('UPDATE v2_scheduler_control SET ready=0');
+  f.storage.sql.exec('INSERT INTO jobs VALUES (?, ?, ?, ?)', job.jobId, job.path, job.state, JSON.stringify(job));
+  f.storage.sql.exec('UPDATE v2_scheduler_control SET ready=1');
+  await f.scheduler.assertIssuance({admission,issuance}); assert.equal(proofs,1);
+  for (const field of ['jobId','path','accountId','serviceTokenId','probeUrl','previousExpiresAt','refreshSeconds']) {
+    await assert.rejects(f.scheduler.assertIssuance({admission,issuance:{...issuance,[field]: typeof issuance[field] === 'number' ? issuance[field]+1 : issuance[field]+'x'}}), /issuer job/);
+  }
+  f.env.ISSUER_RESERVATION_PROOF.assertReservation = async () => { throw new Error('reservation differs'); };
+  await assert.rejects(f.scheduler.assertIssuance({admission,issuance:{...issuance,version:43}}), /reservation differs/);
+  f.env.ISSUER_RESERVATION_PROOF.assertReservation = async () => { f.storage.sql.exec('UPDATE v2_scheduler_control SET ready=0'); f.storage.sql.exec('UPDATE jobs SET job=? WHERE id=?', JSON.stringify({...job, probeUrl:'https://changed.example'}),job.jobId); f.storage.sql.exec('UPDATE v2_scheduler_control SET ready=1'); };
+  await assert.rejects(f.scheduler.assertIssuance({admission,issuance}), /issuer job differs/);
+  f.db.close();
+});
+
+test('a changed admission response fails closed without finishing the unknown claim', async () => {
+  const f = await readyFixture();
+  f.env.V2_OPERATIONS.begin = async input => ({ ...input, epoch: 1, capability: 'cap:v1:' + '0'.repeat(64) });
+  await assert.rejects(f.scheduler.configure(config, 'bad-admission'), /admission differs/);
+  assert.equal(f.calls.filter(call => call[0] === 'finish').length, 0);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM schedules WHERE path = ?').get(config.path).n, 0);
+  f.db.close();
+});
+
+test('uncertain admission begin and finish retain the same capability for reconciliation', async () => {
+  for (const stage of ['begin-before', 'begin', 'finish']) {
+    const f = await readyFixture(); let pending, first, lost = false, operations = 0, done = false, recoveryReady = false;
+    f.env.V2_OPERATIONS.begin = async input => {
+      if (!first) first = input; else assert.deepEqual(input, first);
+      if (stage === 'begin-before' && !lost) { lost = true; throw new Error('lost begin acknowledgement'); }
+      if (!pending) pending = {...input, epoch: 7};
+      else assert.deepEqual(input, {id:pending.id, kind:pending.kind, capability:pending.capability});
+      if (stage === 'begin' && !lost) { lost = true; throw new Error('lost begin acknowledgement'); }
+      return pending;
+    };
+    f.env.V2_OPERATIONS.assertEpoch = async input => assert.deepEqual(input, pending);
+    f.env.V2_OPERATIONS.finish = async input => {
+      assert.deepEqual(input, pending);
+      if (stage === 'finish' && !lost) { lost = true; done = true; throw new Error('lost finish acknowledgement'); }
+      done = true;
+    };
+    f.env.V2_OPERATIONS.reconcile = async input => { if (!recoveryReady) throw new Error('control unavailable'); assert.deepEqual(input, first); return pending ? {state:done?'completed':'active',epoch:7} : {state:'absent'}; };
+    f.env.V2_OPERATIONS.cancel = async input => { assert.deepEqual(input,first); return {state:'cancelled',epoch:8}; };
+    await assert.rejects(f.scheduler.configure(config, 'uncertain'), /lost .* acknowledgement/);
+    const intent = f.db.prepare('SELECT id,kind,capability,phase FROM v2_scheduler_admission').get();
+    assert.equal(intent.id,first.id); assert.equal(intent.capability,first.capability);
+    assert.equal(intent.phase, stage.startsWith('begin') ? 'beginning' : 'finishing');
+    operations = f.db.prepare('SELECT COUNT(*) AS n FROM schedules WHERE path = ?').get(config.path).n;
+    let init; f.scheduler = new RotationSchedulerV2({ storage: f.storage, blockConcurrencyWhile(fn) { init = fn(); } }, f.env); await init; recoveryReady = true;
+    await f.scheduler.reconcileAdmission();
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_scheduler_admission').get().n, 0);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM schedules WHERE path = ?').get(config.path).n, operations);
+    assert.equal(operations, stage.startsWith('begin') ? 0 : 1);
+    const events = JSON.stringify(f.db.prepare('SELECT * FROM v2_scheduler_outbox').all());
+    assert.ok(!events.includes(first.capability));
+    f.db.close();
+  }
+});
+
+test('an interrupted history recorder remains fenced without a quiescence proof', async () => {
+  const f = await readyFixture();
+  f.env.DELTA_AUTHORITY.recordSchedulerDelta = async () => { throw new Error('lost recorder acknowledgement'); };
+  await assert.rejects(f.scheduler.configure(config, 'configure'), /lost recorder/);
+  await assert.rejects(f.scheduler.reconcileAdmission(), /independent quiescence/);
+  assert.equal(f.db.prepare('SELECT phase FROM v2_scheduler_admission').get().phase, 'active');
+  const status = await f.scheduler.historyRecoveryStatus();
+  assert.equal(status.state,'ambiguous'); assert.equal(status.dispatchRecorded,true); assert.equal(status.revision,3); assert.match(status.commitment,/^hmac-sha256:v2:[0-9a-f]{64}$/);
+  assert.equal(status.recoveryAuthorized,false);
+  const capability=f.db.prepare('SELECT capability FROM v2_scheduler_admission').get().capability;
+  assert.ok(!JSON.stringify(status).includes(capability));
+  let init; f.scheduler = new RotationSchedulerV2({ storage: f.storage, blockConcurrencyWhile(fn) { init = fn(); } }, f.env); await init;
+  assert.deepEqual(await f.scheduler.historyRecoveryStatus(),status);
+  const original=f.db.prepare('SELECT delta FROM v2_scheduler_dispatch').get().delta;
+  f.db.prepare('UPDATE v2_scheduler_dispatch SET delta=?').run(original+' ');
+  await assert.rejects(f.scheduler.historyRecoveryStatus(), /history recovery state invalid/);
+  f.db.prepare('UPDATE v2_scheduler_dispatch SET delta=?').run(original+' ');
+  f.db.prepare('UPDATE v2_scheduler_outbox SET delta=?').run(original+' ');
+  await assert.rejects(f.scheduler.historyRecoveryStatus(), /dispatch commitment invalid/);
+  f.db.prepare('UPDATE v2_scheduler_dispatch SET delta=?').run(original);
+  f.db.prepare('UPDATE v2_scheduler_outbox SET delta=?').run(original);
+  await assert.rejects(f.scheduler.reconcileAdmission(), /independent quiescence/);
+  f.db.close();
+});
+
+test('uncertain authority calls preserve the durable outbox and admission', async () => {
+  const f = await readyFixture();
+  f.env.DELTA_AUTHORITY.recordSchedulerDelta = async () => { throw new Error('uncertain'); };
+  await assert.rejects(f.scheduler.configure(config, 'configure'), /uncertain/);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_scheduler_outbox').get().n, 1);
+  assert.equal(f.calls.filter(call => call[0] === 'finish').length, 1); // only configure finished
+  f.db.close();
+});
+
+test('a valid-shaped or valid HMAC for different delta cannot acknowledge the outbox', async () => {
+  const f = await readyFixture();
+  const signing = await crypto.subtle.importKey('raw', Buffer.from(key, 'base64'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  f.env.DELTA_AUTHORITY.recordSchedulerDelta = async input => {
+    const fields = ['cygnus.scheduler-history.authority-event.v1', baseId.sourceNamespace, baseId.targetNamespace, baseId.migrationId, 'anchor-one', 2, f.evidence.finalCommitment, input.revision, f.evidence.genesis, input.delta + ' '];
+    return { revision: input.revision, digest: 'hmac-sha256:v2:' + hex(await crypto.subtle.sign('HMAC', signing, encoder.encode(JSON.stringify(fields)))) };
+  };
+  await assert.rejects(f.scheduler.configure(config, 'configure'), /receipt invalid/);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_scheduler_outbox').get().n, 1);
+  assert.equal(f.db.prepare('SELECT acknowledged_revision AS n FROM v2_scheduler_control').get().n, 2);
+  assert.equal(f.calls.filter(call => call[0] === 'finish').length, 1);
+  f.db.close();
+});
+
+test('oversized mutations roll back state and trigger-captured rows atomically', async () => {
+  const f = await readyFixture();
+  await assert.rejects(f.scheduler.configure({ ...config, probeUrl: 'x'.repeat(600_000) }, 'oversized'), /change limit exceeded|delta oversized/);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM schedules WHERE path = ?').get(config.path).n, 0);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_scheduler_dirty').get().n, 0);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_scheduler_outbox').get().n, 0);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM audit_outbox').get().n, 0);
+  f.db.close();
+});
+
+test('v2 restore consumes independent permit and records exact undo before aborting', async () => {
+  const f = await sqlFixture(), events = [], id = '11111111-1111-4111-8111-111111111111';
+  f.env.RESTORE_CONTROL = { async consumeRestore(input) { events.push(['consume', input.id]); return { bookmark: 'a' }; },
+    async recordRestoreBaseline(input) { events.push(['baseline', input.bookmark]); }, async recordRestoreUndo(input) { events.push(['undo', input.bookmark]); } };
+  await assert.rejects(f.scheduler.applyRestore({ id }), /requires fenced restore/);
+  await assert.rejects(f.scheduler.applyFencedRestore({ id }), /independent fence remains held/);
+  assert.deepEqual(events, [['consume', id], ['baseline', 'z'], ['undo', 'undo']]);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM cygnus_v2_restore_markers').get().n, 1);
+  f.db.close();
+});
+
+test('lost undo acknowledgement still aborts and restore verification rejects a remaining marker', async () => {
+  const f = await sqlFixture(), id = '22222222-2222-4222-8222-222222222222';
+  let verified = false;
+  f.env.RESTORE_CONTROL = { async consumeRestore() { return { bookmark: 'a' }; }, async recordRestoreBaseline() {}, async recordRestoreUndo() { throw new Error('uncertain undo'); },
+    async authorizeRestoreVerification() {}, async recordRestoreVerified() { verified = true; } };
+  await assert.rejects(f.scheduler.applyFencedRestore({ id }), /independent fence remains held/);
+  await assert.rejects(f.scheduler.verifyFencedRestore({ id }), /marker remains/);
+  assert.equal(verified, false);
+  f.db.close();
+});
+
+async function bootstrapFixture() {
+  const f = await sqlFixture();
+  const schedules = Array.from({ length: 20 }, (_, i) => {
+    const item = { ...config, path: `access/item-${String(i).padStart(2, '0')}`, serviceTokenId: i.toString(16).padStart(36, '0') };
+    return { path: item.path, config: JSON.stringify(item), next_due: 1000 + i };
+  });
+  const historical = { id: 'job-old', path: 'access/old', state: 'complete', job: JSON.stringify({ ...config, path: 'access/old', jobId: 'job-old', state: 'complete', createdAt: 1, previousExpiresAt: 1 }) };
+  const snapshots = [JSON.stringify({ schedules: [], pendingSchedules: [], jobs: [historical], adoption: [] }),
+    JSON.stringify({ schedules, pendingSchedules: [{ path: schedules[0].path, config: schedules[0].config }], jobs: [], adoption: [] })];
+  const objects = new Map(); let previous = null;
+  for (let i = 0; i < snapshots.length; i++) {
+    const value = await createSchedulerHistorySegment({ ...baseId, firstRevision: i + 1, previousCommitment: previous }, [{ revision: i + 1, snapshot: snapshots[i] }], key);
+    previous = JSON.parse(value).at(-1);
+    objects.set(`scheduler-history-v2/${baseId.targetNamespace}/${baseId.migrationId}/${i + 1}.json`, value);
+  }
+  const evidence = await proof(snapshots.length, previous);
+  Object.assign(f.env, { MIGRATION_SOURCE: baseId.sourceNamespace, MIGRATION_TARGET: baseId.targetNamespace, MIGRATION_ID: baseId.migrationId,
+    MIGRATION_EPOCH: '3', MIGRATION_KEY_ID: baseId.keyId, MIGRATION_ANCHOR_ID: 'anchor-one', MIGRATION_ANCHOR_KEY_ID: 'anchor-key',
+    MIGRATION_ANCHOR_PUBLIC_KEY: evidence.anchorPublic, MIGRATION_RECEIPT_KEY_ID: 'receipt-key', MIGRATION_RECEIPT_PUBLIC_KEY: evidence.receiptPublic,
+    MIGRATION_HISTORY_KEY: key, MIGRATION_ARCHIVE: { async get(name) { const value = objects.get(name); return value === undefined ? null : { size: Buffer.byteLength(value), text: async () => value }; } } });
+  f.env.DELTA_AUTHORITY.current = async () => ({ revision: snapshots.length, digest: evidence.genesis, anchorId: 'anchor-one', restoreAuthorized: false });
+  return { ...f, evidence, objects, snapshots };
+}
+
+async function readyFixture() {
+  const f = await bootstrapFixture();
+  await f.scheduler.bootstrapBegin(f.evidence);
+  await f.scheduler.bootstrapVerifyNext(); await f.scheduler.bootstrapVerifyNext();
+  await f.scheduler.bootstrapImportBatch(); await f.scheduler.bootstrapImportBatch();
+  f.storage.sql.exec('UPDATE v2_scheduler_control SET ready = 1 WHERE id = 1'); // Test-only simulation; no activation API exists.
+  const signing = await crypto.subtle.importKey('raw', Buffer.from(key, 'base64'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  let previous = f.evidence.genesis, revision = 2;
+  f.env.DELTA_AUTHORITY.current = async () => ({ revision, digest: previous, anchorId: 'anchor-one', restoreAuthorized: false });
+  f.env.DELTA_AUTHORITY.recordSchedulerDelta = async input => {
+    f.calls.push(['record', input]);
+    const fields = ['cygnus.scheduler-history.authority-event.v1', baseId.sourceNamespace, baseId.targetNamespace, baseId.migrationId, 'anchor-one', 2, f.evidence.finalCommitment, input.revision, previous, input.delta];
+    previous = 'hmac-sha256:v2:' + hex(await crypto.subtle.sign('HMAC', signing, encoder.encode(JSON.stringify(fields))));
+    revision = input.revision;
+    return { revision: input.revision, digest: previous };
+  };
+  return f;
+}
+
+test('signed bootstrap verifies ordered archives and imports final state in resumable bounded batches while closed', async () => {
+  const f = await bootstrapFixture();
+  await f.scheduler.bootstrapBegin(f.evidence);
+  await f.scheduler.bootstrapVerifyNext();
+  assert.equal((await f.scheduler.bootstrapStatus()).revision, 2);
+  await f.scheduler.bootstrapVerifyNext();
+  assert.equal((await f.scheduler.bootstrapStatus()).phase, 'importing');
+  await f.scheduler.bootstrapImportBatch();
+  assert.equal((await f.scheduler.bootstrapStatus()).cursor, 16);
+  let init; f.scheduler = new RotationSchedulerV2({ storage: f.storage, blockConcurrencyWhile(fn) { init = fn(); }, abort(reason) { throw new Error(reason); } }, f.env); await init;
+  await f.scheduler.bootstrapImportBatch();
+  assert.deepEqual(await f.scheduler.bootstrapStatus(), { phase: 'imported', revision: 2, cursor: 21, activationAuthorized: false });
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM schedules').get().n, 20);
+  assert.equal(f.db.prepare('SELECT revision AS n FROM history_revision').get().n, 2);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_scheduler_dirty').get().n, 0);
+  await f.scheduler.bootstrapHistoryBegin();
+  for (let i = 0; i < 10 && (await f.scheduler.bootstrapHistoryStatus()).phase !== 'indexed'; i++) await f.scheduler.bootstrapHistoryNext();
+  assert.equal((await f.scheduler.bootstrapHistoryStatus()).phase, 'indexed');
+  const observation = await f.scheduler.bootstrapHistoricalJob({ jobId: 'job-old' });
+  assert.equal(observation.job.jobId, 'job-old');
+  assert.equal(observation.absenceAuthoritative, false);
+  assert.equal((await f.scheduler.bootstrapHistoricalJob({ jobId: 'missing' })).absenceAuthoritative, false);
+  await assert.rejects(f.scheduler.configure(config), /not bootstrapped/);
+  await assert.rejects(f.scheduler.getSchedule('access/item-00'), /not bootstrapped/);
+  f.storage.sql.exec('UPDATE v2_scheduler_control SET ready = 1 WHERE id = 1'); // exercise the fail-closed live lookup only
+  await assert.rejects(f.scheduler.get('unknown-job'), /historical job requires reconciliation/);
+  f.db.close();
+});
+
+test('bootstrap rejects altered archive, authority drift and nonempty target before importing', async () => {
+  const f = await bootstrapFixture();
+  const current = f.env.DELTA_AUTHORITY.current;
+  f.env.DELTA_AUTHORITY.current = async () => ({ revision: 2, digest: 'hmac-sha256:v2:' + 'd'.repeat(64), anchorId: 'anchor-one', restoreAuthorized: false });
+  await assert.rejects(f.scheduler.bootstrapBegin(f.evidence), /genesis invalid/);
+  f.env.DELTA_AUTHORITY.current = current;
+  f.storage.sql.exec("INSERT INTO schedules(path,config,next_due) VALUES ('existing','{}',1)");
+  await assert.rejects(f.scheduler.bootstrapBegin(f.evidence), /target is not empty/);
+  f.storage.sql.exec('DELETE FROM schedules');
+  await f.scheduler.bootstrapBegin(f.evidence);
+  const name = `scheduler-history-v2/${baseId.targetNamespace}/${baseId.migrationId}/1.json`;
+  const original = f.objects.get(name); f.objects.set(name, original.replace('pendingSchedules', 'pendingScheduleX'));
+  await assert.rejects(f.scheduler.bootstrapVerifyNext(), /invalid or unverifiable/);
+  f.objects.set(name, original);
+  f.env.DELTA_AUTHORITY.current = async () => ({ revision: 3, digest: 'hmac-sha256:v2:' + 'd'.repeat(64), anchorId: 'anchor-one', restoreAuthorized: false });
+  await assert.rejects(f.scheduler.bootstrapVerifyNext(), /authority changed/);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM schedules').get().n, 0);
+  f.db.close();
+});

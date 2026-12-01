@@ -1,0 +1,27 @@
+import { bindings, defineConfig, exports } from 'cf/config';
+
+// This isolated example has no public route, Cron, issuer, Workflow, or
+// activation entrypoint. Replace and independently verify every binding before
+// using it in an isolated test. Do not point at a v1 Scheduler namespace.
+export default defineConfig({ worker: {
+  name: 'cygnus-rotation-v2', entrypoint: './src/index.ts', compatibilityDate: '2026-11-30',
+  workersDev: false, previewUrls: false, observability: { enabled: true, redactQueryString: true, traces: { enabled: true } },
+  exports: { RotationSchedulerV2: exports.durableObject({ storage: 'sqlite' }), SchedulerV2Recovery: exports.worker(), SchedulerV2IssuerProof: exports.worker(), SchedulerV2Bootstrap: exports.worker() },
+  env: {
+    SCHEDULER: bindings.durableObject({ worker: 'cygnus-rotation-v2', exportName: 'RotationSchedulerV2' }),
+    SCHEDULER_V2: bindings.durableObject({ worker: 'cygnus-rotation-v2', exportName: 'RotationSchedulerV2' }),
+    ISSUER_RESERVATION_PROOF: bindings.worker({ worker: 'cygnus-v2-vault-fence-unconfigured', exportName: 'IssuerReservationProof' }),
+    V2_ISSUER_PROOF: bindings.worker({ worker: 'cygnus-v2-control-unconfigured', exportName: 'V2IssuerProof' }),
+    V2_OPERATIONS: bindings.worker({ worker: 'cygnus-v2-control', exportName: 'V2SchedulerAdmissions' }),
+    OPERATIONS: bindings.worker({ worker: 'cygnus-v2-operations-unconfigured' }),
+    RECOVERY_OPERATIONS: bindings.worker({ worker: 'cygnus-v2-operations-unconfigured', exportName: 'OperationsRecovery' }),
+    RESTORE_CONTROL: bindings.worker({ worker: 'cygnus-v2-restore-unconfigured', exportName: 'SchedulerRestoreControl' }),
+    DELTA_AUTHORITY: bindings.worker({ worker: 'cygnus-v2-history-authority', exportName: 'V2HistoryRecorder' }),
+    AUDIT: bindings.worker({ worker: 'cygnus-v2-audit-unconfigured' }),
+    MIGRATION_ARCHIVE: bindings.r2({ name: 'cygnus-v2-bootstrap-unconfigured' }),
+    MIGRATION_SOURCE: bindings.text(''), MIGRATION_TARGET: bindings.text(''), MIGRATION_ID: bindings.text(''), MIGRATION_EPOCH: bindings.text(''),
+    MIGRATION_KEY_ID: bindings.text(''), MIGRATION_ANCHOR_ID: bindings.text(''), MIGRATION_ANCHOR_KEY_ID: bindings.text(''),
+    MIGRATION_ANCHOR_PUBLIC_KEY: bindings.text(''), MIGRATION_RECEIPT_KEY_ID: bindings.text(''), MIGRATION_RECEIPT_PUBLIC_KEY: bindings.text(''),
+    MIGRATION_HISTORY_KEY: bindings.secret(),
+  },
+} });

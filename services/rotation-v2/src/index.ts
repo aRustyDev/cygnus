@@ -1,0 +1,783 @@
+import { WorkerEntrypoint } from 'cloudflare:workers';
+import { RotationScheduler, isSchedulerRejection } from '../../rotation/src/index';
+import type { Issuance } from '../../issuer/src/index';
+import { verifyMigrationEvidence, type ExpectedMigrationEvidence, type VerifiedMigrationEvidence } from '../../shared/scheduler-history-receipt';
+import { verifySchedulerHistorySegment } from '../../shared/scheduler-history-v2';
+import { parseSnapshot, SchedulerHistoryTarget } from '../../shared/scheduler-history-target';
+
+// This is a separate DO class, never bind it to a v1 Scheduler namespace.
+// Activation and the signed checkpoint importer are intentionally absent.
+type BaseEnv = ConstructorParameters<typeof RotationScheduler>[1];
+type SchedulerAdmission = { id: string; kind: string; epoch: number; capability: string };
+type V2Env = BaseEnv & {
+  V2_ISSUER_PROOF: { assertEpoch(input: SchedulerAdmission): Promise<void> };
+  ISSUER_RESERVATION_PROOF: { assertReservation(input: { admission: SchedulerAdmission; path: string; operationId: string; version: number }): Promise<void> };
+  V2_OPERATIONS: {
+    begin(input: { id: string; kind: string; capability: string }): Promise<SchedulerAdmission>;
+    assertEpoch(input: SchedulerAdmission): Promise<void>;
+    finish(input: SchedulerAdmission): Promise<void>;
+    reconcile(input: { id: string; kind: string; capability: string; restoreId?: string; restoreEpoch?: number }): Promise<{ state: 'absent' } | { state: 'active' | 'completed' | 'cancelled'; epoch: number }>;
+    cancel(input: { id: string; kind: string; capability: string }): Promise<{ state: 'cancelled'; epoch: number }>;
+    cancelUnderRestore(input: { id: string; kind: string; capability: string; restoreId: string; restoreEpoch: number }): Promise<{ state: 'cancelled'; epoch: number }>;
+  };
+  SCHEDULER_V2: DurableObjectNamespace<RotationSchedulerV2>;
+  DELTA_AUTHORITY: {
+    recordSchedulerDelta(input: { revision: number; delta: string; admission: SchedulerAdmission }): Promise<{ revision: number; digest: string }>;
+    current(): Promise<{ revision: number; digest: string; anchorId: string; restoreAuthorized: false }>;
+  };
+  MIGRATION_ARCHIVE: R2Bucket;
+  MIGRATION_SOURCE: string; MIGRATION_TARGET: string; MIGRATION_ID: string; MIGRATION_EPOCH: string; MIGRATION_KEY_ID: string;
+  MIGRATION_ANCHOR_ID: string; MIGRATION_ANCHOR_KEY_ID: string; MIGRATION_ANCHOR_PUBLIC_KEY: string;
+  MIGRATION_RECEIPT_KEY_ID: string; MIGRATION_RECEIPT_PUBLIC_KEY: string; MIGRATION_HISTORY_KEY: string;
+  RESTORE_CONTROL: {
+    consumeRestore(input: { id: string }): Promise<{ bookmark: string }>;
+    recordRestoreBaseline(input: { id: string; bookmark: string }): Promise<void>;
+    recordRestoreUndo(input: { id: string; bookmark: string }): Promise<void>;
+    authorizeRestoreVerification(input: { id: string }): Promise<void>;
+    recordRestoreVerified(input: { id: string; bookmark: string }): Promise<void>;
+  };
+};
+type Change = { table: string; op: 'upsert' | 'delete'; key: string; row: Record<string, unknown> | null };
+const MAX_CHANGES = 32;
+const MAX_DELTA_BYTES = 512 * 1024;
+const DIGEST = /^hmac-sha256:v2:[0-9a-f]{64}$/;
+const AUTHORITY_DOMAIN = 'cygnus.scheduler-history.authority-event.v1';
+const RESTORE_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const MAX_BOOTSTRAP_REVISIONS = 16;
+const MAX_BOOTSTRAP_SNAPSHOT = 512 * 1024;
+type Bootstrap = { anchor: string; receipt: string; evidence: VerifiedMigrationEvidence; authorityDigest: string; phase: 'verifying' | 'importing' | 'imported'; revision: number; previous: string | null; snapshot: string | null; cursor: number };
+
+function createAdmissionCapability(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return 'cap:v1:' + Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function verifyAuthorityDigest(secret: string, digest: string, fields: unknown[]): Promise<boolean> {
+  if (typeof secret !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(secret) || typeof digest !== 'string' || !DIGEST.test(digest)) return false;
+  try {
+    const decoded = atob(secret);
+    if (decoded.length !== 32 || btoa(decoded) !== secret) return false;
+    const key = await crypto.subtle.importKey('raw', Uint8Array.from(decoded, value => value.charCodeAt(0)), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+    const mac = Uint8Array.from(digest.slice('hmac-sha256:v2:'.length).match(/../g)!, byte => parseInt(byte, 16));
+    return await crypto.subtle.verify('HMAC', key, mac, new TextEncoder().encode(JSON.stringify(fields)));
+  } catch { return false; }
+}
+
+async function dispatchCommitment(secret: string, fields: unknown[]): Promise<string> {
+  if (typeof secret !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(secret)) throw new Error('conflict: v2 history key invalid');
+  const raw = atob(secret);
+  if (raw.length !== 32 || btoa(raw) !== secret) throw new Error('conflict: v2 history key invalid');
+  const key = await crypto.subtle.importKey('raw', Uint8Array.from(raw, value => value.charCodeAt(0)), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const bytes = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(JSON.stringify(fields)));
+  return 'hmac-sha256:v2:' + Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function genesisFields(evidence: VerifiedMigrationEvidence, anchor: string, receipt: string): unknown[] {
+  return [AUTHORITY_DOMAIN, 'genesis', evidence.sourceNamespace, evidence.targetNamespace, evidence.migrationId, evidence.anchorId, evidence.end, evidence.finalCommitment, anchor, receipt];
+}
+
+function bootstrapRows(serialized: string): Array<{ table: string; values: (string | number)[] }> {
+  const snapshot = parseSnapshot(serialized);
+  const rows: Array<{ table: string; values: (string | number)[] }> = [];
+  const path = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 512 && /^[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/.test(value);
+  const safe = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+  const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
+  const json = (value: unknown): unknown => { if (typeof value !== 'string' || value.length > MAX_BOOTSTRAP_SNAPSHOT) throw new Error('invalid v2 bootstrap row'); try { return JSON.parse(value); } catch { throw new Error('invalid v2 bootstrap row'); } };
+  const seen = new Set<string>();
+  const unique = (table: string, key: string) => { const id = `${table}:${key}`; if (seen.has(id)) throw new Error('invalid v2 bootstrap duplicate'); seen.add(id); };
+  const roster = (raw: unknown, allowEmpty: boolean): string[] => {
+    if (!Array.isArray(raw) || raw.length > 100 || (!allowEmpty && raw.length === 0)) throw new Error('invalid v2 bootstrap roster');
+    const result = raw.map(item => {
+      if (!object(item) || Object.keys(item).sort().join(',') !== 'role,subject' || typeof item.role !== 'string' || !item.role || item.role.length > 512 || typeof item.subject !== 'string' || !item.subject || item.subject.length > 512) throw new Error('invalid v2 bootstrap roster');
+      return JSON.stringify([item.role, item.subject]);
+    });
+    if (new Set(result).size !== result.length) throw new Error('invalid v2 bootstrap roster');
+    return result;
+  };
+  const schedules = new Map<string, string>();
+  for (const raw of snapshot.schedules) {
+    if (!object(raw) || Object.keys(raw).sort().join(',') !== 'config,next_due,path' || !path(raw.path) || typeof raw.config !== 'string' || !safe(raw.next_due)) throw new Error('invalid v2 bootstrap schedule');
+    const config = json(raw.config); if (!object(config) || config.path !== raw.path) throw new Error('invalid v2 bootstrap schedule');
+    unique('schedules', raw.path); schedules.set(raw.path, raw.config);
+    rows.push({ table: 'schedules', values: [raw.path, raw.config, raw.next_due] });
+  }
+  for (const raw of snapshot.pendingSchedules) {
+    if (!object(raw) || Object.keys(raw).sort().join(',') !== 'config,path' || !path(raw.path) || typeof raw.config !== 'string' || schedules.get(raw.path) !== raw.config) throw new Error('invalid v2 bootstrap pending schedule');
+    unique('pending_schedules', raw.path); rows.push({ table: 'pending_schedules', values: [raw.path, raw.config] });
+  }
+  const jobs = new Map<string, { path: string; state: string; consumers: unknown }>();
+  for (const raw of snapshot.jobs) {
+    if (!path(raw.path)) throw new Error('invalid v2 bootstrap job');
+    const job = json(raw.job); if (!object(job)) throw new Error('invalid v2 bootstrap job');
+    unique('jobs', raw.id); rows.push({ table: 'jobs', values: [raw.id, raw.path, raw.state, raw.job] });
+    jobs.set(raw.id, { path: raw.path, state: raw.state, consumers: job.consumers });
+  }
+  for (const raw of snapshot.adoption) {
+    if (!object(raw) || Object.keys(raw).sort().join(',') !== 'acknowledgements,consumers,deadline,job_id,path,version' || !path(raw.path) ||
+        !safe(raw.version) || raw.version < 1 || !safe(raw.deadline) || typeof raw.job_id !== 'string' || !raw.job_id || raw.job_id.length > 128 ||
+        typeof raw.consumers !== 'string' || typeof raw.acknowledgements !== 'string' || !Array.isArray(json(raw.consumers)) || !Array.isArray(json(raw.acknowledgements))) throw new Error('invalid v2 bootstrap adoption');
+    const job = jobs.get(raw.job_id), consumers = roster(json(raw.consumers), false), acknowledgements = roster(json(raw.acknowledgements), true);
+    if (!job || job.path !== raw.path || job.state !== 'complete' || !Array.isArray(job.consumers)) throw new Error('invalid v2 bootstrap adoption');
+    const expected = roster(job.consumers, false);
+    if (consumers.length !== expected.length || consumers.some(value => !expected.includes(value)) || acknowledgements.some(value => !consumers.includes(value))) throw new Error('invalid v2 bootstrap adoption');
+    unique('adoption', raw.path); rows.push({ table: 'adoption', values: [raw.path, raw.version, raw.job_id, raw.deadline, raw.consumers, raw.acknowledgements] });
+  }
+  return rows;
+}
+
+const tables: Array<{ name: string; key: string; columns: string[] }> = [
+  { name: 'schedules', key: 'path', columns: ['path', 'config', 'next_due'] },
+  { name: 'pending_schedules', key: 'path', columns: ['path', 'config'] },
+  { name: 'jobs', key: 'id', columns: ['id', 'path', 'state', 'job'] },
+  { name: 'adoption', key: 'path', columns: ['path', 'version', 'job_id', 'deadline', 'consumers', 'acknowledgements'] },
+];
+
+function triggerDefinitions(): Record<string, string> {
+  const definitions: Record<string, string> = {};
+  for (const table of tables) {
+    const row = `json_object(${table.columns.map(column => `'${column}', NEW.${column}`).join(', ')})`;
+    definitions[`v2_${table.name}_insert`] = `CREATE TRIGGER v2_${table.name}_insert AFTER INSERT ON ${table.name} WHEN (SELECT ready FROM v2_scheduler_control WHERE id = 1) = 1 BEGIN INSERT INTO v2_scheduler_dirty (table_name, op, item_key, row_json) VALUES ('${table.name}', 'upsert', NEW.${table.key}, ${row}); END`;
+    definitions[`v2_${table.name}_update`] = `CREATE TRIGGER v2_${table.name}_update AFTER UPDATE ON ${table.name} WHEN (SELECT ready FROM v2_scheduler_control WHERE id = 1) = 1 BEGIN INSERT INTO v2_scheduler_dirty (table_name, op, item_key, row_json) SELECT '${table.name}', 'delete', OLD.${table.key}, NULL WHERE OLD.${table.key} != NEW.${table.key}; INSERT INTO v2_scheduler_dirty (table_name, op, item_key, row_json) VALUES ('${table.name}', 'upsert', NEW.${table.key}, ${row}); END`;
+    definitions[`v2_${table.name}_delete`] = `CREATE TRIGGER v2_${table.name}_delete AFTER DELETE ON ${table.name} WHEN (SELECT ready FROM v2_scheduler_control WHERE id = 1) = 1 BEGIN INSERT INTO v2_scheduler_dirty (table_name, op, item_key, row_json) VALUES ('${table.name}', 'delete', OLD.${table.key}, NULL); END`;
+  }
+  return definitions;
+}
+
+// Check the actual storage before invoking the v1 constructor: its DDL and
+// migration code must never touch a legacy or partly initialized namespace.
+async function preflightSchema(storage: DurableObjectStorage): Promise<void> {
+  const sql = storage.sql, definitions = triggerDefinitions();
+  const objects = sql.exec<{ name: string; type: string; sql: string }>("SELECT name, type, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name != '__cf_kv'").toArray();
+  const control = objects.find(row => row.name === 'v2_scheduler_control' && row.type === 'table');
+  if (!control) {
+    if (objects.length || (await storage.list({ limit: 1 })).size || await storage.getAlarm() !== null) throw new Error('conflict: v2 requires a new empty namespace');
+    // Initialize every v1 and v2 object in one storage transaction, before the
+    // superclass can issue its idempotent DDL. An interrupted transaction is
+    // either wholly absent or wholly present on the next incarnation.
+    storage.transactionSync(() => {
+      sql.exec('CREATE TABLE schedules (path TEXT PRIMARY KEY, config TEXT NOT NULL, next_due INTEGER NOT NULL)');
+      sql.exec('CREATE TABLE pending_schedules (path TEXT PRIMARY KEY, config TEXT NOT NULL)');
+      sql.exec('CREATE TABLE jobs (id TEXT PRIMARY KEY, path TEXT NOT NULL, state TEXT NOT NULL, job TEXT NOT NULL)');
+      sql.exec('CREATE TABLE audit_outbox (id TEXT PRIMARY KEY, event TEXT NOT NULL)');
+      sql.exec('CREATE TABLE adoption (path TEXT PRIMARY KEY, version INTEGER NOT NULL, job_id TEXT NOT NULL, deadline INTEGER NOT NULL, consumers TEXT NOT NULL, acknowledgements TEXT NOT NULL)');
+      sql.exec('CREATE TABLE history_revision (id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL, rebased INTEGER NOT NULL DEFAULT 0, base_revision INTEGER NOT NULL DEFAULT 0)');
+      sql.exec('INSERT INTO history_revision (id, revision) VALUES (1, 0)');
+      sql.exec('CREATE TABLE history_outbox (revision INTEGER PRIMARY KEY, snapshot TEXT NOT NULL)');
+      sql.exec("CREATE UNIQUE INDEX one_active_job ON jobs(path) WHERE state NOT IN ('complete', 'superseded')");
+      sql.exec('CREATE TABLE v2_scheduler_control (id INTEGER PRIMARY KEY CHECK (id = 1), ready INTEGER NOT NULL, acknowledged_revision INTEGER NOT NULL, acknowledged_digest TEXT)');
+      sql.exec('INSERT INTO v2_scheduler_control VALUES (1, 0, 0, NULL)');
+      sql.exec('CREATE TABLE v2_scheduler_dirty (seq INTEGER PRIMARY KEY AUTOINCREMENT, table_name TEXT NOT NULL, op TEXT NOT NULL, item_key TEXT NOT NULL, row_json TEXT)');
+      sql.exec('CREATE TABLE v2_scheduler_outbox (revision INTEGER PRIMARY KEY, delta TEXT NOT NULL)');
+      sql.exec('CREATE TABLE v2_scheduler_bootstrap (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL)');
+      sql.exec('CREATE TABLE v2_scheduler_admission (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), id TEXT NOT NULL, kind TEXT NOT NULL, capability TEXT NOT NULL, epoch INTEGER, phase TEXT NOT NULL)');
+      sql.exec('CREATE TABLE v2_scheduler_dispatch (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), admission_id TEXT NOT NULL, epoch INTEGER NOT NULL, revision INTEGER NOT NULL, previous_digest TEXT NOT NULL, delta TEXT NOT NULL, commitment TEXT NOT NULL)');
+      for (const definition of Object.values(definitions)) sql.exec(definition);
+    });
+    return;
+  }
+  for (const name of ['schedules', 'pending_schedules', 'jobs', 'adoption', 'audit_outbox', 'history_revision', 'history_outbox', 'v2_scheduler_control', 'v2_scheduler_dirty', 'v2_scheduler_outbox', 'v2_scheduler_bootstrap', 'v2_scheduler_admission', 'v2_scheduler_dispatch']) {
+    if (!objects.some(row => row.name === name && row.type === 'table')) throw new Error('conflict: v2 scheduler schema incomplete');
+  }
+  if (!objects.some(row => row.name === 'one_active_job' && row.type === 'index' && row.sql === "CREATE UNIQUE INDEX one_active_job ON jobs(path) WHERE state NOT IN ('complete', 'superseded')") ||
+      Object.entries(definitions).some(([name, definition]) => !objects.some(row => row.name === name && row.type === 'trigger' && row.sql === definition))) throw new Error('conflict: v2 scheduler schema incomplete');
+  const expected: Record<string, string> = {
+    schedules: 'path:TEXT:0:1,config:TEXT:1:0,next_due:INTEGER:1:0',
+    pending_schedules: 'path:TEXT:0:1,config:TEXT:1:0',
+    jobs: 'id:TEXT:0:1,path:TEXT:1:0,state:TEXT:1:0,job:TEXT:1:0',
+    adoption: 'path:TEXT:0:1,version:INTEGER:1:0,job_id:TEXT:1:0,deadline:INTEGER:1:0,consumers:TEXT:1:0,acknowledgements:TEXT:1:0',
+    history_revision: 'id:INTEGER:0:1,revision:INTEGER:1:0,rebased:INTEGER:1:0,base_revision:INTEGER:1:0',
+    history_outbox: 'revision:INTEGER:0:1,snapshot:TEXT:1:0',
+    audit_outbox: 'id:TEXT:0:1,event:TEXT:1:0',
+    v2_scheduler_control: 'id:INTEGER:0:1,ready:INTEGER:1:0,acknowledged_revision:INTEGER:1:0,acknowledged_digest:TEXT:0:0',
+    v2_scheduler_dirty: 'seq:INTEGER:0:1,table_name:TEXT:1:0,op:TEXT:1:0,item_key:TEXT:1:0,row_json:TEXT:0:0',
+    v2_scheduler_outbox: 'revision:INTEGER:0:1,delta:TEXT:1:0',
+    v2_scheduler_bootstrap: 'id:INTEGER:0:1,state:TEXT:1:0',
+    v2_scheduler_admission: 'singleton:INTEGER:0:1,id:TEXT:1:0,kind:TEXT:1:0,capability:TEXT:1:0,epoch:INTEGER:0:0,phase:TEXT:1:0',
+    v2_scheduler_dispatch: 'singleton:INTEGER:0:1,admission_id:TEXT:1:0,epoch:INTEGER:1:0,revision:INTEGER:1:0,previous_digest:TEXT:1:0,delta:TEXT:1:0,commitment:TEXT:1:0',
+  };
+  for (const [table, shape] of Object.entries(expected)) {
+    const columns = sql.exec<{ name: string; type: string; notnull: number; pk: number }>(`PRAGMA table_info(${table})`).toArray();
+    if (columns.map(column => `${column.name}:${column.type}:${column.notnull}:${column.pk}`).join(',') !== shape) throw new Error('conflict: v2 scheduler schema incomplete');
+  }
+  const columns = sql.exec<{ name: string }>('PRAGMA table_info(history_revision)').toArray();
+  if (!['revision', 'rebased', 'base_revision'].every(name => columns.some(column => column.name === name)) ||
+      sql.exec('SELECT revision, rebased, base_revision FROM history_revision WHERE id = 1').toArray().length !== 1) throw new Error('conflict: v2 scheduler schema incomplete');
+}
+
+export class RotationSchedulerV2 extends RotationScheduler {
+  constructor(ctx: DurableObjectState, env: V2Env) {
+    super(ctx, env, true);
+    ctx.blockConcurrencyWhile(() => preflightSchema(ctx.storage));
+    // V1 constructor is idempotent against the preflighted complete schema.
+    // The v2 target remains closed and has no activation RPC.
+  }
+
+  #requireReady(): void {
+    const state = this.ctx.storage.sql.exec<{ ready: number }>('SELECT ready FROM v2_scheduler_control WHERE id = 1').toArray();
+    if (state.length !== 1 || state[0].ready !== 1) throw new Error('conflict: v2 scheduler is not bootstrapped');
+  }
+
+  #evidenceConfig(): ExpectedMigrationEvidence {
+    const env = this.env as V2Env;
+    if (!/^[1-9][0-9]{0,15}$/.test(env.MIGRATION_EPOCH) || !Number.isSafeInteger(Number(env.MIGRATION_EPOCH))) throw new Error('invalid v2 migration configuration');
+    return { sourceNamespace: env.MIGRATION_SOURCE, targetNamespace: env.MIGRATION_TARGET, migrationId: env.MIGRATION_ID,
+      epoch: Number(env.MIGRATION_EPOCH), keyId: env.MIGRATION_KEY_ID, anchorId: env.MIGRATION_ANCHOR_ID,
+      anchorKeyId: env.MIGRATION_ANCHOR_KEY_ID, anchorPublicKey: env.MIGRATION_ANCHOR_PUBLIC_KEY,
+      receiptKeyId: env.MIGRATION_RECEIPT_KEY_ID, receiptPublicKey: env.MIGRATION_RECEIPT_PUBLIC_KEY, historyKey: env.MIGRATION_HISTORY_KEY };
+  }
+
+  #bootstrapState(): Bootstrap | null {
+    const row = this.ctx.storage.sql.exec<{ state: string }>('SELECT state FROM v2_scheduler_bootstrap WHERE id = 1').toArray()[0];
+    if (!row) return null;
+    try { return JSON.parse(row.state) as Bootstrap; } catch { throw new Error('conflict: v2 bootstrap state invalid'); }
+  }
+
+  async #checkBootstrap(state: Bootstrap): Promise<void> {
+    const verified = await verifyMigrationEvidence(state.anchor, state.receipt, this.#evidenceConfig());
+    if (JSON.stringify(verified) !== JSON.stringify(state.evidence) || verified.end > MAX_BOOTSTRAP_REVISIONS ||
+        !DIGEST.test(state.authorityDigest) || !Number.isSafeInteger(state.revision) || state.revision < 1 || state.revision > verified.end ||
+        !Number.isSafeInteger(state.cursor) || state.cursor < 0 || !['verifying', 'importing', 'imported'].includes(state.phase)) throw new Error('conflict: v2 bootstrap evidence invalid');
+    if (state.phase === 'verifying') {
+      if (state.snapshot !== null || state.cursor !== 0 || (state.revision === 1 ? state.previous !== null : typeof state.previous !== 'string' || !DIGEST.test(state.previous))) throw new Error('conflict: v2 bootstrap cursor invalid');
+    } else {
+      if (state.revision !== verified.end || state.previous !== verified.finalCommitment || typeof state.snapshot !== 'string') throw new Error('conflict: v2 bootstrap cursor invalid');
+      const length = bootstrapRows(state.snapshot).length;
+      if (state.cursor > length || (state.phase === 'imported' && state.cursor !== length)) throw new Error('conflict: v2 bootstrap cursor invalid');
+    }
+    const current = await (this.env as V2Env).DELTA_AUTHORITY.current();
+    if (!current || current.anchorId !== verified.anchorId || current.revision !== verified.end || current.digest !== state.authorityDigest || current.restoreAuthorized !== false) throw new Error('conflict: v2 bootstrap authority changed');
+    if (!await verifyAuthorityDigest((this.env as V2Env).MIGRATION_HISTORY_KEY, state.authorityDigest, genesisFields(verified, state.anchor, state.receipt))) throw new Error('conflict: v2 bootstrap genesis invalid');
+    if (JSON.stringify(this.#bootstrapState()) !== JSON.stringify(state)) throw new Error('conflict: v2 bootstrap cursor changed');
+  }
+
+  /** Prepare a bounded verified import; this never opens the Scheduler. */
+  async bootstrapBegin(input: { anchor: string; receipt: string }): Promise<void> {
+    if (!input || typeof input.anchor !== 'string' || typeof input.receipt !== 'string') throw new Error('invalid v2 bootstrap');
+    const evidence = await verifyMigrationEvidence(input.anchor, input.receipt, this.#evidenceConfig());
+    if (evidence.end > MAX_BOOTSTRAP_REVISIONS) throw new Error('conflict: v2 bootstrap history exceeds bound');
+    const current = await (this.env as V2Env).DELTA_AUTHORITY.current();
+    if (!current || current.anchorId !== evidence.anchorId || current.revision !== evidence.end || !DIGEST.test(current.digest) || current.restoreAuthorized !== false) throw new Error('conflict: v2 bootstrap authority unavailable');
+    if (!await verifyAuthorityDigest((this.env as V2Env).MIGRATION_HISTORY_KEY, current.digest, genesisFields(evidence, input.anchor, input.receipt))) throw new Error('conflict: v2 bootstrap genesis invalid');
+    const state: Bootstrap = { anchor: input.anchor, receipt: input.receipt, evidence, authorityDigest: current.digest, phase: 'verifying', revision: 1, previous: null, snapshot: null, cursor: 0 };
+    this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const old = this.#bootstrapState();
+      if (old) { if (old.anchor !== input.anchor || old.receipt !== input.receipt || old.authorityDigest !== current.digest) throw new Error('conflict: v2 bootstrap differs'); return; }
+      const control = sql.exec<{ ready: number; acknowledged_revision: number }>('SELECT ready, acknowledged_revision FROM v2_scheduler_control WHERE id = 1').toArray()[0];
+      if (!control || control.ready !== 0 || control.acknowledged_revision !== 0 || sql.exec('SELECT 1 FROM v2_scheduler_dirty LIMIT 1').toArray().length || sql.exec('SELECT 1 FROM v2_scheduler_outbox LIMIT 1').toArray().length ||
+          tables.some(table => sql.exec(`SELECT 1 FROM ${table.name} LIMIT 1`).toArray().length)) throw new Error('conflict: v2 bootstrap target is not empty');
+      sql.exec('INSERT INTO v2_scheduler_bootstrap (id, state) VALUES (1, ?)', JSON.stringify(state));
+    });
+  }
+
+  /** Verify one ordered archive segment and retain only the final snapshot. */
+  async bootstrapVerifyNext(): Promise<void> {
+    const state = this.#bootstrapState();
+    if (!state || state.phase !== 'verifying') throw new Error('conflict: v2 bootstrap verification unavailable');
+    await this.#checkBootstrap(state);
+    const env = this.env as V2Env;
+    const archive = await env.MIGRATION_ARCHIVE.get(`scheduler-history-v2/${state.evidence.targetNamespace}/${state.evidence.migrationId}/${state.revision}.json`);
+    if (!archive || !Number.isSafeInteger(archive.size) || archive.size < 1 || archive.size > 8 * 1024 * 1024) throw new Error('conflict: v2 bootstrap archive unavailable');
+    const serialized = await archive.text();
+    if (new TextEncoder().encode(serialized).byteLength !== archive.size) throw new Error('conflict: v2 bootstrap archive size differs');
+    const segment = await verifySchedulerHistorySegment(serialized, { sourceNamespace: state.evidence.sourceNamespace, targetNamespace: state.evidence.targetNamespace,
+      migrationId: state.evidence.migrationId, epoch: state.evidence.epoch, keyId: state.evidence.keyId, firstRevision: state.revision, previousCommitment: state.previous }, env.MIGRATION_HISTORY_KEY);
+    if (segment.records.length !== 1 || segment.records[0].revision !== state.revision) throw new Error('conflict: v2 bootstrap revision differs');
+    const last = state.revision === state.evidence.end;
+    if (last) {
+      if (segment.commitment !== state.evidence.finalCommitment) throw new Error('conflict: v2 bootstrap commitment differs');
+      bootstrapRows(segment.records[0].snapshot);
+    }
+    await this.#checkBootstrap(state);
+    this.ctx.storage.transactionSync(() => {
+      if (JSON.stringify(this.#bootstrapState()) !== JSON.stringify(state)) throw new Error('conflict: v2 bootstrap cursor changed');
+      const after: Bootstrap = { ...state, phase: last ? 'importing' : 'verifying', revision: last ? state.revision : state.revision + 1,
+        previous: segment.commitment, snapshot: last ? segment.records[0].snapshot : null, cursor: 0 };
+      this.ctx.storage.sql.exec('UPDATE v2_scheduler_bootstrap SET state = ? WHERE id = 1', JSON.stringify(after));
+    });
+  }
+
+  /** Import at most 16 rows transactionally; a completed import stays fenced. */
+  async bootstrapImportBatch(): Promise<void> {
+    const state = this.#bootstrapState();
+    if (!state || state.phase !== 'importing' || typeof state.snapshot !== 'string') throw new Error('conflict: v2 bootstrap import unavailable');
+    await this.#checkBootstrap(state);
+    const rows = bootstrapRows(state.snapshot);
+    if (state.cursor > rows.length) throw new Error('conflict: v2 bootstrap cursor invalid');
+    const end = Math.min(state.cursor + 16, rows.length);
+    this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      if (JSON.stringify(this.#bootstrapState()) !== JSON.stringify(state)) throw new Error('conflict: v2 bootstrap cursor changed');
+      const control = sql.exec<{ ready: number; acknowledged_revision: number }>('SELECT ready, acknowledged_revision FROM v2_scheduler_control WHERE id = 1').toArray()[0];
+      const revision = sql.exec<{ revision: number; rebased: number; base_revision: number }>('SELECT revision, rebased, base_revision FROM history_revision WHERE id = 1').toArray()[0];
+      if (!control || control.ready !== 0 || control.acknowledged_revision !== 0 || !revision || revision.revision !== 0 || revision.rebased !== 0 || revision.base_revision !== 0 ||
+          sql.exec('SELECT 1 FROM history_outbox LIMIT 1').toArray().length || sql.exec('SELECT 1 FROM audit_outbox LIMIT 1').toArray().length) throw new Error('conflict: v2 bootstrap target changed');
+      for (const row of rows.slice(state.cursor, end)) {
+        const table = tables.find(item => item.name === row.table);
+        if (!table || table.columns.length !== row.values.length) throw new Error('conflict: v2 bootstrap row invalid');
+        sql.exec(`INSERT INTO ${table.name} (${table.columns.join(', ')}) VALUES (${table.columns.map(() => '?').join(', ')})`, ...row.values);
+      }
+      const done = end === rows.length;
+      if (done) {
+        if (super.historyState().snapshot !== state.snapshot || sql.exec('SELECT 1 FROM v2_scheduler_dirty LIMIT 1').toArray().length || sql.exec('SELECT 1 FROM v2_scheduler_outbox LIMIT 1').toArray().length) throw new Error('conflict: v2 bootstrap state differs');
+        sql.exec('UPDATE history_revision SET revision = ? WHERE id = 1', state.evidence.end);
+        sql.exec('UPDATE v2_scheduler_control SET acknowledged_revision = ?, acknowledged_digest = ? WHERE id = 1', state.evidence.end, state.authorityDigest);
+      }
+      sql.exec('UPDATE v2_scheduler_bootstrap SET state = ? WHERE id = 1', JSON.stringify({ ...state, phase: done ? 'imported' : 'importing', cursor: end }));
+    });
+  }
+
+  async bootstrapStatus(): Promise<{ phase: Bootstrap['phase']; revision: number; cursor: number; activationAuthorized: false }> {
+    const state = this.#bootstrapState();
+    if (!state) throw new Error('conflict: v2 bootstrap unavailable');
+    await this.#checkBootstrap(state);
+    return { phase: state.phase, revision: state.revision, cursor: state.cursor, activationAuthorized: false };
+  }
+
+  #historicalTarget(state: Bootstrap): SchedulerHistoryTarget {
+    const env = this.env as V2Env, expected = this.#evidenceConfig();
+    return new SchedulerHistoryTarget(this.ctx.storage, env.MIGRATION_ARCHIVE, {
+      sourceNamespace: expected.sourceNamespace, targetNamespace: expected.targetNamespace, migrationId: expected.migrationId, epoch: expected.epoch,
+      keyId: expected.keyId, anchorId: expected.anchorId, anchorKeyId: expected.anchorKeyId, anchorPublicKey: expected.anchorPublicKey,
+      receiptKeyId: expected.receiptKeyId, receiptPublicKey: expected.receiptPublicKey, anchor: state.anchor, receipt: state.receipt, key: expected.historyKey,
+    });
+  }
+
+  /** Index the anchored legacy job history without opening the Scheduler. */
+  async bootstrapHistoryBegin(): Promise<void> {
+    const state = this.#bootstrapState();
+    if (!state || state.phase !== 'imported') throw new Error('conflict: v2 snapshot import incomplete');
+    await this.#checkBootstrap(state);
+    await this.#historicalTarget(state).begin();
+    await this.#checkBootstrap(state);
+  }
+
+  async bootstrapHistoryNext(): Promise<void> {
+    const state = this.#bootstrapState();
+    if (!state || state.phase !== 'imported') throw new Error('conflict: v2 snapshot import incomplete');
+    await this.#checkBootstrap(state);
+    const target = this.#historicalTarget(state);
+    const status = await target.status();
+    if (status.phase === 'segments') await target.importRevision(status.revision);
+    else if (status.phase === 'indexing') await target.indexBatch(status.revision);
+    else if (status.phase !== 'indexed') throw new Error('conflict: v2 historical index unavailable');
+    await this.#checkBootstrap(state);
+  }
+
+  async bootstrapHistoryStatus() {
+    const state = this.#bootstrapState();
+    if (!state || state.phase !== 'imported') throw new Error('conflict: v2 snapshot import incomplete');
+    await this.#checkBootstrap(state);
+    const result = await this.#historicalTarget(state).status();
+    await this.#checkBootstrap(state);
+    return result;
+  }
+
+  /** An anchored, historical observation; absence and current state remain unproven. */
+  async bootstrapHistoricalJob(input: { jobId: string }) {
+    const state = this.#bootstrapState();
+    if (!state || state.phase !== 'imported' || !input || typeof input.jobId !== 'string') throw new Error('conflict: v2 historical index unavailable');
+    await this.#checkBootstrap(state);
+    const result = await this.#historicalTarget(state).readJob(input.jobId);
+    await this.#checkBootstrap(state);
+    return result;
+  }
+
+  #admissionInFlight = false;
+
+  async #beginAdmission(id: string, kind: string): Promise<SchedulerAdmission> {
+    const capability = createAdmissionCapability(), sql = this.ctx.storage.sql;
+    this.ctx.storage.transactionSync(() => {
+      if (sql.exec('SELECT singleton FROM v2_scheduler_admission').toArray().length) throw new Error('conflict: v2 scheduler admission requires reconciliation');
+      sql.exec("INSERT INTO v2_scheduler_admission VALUES (1, ?, ?, ?, NULL, 'beginning')", id, kind, capability);
+    });
+    let admission: SchedulerAdmission;
+    try { admission = await (this.env as V2Env).V2_OPERATIONS.begin({ id, kind, capability }); }
+    catch (cause) {
+      // Never infer rejection from the error. Only a capability-authenticated
+      // control outcome or immutable cancellation may clear this intent.
+      try { await this.#reconcileAdmission(); } catch { /* Preserve intent for recovery. */ }
+      throw cause;
+    }
+    if (!admission || admission.id !== id || admission.kind !== kind || admission.capability !== capability ||
+        !Number.isSafeInteger(admission.epoch) || admission.epoch < 1) throw new Error('conflict: v2 scheduler admission differs');
+    sql.exec("UPDATE v2_scheduler_admission SET epoch = ?, phase = 'active' WHERE singleton = 1 AND id = ? AND capability = ? AND phase = 'beginning'", admission.epoch, id, capability);
+    return admission;
+  }
+
+  async #finishAdmission(admission: SchedulerAdmission): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    const rows = sql.exec<{ id: string; kind: string; capability: string; epoch: number; phase: string }>('SELECT id,kind,capability,epoch,phase FROM v2_scheduler_admission WHERE singleton = 1').toArray();
+    if (rows.length !== 1 || rows[0].id !== admission.id || rows[0].kind !== admission.kind || rows[0].capability !== admission.capability || rows[0].epoch !== admission.epoch || !['active','finishing'].includes(rows[0].phase)) throw new Error('conflict: v2 scheduler admission differs');
+    sql.exec("UPDATE v2_scheduler_admission SET phase = 'finishing' WHERE singleton = 1");
+    await (this.env as V2Env).V2_OPERATIONS.finish(admission);
+    sql.exec('DELETE FROM v2_scheduler_admission WHERE singleton = 1 AND id = ? AND capability = ?', admission.id, admission.capability);
+  }
+
+  // Called only after a failed invocation. No operation is replayed. A history
+  // recorder in the active phase may still have a remote write in flight and
+  // stays fenced until an independent quiescence proof exists.
+  async reconcileAdmission(restore?: { restoreId: string; restoreEpoch: number }): Promise<void> {
+    if (this.#admissionInFlight) throw new Error('conflict: v2 scheduler admission in flight');
+    this.#admissionInFlight = true;
+    try { await this.#reconcileAdmission(restore); }
+    finally { this.#admissionInFlight = false; }
+  }
+
+  async #reconcileAdmission(restore?: { restoreId: string; restoreEpoch: number }): Promise<void> {
+      const sql = this.ctx.storage.sql, operations = (this.env as V2Env).V2_OPERATIONS;
+      const rows = sql.exec<{ id: string; kind: string; capability: string; epoch: number | null; phase: string }>('SELECT id,kind,capability,epoch,phase FROM v2_scheduler_admission WHERE singleton = 1').toArray();
+      if (!rows.length) return;
+      if (rows.length !== 1) throw new Error('conflict: v2 scheduler admission invalid');
+      const row = rows[0];
+      if (!/^cap:v1:[0-9a-f]{64}$/.test(row.capability) || typeof row.id !== 'string' || typeof row.kind !== 'string' || !['beginning','active','finishing'].includes(row.phase)) throw new Error('conflict: v2 scheduler admission invalid');
+      const identity = { id: row.id, kind: row.kind, capability: row.capability };
+      const status = await operations.reconcile({ ...identity, ...(restore ?? {}) });
+      if (!status || !['absent','active','completed','cancelled'].includes(status.state)) throw new Error('conflict: v2 scheduler admission status invalid');
+      if (status.state === 'absent') {
+        if (row.phase !== 'beginning' || row.epoch !== null) throw new Error('conflict: v2 scheduler admission disappeared');
+        // A lookup of absence does not fence a delayed begin. Cancellation is
+        // is safe only when Operations commits an immutable tombstone.
+        const cancelled = restore ? await operations.cancelUnderRestore({ ...identity, ...restore }) : await operations.cancel(identity);
+        if (!cancelled || cancelled.state !== 'cancelled' || !Number.isSafeInteger(cancelled.epoch) || cancelled.epoch < 1) throw new Error('conflict: v2 scheduler cancellation invalid');
+        sql.exec('DELETE FROM v2_scheduler_admission WHERE singleton = 1 AND id = ? AND capability = ?', row.id, row.capability);
+        return;
+      }
+      if (!Number.isSafeInteger(status.epoch) || status.epoch < 1 || (row.epoch !== null && row.epoch !== status.epoch)) throw new Error('conflict: v2 scheduler admission epoch differs');
+      if (status.state === 'completed' || status.state === 'cancelled') {
+        sql.exec('DELETE FROM v2_scheduler_admission WHERE singleton = 1 AND id = ? AND capability = ?', row.id, row.capability);
+        return;
+      }
+      if (row.phase === 'active' && row.kind === 'scheduler-v2-history-drain') throw new Error('conflict: v2 history drain requires independent quiescence');
+      // No mutation or provider call is replayed. Persist the epoch recovered
+      // from Operations before retrying the idempotent completion.
+      sql.exec("UPDATE v2_scheduler_admission SET epoch = ?, phase = 'finishing' WHERE singleton = 1", status.epoch);
+      await this.#finishAdmission({ ...identity, epoch: status.epoch });
+  }
+
+  // Every live mutation must observe the independent high-water under the
+  // exclusive Operations admission. A restored ready bit alone is not proof.
+  async #assertCurrent(admission: SchedulerAdmission, assertEpoch: (input: SchedulerAdmission) => Promise<void>): Promise<void> {
+    const env = this.env as V2Env;
+    const readHead = () => {
+      const sql = this.ctx.storage.sql;
+      const rows = sql.exec<{ revision: number; acknowledged_revision: number; acknowledged_digest: string | null; pending: number; dirty: number }>(
+        `SELECT h.revision, c.acknowledged_revision, c.acknowledged_digest,
+          (SELECT COUNT(*) FROM v2_scheduler_outbox) AS pending,
+          (SELECT COUNT(*) FROM v2_scheduler_dirty) + (SELECT COUNT(*) FROM v2_scheduler_dispatch) AS dirty
+          FROM history_revision h JOIN v2_scheduler_control c ON h.id = c.id WHERE h.id = 1`).toArray();
+      if (rows.length !== 1) throw new Error('conflict: v2 scheduler head unavailable');
+      return rows[0];
+    };
+    const state = this.#bootstrapState();
+    if (!state || state.phase !== 'imported') throw new Error('conflict: v2 scheduler bootstrap unavailable');
+    const before = readHead();
+    if (before.revision !== before.acknowledged_revision || before.pending || before.dirty || !before.acknowledged_digest) throw new Error('conflict: v2 scheduler head requires reconciliation');
+    await assertEpoch(admission);
+    const authority = await env.DELTA_AUTHORITY.current();
+    await assertEpoch(admission);
+    const after = readHead();
+    if (JSON.stringify(before) !== JSON.stringify(after) || !authority || authority.restoreAuthorized !== false ||
+        authority.anchorId !== state.evidence.anchorId || authority.revision !== before.revision || authority.digest !== before.acknowledged_digest)
+      throw new Error('conflict: v2 scheduler authority diverged');
+  }
+
+  protected override admitMutation = async <T>(kind: string, operation: () => Promise<T>): Promise<T> => {
+    this.#requireReady();
+    if (this.#admissionInFlight) throw new Error('conflict: v2 scheduler admission in flight');
+    this.#admissionInFlight = true;
+    try {
+      if (this.#historyPending()) await this.#drainHistoryOnce();
+      if (this.#historyPending()) throw new Error('conflict: v2 scheduler history backlog requires drain');
+      const id = crypto.randomUUID();
+      const admission = await this.#beginAdmission(id, kind);
+      await this.#assertCurrent(admission, input => (this.env as V2Env).V2_OPERATIONS.assertEpoch(input));
+      let result: T;
+      try { result = await operation(); }
+      catch (cause) {
+        // Only explicit in-process checks inside a rolled-back SQLite
+        // transaction are known to have no mutation or provider side effect.
+        if (isSchedulerRejection(cause)) await this.#finishAdmission(admission);
+        throw cause;
+      }
+      await this.#finishAdmission(admission);
+      if (this.#historyPending()) await this.#drainHistoryOnce();
+      return result;
+    } finally { this.#admissionInFlight = false; }
+  };
+
+  // Proof-only entrypoint for the separately owned issuer admission. The
+  // issuer must retain that admission through provider completion; this method
+  // neither claims a job nor activates a gate.
+  async assertIssuerHead(admission: SchedulerAdmission): Promise<void> {
+    this.#requireReady();
+    if (!admission || admission.kind !== 'issuer-v2-dispatch' || typeof admission.id !== 'string' ||
+        !Number.isSafeInteger(admission.epoch) || admission.epoch < 1 || !/^cap:v1:[0-9a-f]{64}$/.test(admission.capability)) throw new Error('invalid v2 issuer admission');
+    if (this.#admissionInFlight || this.ctx.storage.sql.exec('SELECT singleton FROM v2_scheduler_admission LIMIT 1').toArray().length) throw new Error('conflict: v2 scheduler admission requires reconciliation');
+    await this.#assertCurrent(admission, input => (this.env as V2Env).V2_ISSUER_PROOF.assertEpoch(input));
+    if (this.#admissionInFlight || this.ctx.storage.sql.exec('SELECT singleton FROM v2_scheduler_admission LIMIT 1').toArray().length) throw new Error('conflict: v2 scheduler admission requires reconciliation');
+  }
+
+  // A successful proof is conditional on ISSUER_RESERVATION_PROOF actually
+  // fencing every reservation mutation under this same issuer admission.
+  // No production binding exists until the v1 Vault is coordinated.
+  async assertIssuance(input: { admission: SchedulerAdmission; issuance: Issuance }): Promise<void> {
+    if (!input || !input.issuance || typeof input.issuance !== 'object') throw new Error('invalid v2 issuer request');
+    const { admission, issuance } = input;
+    const fields = ['jobId','path','accountId','serviceTokenId','probeUrl','previousExpiresAt','refreshSeconds'] as const;
+    if (typeof issuance.jobId !== 'string' || !issuance.jobId || typeof issuance.path !== 'string' || !issuance.path || !Number.isSafeInteger(issuance.version) || issuance.version < 1) throw new Error('invalid v2 issuer request');
+    const job = () => {
+      const rows = this.ctx.storage.sql.exec<{ path: string; state: string; job: string }>('SELECT path,state,job FROM jobs WHERE id = ?', issuance.jobId).toArray();
+      if (rows.length !== 1 || rows[0].state !== 'issuing' || rows[0].path !== issuance.path) throw new Error('conflict: v2 issuer job unavailable');
+      let parsed: Record<string, unknown>;
+      try { parsed = JSON.parse(rows[0].job) as Record<string, unknown>; } catch { throw new Error('conflict: v2 issuer job invalid'); }
+      if (!parsed || parsed.state !== 'issuing' || fields.some(field => parsed[field] !== issuance[field])) throw new Error('conflict: v2 issuer job differs');
+      return rows[0].job;
+    };
+    await this.assertIssuerHead(admission);
+    const before = job();
+    await (this.env as V2Env).ISSUER_RESERVATION_PROOF.assertReservation({ admission, path: issuance.path, operationId: issuance.jobId, version: issuance.version });
+    await this.assertIssuerHead(admission);
+    if (job() !== before) throw new Error('conflict: v2 issuer job changed');
+  }
+
+  // The v1 alarm uses unfenced finish-by-id. Remain closed until an
+  // independently reviewed v2 alarm and audit drain are installed.
+  override async alarm(): Promise<void> { throw new Error('conflict: v2 scheduler alarm unavailable'); }
+
+  // These v1 methods release their admission before a Workflow/provider call.
+  // Keep them disabled until the dispatch path can hold an exclusive admission
+  // and independently verify the authority through completion.
+  override async start(_path: string, _expected?: { accountId: string; serviceTokenId: string }, _requestId?: string): ReturnType<RotationScheduler['start']> { throw new Error('conflict: v2 issuer dispatch unavailable'); }
+  override async startDue(_path: string): ReturnType<RotationScheduler['startDue']> { throw new Error('conflict: v2 issuer dispatch unavailable'); }
+  override async claimIssuer(_jobId: string): ReturnType<RotationScheduler['claimIssuer']> { throw new Error('conflict: v2 issuer dispatch unavailable'); }
+
+  async #readCurrent<T>(read: () => T): Promise<T> {
+    this.#requireReady();
+    if (this.#admissionInFlight) throw new Error('conflict: v2 scheduler admission in flight');
+    this.#admissionInFlight = true;
+    let admission: SchedulerAdmission | undefined;
+    try {
+      admission = await this.#beginAdmission(crypto.randomUUID(), 'scheduler-v2-read');
+      try {
+        await this.#assertCurrent(admission, input => (this.env as V2Env).V2_OPERATIONS.assertEpoch(input));
+        const value = read();
+        await this.#assertCurrent(admission, input => (this.env as V2Env).V2_OPERATIONS.assertEpoch(input));
+        await this.#finishAdmission(admission);
+        return value;
+      } catch (cause) {
+        // Read RPCs and local SQLite reads cannot dispatch provider writes. A
+        // failure before finishing is safe to release; an ambiguous finish is
+        // retained in durable state for authenticated reconciliation.
+        const phase = this.ctx.storage.sql.exec<{phase:string}>('SELECT phase FROM v2_scheduler_admission WHERE singleton = 1').toArray()[0]?.phase;
+        if (phase === 'active') await this.#finishAdmission(admission);
+        throw cause;
+      }
+    } finally { this.#admissionInFlight = false; }
+  }
+
+  // These inherited sync RPCs cannot perform an independent async head check.
+  override adoption(_path: string): ReturnType<RotationScheduler['adoption']> { this.#requireReady(); throw new Error('conflict: v2 synchronous adoption unavailable'); }
+  override historyCapacity(): ReturnType<RotationScheduler['historyCapacity']> { this.#requireReady(); throw new Error('conflict: v2 synchronous capacity unavailable'); }
+  override async ackAudit(_ids: string[]): Promise<void> { throw new Error('conflict: v2 audit drain unavailable'); }
+  override async ensureAuditDrain(): Promise<void> { throw new Error('conflict: v2 audit drain unavailable'); }
+
+  override async auditEvents() { return this.#readCurrent(() => this.ctx.storage.sql.exec<{id:string;event:string}>('SELECT id, event FROM audit_outbox ORDER BY rowid LIMIT 100').toArray()); }
+  override async getSchedule(path: string) {
+    return this.#readCurrent(() => {
+      const row = this.ctx.storage.sql.exec<{config:string;next_due:number}>('SELECT config,next_due FROM schedules WHERE path = ?',path).toArray()[0];
+      if (!row) return null;
+      const item = this.ctx.storage.sql.exec<{version:number;job_id:string;deadline:number;consumers:string;acknowledgements:string}>('SELECT version,job_id,deadline,consumers,acknowledgements FROM adoption WHERE path = ?',path).toArray()[0];
+      const adoption = item ? {version:item.version,jobId:item.job_id,deadline:item.deadline,consumers:JSON.parse(item.consumers),acknowledgements:JSON.parse(item.acknowledgements)} : null;
+      return {config:JSON.parse(row.config),nextDue:row.next_due,adoption};
+    });
+  }
+  override async due() { return this.#readCurrent(() => this.ctx.storage.sql.exec<{path:string}>('SELECT path FROM schedules WHERE next_due <= ? AND path NOT IN (SELECT path FROM pending_schedules)', Date.now()).toArray().map(row => row.path)); }
+  override async active() { return this.#readCurrent(() => this.ctx.storage.sql.exec<{job:string}>("SELECT job FROM jobs WHERE state NOT IN ('complete', 'superseded')").toArray().map(row => JSON.parse(row.job))); }
+  override async adoptionDeadlines() { return this.#readCurrent(() => this.ctx.storage.sql.exec<{path:string}>(`SELECT path FROM adoption WHERE deadline <= ? AND json_array_length(acknowledgements) < json_array_length(consumers)`, Date.now()).toArray().map(row => row.path)); }
+  override async get(jobId: string) {
+    return this.#readCurrent(() => {
+      const row = this.ctx.storage.sql.exec<{job:string}>('SELECT job FROM jobs WHERE id = ?',jobId).toArray()[0];
+      if (!row) throw new Error('conflict: v2 historical job requires reconciliation');
+      return JSON.parse(row.job);
+    });
+  }
+
+  protected override audit = (requestId: string, path: string, phase: string, jobId?: string, historyChanged = true): void => {
+    const sql = this.ctx.storage.sql;
+    const size = sql.exec<{ count: number; bytes: number }>(`SELECT COUNT(*) AS count, COALESCE(SUM(length(CAST(item_key AS BLOB)) + COALESCE(length(CAST(row_json AS BLOB)), 0)), 0) AS bytes
+      FROM (SELECT item_key, row_json FROM v2_scheduler_dirty ORDER BY seq LIMIT 33)`).toArray()[0];
+    if (!size || !Number.isSafeInteger(size.count) || size.count > MAX_CHANGES || !Number.isSafeInteger(size.bytes) || size.bytes > MAX_DELTA_BYTES) throw new Error('conflict: v2 scheduler change limit exceeded');
+    const dirty = sql.exec<{ seq: number; table_name: string; op: 'upsert' | 'delete'; item_key: string; row_json: string | null }>(
+      'SELECT seq, table_name, op, item_key, row_json FROM v2_scheduler_dirty ORDER BY seq LIMIT 33').toArray();
+    if (dirty.length > MAX_CHANGES) throw new Error('conflict: v2 scheduler change limit exceeded');
+    if (!historyChanged && dirty.length) throw new Error('conflict: v2 scheduler unrecorded changes');
+    const event = { requestId, path, phase, ...(jobId ? { jobId } : {}) };
+    sql.exec('INSERT OR IGNORE INTO audit_outbox(id, event) VALUES (?, ?)', `${requestId}:${phase}`, JSON.stringify(event));
+    if (!historyChanged) return;
+    const previous = sql.exec<{ revision: number }>('SELECT revision FROM history_revision WHERE id = 1').toArray()[0];
+    if (!previous || !Number.isSafeInteger(previous.revision) || previous.revision < 0 || !Number.isSafeInteger(previous.revision + 1)) throw new Error('conflict: invalid v2 revision');
+    const revision = previous.revision + 1;
+    const changes: Change[] = dirty.map(item => ({ table: item.table_name, op: item.op, key: item.item_key,
+      row: item.row_json === null ? null : JSON.parse(item.row_json) as Record<string, unknown> }));
+    const delta = JSON.stringify({ format: 'cygnus-scheduler-delta-v2', revision, changes });
+    if (delta.length > MAX_DELTA_BYTES || new TextEncoder().encode(delta).byteLength > MAX_DELTA_BYTES) throw new Error('conflict: v2 scheduler delta oversized');
+    sql.exec('UPDATE history_revision SET revision = ? WHERE id = 1', revision);
+    sql.exec('INSERT INTO v2_scheduler_outbox (revision, delta) VALUES (?, ?)', revision, delta);
+    sql.exec('DELETE FROM v2_scheduler_dirty');
+  };
+
+  override historyState(): ReturnType<RotationScheduler['historyState']> { this.#requireReady(); throw new Error('conflict: v2 synchronous history unavailable'); }
+
+  #historyPending(): boolean { return this.ctx.storage.sql.exec('SELECT revision FROM v2_scheduler_outbox LIMIT 1').toArray().length > 0; }
+
+  override async drainHistory(): Promise<void> {
+    this.#requireReady();
+    if (!this.#historyPending()) return;
+    if (this.#admissionInFlight) throw new Error('conflict: v2 scheduler admission in flight');
+    this.#admissionInFlight = true;
+    try { await this.#drainHistoryOnce(); }
+    finally { this.#admissionInFlight = false; }
+  }
+
+  async #drainHistoryOnce(): Promise<void> {
+    const id = crypto.randomUUID();
+    const admission = await this.#beginAdmission(id, 'scheduler-v2-history-drain');
+    // On any failure the admission remains outstanding: a failed or timed-out
+    // authority call may still have dispatched, and must block a restore.
+    {
+      const bootstrap = this.#bootstrapState();
+      if (!bootstrap || bootstrap.phase !== 'imported') throw new Error('conflict: v2 scheduler bootstrap unavailable');
+      const evidence = await verifyMigrationEvidence(bootstrap.anchor, bootstrap.receipt, this.#evidenceConfig());
+      if (JSON.stringify(evidence) !== JSON.stringify(bootstrap.evidence)) throw new Error('conflict: v2 scheduler bootstrap differs');
+      const rows = this.ctx.storage.sql.exec<{ revision: number; delta: string }>('SELECT revision, delta FROM v2_scheduler_outbox ORDER BY revision LIMIT 8').toArray();
+      for (const row of rows) {
+        const before = this.ctx.storage.sql.exec<{ acknowledged_revision: number; acknowledged_digest: string | null }>('SELECT acknowledged_revision, acknowledged_digest FROM v2_scheduler_control WHERE id = 1').toArray()[0];
+        if (!before || before.acknowledged_revision !== row.revision - 1 || typeof before.acknowledged_digest !== 'string' || !DIGEST.test(before.acknowledged_digest)) throw new Error('conflict: v2 scheduler previous acknowledgement unavailable');
+        await (this.env as V2Env).V2_OPERATIONS.assertEpoch(admission);
+        const intentFields = ['cygnus.scheduler-history.dispatch-intent.v1', evidence.sourceNamespace, evidence.targetNamespace, evidence.migrationId, evidence.anchorId, admission.id, admission.epoch, row.revision, before.acknowledged_digest, row.delta];
+        const intentCommitment = await dispatchCommitment((this.env as V2Env).MIGRATION_HISTORY_KEY, intentFields);
+        await (this.env as V2Env).V2_OPERATIONS.assertEpoch(admission);
+        this.ctx.storage.transactionSync(() => {
+          const sql = this.ctx.storage.sql;
+          if (sql.exec('SELECT singleton FROM v2_scheduler_dispatch').toArray().length) throw new Error('conflict: v2 history dispatch requires reconciliation');
+          const current = sql.exec<{ acknowledged_revision: number; acknowledged_digest: string | null }>('SELECT acknowledged_revision, acknowledged_digest FROM v2_scheduler_control WHERE id = 1').toArray()[0];
+          const queued = sql.exec<{ delta: string }>('SELECT delta FROM v2_scheduler_outbox WHERE revision = ?', row.revision).toArray()[0];
+          if (!current || !queued || queued.delta !== row.delta || current.acknowledged_revision !== before.acknowledged_revision || current.acknowledged_digest !== before.acknowledged_digest) throw new Error('conflict: v2 scheduler acknowledgement changed');
+          sql.exec('INSERT INTO v2_scheduler_dispatch VALUES (1,?,?,?,?,?,?)', admission.id, admission.epoch, row.revision, before.acknowledged_digest, row.delta, intentCommitment);
+        });
+        const receipt = await (this.env as V2Env).DELTA_AUTHORITY.recordSchedulerDelta({ ...row, admission });
+        const fields = [AUTHORITY_DOMAIN, evidence.sourceNamespace, evidence.targetNamespace, evidence.migrationId, evidence.anchorId, evidence.end, evidence.finalCommitment, row.revision, before.acknowledged_digest, row.delta];
+        if (!receipt || receipt.revision !== row.revision || !await verifyAuthorityDigest((this.env as V2Env).MIGRATION_HISTORY_KEY, receipt.digest, fields)) throw new Error('conflict: v2 scheduler receipt invalid');
+        await (this.env as V2Env).V2_OPERATIONS.assertEpoch(admission);
+        this.ctx.storage.transactionSync(() => {
+          const sql = this.ctx.storage.sql;
+          const current = sql.exec<{ acknowledged_revision: number; acknowledged_digest: string | null }>('SELECT acknowledged_revision, acknowledged_digest FROM v2_scheduler_control WHERE id = 1').toArray()[0];
+          const queued = sql.exec<{ delta: string }>('SELECT delta FROM v2_scheduler_outbox WHERE revision = ?', row.revision).toArray()[0];
+          if (!current || !queued || queued.delta !== row.delta || current.acknowledged_revision !== before.acknowledged_revision || current.acknowledged_digest !== before.acknowledged_digest) throw new Error('conflict: v2 scheduler acknowledgement changed');
+          const dispatch = sql.exec<{admission_id:string;epoch:number;revision:number;previous_digest:string;delta:string;commitment:string}>('SELECT admission_id,epoch,revision,previous_digest,delta,commitment FROM v2_scheduler_dispatch WHERE singleton=1').toArray()[0];
+          if (!dispatch || dispatch.admission_id !== admission.id || dispatch.epoch !== admission.epoch || dispatch.revision !== row.revision || dispatch.previous_digest !== before.acknowledged_digest || dispatch.delta !== row.delta || dispatch.commitment !== intentCommitment) throw new Error('conflict: v2 history dispatch changed');
+          sql.exec('UPDATE v2_scheduler_control SET acknowledged_revision = ?, acknowledged_digest = ? WHERE id = 1', row.revision, receipt.digest);
+          sql.exec('DELETE FROM v2_scheduler_outbox WHERE revision = ? AND delta = ?', row.revision, row.delta);
+          sql.exec('DELETE FROM v2_scheduler_dispatch WHERE singleton=1');
+        });
+      }
+      if (rows.length === 8) await this.scheduleAudit(1000);
+    }
+    await this.#finishAdmission(admission);
+  }
+
+  // Inspection only. The commitment is stored in restorable Scheduler state
+  // and keyed by a secret available to this service. It is not independent
+  // evidence of dispatch, remote quiescence, or permission to release.
+  async historyRecoveryStatus(): Promise<{ state: 'none' | 'ambiguous'; dispatchRecorded: boolean; revision?: number; commitment?: string; recoveryAuthorized: false }> {
+    if (this.#admissionInFlight) throw new Error('conflict: v2 history dispatch in flight');
+    const sql = this.ctx.storage.sql;
+    const admission = sql.exec<{id:string;kind:string;epoch:number|null;phase:string}>('SELECT id,kind,epoch,phase FROM v2_scheduler_admission WHERE singleton=1').toArray()[0];
+    const intent = sql.exec<{admission_id:string;epoch:number;revision:number;previous_digest:string;delta:string;commitment:string}>('SELECT admission_id,epoch,revision,previous_digest,delta,commitment FROM v2_scheduler_dispatch WHERE singleton=1').toArray()[0];
+    if (!admission && !intent) return {state:'none',dispatchRecorded:false,recoveryAuthorized:false};
+    if (!admission || admission.kind !== 'scheduler-v2-history-drain' || admission.phase !== 'active' || !Number.isSafeInteger(admission.epoch) || (admission.epoch as number) < 1) throw new Error('conflict: v2 history recovery state invalid');
+    if (!intent) return {state:'ambiguous',dispatchRecorded:false,recoveryAuthorized:false};
+    const queued = sql.exec<{delta:string}>('SELECT delta FROM v2_scheduler_outbox WHERE revision=?',intent.revision).toArray()[0];
+    const head = sql.exec<{acknowledged_revision:number;acknowledged_digest:string}>('SELECT acknowledged_revision,acknowledged_digest FROM v2_scheduler_control WHERE id=1').toArray()[0];
+    if (!queued || !head || intent.admission_id !== admission.id || intent.epoch !== admission.epoch || intent.revision !== head.acknowledged_revision + 1 || intent.previous_digest !== head.acknowledged_digest || intent.delta !== queued.delta || !DIGEST.test(intent.previous_digest)) throw new Error('conflict: v2 history recovery state invalid');
+    const bootstrap = this.#bootstrapState();
+    if (!bootstrap || bootstrap.phase !== 'imported') throw new Error('conflict: v2 scheduler bootstrap unavailable');
+    const env = this.env as V2Env, evidence = await verifyMigrationEvidence(bootstrap.anchor, bootstrap.receipt, this.#evidenceConfig());
+    if (JSON.stringify(evidence) !== JSON.stringify(bootstrap.evidence)) throw new Error('conflict: v2 scheduler bootstrap differs');
+    const fields = ['cygnus.scheduler-history.dispatch-intent.v1', evidence.sourceNamespace, evidence.targetNamespace, evidence.migrationId, evidence.anchorId, admission.id, admission.epoch, intent.revision, intent.previous_digest, intent.delta];
+    if (!await verifyAuthorityDigest(env.MIGRATION_HISTORY_KEY, intent.commitment, fields)) throw new Error('conflict: v2 history dispatch commitment invalid');
+    // Re-read after cryptography; a status snapshot cannot race an active call.
+    const again = sql.exec<{admission_id:string;epoch:number;revision:number;previous_digest:string;delta:string;commitment:string}>('SELECT admission_id,epoch,revision,previous_digest,delta,commitment FROM v2_scheduler_dispatch WHERE singleton=1').toArray()[0];
+    if (this.#admissionInFlight || JSON.stringify(intent) !== JSON.stringify(again)) throw new Error('conflict: v2 history dispatch changed');
+    return {state:'ambiguous',dispatchRecorded:true,revision:intent.revision,commitment:intent.commitment,recoveryAuthorized:false};
+  }
+
+  // Legacy restore entrypoints do not hold the independent v2 restore fence.
+  override async applyRestore(_input: { id: string }): Promise<void> { throw new Error('conflict: v2 requires fenced restore'); }
+  override async verifyRestore(_input: { id: string; operator: string; requestId: string }): Promise<void> { throw new Error('conflict: v2 requires fenced restore'); }
+  override async reapplyQuarantine(_input: { path: string; jobId: string; requestId: string; admissionId: string; epoch: number }): Promise<void> { throw new Error('conflict: v2 requires independent quarantine recovery'); }
+  override async drainHistoryRecovery(_input: { id: string; epoch: number }): Promise<{ pending: number }> { throw new Error('conflict: v2 requires independent history recovery'); }
+  override async resolveHistoryRebase(_input: { id: string; epoch: number; requestId: string }): Promise<{ resolved: boolean; reason?: string }> { throw new Error('conflict: v2 requires independent history recovery'); }
+
+  async applyFencedRestore(input: { id: string }): Promise<void> {
+    if (!input || !RESTORE_ID.test(input.id)) throw new Error('invalid v2 restore id');
+    const control = (this.env as V2Env).RESTORE_CONTROL;
+    const permit = await control.consumeRestore({ id: input.id });
+    this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS cygnus_v2_restore_markers (id TEXT PRIMARY KEY)');
+    this.ctx.storage.sql.exec('INSERT INTO cygnus_v2_restore_markers (id) VALUES (?)', input.id);
+    await this.ctx.storage.sync();
+    const baseline = await this.ctx.storage.getCurrentBookmark();
+    if (!permit || typeof permit.bookmark !== 'string' || !permit.bookmark || permit.bookmark >= baseline ||
+        !this.ctx.storage.sql.exec('SELECT id FROM cygnus_v2_restore_markers WHERE id = ?', input.id).toArray().length) throw new Error('conflict: invalid v2 restore bookmark');
+    await control.recordRestoreBaseline({ id: input.id, bookmark: baseline });
+    const undo = await this.ctx.storage.onNextSessionRestoreBookmark(permit.bookmark);
+    try { await control.recordRestoreUndo({ id: input.id, bookmark: undo }); }
+    finally { this.ctx.abort('V2 Scheduler restore scheduled; independent fence remains held'); }
+  }
+
+  async verifyFencedRestore(input: { id: string }): Promise<void> {
+    if (!input || !RESTORE_ID.test(input.id)) throw new Error('invalid v2 restore id');
+    const control = (this.env as V2Env).RESTORE_CONTROL;
+    await control.authorizeRestoreVerification({ id: input.id });
+    const marker = () => this.ctx.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'cygnus_v2_restore_markers'").toArray().length &&
+      this.ctx.storage.sql.exec('SELECT id FROM cygnus_v2_restore_markers WHERE id = ?', input.id).toArray().length;
+    if (marker()) throw new Error('conflict: v2 restore marker remains');
+    const bookmark = await this.ctx.storage.getCurrentBookmark();
+    const after = await this.ctx.storage.getCurrentBookmark();
+    if (!bookmark || after !== bookmark || marker()) throw new Error('conflict: v2 restore state changed');
+    await control.recordRestoreVerified({ id: input.id, bookmark });
+  }
+}
+
+/** The caller must already hold the separately scoped issuer admission. */
+export class SchedulerV2IssuerProof extends WorkerEntrypoint<V2Env> {
+  assertHead(admission: SchedulerAdmission) { return this.env.SCHEDULER_V2.getByName('rotation-scheduler').assertIssuerHead(admission); }
+  assertIssuance(input: { admission: SchedulerAdmission; issuance: Issuance }) { return this.env.SCHEDULER_V2.getByName('rotation-scheduler').assertIssuance(input); }
+}
+
+/** Private recovery binding; it cannot resume the gate or authorize issuance. */
+export class SchedulerV2Recovery extends WorkerEntrypoint<V2Env> {
+  #scheduler() { return this.env.SCHEDULER_V2.getByName('rotation-scheduler'); }
+  reconcileAdmission(restore?: { restoreId: string; restoreEpoch: number }) { return this.#scheduler().reconcileAdmission(restore); }
+  historyRecoveryStatus() { return this.#scheduler().historyRecoveryStatus(); }
+  currentBookmark() { return this.#scheduler().currentBookmark(); }
+  bookmarkForTime(input: { timestamp: number }) { return this.#scheduler().bookmarkForTime(input.timestamp); }
+  applyRestore(input: { id: string }) { return this.#scheduler().applyFencedRestore(input); }
+  verifyRestore(input: { id: string }) { return this.#scheduler().verifyFencedRestore(input); }
+}
+
+/** Private migration binding; completed import never authorizes activation. */
+export class SchedulerV2Bootstrap extends WorkerEntrypoint<V2Env> {
+  #scheduler() { return this.env.SCHEDULER_V2.getByName('rotation-scheduler'); }
+  begin(input: { anchor: string; receipt: string }) { return this.#scheduler().bootstrapBegin(input); }
+  verifyNext() { return this.#scheduler().bootstrapVerifyNext(); }
+  importBatch() { return this.#scheduler().bootstrapImportBatch(); }
+  status() { return this.#scheduler().bootstrapStatus(); }
+  historyBegin() { return this.#scheduler().bootstrapHistoryBegin(); }
+  historyNext() { return this.#scheduler().bootstrapHistoryNext(); }
+  historyStatus() { return this.#scheduler().bootstrapHistoryStatus(); }
+  historicalJob(input: { jobId: string }) { return this.#scheduler().bootstrapHistoricalJob(input); }
+}
+
+export default { fetch(): Response { return new Response('Not Found', { status: 404 }); } };

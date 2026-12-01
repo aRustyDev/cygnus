@@ -561,3 +561,49 @@ test('v2 control refuses partial schemas and reconciles interrupted genesis only
   other.archive.put = put; await other.instance.bootstrap();
   assert.equal((await other.instance.status()).maintenance, true); other.storage.db.close();
 });
+
+test('running tombstones fence late vault and Scheduler begins without affecting an active issuer', async () => {
+  const f=controlFixture(); await f.instance.bootstrap(); await simulateVerifiedActivation(f);
+  const issuer=await f.instance.beginIssuer({id:'issuer-race',kind:'issuer-v2-dispatch',capability:'cap:v1:'+'a'.repeat(64)});
+  for (const [owner,request] of [['vault',{id:'vault-late',kind:'vault-v2-mutation',capability:'cap:v1:'+'b'.repeat(64)}],['scheduler',{id:'scheduler-late',kind:'scheduler-v2-read',capability:'cap:v1:'+'c'.repeat(64)}]]) {
+    const cancel=owner==='vault' ? f.instance.cancelVault.bind(f.instance) : f.instance.cancelScheduler.bind(f.instance);
+    const begin=owner==='vault' ? f.instance.beginVault.bind(f.instance) : f.instance.beginScheduler.bind(f.instance);
+    assert.equal((await cancel(request)).state,'cancelled');
+    await assert.rejects(begin(request),/unavailable/);
+    await assert.rejects(cancel({...request,capability:'cap:v1:'+'f'.repeat(64)}),/unavailable/);
+    await f.instance.assertIssuer(issuer);
+  }
+  await assert.rejects(f.instance.cancelIssuer({id:'issuer-race',kind:'issuer-v2-dispatch',capability:issuer.capability}),/unavailable/);
+  await f.instance.finishIssuer(issuer);
+  f.storage.db.close();
+});
+
+test('reconcile proof is scoped to the exact pre-pause active admission', async () => {
+  const f=controlFixture(); await f.instance.bootstrap(); await simulateVerifiedActivation(f);
+  const admission=await f.instance.beginVault({id:'vault-reconcile',kind:'vault-v2-mutation',capability:'cap:v1:'+'a'.repeat(64)});
+  await assert.rejects(f.instance.assertVaultReconcile(admission),/fenced/);
+  await f.instance.pause();
+  await f.instance.assertVaultReconcile(admission);
+  await assert.rejects(f.instance.assertVault(admission),/fenced/);
+  await assert.rejects(f.instance.assertVaultReconcile({...admission,capability:'cap:v1:'+'b'.repeat(64)}),/fenced/);
+  await f.instance.finishVault(admission);
+  await assert.rejects(f.instance.assertVaultReconcile(admission),/fenced/);
+  f.storage.db.close();
+});
+
+test('issuer proof helps finish an unrelated delayed tombstone and still detects pause', async () => {
+  const f=controlFixture(); await f.instance.bootstrap(); await simulateVerifiedActivation(f);
+  const issuer=await f.instance.beginIssuer({id:'issuer-race',kind:'issuer-v2-dispatch',capability:'cap:v1:'+'a'.repeat(64)});
+  let release,entered;const held=new Promise(r=>release=r), started=new Promise(r=>entered=r);
+  const original=f.archive.put.bind(f.archive); let delay=true;
+  f.archive.put=async (...args)=>{if(delay){delay=false;entered();await held;}return original(...args);};
+  const identity={id:'loser',kind:'vault-v2-mutation',capability:'cap:v1:'+'b'.repeat(64)};
+  const cancelled=f.instance.cancelVault(identity);await started;
+  await f.instance.assertIssuer(issuer);
+  assert.equal((await f.instance.lookupVault(identity)).state,'cancelled');
+  release(); await cancelled.catch(()=>{});
+  await f.instance.pause();
+  await assert.rejects(f.instance.assertIssuer(issuer),/fenced/);
+  await f.instance.assertIssuerReconcile(issuer);
+  f.storage.db.close();
+});

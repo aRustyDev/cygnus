@@ -17,7 +17,7 @@ const VAULT_OWNER = 'vault-v2';
 const VAULT_KIND = 'vault-v2-mutation';
 const ISSUER_KIND = 'issuer-v2-dispatch';
 const SCHEDULER_KINDS = new Set(['scheduler-configure', 'scheduler-activate', 'scheduler-acknowledge', 'scheduler-disable', 'scheduler-start', 'scheduler-quarantine',
-  'scheduler-beginQuarantine', 'scheduler-enrollLegacy', 'scheduler-claimIssuer', 'scheduler-setState', 'scheduler-ackAudit', 'scheduler-ensureAuditDrain', 'scheduler-v2-history-drain']);
+  'scheduler-v2-read', 'scheduler-beginQuarantine', 'scheduler-enrollLegacy', 'scheduler-claimIssuer', 'scheduler-setState', 'scheduler-ackAudit', 'scheduler-ensureAuditDrain', 'scheduler-v2-history-drain']);
 const ownerKindValid = (owner: string | undefined, kind: string | undefined): boolean =>
   (owner === OWNER && !!kind && SCHEDULER_KINDS.has(kind)) || (owner === ISSUER_OWNER && kind === ISSUER_KIND) || (owner === VAULT_OWNER && kind === VAULT_KIND);
 const capabilityPattern = /^cap:v1:[0-9a-f]{64}$/;
@@ -173,7 +173,8 @@ export class V2OperationsControl {
       const leaseMatches = state.lease
         ? action.restoreId === state.lease.id && action.restoreEpoch === state.lease.epoch
         : action.restoreId === undefined && action.restoreEpoch === undefined;
-      if (!state.maintenance || !leaseMatches || !ident(action.id) || !ownerKindValid(action.owner, action.admissionKind) || action.admissionEpoch !== state.epoch ||
+      const runningTombstone = !state.maintenance && !state.lease && (action.owner === VAULT_OWNER || action.owner === OWNER);
+      if ((!state.maintenance && !runningTombstone) || !leaseMatches || !ident(action.id) || !ownerKindValid(action.owner, action.admissionKind) || action.admissionEpoch !== state.epoch ||
           !tag.test(action.verifier ?? '') || !Number.isSafeInteger(state.totalAdmissions + 1) ||
           this.storage.sql.exec('SELECT id FROM v2_control_admissions WHERE id=?', action.id).toArray().length) fail('cancellation unavailable');
     } else if (action.kind === 'pause') {
@@ -249,11 +250,45 @@ export class V2OperationsControl {
   }
   private async assert(owner: string, input: SchedulerAdmission): Promise<void> {
     if (!this.validInput(owner, input)) fail('invalid admission');
-    const state = this.read(); if (!state) fail('not bootstrapped'); await this.stable(state);
-    const row = this.storage.sql.exec('SELECT epoch, kind, owner, verifier, completed FROM v2_control_admissions WHERE id=?', input.id).toArray()[0] as { epoch: number; kind: string; owner: string; verifier: string; completed: number } | undefined;
-    if (state.maintenance || state.lease || !row || row.completed !== 0 || row.owner !== owner || row.kind !== input.kind || row.epoch !== state.epoch || row.epoch !== input.epoch || !await this.validCapability(owner, input, row.verifier)) fail('admission fenced');
+    // Help only an already persisted running cancellation. This preserves the
+    // same epoch and outstanding admission while allowing an issuer holding
+    // a one-shot response to prove itself during an unrelated tombstone write.
+    for (let attempts=0; attempts<32; attempts++) {
+      const state=this.read(); if (!state) fail('not bootstrapped');
+      if (state.maintenance || state.lease) fail('admission fenced');
+      try {
+        if (state.pending) {
+          if (state.pending.kind!=='cancel' || state.pending.restoreId!==undefined || state.pending.restoreEpoch!==undefined) fail('pending control event');
+          await this.advance(state.pending);
+          continue;
+        }
+        await this.stable(state);
+        const row = this.storage.sql.exec('SELECT epoch, kind, owner, verifier, completed FROM v2_control_admissions WHERE id=?', input.id).toArray()[0] as { epoch: number; kind: string; owner: string; verifier: string; completed: number } | undefined;
+        if (!row || row.completed !== 0 || row.owner !== owner || row.kind !== input.kind || row.epoch !== state.epoch || row.epoch !== input.epoch || !await this.validCapability(owner, input, row.verifier)) fail('admission fenced');
+        this.same(state);
+        return;
+      } catch (error) {
+        const after=this.read();
+        // Retry only if the independently journaled state actually changed;
+        // pause, restore leases, missing objects and tampering never become a
+        // successful proof merely because an error string is transient.
+        if (after && !after.maintenance && !after.lease && JSON.stringify(after)!==JSON.stringify(state)) continue;
+        throw error;
+      }
+    }
+    fail('admission proof contention');
+  }
+  /** Proof-only drain after pause; does not authorize new work or restore. */
+  private async assertReconcile(owner: string, input: SchedulerAdmission): Promise<void> {
+    if (!this.validInput(owner,input)) fail('invalid admission');
+    const state=this.read(); if (!state) fail('not bootstrapped');
+    await this.stable(state);
+    const row=this.storage.sql.exec('SELECT epoch,kind,owner,verifier,completed FROM v2_control_admissions WHERE id=?',input.id).toArray()[0] as {epoch:number;kind:string;owner:string;verifier:string;completed:number} | undefined;
+    if (!state.maintenance || state.lease || !row || row.completed!==0 || row.owner!==owner || row.kind!==input.kind || row.epoch!==input.epoch || row.epoch+1!==state.epoch || !await this.validCapability(owner,input,row.verifier)) fail('reconciliation admission fenced');
     this.same(state);
   }
+  assertVaultReconcile(input: SchedulerAdmission) { return this.assertReconcile(VAULT_OWNER,input); }
+  assertIssuerReconcile(input: SchedulerAdmission) { return this.assertReconcile(ISSUER_OWNER,input); }
   private async lookup(owner: string, input: { id: string; kind: string; capability: string }): Promise<{state: 'absent'} | {state: 'active' | 'completed' | 'cancelled'; epoch: number}> {
     if (!input || !ident(input.id) || !ownerKindValid(owner, input.kind) || typeof input.capability !== 'string' || !capabilityPattern.test(input.capability)) fail('invalid admission');
     const state = this.read(); if (!state) fail('not bootstrapped'); await this.stable(state);
@@ -268,7 +303,8 @@ export class V2OperationsControl {
   }
   private async cancel(owner: string, input: { id: string; kind: string; capability: string }, restore?: {id:string;epoch:number}): Promise<{state:'cancelled'; epoch:number}> {
     if (!input || !ident(input.id) || !ownerKindValid(owner, input.kind) || typeof input.capability !== 'string' || !capabilityPattern.test(input.capability)) fail('invalid admission');
-    const before = this.read(); if (!before || !before.maintenance) fail('cancellation unavailable');
+    const before = this.read(); if (!before || (!before.maintenance && owner !== VAULT_OWNER && owner !== OWNER)) fail('cancellation unavailable');
+    if (before.pending && (before.pending.kind !== 'cancel' || before.pending.id !== input.id || before.pending.owner !== owner || before.pending.admissionKind !== input.kind)) fail('cancellation unavailable');
     if (restore) {
       if (!ident(restore.id) || !Number.isSafeInteger(restore.epoch) || !before.lease || before.lease.id !== restore.id || before.lease.epoch !== restore.epoch) fail('cancellation unavailable');
     } else if (before.lease) fail('cancellation unavailable');

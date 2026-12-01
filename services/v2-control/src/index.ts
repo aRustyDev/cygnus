@@ -19,6 +19,7 @@ export class ControlState extends DurableObject<Env> {
   assertHistory(input: SchedulerAdmission) { return this.#control.assertHistory(input); }
   beginIssuer(input: { id: string; kind: string; capability: string }) { return this.#control.beginIssuer(input); }
   assertIssuer(input: SchedulerAdmission) { return this.#control.assertIssuer(input); }
+  assertIssuerReconcile(input: SchedulerAdmission) { return this.#control.assertIssuerReconcile(input); }
   finishIssuer(input: SchedulerAdmission) { return this.#control.finishIssuer(input); }
   lookupScheduler(input: {id:string;kind:string;capability:string}) { return this.#control.lookupScheduler(input); }
   cancelScheduler(input: {id:string;kind:string;capability:string}) { return this.#control.cancelScheduler(input); }
@@ -28,6 +29,7 @@ export class ControlState extends DurableObject<Env> {
   cancelIssuerUnderRestore(input: {id:string;kind:string;capability:string;restoreId:string;restoreEpoch:number}) { return this.#control.cancelIssuerUnderRestore(input); }
   beginVault(input: { id: string; kind: string; capability: string }) { return this.#control.beginVault(input); }
   assertVault(input: SchedulerAdmission) { return this.#control.assertVault(input); }
+  assertVaultReconcile(input: SchedulerAdmission) { return this.#control.assertVaultReconcile(input); }
   finishVault(input: SchedulerAdmission) { return this.#control.finishVault(input); }
   lookupVault(input: {id:string;kind:string;capability:string}) { return this.#control.lookupVault(input); }
   cancelVault(input: {id:string;kind:string;capability:string}) { return this.#control.cancelVault(input); }
@@ -69,6 +71,7 @@ export class V2IssuerAdmissions extends WorkerEntrypoint<Env> {
 /** Scheduler receives proof-only access to an issuer admission. */
 export class V2IssuerProof extends WorkerEntrypoint<Env> {
   assertEpoch(input: SchedulerAdmission) { return this.env.CONTROL.getByName('control').assertIssuer(input); }
+  assertReconcile(input: SchedulerAdmission) { return this.env.CONTROL.getByName('control').assertIssuerReconcile(input); }
 }
 /** Vault mutations own their own globally exclusive Operations admission. */
 export class V2VaultAdmissions extends WorkerEntrypoint<Env> {
@@ -84,6 +87,7 @@ export class V2VaultAdmissions extends WorkerEntrypoint<Env> {
 /** Vault collaborators can check an admission without authority to finish it. */
 export class V2VaultProof extends WorkerEntrypoint<Env> {
   assertEpoch(input: SchedulerAdmission) { return this.env.CONTROL.getByName('control').assertVault(input); }
+  assertReconcile(input: SchedulerAdmission) { return this.env.CONTROL.getByName('control').assertVaultReconcile(input); }
 }
 /** Isolated restore fence; no method can activate or release the lease. */
 export class V2OperationsRestore extends WorkerEntrypoint<Env> {
