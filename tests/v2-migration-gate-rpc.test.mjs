@@ -13,11 +13,11 @@ test('real v2 Operations migration lease is private, durable and non-activating'
   const historyKey = Buffer.alloc(32, 11).toString('base64'), admissionKey = Buffer.alloc(32, 12).toString('base64');
   const targetNamespace = 'sha256:' + 'b'.repeat(64);
   const fakeHistory = `import {WorkerEntrypoint} from 'cloudflare:workers'; export class History extends WorkerEntrypoint { current(){return {revision:12,digest:'hmac-sha256:v2:'+ 'e'.repeat(64),anchorId:'anchor-one',restoreAuthorized:false};}} export default {fetch(){return new Response('test')}};`;
-  const client = `export default {async fetch(req,env){const {binding,method,input}=await req.json(); try{return Response.json({value:(await env[binding][method](input))??null});}catch(e){return Response.json({error:String(e)},{status:409});}}}`;
+  const client = `export default {async fetch(req,env){const {binding,method,input}=await req.json(); try{const service=binding==='RAW'?env.RAW.getByName('control'):env[binding];return Response.json({value:(await service[method](input))??null});}catch(e){return Response.json({error:String(e)},{status:409});}}}`;
   const mf = new Miniflare(convertV4MiniflareOptions({ unsafeInspectDurableObjects:true, workers:[
     {name:'history',modules:true,script:fakeHistory,compatibilityDate:'2026-11-30'},
     {name:'control',compatibilityDate:'2026-11-30',modules:[{type:'ESModule',path:'services/v2-control/src/index.js',contents:main},{type:'ESModule',path:'services/shared/v2-operations-control.js',contents:await load('../services/shared/v2-operations-control.ts')}], durableObjects:{CONTROL:{className:'ControlState',useSQLite:true}},r2Buckets:{CONTROL_ARCHIVE:'archive'},bindings:{CONTROL_ID:'control-one',TARGET_NAMESPACE:targetNamespace,HISTORY_KEY:historyKey,ADMISSION_KEY:admissionKey},serviceBindings:{HISTORY:{name:'history',entrypoint:'History'}}},
-    {name:'client',modules:true,script:client,compatibilityDate:'2026-11-30',serviceBindings:{MIGRATION:{name:'control',entrypoint:'V2MigrationGate'},ADMIN:{name:'control',entrypoint:'V2OperationsBootstrap'},ADMISSIONS:{name:'control',entrypoint:'V2SchedulerAdmissions'},ISSUER:{name:'control',entrypoint:'V2IssuerAdmissions'},PROOF:{name:'control',entrypoint:'V2SchedulerProof'},RESTORE:{name:'control',entrypoint:'V2OperationsRestore'}}}
+    {name:'client',modules:true,script:client,compatibilityDate:'2026-11-30',durableObjects:{RAW:{className:'ControlState',scriptName:'control'}},serviceBindings:{MIGRATION:{name:'control',entrypoint:'V2MigrationGate'},ADMIN:{name:'control',entrypoint:'V2OperationsBootstrap'},ADMISSIONS:{name:'control',entrypoint:'V2SchedulerAdmissions'},ISSUER:{name:'control',entrypoint:'V2IssuerAdmissions'},VAULT:{name:'control',entrypoint:'V2VaultAdmissions'},PROOF:{name:'control',entrypoint:'V2SchedulerProof'},RESTORE:{name:'control',entrypoint:'V2OperationsRestore'}}}
   ]}));
   const call = async (binding,method,input) => {const worker=await mf.getWorker('client'); const res=await worker.fetch('http://localhost/',{method:'POST',body:JSON.stringify({binding,method,input})}); return {status:res.status,body:await res.json()};};
   try {
@@ -41,8 +41,16 @@ test('real v2 Operations migration lease is private, durable and non-activating'
       assert.equal(forbidden.status,409,method);
       assert.match(forbidden.body.error,/not a function|does not implement|not implemented|not found|not exist/i,method);
     }
+    // The owning raw Durable Object has no hidden release method either. An
+    // invented proof or a wrong-scope Worker binding cannot unlock admissions.
+    for (const method of ['releaseMigration','consumeMigrationRelease','activate','resume','release']) {
+      const forbidden=await call('RAW',method,{...lease,evidenceDigest,topologyVerified:true,revocationVerified:true});
+      assert.equal(forbidden.status,409,method);
+      assert.match(forbidden.body.error,/not a function|does not implement|not implemented|not found|not exist/i,method);
+    }
     assert.equal((await call('MIGRATION','assertEvidence',{...lease,evidenceDigest})).status,200);
     assert.equal((await call('ISSUER','begin',{id:'issuer-race',kind:'issuer-v2-dispatch',capability:'cap:v1:'+'9'.repeat(64)})).status,409);
+    assert.equal((await call('VAULT','begin',{id:'vault-race',kind:'vault-v2-mutation',capability:'cap:v1:'+'8'.repeat(64)})).status,409);
     assert.equal((await call('MIGRATION','acquire',{id:'different',capability,contextDigest})).status,409);
     const status=await call('RESTORE','status',{}); assert.equal(status.body.value.maintenance,true); assert.equal(status.body.value.restoreLease,null);
   } finally { await mf.dispose(); }
