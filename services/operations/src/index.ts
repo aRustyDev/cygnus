@@ -1185,6 +1185,24 @@ export class OperationsState extends DurableObject<Env> {
     return { id: row.id, epoch: row.epoch, reason: row.reason, operator: row.operator, createdAt: row.created_at, state: row.state, preserved: count, outstanding: this.status().outstanding };
   }
 
+  async retiredMigrationObservation(input:{id:string}):Promise<{bookmark:string;epoch:number;maintenance:true;outstanding:number;snapshot:string;retirementArchive:string}> {
+    if (!input || typeof input.id!=='string' || !/^[0-9a-f-]{36}$/i.test(input.id)) throw new Error('conflict: retired migration source unavailable');
+    const capture=()=>{
+      const state=this.status(), retirement=this.retirementStatus();
+      if (!retirement || retirement.id!==input.id || retirement.state!=='archived' || !state.maintenance || state.epoch!==retirement.epoch) throw new Error('conflict: retired migration source unavailable');
+      const snapshot=JSON.stringify(['cygnus.v1-ledger-inventory.v1',captureMigrationRows(this.ctx.storage.sql,operationsMigrationSchema)]);
+      if (new TextEncoder().encode(snapshot).byteLength>2_000_000) throw new Error('conflict: retired migration source unavailable');
+      return {epoch:state.epoch,maintenance:true as const,outstanding:state.outstanding,snapshot};
+    };
+    const before=capture(),bookmark=await this.currentBookmark();
+    if (!bookmark || bookmark.length>1024) throw new Error('conflict: retired migration source unavailable');
+    const object=await this.env.OPERATIONS_ARCHIVE.get(`retirements/${encodeURIComponent(input.id)}.json`);
+    if (!object || !Number.isSafeInteger(object.size) || object.size<1 || object.size>100_000) throw new Error('conflict: retired migration archive unavailable');
+    const retirementArchive=await object.text();
+    if (new TextEncoder().encode(retirementArchive).byteLength!==object.size || await this.currentBookmark()!==bookmark || JSON.stringify(capture())!==JSON.stringify(before)) throw new Error('conflict: retired migration source changed');
+    return {bookmark,...before,retirementArchive};
+  }
+
   async retire(input: { id: string; expectedAdmissionIds: string[]; reason: string; operator: string; requestId: string; confirm: boolean }): Promise<ReturnType<OperationsState['retirementStatus']>> {
     if (!/^[0-9a-f-]{36}$/i.test(input.id) || input.confirm !== true || !Array.isArray(input.expectedAdmissionIds) || input.expectedAdmissionIds.length < 1 || input.expectedAdmissionIds.length > 100 || input.expectedAdmissionIds.some(id => typeof id !== 'string' || !id || id.length > 256) || new Set(input.expectedAdmissionIds).size !== input.expectedAdmissionIds.length || typeof input.reason !== 'string' || !input.reason.trim() || input.reason.length > 512 || !input.operator || input.operator.length > 512 || !input.requestId || input.requestId.length > 256) throw new Error('invalid retirement request');
     const expected = [...input.expectedAdmissionIds].sort();
@@ -1533,6 +1551,18 @@ export class OperationsMigration extends WorkerEntrypoint<Env> {
   historyPage(input: SchedulerMigrationPage) { return this.env.OPERATIONS.getByName('control').schedulerMigrationPage(input); }
   vaultLedgerSnapshot(input: { id: string; epoch: number; bookmark: string }) { return this.env.OPERATIONS.getByName('control').vaultLedgerMigrationSnapshot(input); }
   vaultLedgerArchive(input: { id: string; epoch: number; bookmark: string }) { return this.env.OPERATIONS.getByName('control').vaultLedgerMigrationArchive(input); }
+}
+
+/** Separate read-only post-retirement source for an independent witness.
+ * The response is sensitive metadata, not proof of external writer drain. */
+export class OperationsRetiredMigration extends WorkerEntrypoint<Env> {
+  async sourceIdentity() {
+    const objectId=this.env.OPERATIONS.idFromName('control').toString();
+    if (!/^[0-9a-f]{64}$/.test(objectId)) throw new Error('invalid operations source identity');
+    const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(['cygnus.v1-migration-source.v1','operations',objectId])));
+    return 'sha256:'+Array.from(new Uint8Array(digest),x=>x.toString(16).padStart(2,'0')).join('');
+  }
+  observe(input:{id:string}) { return this.env.OPERATIONS.getByName('control').retiredMigrationObservation(input); }
 }
 
 /** Vault's read-only fence proof: it cannot read inventories or alter the lease. */

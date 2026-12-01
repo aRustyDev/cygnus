@@ -1,0 +1,15 @@
+import { WorkerEntrypoint } from 'cloudflare:workers';
+import { observeRetirement } from './witness';
+import type { SignedMigrationBundle, SignerConfig } from '../../ledger-v2/src/migration-signer';
+
+type Env={SOURCE:{sourceIdentity():Promise<string>;observe(input:{id:string}):Promise<{bookmark:string;epoch:number;maintenance:true;outstanding:number;snapshot:string;retirementArchive:string}>};PRE_ANCHORS:{readAnchor(input:{migrationId:string}):Promise<string>};WITNESS_JOURNAL:R2Bucket;
+ MIGRATION_NAMES:string;SOURCE_LEASE_ID:string;SOURCE_LEASE_EPOCH:string;TARGET_LEASE_ID:string;TARGET_LEASE_EPOCH:string;PRE_PUBLIC_KEY:string;WITNESS_PUBLIC_KEY:string;WITNESS_PRIVATE_KEY:string;WITNESS_COMMIT_KEY:string};
+function epoch(value:string):number {if(typeof value!=='string'||!/^[1-9][0-9]{0,15}$/.test(value)||!Number.isSafeInteger(Number(value)))throw new Error('retirement witness unavailable');return Number(value);}
+/** Private read-only observation. It has no activation, import, or release method. */
+export class RetirementWitness extends WorkerEntrypoint<Env> {
+ observe(input:{retirementId:string;bundle:SignedMigrationBundle}) {
+   let names:SignerConfig['names'];try{names=JSON.parse(this.env.MIGRATION_NAMES);}catch{throw new Error('retirement witness unavailable');}
+   return observeRetirement(input,this.env.SOURCE,this.env.PRE_ANCHORS,this.env.WITNESS_JOURNAL,{expected:{names,sourceLease:{id:this.env.SOURCE_LEASE_ID,epoch:epoch(this.env.SOURCE_LEASE_EPOCH)},targetLeaseId:this.env.TARGET_LEASE_ID,targetLeaseEpoch:epoch(this.env.TARGET_LEASE_EPOCH)},prePublicKey:this.env.PRE_PUBLIC_KEY,publicKey:this.env.WITNESS_PUBLIC_KEY,privateKey:this.env.WITNESS_PRIVATE_KEY,commitKey:this.env.WITNESS_COMMIT_KEY});
+ }
+}
+export default {fetch():Response{return new Response(null,{status:404});}};

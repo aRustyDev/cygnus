@@ -2,7 +2,7 @@ import { bindings, defineConfig, exports } from 'cf/config';
 // Placeholder-only. Independently administer this Worker and its anchor bucket.
 export default defineConfig({ worker: {
   name: 'cygnus-v2-migration-signer-unconfigured', entrypoint: './src/index.ts', compatibilityDate: '2026-11-30', workersDev: false, previewUrls: false,
-  exports: { SignerState: exports.durableObject({ storage: 'sqlite' }), V2SignerCapture: exports.worker() },
+  exports: { SignerState: exports.durableObject({ storage: 'sqlite' }), V2SignerCapture: exports.worker(), V2SignerAnchorRead: exports.worker() },
   env: {
     SIGNER: bindings.durableObject({ worker: 'cygnus-v2-migration-signer-unconfigured', exportName: 'SignerState' }),
     SOURCE_OPS: bindings.worker({ worker: 'cygnus-v1-source-ops-unconfigured', exportName: 'OperationsMigration' }),

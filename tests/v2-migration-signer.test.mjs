@@ -17,7 +17,7 @@ const integrityUrl=url(compile(await loadText('../services/shared/integrity.ts')
 globalThis.MigrationDOBase=class{constructor(ctx,env){this.ctx=ctx;this.env=env;}};
 const replaceWorkers=source=>source.replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';",'const DurableObject=globalThis.MigrationDOBase;const WorkerEntrypoint=globalThis.MigrationDOBase;');
 const opsJs=compile(replaceWorkers((await loadText('../services/operations/src/index.ts')).replace("'../../shared/migration-inventory-schema'",`'${schemaUrl}'`)));
-const {OperationsState,OperationsMigration}=await import(url(opsJs));
+const {OperationsState,OperationsMigration,OperationsRetiredMigration}=await import(url(opsJs));
 const kvJs=compile(replaceWorkers((await loadText('../services/kv/src/index.ts')).replace("'../../shared/integrity'",`'${integrityUrl}'`).replace("'../../shared/v2-source-manifest'",JSON.stringify(new URL('../services/shared/v2-source-manifest.ts',import.meta.url).href)).replace("'../../shared/migration-inventory-schema'",`'${schemaUrl}'`)));
 const {Vault,default:KV,VaultMigrationSource}=await import(url(kvJs));
 const keyPair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
@@ -26,7 +26,7 @@ const publicKey=Buffer.from(await crypto.subtle.exportKey('spki',keyPair.publicK
 const objectIdentity=(kind,value)=>'sha256:'+createHash('sha256').update(JSON.stringify(['cygnus.v1-migration-source.v1',kind,value])).digest('hex');
 const names={migrationId:'migration',sourceOpsNamespace:objectIdentity('operations','1'.repeat(64)),sourceVaultNamespace:objectIdentity('vault','2'.repeat(64)),targetLedgerNamespace:'sha256:'+'3'.repeat(64),targetVaultNamespace:'sha256:'+'4'.repeat(64)};
 function storage(bookmark){const db=new DatabaseSync(':memory:');let alarm=null;return {db,async getCurrentBookmark(){return bookmark;},async getAlarm(){return alarm;},async setAlarm(x){alarm=x;},sql:{exec(query,...args){const s=db.prepare(query),rows=s.columns().length?s.all(...args):(s.run(...args),[]);return {toArray:()=>rows,one:()=>{if(rows.length!==1)throw Error('not one');return rows[0];}};}},transactionSync(f){db.exec('BEGIN');try{const r=f();db.exec('COMMIT');return r;}catch(e){db.exec('ROLLBACK');throw e;}}};}
-function archive(){const map=new Map();return {map,async put(k,v){if(map.has(k))return null;map.set(k,v);return {};},async get(k){const v=map.get(k);return v===undefined?null:{size:Buffer.byteLength(v),text:async()=>v};},async head(k){return map.has(k)?{}:null;},async list({prefix,limit}){const keys=[...map.keys()].filter(k=>k.startsWith(prefix)).sort();return {objects:keys.slice(0,limit).map(key=>({key,size:Buffer.byteLength(map.get(key))})),truncated:keys.length>limit};}};}
+function archive(){const map=new Map();return {map,async put(k,v){if(map.has(k))return null;map.set(k,v);return {};},async get(k){const v=map.get(k);return v===undefined?null:{size:Buffer.byteLength(v),text:async()=>v};},async readAnchor({migrationId}){const value=map.get(`v2-migration-anchors/${encodeURIComponent(migrationId)}.json`);if(value===undefined)throw Error('unavailable');return value;},async head(k){return map.has(k)?{}:null;},async list({prefix,limit}){const keys=[...map.keys()].filter(k=>k.startsWith(prefix)).sort();return {objects:keys.slice(0,limit).map(key=>({key,size:Buffer.byteLength(map.get(key))})),truncated:keys.length>limit};}};}
 async function fixture(){
  const opStore=storage('ops-bookmark'),vaultStore=storage('vault-bookmark'),archiveBucket=archive();
  const state=new OperationsState({storage:opStore,blockConcurrencyWhile:fn=>fn()},{OPERATIONS_ARCHIVE:archiveBucket});
@@ -127,6 +127,80 @@ test('configured source identity must match the actual bound Durable Object',asy
  const f=await fixture(),badNames={...names,sourceOpsNamespace:'sha256:'+'9'.repeat(64)};
  const signer=new V2MigrationSigner(f.operationsMigration,f.vaultSource,{async assertMigration(){}},archive(),{...f.config,names:badNames});
  await assert.rejects(signer.capture(),/source identity differs/);
+});
+test('independent retirement witness compares exact real v1 state and preserves unresolved admission',async()=>{
+ const witnessJs=compile((await loadText('../services/v2-retirement-witness/src/witness.ts')).replace("'../../ledger-v2/src/migration-signer'",`'${url(signerJs)}'`).replace("'../../shared/migration-inventory-schema'",`'${schemaUrl}'`));
+ const {observeRetirement}=await import(url(witnessJs)),f=await fixture(),bundle=await f.signer.capture(),retirementId='11111111-1111-4111-8111-111111111111';
+ const postSource=new OperationsRetiredMigration({}, {OPERATIONS:{getByName:()=>f.state,idFromName:()=>({toString:()=> '1'.repeat(64)})}});
+ const anchorWorkerJs=compile((await loadText('../services/v2-migration-signer/src/index.ts')).replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';",'const DurableObject=globalThis.MigrationDOBase;const WorkerEntrypoint=globalThis.MigrationDOBase;').replace("'../../ledger-v2/src/migration-signer'",`'${url(signerJs)}'`));
+ const {V2SignerAnchorRead}=await import(url(anchorWorkerJs)),anchorReader=new V2SignerAnchorRead({}, {SIGNER_ARCHIVE:f.anchorArchive,MIGRATION_NAMES:JSON.stringify(names)});
+ assert.equal(await anchorReader.readAnchor({migrationId:names.migrationId}),f.anchorArchive.map.get('v2-migration-anchors/migration.json'));
+ await assert.rejects(anchorReader.readAnchor({migrationId:'different'}));assert.equal(anchorReader.put,undefined);
+ const witnessKeys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+ const config={expected:f.expected,prePublicKey:publicKey,publicKey:Buffer.from(await crypto.subtle.exportKey('spki',witnessKeys.publicKey)).toString('base64'),privateKey:Buffer.from(await crypto.subtle.exportKey('pkcs8',witnessKeys.privateKey)).toString('base64'),commitKey:Buffer.alloc(32,21).toString('base64')};
+ const journal=archive(),input={retirementId,bundle};
+ await assert.rejects(observeRetirement(input,postSource,f.anchorArchive,journal,config));
+ await f.state.retire({id:retirementId,expectedAdmissionIds:[f.config.sourceLease.id],reason:'migration',operator:'operator',requestId:'request',confirm:true});
+ const put=journal.put;journal.put=async(...args)=>{await put(...args);throw Error('lost acknowledgement');};
+ const result=await observeRetirement(input,postSource,f.anchorArchive,journal,config);
+ assert.deepEqual(result,{observed:true,unresolvedAdmissions:1,topologyVerified:false,quiescenceVerified:false,externalWriterFenceVerified:false,credentialFenceVerified:false,currentSourceVerified:false,restoreAuthorized:false,importAuthorized:false,activationAuthorized:false});
+ assert.deepEqual(await observeRetirement(input,postSource,f.anchorArchive,journal,config),result);
+ const retired=f.state.retirementStatus();assert.equal(retired.preserved,1);assert.equal(retired.outstanding,1);
+ await assert.rejects(f.operationsMigration.sourceState(f.config.sourceLease),/retired/);
+ const changed={sourceIdentity:()=>postSource.sourceIdentity(),async observe(x){const value=await postSource.observe(x);const data=JSON.parse(value.snapshot);data[1].find(([name])=>name==='admissions')[1].find(x=>x.id==='source-migration').completed=1;value.snapshot=JSON.stringify(data);return value;}};
+ await assert.rejects(observeRetirement(input,changed,f.anchorArchive,journal,config));
+ for(const alter of [
+   value=>{value.epoch++;},
+   value=>{value.retirementArchive+=' ';},
+   value=>{const data=JSON.parse(value.snapshot);data[1].find(([name])=>name==='retirement_admissions')[1][0].kind='issuer';value.snapshot=JSON.stringify(data);},
+   value=>{const data=JSON.parse(value.snapshot);data[1].find(([name])=>name==='vault_publications')[1][0].item_id='other';value.snapshot=JSON.stringify(data);},
+ ]) {
+   const bad={sourceIdentity:()=>postSource.sourceIdentity(),async observe(x){const value=await postSource.observe(x);alter(value);return value;}},empty=archive();
+   await assert.rejects(observeRetirement(input,bad,f.anchorArchive,empty,config));assert.equal(empty.map.size,0);
+ }
+ const noAnchor=archive();await assert.rejects(observeRetirement(input,postSource,noAnchor,archive(),config));
+ const wrongBundle={...bundle,signature:'ecdsa-p256-sha256:'+'0'.repeat(128)};
+ await assert.rejects(observeRetirement({retirementId,bundle:wrongBundle},postSource,f.anchorArchive,archive(),config));
+ await assert.rejects(observeRetirement(input,postSource,f.anchorArchive,journal,{...config,publicKey}));
+ const spki=Buffer.from(publicKey,'base64');const compressed=Buffer.concat([Buffer.from('3039301306072a8648ce3d020106082a8648ce3d030107032200','hex'),Buffer.from([2+(spki.at(-1)&1)]),spki.subarray(-64,-32)]).toString('base64');
+ await assert.rejects(observeRetirement(input,postSource,f.anchorArchive,archive(),{...config,publicKey:compressed,privateKey}));
+ let count=0;const disappear={sourceIdentity:()=>postSource.sourceIdentity(),async observe(x){const value=await postSource.observe(x);if(++count===3)f.anchorArchive.map.clear();return value;}};
+ const fresh=archive();await assert.rejects(observeRetirement(input,disappear,f.anchorArchive,fresh,config));assert.equal(fresh.map.size,1);
+ assert.equal(journal.map.size,1);
+});
+test('workerd retirement witness uses private RPC and retained journals',async()=>{
+ const {Miniflare,convertV4MiniflareOptions}=await import('miniflare'),{mkdtemp,rm}=await import('node:fs/promises'),{tmpdir}=await import('node:os'),{join}=await import('node:path');
+ const f=await fixture(),bundle=await f.signer.capture(),retirementId='11111111-1111-4111-8111-111111111111';
+ await f.state.retire({id:retirementId,expectedAdmissionIds:[f.config.sourceLease.id],reason:'migration',operator:'operator',requestId:'request',confirm:true});
+ const source=new OperationsRetiredMigration({}, {OPERATIONS:{getByName:()=>f.state,idFromName:()=>({toString:()=> '1'.repeat(64)})}}),observation=await source.observe({id:retirementId});
+ const keys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+ const witnessPublic=Buffer.from(await crypto.subtle.exportKey('spki',keys.publicKey)).toString('base64'),witnessPrivate=Buffer.from(await crypto.subtle.exportKey('pkcs8',keys.privateKey)).toString('base64');
+ const module=async(path,replacements=[])=>{let content=await loadText(path);for(const [a,b] of replacements)content=content.replace(a,b);return compile(content);};
+ const modules=[
+  {type:'ESModule',path:'services/v2-retirement-witness/src/index.js',contents:await module('../services/v2-retirement-witness/src/index.ts',[["'./witness'","'./witness.js'"]])},
+  {type:'ESModule',path:'services/v2-retirement-witness/src/witness.js',contents:await module('../services/v2-retirement-witness/src/witness.ts',[["'../../ledger-v2/src/migration-signer'","'../../ledger-v2/src/migration-signer.js'"],["'../../shared/migration-inventory-schema'","'../../shared/migration-inventory-schema.js'"]])},
+  {type:'ESModule',path:'services/ledger-v2/src/migration-signer.js',contents:await module('../services/ledger-v2/src/migration-signer.ts',[["'./reconcile-source'","'./reconcile-source.js'"],["'../../shared/v2-migration-rpc'","'../../shared/v2-migration-rpc.js'"]])},
+  {type:'ESModule',path:'services/ledger-v2/src/reconcile-source.js',contents:await module('../services/ledger-v2/src/reconcile-source.ts',[["'../../shared/migration-inventory-schema'","'../../shared/migration-inventory-schema.js'"]])},
+  {type:'ESModule',path:'services/shared/migration-inventory-schema.js',contents:await module('../services/shared/migration-inventory-schema.ts')},
+  {type:'ESModule',path:'services/shared/v2-migration-rpc.js',contents:await module('../services/shared/v2-migration-rpc.ts')},
+ ];
+ const signerModules=[{type:'ESModule',path:'services/v2-migration-signer/src/index.js',contents:await module('../services/v2-migration-signer/src/index.ts',[["'../../ledger-v2/src/migration-signer'","'../../ledger-v2/src/migration-signer.js'"]])},...modules.slice(2)];
+ const directory=await mkdtemp(join(tmpdir(),'cygnus-retirement-rpc-'));let mf;
+ try{
+  mf=new Miniflare(convertV4MiniflareOptions({r2Persist:join(directory,'r2'),workers:[
+   {name:'source',compatibilityDate:'2026-11-30',modules:true,script:`import {WorkerEntrypoint} from 'cloudflare:workers';export class Source extends WorkerEntrypoint {sourceIdentity(){return this.env.ID;} observe(){return JSON.parse(this.env.OBS);}} export default {fetch(){return new Response(null,{status:404})}};`,bindings:{ID:names.sourceOpsNamespace,OBS:JSON.stringify(observation)}},
+   {name:'signer',compatibilityDate:'2026-11-30',modules:signerModules,r2Buckets:{SIGNER_ARCHIVE:'pre'},bindings:{MIGRATION_NAMES:JSON.stringify(names)}},
+   {name:'witness',compatibilityDate:'2026-11-30',modules,r2Buckets:{WITNESS_JOURNAL:'journal'},serviceBindings:{SOURCE:{name:'source',entrypoint:'Source'},PRE_ANCHORS:{name:'signer',entrypoint:'V2SignerAnchorRead'}},bindings:{MIGRATION_NAMES:JSON.stringify(names),SOURCE_LEASE_ID:f.expected.sourceLease.id,SOURCE_LEASE_EPOCH:String(f.expected.sourceLease.epoch),TARGET_LEASE_ID:f.expected.targetLeaseId,TARGET_LEASE_EPOCH:String(f.expected.targetLeaseEpoch),PRE_PUBLIC_KEY:publicKey,WITNESS_PUBLIC_KEY:witnessPublic,WITNESS_PRIVATE_KEY:witnessPrivate,WITNESS_COMMIT_KEY:Buffer.alloc(32,22).toString('base64')}},
+   {name:'client',compatibilityDate:'2026-11-30',modules:true,script:`export default {async fetch(req,env){try{const x=await req.json();return Response.json({ok:true,result:x.method?await env.PRE[x.method](x.input):await env.WITNESS.observe(x)});}catch(e){return Response.json({ok:false,error:String(e)});}}};`,serviceBindings:{WITNESS:{name:'witness',entrypoint:'RetirementWitness'},PRE:{name:'signer',entrypoint:'V2SignerAnchorRead'}}},
+  ]}));
+  const pre=await mf.getR2Bucket('SIGNER_ARCHIVE','signer');await pre.put('v2-migration-anchors/migration.json',f.anchorArchive.map.get('v2-migration-anchors/migration.json'));
+  const client=await mf.getWorker('client'),call=async()=>await (await client.fetch('http://local/',{method:'POST',body:JSON.stringify({retirementId,bundle})})).json();
+  const first=await call();assert.equal(first.ok,true,first.error);assert.equal(first.result.quiescenceVerified,false);assert.equal(first.result.importAuthorized,false);
+  for(const request of [{method:'readAnchor',input:{migrationId:'other'}},{method:'put',input:{}},{method:'delete',input:{}}]) {const response=await (await client.fetch('http://local/',{method:'POST',body:JSON.stringify(request)})).json();assert.equal(response.ok,false);}
+  const journal=await mf.getR2Bucket('WITNESS_JOURNAL','witness');const retained=await journal.get('v2-retirement-witness/migration.json');assert.ok(retained);
+  assert.deepEqual(await call(),first);await retained.text();
+  await pre.delete('v2-migration-anchors/migration.json');assert.equal((await call()).ok,false);
+ }finally{if(mf)await mf.dispose();await rm(directory,{recursive:true,force:true});}
 });
 test('source captures reject extra plaintext or generated columns without returning their values',async()=>{
  for (const source of ['vault','operations','generated']) {

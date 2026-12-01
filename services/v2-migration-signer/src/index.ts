@@ -70,4 +70,14 @@ export class SignerState extends DurableObject<Env> {
 export class V2SignerCapture extends WorkerEntrypoint<Env> {
   capture(lease: Lease) { return this.env.SIGNER.getByName('default').capture(lease); }
 }
+/** Read only the configured migration anchor; no bucket mutation methods. */
+export class V2SignerAnchorRead extends WorkerEntrypoint<Env> {
+  async readAnchor(input:{migrationId:string}):Promise<string> {
+    let names:SignerConfig['names'];try{names=JSON.parse(this.env.MIGRATION_NAMES);}catch{return fail();}
+    if (!input || typeof input.migrationId!=='string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(input.migrationId) || names?.migrationId!==input.migrationId) fail();
+    const object=await this.env.SIGNER_ARCHIVE.get(`v2-migration-anchors/${encodeURIComponent(input.migrationId)}.json`);
+    if (!object || !Number.isSafeInteger(object.size) || object.size<1 || object.size>8192) fail();
+    const value=await object.text();if(new TextEncoder().encode(value).byteLength!==object.size)fail();return value;
+  }
+}
 export default { fetch(): Response { return new Response('Not Found', { status: 404 }); } };
