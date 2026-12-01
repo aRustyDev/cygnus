@@ -9,7 +9,7 @@ export default defineConfig({ worker: {
   env: { GATE: bindings.durableObject({ worker: 'cygnus-issuer-gate', exportName: 'IssuanceGate' }),
     PROVIDER: bindings.worker({ worker: 'cygnus-v2-issuer-placeholder' }),
     PROVIDER_V2: bindings.worker({ worker: 'cygnus-v2-issuer-unconfigured', exportName: 'V2Issuer' }),
-    V2_ISSUER_PROOF: bindings.worker({ worker: 'cygnus-v2-control-unconfigured', exportName: 'V2IssuerProof' }), ISSUER_GENERATION: bindings.text('0'), ISSUER_GATE_PROOF_KEY: bindings.secret(),
+    V2_ISSUER_PROOF: bindings.worker({ worker: 'cygnus-v2-control-unconfigured', exportName: 'V2IssuerProof' }), ISSUER_GENERATION: bindings.text('0'), ISSUER_GATE_PROOF_KEY: bindings.secret(), ISSUER_DISPATCH_JOURNAL: bindings.r2({name:'cygnus-v2-issuer-dispatch-unconfigured'}), ISSUER_TARGET_FENCE_KEY:bindings.secret(), ISSUER_TARGET_JOURNAL:bindings.r2({name:'cygnus-v2-issuer-target-unconfigured'}),
     RESTORE_TARGET_NAMESPACE: bindings.text(''), RESTORE_HISTORY_KEY_ID: bindings.text(''), RESTORE_HISTORY_PUBLIC_KEY: bindings.text(''),
     RESTORE_CONSUMER_KEY_ID: bindings.text(''), RESTORE_CONSUMER_PUBLIC_KEY: bindings.text('') },
 } });

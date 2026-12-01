@@ -22,6 +22,9 @@ interface Env {
   V2_ISSUER_PROOF: { assertEpoch(input: IssuerAdmission): Promise<void> };
   ISSUER_GENERATION: string;
   ISSUER_GATE_PROOF_KEY: string;
+  ISSUER_DISPATCH_JOURNAL: R2Bucket;
+  ISSUER_TARGET_JOURNAL: R2Bucket;
+  ISSUER_TARGET_FENCE_KEY: string;
   RESTORE_TARGET_NAMESPACE: string;
   RESTORE_HISTORY_KEY_ID: string;
   RESTORE_HISTORY_PUBLIC_KEY: string;
@@ -428,7 +431,7 @@ const gateProofDomain='cygnus.issuer-gate.provider-proof.v1';
 const proofTag=/^hmac-sha256:v2:[0-9a-f]{64}$/;
 function proofFields(issuance:Issuance,admission:IssuerAdmission,gate:Admission):unknown[] {
   if(!issuance || typeof issuance!=='object' || Array.isArray(issuance) || !uuid(issuance.jobId) || !admission || Object.keys(admission).sort().join(',')!=='capability,epoch,id,kind' || admission.kind!=='issuer-v2-dispatch' || admission.id!==`issuer:${issuance.jobId}` || !integer(admission.epoch) || admission.epoch<1 || typeof admission.capability!=='string' || !/^cap:v1:[0-9a-f]{64}$/.test(admission.capability) || !gate || Object.keys(gate).sort().join(',')!=='epoch,generation,jobId' || gate.jobId!==issuance.jobId.toLowerCase() || !integer(gate.generation) || gate.generation<1 || !integer(gate.epoch) || gate.epoch<1) throw new Error('invalid issuer gate proof');
-  if(typeof issuance.path!=='string'||!issuance.path||issuance.path.length>512||!Number.isSafeInteger(issuance.version)||issuance.version<1||typeof issuance.accountId!=='string'||!/^[0-9a-f]{32}$/i.test(issuance.accountId)||typeof issuance.serviceTokenId!=='string'||!/^[0-9a-f-]{36}$/i.test(issuance.serviceTokenId)||typeof issuance.probeUrl!=='string'||issuance.probeUrl.length>2048||!Number.isSafeInteger(issuance.previousExpiresAt)||!Number.isSafeInteger(issuance.refreshSeconds)||issuance.refreshSeconds<1) throw new Error('invalid issuer gate proof');
+  if(typeof issuance.path!=='string'||!issuance.path||issuance.path.length>512||!Number.isSafeInteger(issuance.version)||issuance.version<1||typeof issuance.accountId!=='string'||!/^[0-9a-f]{32}$/i.test(issuance.accountId)||!uuid(issuance.serviceTokenId)||typeof issuance.probeUrl!=='string'||issuance.probeUrl.length>2048||!Number.isSafeInteger(issuance.previousExpiresAt)||!Number.isSafeInteger(issuance.refreshSeconds)||issuance.refreshSeconds<1) throw new Error('invalid issuer gate proof');
   try {const url=new URL(issuance.probeUrl);if(url.protocol!=='https:'||url.username||url.password||url.port) throw new Error();}catch{throw new Error('invalid issuer gate proof');}
   if(!Number.isFinite(new Date(issuance.previousExpiresAt).getTime()))throw new Error('invalid issuer gate proof');
   const payload=JSON.stringify(issuance);if(typeof payload!=='string'||new TextEncoder().encode(payload).length>32768) throw new Error('invalid issuer gate proof');
@@ -449,7 +452,31 @@ export class IssuerGateProof extends WorkerEntrypoint<Env> {
     if(!await crypto.subtle.verify('HMAC',key,signature,new TextEncoder().encode(JSON.stringify(fields))))throw new Error('invalid issuer gate proof');return proof.gate;
   }
   async assert(input:{issuance:Issuance;admission:IssuerAdmission;gateProof:GateProof}):Promise<void>{const gate=await this.#verify(input);await this.env.GATE.getByName('issuance').assertAdmission(gate);}
-  async consume(input:{issuance:Issuance;admission:IssuerAdmission;gateProof:GateProof}):Promise<void>{const gate=await this.#verify(input);await this.env.GATE.getByName('issuance').consume(gate);}
+  async consume(input:{issuance:Issuance;admission:IssuerAdmission;gateProof:GateProof}):Promise<void>{
+    // The caller may lose this RPC at any point. Never turn an existing record
+    // into permission to dispatch; only the single successful create may proceed.
+    const captured=structuredClone(input),gate=await this.#verify(captured),owner=this.env.GATE.getByName('issuance');
+    if(this.env.ISSUER_TARGET_FENCE_KEY===this.env.ISSUER_GATE_PROOF_KEY)throw new Error('conflict: issuer target fence key must be distinct');
+    const targetKey=await proofKey(this.env.ISSUER_TARGET_FENCE_KEY,['sign']);
+    const targetBytes=await crypto.subtle.sign('HMAC',targetKey,new TextEncoder().encode(JSON.stringify(['cygnus.issuer-gate.target-key.v1',captured.issuance.accountId.toLowerCase(),captured.issuance.serviceTokenId.toLowerCase()])));
+    const targetId=Array.from(new Uint8Array(targetBytes),x=>x.toString(16).padStart(2,'0')).join('');
+    await owner.assertAdmission(gate);
+    const targetBody=JSON.stringify(['cygnus.issuer-gate.target-claim.v1',targetId,gate.jobId,gate.generation,gate.epoch,captured.gateProof.signature]);
+    let targetCreated:R2Object | null;
+    try {targetCreated=await this.env.ISSUER_TARGET_JOURNAL.put(`v2-issuer-target/${targetId}.json`,targetBody,{onlyIf:new Headers({'If-None-Match':'*'})});}
+    catch {throw new Error('conflict: issuer target journal outcome unknown');}
+    if(!targetCreated)throw new Error('conflict: issuer target requires reconciliation');
+    const body=JSON.stringify(['cygnus.issuer-gate.dispatch.v1',gate.jobId,gate.generation,gate.epoch,captured.gateProof.signature]);
+    const key=`v2-issuer-dispatch/${gate.jobId}.json`;
+    let created:R2Object | null;
+    try {created=await this.env.ISSUER_DISPATCH_JOURNAL.put(key,body,{onlyIf:new Headers({'If-None-Match':'*'})});}
+    catch {throw new Error('conflict: issuer dispatch journal outcome unknown');}
+    if(!created)throw new Error('conflict: issuer dispatch already recorded');
+    // If pause, crash, rollback or a lost acknowledgement intervenes here,
+    // the permanent record prevents issuing a second permit.
+    await owner.consume(gate);
+  }
+
 }
 
 /** Dedicated v2 facade: only the dispatch Worker receives this binding. */
@@ -461,6 +488,8 @@ export class GuardedIssuerV2 extends WorkerEntrypoint<Env> {
     const generation = Number(this.env.ISSUER_GENERATION);
     if (!Number.isSafeInteger(generation)) throw new Error('invalid issuer gate generation');
     await proofKey(this.env.ISSUER_GATE_PROOF_KEY,['sign']);
+    await proofKey(this.env.ISSUER_TARGET_FENCE_KEY,['sign']);
+    if(this.env.ISSUER_TARGET_FENCE_KEY===this.env.ISSUER_GATE_PROOF_KEY)throw new Error('conflict: issuer target fence key must be distinct');
     proofFields(input.issuance,input.admission,{jobId:input.issuance.jobId.toLowerCase(),generation,epoch:1});
     const graceDeadline=Date.now()+(input.issuance.refreshSeconds+30)*1000;
     if(!Number.isSafeInteger(graceDeadline)||input.issuance.previousExpiresAt<=graceDeadline)throw new Error('invalid issuer gate proof');
