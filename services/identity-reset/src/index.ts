@@ -5,14 +5,16 @@ type Admission={id:string;kind:string;capability:string;epoch:number};
 type Input={id:string;action:'login'|'lookup'|'revoke';role?:string;jwt?:string;token?:string};
 interface Env {
  REQUESTS:DurableObjectNamespace<IdentityResetRequests>; INTENTS:R2Bucket; INTENT_KEY:string; RESET_ENABLED:string; RESET_DENIAL_KEY:string;
+ LIFECYCLE:{keyId():Promise<string>};
  GATE:{runningEpoch():Promise<{epoch:number}>;begin(input:{id:string;kind:string;capability:string;expectedEpoch:number}):Promise<Admission>;assertEpoch(input:Admission):Promise<void>;finish(input:Admission):Promise<void>;reconcile(input:{id:string;kind:string;capability:string}):Promise<unknown>};
- BACKEND:{loginGated(role:string,jwt:string,requestId:string,admission:Admission):Promise<{outcome:'issued';auth:{client_token:string;lease_duration:number;renewable:boolean;policies:string[];metadata:{role:string;subject:string}}}|{outcome:'denied';proof:string}>;lookupGated(token:string,admission:Admission):Promise<Identity|null>;revokeGated(token:string,requestId:string,admission:Admission):Promise<boolean>};
+ BACKEND:{checkConfiguration():Promise<string>;loginGated(role:string,jwt:string,requestId:string,admission:Admission):Promise<{outcome:'issued';auth:{client_token:string;lease_duration:number;renewable:boolean;policies:string[];metadata:{role:string;subject:string}}}|{outcome:'denied';proof:string}>;lookupGated(token:string,admission:Admission):Promise<Identity|null>;revokeGated(token:string,requestId:string,admission:Admission):Promise<boolean>};
 }
 const enc=new TextEncoder(),tokenPattern=/^cyg2\.[0-9a-f]{64}\.[0-9a-f]{64}$/;
 const kindFor=(action:string)=>`identity-reset-${action}`;
 function fail():never {throw new Error('identity reset unavailable');}
 function keyBytes(value:string):Uint8Array<ArrayBuffer>{if(typeof value!=='string'||!/^[A-Za-z0-9+/]{43}=$/.test(value))fail();let raw:string;try{raw=atob(value);}catch{return fail();}if(raw.length!==32||btoa(raw)!==value)fail();return Uint8Array.from(raw,x=>x.charCodeAt(0));}
 async function intentTag(key:string,input:Admission,action:string):Promise<string>{const k=await crypto.subtle.importKey('raw',keyBytes(key),{name:'HMAC',hash:'SHA-256'},false,['sign']);return 'hmac-sha256:v2:'+Array.from(new Uint8Array(await crypto.subtle.sign('HMAC',k,enc.encode(JSON.stringify(['cygnus.identity-reset.intent.v1',input.id,input.epoch,input.kind,input.capability,action])))),x=>x.toString(16).padStart(2,'0')).join('');}
+async function ensureLifecycleKey(env:Env):Promise<string>{const expected=await env.LIFECYCLE.keyId();if(!/^hmac-sha256:v2:[0-9a-f]{64}$/.test(expected))fail();for(const value of [env.INTENT_KEY,env.RESET_DENIAL_KEY]){const key=await crypto.subtle.importKey('raw',keyBytes(value),{name:'HMAC',hash:'SHA-256'},false,['sign']);const signed=await crypto.subtle.sign('HMAC',key,enc.encode(JSON.stringify(['cygnus.identity-reset.lifecycle-key-id.v1'])));const id='hmac-sha256:v2:'+Array.from(new Uint8Array(signed),x=>x.toString(16).padStart(2,'0')).join('');if(id===expected)fail();}return expected;}
 async function verifyDenial(env:Env,admission:Admission,proof:unknown):Promise<boolean>{if(typeof proof!=='string'||!/^hmac-sha256:v2:[0-9a-f]{64}$/.test(proof))return false;const denial=keyBytes(env.RESET_DENIAL_KEY),intent=keyBytes(env.INTENT_KEY);if(denial.every((v,i)=>v===intent[i]))return false;const key=await crypto.subtle.importKey('raw',denial,{name:'HMAC',hash:'SHA-256'},false,['verify']),tag=Uint8Array.from(proof.slice('hmac-sha256:v2:'.length).match(/../g)!,x=>parseInt(x,16));return crypto.subtle.verify('HMAC',key,tag,enc.encode(JSON.stringify(['cygnus.identity-reset.denial.v1',admission.id,admission.kind,admission.epoch,admission.capability,admission.id])));}
 const randomCapability=()=>`cap:v1:${Array.from(crypto.getRandomValues(new Uint8Array(32)),x=>x.toString(16).padStart(2,'0')).join('')}`;
 const idValid=(id:unknown):id is string=>typeof id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id);
@@ -26,7 +28,7 @@ export class IdentityResetRequests extends DurableObject<Env> {
   if(this.env.RESET_ENABLED!=='true'||this.#busy||!input||!idValid(input.id)||!['login','lookup','revoke'].includes(input.action) || (input.action==='login'?(typeof input.role!=='string'||!input.role||input.role.length>256||typeof input.jwt!=='string'||!input.jwt||input.jwt.length>16384):(typeof input.token!=='string'||!tokenPattern.test(input.token))))fail();
   this.#busy=true;
   try{
-   const sql=this.ctx.storage.sql,first=await this.env.GATE.runningEpoch();if(!first||!Number.isSafeInteger(first.epoch)||first.epoch<1)fail();
+   const expected=await ensureLifecycleKey(this.env);if(await this.env.BACKEND.checkConfiguration()!==expected)fail();const sql=this.ctx.storage.sql,first=await this.env.GATE.runningEpoch();if(!first||!Number.isSafeInteger(first.epoch)||first.epoch<1)fail();
    const admission:Admission={id:input.id,kind:kindFor(input.action),capability:randomCapability(),epoch:first.epoch};
    const tag=await intentTag(this.env.INTENT_KEY,admission,input.action);
    const body=JSON.stringify(['cygnus.identity-reset.intent.v1',input.id,input.action,admission.epoch,tag]),key=`identity-reset-intents/${input.id}.json`;

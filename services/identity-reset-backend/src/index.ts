@@ -18,7 +18,7 @@ async function issueKey(env:Env,usage:KeyUsage[]):Promise<CryptoKey>{return cryp
 function accessFields(objectId:string,admission:IdentityAdmission):unknown[]{return ['cygnus.identity-reset.access-proof.v1',objectId,admission.id,admission.kind,admission.epoch,admission.capability];}
 async function verifyAccess(env:Env,objectId:string,admission:IdentityAdmission,proof:unknown):Promise<void>{if(typeof proof!=='string'||!/^hmac-sha256:v2:[0-9a-f]{64}$/.test(proof))throw new Error('identity reset unavailable');const key=await crypto.subtle.importKey('raw',distinctKeys(env)[2],{name:'HMAC',hash:'SHA-256'},false,['verify']),tag=Uint8Array.from(proof.slice('hmac-sha256:v2:'.length).match(/../g)!,x=>parseInt(x,16));if(!await crypto.subtle.verify('HMAC',key,tag,new TextEncoder().encode(JSON.stringify(accessFields(objectId,admission)))))throw new Error('identity reset unavailable');}
 async function claim(env:Env,admission:IdentityAdmission,kind:string):Promise<void>{
- await assert(env,admission,[kind]);if(!env.RESET_CLAIMS||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(admission.id))throw new Error('identity reset unavailable');
+ await assert(env,admission,[kind]);await ensureLifecycleKey(env);if(!env.RESET_CLAIMS||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(admission.id))throw new Error('identity reset unavailable');
  const claimKey=distinctKeys(env)[3];
  const key=await crypto.subtle.importKey('raw',claimKey,{name:'HMAC',hash:'SHA-256'},false,['sign']);
  const tag=await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(JSON.stringify(['cygnus.identity-reset.dispatch.v1',admission.id,admission.kind,admission.epoch,admission.capability])));
@@ -28,19 +28,26 @@ async function claim(env:Env,admission:IdentityAdmission,kind:string):Promise<vo
  const written=await env.RESET_CLAIMS.put(`identity-reset-dispatch/${admission.id}.json`,body,{onlyIf:new Headers({'If-None-Match':'*'})});
  if(!written)throw new Error('identity reset unavailable');await assert(env,admission,[kind]);
 }
+type LifecycleRequest={objectId:string;identity:Identity;admission:IdentityAdmission;proof:string;requestId?:string};
+type Lifecycle={keyId():Promise<string>;issue(input:LifecycleRequest):Promise<void>;live(input:LifecycleRequest):Promise<boolean>;revoke(input:LifecycleRequest):Promise<void>};
+function lifecycle(env:Env):Lifecycle{const service=(env as Env & {LIFECYCLE?:Lifecycle}).LIFECYCLE;if(!service)throw new Error('identity reset unavailable');return service;}
+async function ensureLifecycleKey(env:Env):Promise<string>{const expected=await lifecycle(env).keyId();if(!/^hmac-sha256:v2:[0-9a-f]{64}$/.test(expected))throw new Error('identity reset unavailable');for(const raw of distinctKeys(env)){const key=await crypto.subtle.importKey('raw',raw,{name:'HMAC',hash:'SHA-256'},false,['sign']);const signed=await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(JSON.stringify(['cygnus.identity-reset.lifecycle-key-id.v1'])));const id='hmac-sha256:v2:'+Array.from(new Uint8Array(signed),x=>x.toString(16).padStart(2,'0')).join('');if(id===expected)throw new Error('identity reset unavailable');}return expected;}
 
 /** Every directly reachable object operation requires the same v2 admission. */
 export class TokenRecord extends BaseTokenRecord {
  constructor(ctx:DurableObjectState,env:Env){super(ctx,env,false,false);}
  override async issue(identity:Identity,requestId:string,admission?:IdentityAdmission,proof?:string):Promise<void>{
+  await ensureLifecycleKey(this.env);
   await assert(this.env,admission,['identity-reset-login'],requestId);
   if(!identity||typeof proof!=='string'||!/^hmac-sha256:v2:[0-9a-f]{64}$/.test(proof))throw new Error('identity reset unavailable');
   const key=await issueKey(this.env,['verify']),tag=Uint8Array.from(proof.slice('hmac-sha256:v2:'.length).match(/../g)!,x=>parseInt(x,16));
   if(!await crypto.subtle.verify('HMAC',key,tag,new TextEncoder().encode(JSON.stringify(issueFields(identity,this.ctx.id.toString(),requestId,admission!)))))throw new Error('identity reset unavailable');
+  await assert(this.env,admission,['identity-reset-login'],requestId);
+  await lifecycle(this.env).issue({objectId:this.ctx.id.toString(),identity,admission:admission!,proof,requestId});
   await assert(this.env,admission,['identity-reset-login'],requestId);await super.issue(identity,requestId,admission,proof);await assert(this.env,admission,['identity-reset-login'],requestId);
  }
- override async lookup(admission?:IdentityAdmission,proof?:string):Promise<Identity|null>{await assert(this.env,admission,['identity-reset-lookup','identity-reset-revoke']);await verifyAccess(this.env,this.ctx.id.toString(),admission!,proof);await assert(this.env,admission,['identity-reset-lookup','identity-reset-revoke']);const result=await super.lookup(admission,proof);await assert(this.env,admission,['identity-reset-lookup','identity-reset-revoke']);return result;}
- override async revoke(requestId:string,admission?:IdentityAdmission,proof?:string):Promise<boolean>{await assert(this.env,admission,['identity-reset-revoke'],requestId);await verifyAccess(this.env,this.ctx.id.toString(),admission!,proof);await assert(this.env,admission,['identity-reset-revoke'],requestId);const result=await super.revoke(requestId,admission,proof);await assert(this.env,admission,['identity-reset-revoke'],requestId);return result;}
+ override async lookup(admission?:IdentityAdmission,proof?:string):Promise<Identity|null>{await ensureLifecycleKey(this.env);await assert(this.env,admission,['identity-reset-lookup','identity-reset-revoke']);await verifyAccess(this.env,this.ctx.id.toString(),admission!,proof);await assert(this.env,admission,['identity-reset-lookup','identity-reset-revoke']);const result=await super.lookup(admission,proof);if(result && result.epoch!==admission!.epoch)return null;if(result && !await lifecycle(this.env).live({objectId:this.ctx.id.toString(),identity:result,admission:admission!,proof:proof!}))return null;await assert(this.env,admission,['identity-reset-lookup','identity-reset-revoke']);return result;}
+ override async revoke(requestId:string,admission?:IdentityAdmission,proof?:string):Promise<boolean>{await ensureLifecycleKey(this.env);await assert(this.env,admission,['identity-reset-revoke'],requestId);await verifyAccess(this.env,this.ctx.id.toString(),admission!,proof);await assert(this.env,admission,['identity-reset-revoke'],requestId);const prior=await super.lookup(admission,proof);if(!prior)return false;await lifecycle(this.env).revoke({objectId:this.ctx.id.toString(),identity:prior,admission:admission!,proof:proof!,requestId});await assert(this.env,admission,['identity-reset-revoke'],requestId);const result=await super.revoke(requestId,admission,proof);await assert(this.env,admission,['identity-reset-revoke'],requestId);return result;}
  // V2-gated outbox recovery is not implemented. Preserve the outbox and keep
  // activation closed rather than allowing inherited ungated mutation paths.
  override async alarm():Promise<void>{throw new Error('identity reset unavailable');}
@@ -65,6 +72,7 @@ export default class IdentityResetBackend extends IdentityWorker {
   override async verifyOperator():Promise<never>{throw new Error('identity reset unavailable');}
   override async bridgeCutoverState():Promise<never>{throw new Error('identity reset unavailable');}
   override async scheduled():Promise<never>{throw new Error('identity reset unavailable');}
+  async checkConfiguration():Promise<string>{if(this.env.RESET_ENABLED!=='true')throw new Error('identity reset unavailable');return await ensureLifecycleKey(this.env);}
   async loginGated(role:string,jwt:string,requestId:string,admission:IdentityAdmission){
    await assert(this.env,admission,['identity-reset-login'],requestId);await claim(this.env,admission,'identity-reset-login');
    try {const result=await super.login(role,jwt,requestId,admission);await assert(this.env,admission,['identity-reset-login'],requestId);return {outcome:'issued' as const,auth:result};}
