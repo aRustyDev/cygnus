@@ -1,4 +1,4 @@
-import { reconcileLegacySource } from './reconcile-source';
+import { reconcileLegacySource, validateSourceAdmissions } from './reconcile-source';
 import { assertMigrationRpcFits } from '../../shared/v2-migration-rpc';
 
 /** No Worker entrypoint is provided: activation requires a real target lease. */
@@ -83,6 +83,7 @@ export class V2MigrationSigner {
       // Parsing and cross-ledger reconciliation reject unsupported or missing
       // history rather than signing caller claims or lower high-water marks.
       const reconciled=reconcileLegacySource({operationsSnapshot,operationsArchive,vaultSnapshot:vault.snapshot});
+      validateSourceAdmissions(operationsSnapshot,sourceLease);
       const vaultTables=JSON.parse(vault.snapshot) as [string,Array<[string,unknown[]]>];
       if (reconciled.unresolvedAttempts || reconciled.quarantines || vaultTables[1].find(([name])=>name==='pending')?.[1].length) fail('unresolved source work');
       const againVault=await this.vault.capture({...vaultArgs});
@@ -134,6 +135,7 @@ export async function verifyMigrationBundle(publicKey:string,expected:{names:Nam
       typeof bundle.fields.operationsBookmark!=='string' || !bundle.fields.operationsBookmark || bundle.fields.operationsBookmark.length>1024 || typeof bundle.fields.vaultBookmark!=='string' || !bundle.fields.vaultBookmark || bundle.fields.vaultBookmark.length>1024) return false;
     if (bundle.fields.operationsDigest!==await digest(bundle.operationsSnapshot) || bundle.fields.archiveDigest!==await digest(bundle.operationsArchive) || bundle.fields.vaultDigest!==await digest(bundle.vaultSnapshot)) return false;
     const reconciled=reconcileLegacySource(bundle);
+    validateSourceAdmissions(bundle.operationsSnapshot,expected.sourceLease);
     const vaultTables=JSON.parse(bundle.vaultSnapshot) as [string,Array<[string,unknown[]]>];
     if (reconciled.unresolvedAttempts || reconciled.quarantines || vaultTables[1].find(([name])=>name==='pending')?.[1].length) return false;
     const k=await crypto.subtle.importKey('spki',bytes(publicKey),{name:'ECDSA',namedCurve:'P-256'},false,['verify']);

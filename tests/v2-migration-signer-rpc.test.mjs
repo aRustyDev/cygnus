@@ -18,7 +18,7 @@ const modules = [
 ];
 const names = { migrationId:'migration', sourceOpsNamespace:'sha256:'+'1'.repeat(64), sourceVaultNamespace:'sha256:'+'2'.repeat(64), targetLedgerNamespace:'sha256:'+'3'.repeat(64), targetVaultNamespace:'sha256:'+'4'.repeat(64) };
 const lease = { id:'target', epoch:3, capability:'cap:v1:'+'a'.repeat(64) };
-const operations = JSON.stringify(['cygnus.v1-ledger-inventory.v1', ['vault_publications','vault_deletions','issuer_attempts','quarantined_targets','bootstrap_sessions','admissions','retirement','retirement_admissions','bridge_cutovers','restore_previews','recovery_manifests'].map(name=>[name,[]])]);
+const operations = JSON.stringify(['cygnus.v1-ledger-inventory.v1', ['vault_publications','vault_deletions','issuer_attempts','quarantined_targets','bootstrap_sessions','admissions','retirement','retirement_admissions','bridge_cutovers','restore_previews','recovery_manifests'].map(name=>[name,name==='admissions'?[{id:'source',epoch:2,kind:'scheduler-history-recovery',completed:0}]:[]])]);
 const archive = JSON.stringify(['cygnus.v1-ledger-archive.v1', []]);
 const vault = JSON.stringify(['cygnus.v2-vault-state.v1', ['paths','versions','pending','audit_outbox','operations','stage_attempts','rotation_receipts','publication_outbox','deletion_outbox','quarantined_paths'].map(name=>[name,[]])]);
 const sources = `import {WorkerEntrypoint} from 'cloudflare:workers';
@@ -31,8 +31,8 @@ const keys = await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'}, 
 const privateKey = Buffer.from(await crypto.subtle.exportKey('pkcs8',keys.privateKey)).toString('base64');
 const publicKey = Buffer.from(await crypto.subtle.exportKey('spki',keys.publicKey)).toString('base64');
 const stateKey = Buffer.alloc(32,17).toString('base64');
-function options(directory, bookmark='ops-bookmark', inspect=false, signerPublicKey=publicKey, signerPrivateKey=privateKey, padCount=0) { return convertV4MiniflareOptions({ unsafeInspectDurableObjects:inspect, durableObjectsPersist:join(directory,'do'), r2Persist:join(directory,'r2'), workers:[
-  { name:'sources', compatibilityDate:'2026-11-30', modules:true, script:sources, bindings:{OPS_ID:names.sourceOpsNamespace,VAULT_ID:names.sourceVaultNamespace,OPERATIONS:operations,ARCHIVE:archive,VAULT:vault,PAD_COUNT:String(padCount),BOOKMARK:bookmark,PROOF:JSON.stringify({...lease,names}),ALT_PROOF:JSON.stringify({...lease,epoch:4,names}),SIGNER_KEY:publicKey} },
+function options(directory, bookmark='ops-bookmark', inspect=false, signerPublicKey=publicKey, signerPrivateKey=privateKey, padCount=0, operationsSnapshot=operations) { return convertV4MiniflareOptions({ unsafeInspectDurableObjects:inspect, durableObjectsPersist:join(directory,'do'), r2Persist:join(directory,'r2'), workers:[
+  { name:'sources', compatibilityDate:'2026-11-30', modules:true, script:sources, bindings:{OPS_ID:names.sourceOpsNamespace,VAULT_ID:names.sourceVaultNamespace,OPERATIONS:operationsSnapshot,ARCHIVE:archive,VAULT:vault,PAD_COUNT:String(padCount),BOOKMARK:bookmark,PROOF:JSON.stringify({...lease,names}),ALT_PROOF:JSON.stringify({...lease,epoch:4,names}),SIGNER_KEY:publicKey} },
   { name:'signer', compatibilityDate:'2026-11-30', modules, durableObjects:{SIGNER:{className:'SignerState',useSQLite:true}}, r2Buckets:{SIGNER_ARCHIVE:'signer-anchor'}, bindings:{MIGRATION_NAMES:JSON.stringify(names),SOURCE_LEASE_ID:'source',SOURCE_LEASE_EPOCH:'2',SIGNER_PRIVATE_KEY:signerPrivateKey,SIGNER_PUBLIC_KEY:signerPublicKey,SIGNER_STATE_KEY:stateKey}, serviceBindings:{SOURCE_OPS:{name:'sources',entrypoint:'Operations'},SOURCE_VAULT:{name:'sources',entrypoint:'Vault'},TARGET_PROOF:{name:'sources',entrypoint:'Proof'}} },
   { name:'client', compatibilityDate:'2026-11-30', modules:true, script:client, serviceBindings:{SIGNER:{name:'signer',entrypoint:'V2SignerCapture'}} },
 ] }); }
@@ -132,5 +132,15 @@ test('workerd signer accepts a nonempty source that fits the complete transport'
     const result=await call(mf,'capture');assert.equal(result.ok,true,result.error);
     assert.equal(JSON.parse(result.result.vaultSnapshot)[1][0][1].length,100);
     assert.ok(await (await mf.getR2Bucket('SIGNER_ARCHIVE','signer')).get('v2-migration-anchors/migration.json'));
+  } finally {await mf.dispose();await rm(directory,{recursive:true,force:true});}
+});
+
+test('workerd signer rejects inconsistent source admissions without anchoring', async () => {
+  const value=JSON.parse(operations);value[1].find(([name])=>name==='admissions')[1].push({id:'other',epoch:1,kind:'issuer',completed:0});
+  value[1].find(([name])=>name==='admissions')[1].sort((a,b)=>a.id<b.id?-1:1);
+  const directory=await mkdtemp(join(tmpdir(),'cygnus-signer-admissions-')),mf=new Miniflare(options(directory,'ops-bookmark',false,publicKey,privateKey,0,JSON.stringify(value)));
+  try {
+    const result=await call(mf,'capture');assert.equal(result.ok,false);assert.match(result.error,/source admission fence differs/);
+    assert.equal(await (await mf.getR2Bucket('SIGNER_ARCHIVE','signer')).get('v2-migration-anchors/migration.json'),null);
   } finally {await mf.dispose();await rm(directory,{recursive:true,force:true});}
 });

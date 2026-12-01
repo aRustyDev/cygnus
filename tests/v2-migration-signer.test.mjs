@@ -81,6 +81,38 @@ test('signer rejects unrecognized archive evidence and does not sign caller supp
  await assert.rejects(f.signer.capture(),/unreconciled archive evidence/);
  assert.equal(f.signer.sign,undefined);
 });
+test('the full captured admission table must agree with the source recovery lease',async()=>{
+ const changes=[
+  rows=>rows.splice(0,rows.length),
+  rows=>{rows.find(x=>x.id==='source-migration').id='other';},
+  rows=>{rows.find(x=>x.id==='source-migration').kind='issuer';},
+  rows=>{rows.find(x=>x.id==='source-migration').completed=1;},
+  rows=>rows.push({id:'other',epoch:1,kind:'issuer',completed:0}),
+  rows=>rows.push({id:'future',epoch:999,kind:'issuer',completed:1}),
+  rows=>rows.push({id:'invalid',epoch:1,kind:'issuer',completed:2}),
+  rows=>rows.push({id:'invalid',epoch:1,kind:'',completed:1}),
+ ];
+ for(const change of changes) {
+  const f=await fixture(),source=f.operationsMigration;
+  const wrapper={sourceIdentity:()=>source.sourceIdentity(),sourceState:x=>source.sourceState(x),vaultLedgerArchive:x=>source.vaultLedgerArchive(x),async vaultLedgerSnapshot(x){
+   const data=JSON.parse(await source.vaultLedgerSnapshot(x));const rows=data[1].find(([name])=>name==='admissions')[1];change(rows);rows.sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);return JSON.stringify(data);
+  }};
+  const signer=new V2MigrationSigner(wrapper,f.vaultSource,f.target,f.anchorArchive,f.config);
+  await assert.rejects(signer.capture(),/source admission/);
+  assert.equal(f.anchorArchive.map.size,0);
+ }
+});
+test('a valid signer signature cannot bypass the captured admission consistency check',async()=>{
+ const f=await fixture(),bundle=await f.signer.capture(),data=JSON.parse(bundle.operationsSnapshot);
+ data[1].find(([name])=>name==='admissions')[1].find(x=>x.id==='source-migration').completed=1;
+ bundle.operationsSnapshot=JSON.stringify(data);
+ bundle.fields.operationsDigest='sha256:'+createHash('sha256').update(bundle.operationsSnapshot).digest('hex');
+ const x=bundle.fields,n=x.names;
+ const payload=['cygnus.v2-vault-ledger-migration.v1',n.migrationId,n.sourceOpsNamespace,n.sourceVaultNamespace,n.targetLedgerNamespace,n.targetVaultNamespace,x.sourceLease.id,x.sourceLease.epoch,x.targetLeaseId,x.targetLeaseEpoch,x.operationsBookmark,x.vaultBookmark,x.operationsDigest,x.archiveDigest,x.vaultDigest];
+ const signed=await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},keyPair.privateKey,new TextEncoder().encode(JSON.stringify(payload)));
+ bundle.signature='ecdsa-p256-sha256:'+Buffer.from(signed).toString('hex');
+ assert.equal(await verifyMigrationBundle(publicKey,f.expected,bundle),false);
+});
 test('unresolved source work cannot be certified and late target-lease loss returns no bundle',async()=>{
  let f=await fixture();
  f.vaultStore.db.prepare("INSERT INTO paths VALUES ('pending',0,0)").run();

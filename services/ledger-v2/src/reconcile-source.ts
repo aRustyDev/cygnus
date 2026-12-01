@@ -46,6 +46,23 @@ function consume(map:Map<string,string>, key:string, expected:unknown, required=
 function equalVersion(row:Row, version:Row): boolean {
   return row.version===version.version && row.operation_id===version.operationId && row.item_id===version.itemId && row.digest===version.digest;
 }
+
+/** Check the complete captured admissions against the selected source lease.
+ * This authenticates neither source routing nor whether an external writer has
+ * stopped, and it does not import legacy admission IDs into the target. */
+export function validateSourceAdmissions(operationsSnapshot:string, lease:{id:string;epoch:number}):void {
+  if (!lease || !text(lease.id) || !integer(lease.epoch)) fail('invalid source admission lease');
+  const admissions=unique(rows(parseTables(operationsSnapshot,'cygnus.v1-ledger-inventory.v1'),'admissions'),'id');
+  let outstanding=0;
+  for (const admission of admissions.values()) {
+    if (!text(admission.kind) || !integer(admission.epoch) || admission.epoch>lease.epoch || ![0,1].includes(admission.completed as number)) fail('invalid source admission');
+    if (admission.completed===0) {
+      outstanding++;
+      if (admission.id!==lease.id || admission.epoch!==lease.epoch || admission.kind!=='scheduler-history-recovery') fail('source admission fence differs');
+    }
+  }
+  if (outstanding!==1) fail('source admission fence differs');
+}
 export type ReconciledSource = { operationsSnapshot:string; operationsArchive:string; vaultSnapshot:string; unresolvedAttempts:number; quarantines:number };
 /** Validates known formats only; preserve all input bytes as independent evidence. */
 export function reconcileLegacySource(input:{operationsSnapshot:string;operationsArchive:string;vaultSnapshot:string}):ReconciledSource {
