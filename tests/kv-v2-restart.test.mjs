@@ -18,24 +18,27 @@ test('real workerd Vault v2 restarts after ordinary reservation and commit witho
     .replace("import { Vault, VAULT_SCHEMA } from '../../kv/src/index';",'')
     .replace("import { signSecret, verifySecret } from '../../shared/integrity';",'')
     .replace('export default class KVWorkerV2','class KVWorkerV2').replaceAll('fail(','failV2(');
-  const script=`import {DurableObject,WorkerEntrypoint} from 'cloudflare:workers';\n${base}\n${v2}\nexport class TestVault extends VaultV2 { inspectAlarm(){return this.ctx.storage.getAlarm();} } export default {fetch(){return new Response('ok')}};`;
+  const script=`import {DurableObject,WorkerEntrypoint} from 'cloudflare:workers';\n${base}\n${v2}\nexport class TestVault extends VaultV2 { inspectAlarm(){return this.ctx.storage.getAlarm();} createReserved(input){return this.ctx.storage.sql.exec("CREATE TABLE " + input.name + " (id INTEGER)").toArray();} } export default {fetch(){return new Response('ok')}};`;
   const mock=`import {WorkerEntrypoint,DurableObject} from 'cloudflare:workers';
-    export class Admissions extends WorkerEntrypoint {begin(i){return {...i,epoch:1};} assertEpoch(){} finish(){} }
-    export class HistoryState extends DurableObject { async bootstrap({stateDigest}){const head={revision:0,digest:'hmac-sha256:v2:'+'1'.repeat(64),stateDigest};await this.ctx.storage.put('head',head);return head;} current(){return this.ctx.storage.get('head');} async record({revision,stateDigest}){const head={revision,digest:'hmac-sha256:v2:'+'2'.repeat(64),stateDigest};await this.ctx.storage.put('head',head);return head;} }
-    export class History extends WorkerEntrypoint {bootstrap(input){return this.env.HISTORY.getByName('history').bootstrap(input);} current(){return this.env.HISTORY.getByName('history').current();} record(input){return this.env.HISTORY.getByName('history').record(input);} }
+    export class Admissions extends WorkerEntrypoint {begin(i){return {...i,epoch:1};} assertEpoch(){} assertReconcile(){} finish(){} }
+    export class HistoryState extends DurableObject { async bootstrap({stateDigest}){const head={revision:0,digest:'hmac-sha256:v2:'+'1'.repeat(64),stateDigest};await this.ctx.storage.put('head',head);return head;} current(){return this.ctx.storage.get('head');} async record({revision,stateDigest}){const head={revision,digest:'hmac-sha256:v2:'+'2'.repeat(64),stateDigest};await this.ctx.storage.put('head',head);if(await this.ctx.storage.get('fail')){await this.ctx.storage.delete('fail');throw Error('lost history response');}return head;} async recordReconcile({revision,stateDigest}){const head=await this.ctx.storage.get('head');if(head.revision!==revision || head.stateDigest!==stateDigest)throw Error('head differs');return head;} setFail(){return this.ctx.storage.put('fail',true);} }
+    export class History extends WorkerEntrypoint {bootstrap(input){return this.env.HISTORY.getByName('history').bootstrap(input);} current(){return this.env.HISTORY.getByName('history').current();} record(input){return this.env.HISTORY.getByName('history').record(input);} recordReconcile(input){return this.env.HISTORY.getByName('history').recordReconcile(input);} }
     let ledgerRevision=0; export class Ledger extends WorkerEntrypoint {nextRevision(){return ledgerRevision+1;} publicationHighWater(){return 0;} publicationRecord(){return null;} preparePublication(){ledgerRevision++;} completePublication(){ledgerRevision++;} deletionStatus(){return null;} }
     export default {fetch(){return new Response('ok')}};`;
-  const client=`export default {async fetch(req,env){const {method,input}=await req.json();try{const value=await env.VAULT.getByName('default')[method](input??{});return Response.json({ok:true,value:value??null});}catch(error){return Response.json({ok:false,error:String(error)});}}}`;
+  const client=`export default {async fetch(req,env){const {method,input}=await req.json();try{const target=method==='setFail'?env.HISTORY.getByName('history'):env.VAULT.getByName('default');const value=await target[method](input??{});return Response.json({ok:true,value:value??null});}catch(error){return Response.json({ok:false,error:String(error)});}}}`;
   const directory=await mkdtemp(join(tmpdir(),'cygnus-v2-restart-'));
+  const pair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+  const privateKey=Buffer.from(await crypto.subtle.exportKey('pkcs8',pair.privateKey)).toString('base64');
   const options=convertV4MiniflareOptions({durableObjectsPersist:directory,workers:[
     {name:'mock',modules:true,script:mock,compatibilityDate:'2026-11-30',durableObjects:{HISTORY:{className:'HistoryState',useSQLite:true}}},
-    {name:'vault',modules:true,script,compatibilityDate:'2026-11-30',bindings:{V2_VAULT_NAMESPACE:'sha256:'+'1'.repeat(64),V2_VAULT_STATE_KEY:btoa('x'.repeat(32))},durableObjects:{VAULT:{className:'TestVault',useSQLite:true}},serviceBindings:{V2_VAULT_ADMISSIONS:{name:'mock',entrypoint:'Admissions'},V2_VAULT_HISTORY:{name:'mock',entrypoint:'History'},V2_LEDGER:{name:'mock',entrypoint:'Ledger'}}},
-    {name:'client',modules:true,script:client,compatibilityDate:'2026-11-30',durableObjects:{VAULT:{className:'TestVault',scriptName:'vault'}}},
+    {name:'vault',modules:true,script,compatibilityDate:'2026-11-30',bindings:{V2_VAULT_NAMESPACE:'sha256:'+'1'.repeat(64),V2_VAULT_STATE_KEY:btoa('x'.repeat(32)),V2_VAULT_RECEIPT_SIGNING_KEY:privateKey},durableObjects:{VAULT:{className:'TestVault',useSQLite:true}},serviceBindings:{V2_VAULT_ADMISSIONS:{name:'mock',entrypoint:'Admissions'},V2_VAULT_RECONCILE_PROOF:{name:'mock',entrypoint:'Admissions'},V2_VAULT_HISTORY:{name:'mock',entrypoint:'History'},V2_LEDGER:{name:'mock',entrypoint:'Ledger'}}},
+    {name:'client',modules:true,script:client,compatibilityDate:'2026-11-30',durableObjects:{VAULT:{className:'TestVault',scriptName:'vault'},HISTORY:{className:'HistoryState',scriptName:'mock'}}},
   ]});
   const mf=new Miniflare(options);
   try {
     let worker=await mf.getWorker('client');
     const call=async(method,input)=>await (await worker.fetch('http://local/',{method:'POST',body:JSON.stringify({method,input})})).json();
+    assert.equal((await call('createReserved',{name:'_cf_METADATA'})).ok,false);
     assert.equal((await call('bootstrapEmpty')).ok,true);
     const reserved=await call('reserve',{path:'key',kind:'write',operationId:'operation',digest:'pending'});
     assert.equal(reserved.ok,true,JSON.stringify(reserved));
@@ -46,5 +49,15 @@ test('real workerd Vault v2 restarts after ordinary reservation and commit witho
     assert.equal((await call('currentBookmark')).ok,true);
     assert.deepEqual(await call('listKeys',{path:''}),{ok:true,value:{keys:['key']}});
     assert.deepEqual(await call('inspectAlarm'),{ok:true,value:null});
+    assert.equal((await call('setFail')).ok,true);
+    const failed=await call('markManaged',{path:'managed',requestId:'manage'});
+    assert.equal(failed.ok,false,JSON.stringify(failed));
+    await mf.setOptions(options);worker=await mf.getWorker('client');
+    const recovered=await call('reconcileCompletedV2Mutation');
+    assert.equal(recovered.ok,true,JSON.stringify(recovered));
+    assert.deepEqual(await call('inspectAlarm'),{ok:true,value:null});
+    assert.equal((await call('createReserved',{name:'__cf_kv'})).ok,true);
+    await mf.setOptions(options);worker=await mf.getWorker('client');
+    const unsafe=await call('currentBookmark');assert.equal(unsafe.ok,false,JSON.stringify(unsafe));
   } finally {await mf.dispose();await rm(directory,{recursive:true,force:true});}
 });

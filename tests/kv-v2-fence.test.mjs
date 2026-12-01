@@ -872,3 +872,107 @@ test('actual dispatch, Vault, authorities and Operations reconcile a lost receip
   await assert.rejects(delayedReceipt(),/fenced/);assert.equal(providerCalls,1);
   assert.equal(f.db.prepare('SELECT job_id FROM v2_issuer_receipt_absences').get().job_id,jobId);
 });
+
+test('completed Vault mutation drains after lost history acknowledgement without restaging', async () => {
+  for (const mode of ['before','after']) {
+    const {f,control,loseVaultAck}=await actualLedgerFixture(true),items=new Map();let stages=0;
+    f.env.ADAPTER={async findStagedVersion(){return null;},async stageVersion({operationId,data}){stages++;items.set(operationId,data);return {itemId:operationId};},async readVersion({itemId}){return {data:items.get(itemId)};}};
+    const api=new KVWorkerV2({}, {VAULT:{getByName:()=>f.vault}});loseVaultAck(mode);
+    await assert.rejects(api.write({path:'key',requestId:'operation',data:{value:'secret'}}),/lost Vault receipt acknowledgement/);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_vault_commit_intents').get().n,1);
+    await control.pause();const restarted=new VaultV2(f.context,f.env);await Promise.all(f.startups);
+    const result=await restarted.reconcileCompletedV2Mutation();assert.equal(result.revision,1);
+    assert.equal(stages,1);assert.equal((await control.status()).outstanding,0);
+    assert.equal(f.db.prepare('SELECT dirty FROM v2_vault_head').get().dirty,0);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_vault_commit_intents').get().n,0);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_ledger_intents').get().n,0);
+  }
+});
+
+test('unknown stage or unacknowledged ledger calls cannot use completed mutation drain', async () => {
+  const {f,control}=await actualLedgerFixture(true);let stages=0;
+  f.env.ADAPTER={async findStagedVersion(){return null;},async stageVersion(){stages++;throw Error('ambiguous stage');},async readVersion(){throw Error('unused');}};
+  const api=new KVWorkerV2({}, {VAULT:{getByName:()=>f.vault}});
+  await assert.rejects(api.write({path:'key',requestId:'operation',data:{value:'secret'}}),/ambiguous stage/);
+  await control.pause();const restarted=new VaultV2(f.context,f.env);await Promise.all(f.startups);
+  await assert.rejects(restarted.reconcileCompletedV2Mutation(),/completed mutation boundary unavailable/);
+  assert.equal(stages,1);assert.equal((await control.status()).outstanding,1);assert.equal(f.db.prepare('SELECT dirty FROM v2_vault_head').get().dirty,1);
+});
+
+test('completed mutation drain rejects altered state without releasing the admission', async () => {
+  const {f,control,loseVaultAck}=await actualLedgerFixture(true);
+  loseVaultAck();await assert.rejects(f.vault.markManaged({path:'key',requestId:'manage'}),/lost Vault receipt acknowledgement/);
+  await control.pause();f.db.prepare("UPDATE paths SET managed=0 WHERE path='key'").run();
+  const restarted=new VaultV2(f.context,f.env);await Promise.all(f.startups);
+  await assert.rejects(restarted.reconcileCompletedV2Mutation(),/completed mutation state differs/);
+  assert.equal((await control.status()).outstanding,1);assert.equal(f.db.prepare('SELECT dirty FROM v2_vault_head').get().dirty,1);
+});
+
+test('completed mutation recovery cannot race a delayed in-flight history request', async () => {
+  const {f,control}=await actualLedgerFixture(true);
+  const record=f.env.V2_VAULT_HISTORY.record;let signal,release;
+  const started=new Promise(resolve=>{signal=resolve;}),blocked=new Promise(resolve=>{release=resolve;});
+  f.env.V2_VAULT_HISTORY.record=async input=>{signal();await blocked;return record(input);};
+  const pending=f.vault.markManaged({path:'key',requestId:'manage'});await started;await control.pause();
+  await assert.rejects(f.vault.reconcileCompletedV2Mutation(),/admission in flight/);
+  release();await assert.rejects(pending,/admission|fenced|maintenance/);
+  const restarted=new VaultV2(f.context,f.env);await Promise.all(f.startups);
+  assert.deepEqual(await restarted.reconcileCompletedV2Mutation(),{revision:1});
+  assert.equal((await control.status()).outstanding,0);
+});
+
+test('lost release acknowledgement after recovered history converges without another mutation', async () => {
+  const {f,control,loseVaultAck}=await actualLedgerFixture(true),finish=f.env.V2_VAULT_ADMISSIONS.finish;
+  loseVaultAck();await assert.rejects(f.vault.markManaged({path:'key',requestId:'manage'}),/lost Vault receipt acknowledgement/);
+  await control.pause();let calls=0;
+  f.env.V2_VAULT_ADMISSIONS.finish=async input=>{await finish(input);calls++;throw Error('lost finish acknowledgement');};
+  const restarted=new VaultV2(f.context,f.env);await Promise.all(f.startups);
+  await assert.rejects(restarted.reconcileCompletedV2Mutation(),/lost finish acknowledgement/);
+  assert.equal(f.db.prepare('SELECT phase FROM v2_vault_admission').get().phase,'finishing');
+  assert.equal(f.db.prepare('SELECT dirty FROM v2_vault_head').get().dirty,0);
+  assert.equal((await control.status()).outstanding,0);
+  f.env.V2_VAULT_ADMISSIONS.finish=finish;
+  const again=new VaultV2(f.context,f.env);await Promise.all(f.startups);await again.reconcileV2Admission();
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_vault_admission').get().n,0);assert.equal(calls,1);
+});
+
+test('completed mutation drain refuses altered ledger intent evidence', async () => {
+  const {f,control,loseVaultAck}=await actualLedgerFixture(true),items=new Map();
+  f.env.ADAPTER={async findStagedVersion(){return null;},async stageVersion({operationId,data}){items.set(operationId,data);return {itemId:operationId};},async readVersion({itemId}){return {data:items.get(itemId)};}};
+  const api=new KVWorkerV2({}, {VAULT:{getByName:()=>f.vault}});loseVaultAck();
+  await assert.rejects(api.write({path:'key',requestId:'operation',data:{value:'secret'}}),/lost Vault receipt acknowledgement/);
+  await control.pause();f.db.prepare("UPDATE v2_ledger_intents SET intent_digest=? WHERE step='vault-prepare-publication'").run('sha256:'+'a'.repeat(64));
+  const restarted=new VaultV2(f.context,f.env);await Promise.all(f.startups);
+  await assert.rejects(restarted.reconcileCompletedV2Mutation(),/ledger intent commitment differs/);
+  assert.equal(f.db.prepare('SELECT dirty FROM v2_vault_head').get().dirty,1);assert.equal((await control.status()).outstanding,1);
+});
+
+
+test('completed boundary authenticates intent count, order and tuples including the empty set', async () => {
+  for (const tamper of ['delete-all','delete-one','reorder','insert-into-empty']) {
+    const {f,control,loseVaultAck}=await actualLedgerFixture(true),items=new Map();
+    f.env.ADAPTER={async findStagedVersion(){return null;},async stageVersion({operationId,data}){items.set(operationId,data);return {itemId:operationId};},async readVersion({itemId}){return {data:items.get(itemId)};}};
+    loseVaultAck();
+    if (tamper==='insert-into-empty') await assert.rejects(f.vault.markManaged({path:'key',requestId:'manage'}),/lost Vault receipt acknowledgement/);
+    else await assert.rejects(new KVWorkerV2({}, {VAULT:{getByName:()=>f.vault}}).write({path:'key',requestId:'operation',data:{value:'secret'}}),/lost Vault receipt acknowledgement/);
+    await control.pause();
+    if (tamper==='delete-all') f.db.prepare('DELETE FROM v2_ledger_intents').run();
+    if (tamper==='delete-one') f.db.prepare('DELETE FROM v2_ledger_intents WHERE revision=(SELECT MIN(revision) FROM v2_ledger_intents)').run();
+    if (tamper==='reorder') { f.db.prepare('UPDATE v2_ledger_intents SET revision=revision+100').run();f.db.prepare('UPDATE v2_ledger_intents SET revision=CASE revision WHEN 101 THEN 2 ELSE 1 END').run(); }
+    if (tamper==='insert-into-empty') {const id=f.db.prepare('SELECT id FROM v2_vault_admission').get().id;f.db.prepare("INSERT INTO v2_ledger_intents VALUES (?,1,'vault-prepare-publication','operation',?,'acknowledged')").run(id,'sha256:'+'a'.repeat(64));}
+    const restarted=new VaultV2(f.context,f.env);await Promise.all(f.startups);
+    await assert.rejects(restarted.reconcileCompletedV2Mutation(),/ledger intent commitment differs/,tamper);
+    assert.equal((await control.status()).outstanding,1,tamper);assert.equal(f.db.prepare('SELECT dirty FROM v2_vault_head').get().dirty,1,tamper);
+  }
+});
+
+test('ledger intent deletion during history recovery cannot release the admission', async () => {
+  const {f,control,loseVaultAck}=await actualLedgerFixture(true),items=new Map();
+  f.env.ADAPTER={async findStagedVersion(){return null;},async stageVersion({operationId,data}){items.set(operationId,data);return {itemId:operationId};},async readVersion({itemId}){return {data:items.get(itemId)};}};
+  loseVaultAck('before');await assert.rejects(new KVWorkerV2({}, {VAULT:{getByName:()=>f.vault}}).write({path:'key',requestId:'operation',data:{value:'secret'}}),/lost Vault receipt acknowledgement/);await control.pause();
+  let started,release;const ready=new Promise(resolve=>{started=resolve;}),wait=new Promise(resolve=>{release=resolve;});
+  const record=f.env.V2_VAULT_HISTORY.recordReconcile;f.env.V2_VAULT_HISTORY.recordReconcile=async input=>{started();await wait;return record(input);};
+  const restarted=new VaultV2(f.context,f.env);await Promise.all(f.startups);const recovery=restarted.reconcileCompletedV2Mutation();await ready;
+  f.db.prepare('DELETE FROM v2_ledger_intents').run();release();await assert.rejects(recovery,/recovered history differs/);
+  assert.equal((await control.status()).outstanding,1);assert.equal(f.db.prepare('SELECT dirty FROM v2_vault_head').get().dirty,1);
+});

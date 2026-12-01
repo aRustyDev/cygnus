@@ -15,7 +15,7 @@ type VaultAdmissions = {
 type LegacyLedger = ConstructorParameters<typeof Vault>[1]['OPERATIONS'];
 type MutationKind = 'preparePublication'|'completePublication'|'prepareDeletion'|'completeDeletion';
 type LedgerFn<K extends keyof LegacyLedger> = LegacyLedger[K] extends (input: infer I) => infer R ? (input: I & {admission: Admission} & (K extends MutationKind ? {expectedRevision:number;intentDigest:string} : object)) => R : never;
-type V2Ledger = { [K in Exclude<keyof LegacyLedger,'begin'|'finish'|'status'>]: LedgerFn<K> } & { assertNeverIssued(input: {admission:Admission;path:string;jobId:string;version:number}): Promise<void>; nextRevision(input: {admission:Admission}): Promise<number>; fenceNeverIssued(input: {admission:Admission;path:string;jobId:string;version:number;expectedRevision:number;intentDigest:string}): Promise<void>; reconcile(input: {admission:Admission;expectedRevision:number;step:string;intentDigest:string}): Promise<void>; fenceAbsent(input: {admission:Admission;expectedRevision:number;step:string;intentDigest:string;jobId:string}): Promise<void> };
+type V2Ledger = { [K in Exclude<keyof LegacyLedger,'begin'|'finish'|'status'>]: LedgerFn<K> } & { assertNeverIssued(input: {admission:Admission;path:string;jobId:string;version:number}): Promise<void>; nextRevision(input: {admission:Admission}): Promise<number>; verifyCommittedBatch(input: {admission:Admission;intents:Array<{revision:number;step:string;intentDigest:string}>}): Promise<void>; fenceNeverIssued(input: {admission:Admission;path:string;jobId:string;version:number;expectedRevision:number;intentDigest:string}): Promise<void>; reconcile(input: {admission:Admission;expectedRevision:number;step:string;intentDigest:string}): Promise<void>; fenceAbsent(input: {admission:Admission;expectedRevision:number;step:string;intentDigest:string;jobId:string}): Promise<void> };
 type ExtraEnv = { V2_VAULT_RECEIPT_SIGNING_KEY: string; V2_ISSUER_RECONCILE_PROOF: {assertReconcile(input:Admission):Promise<void>}; V2_VAULT_RECONCILE_PROOF: {assertReconcile(input:Admission):Promise<void>}; V2_LEDGER: V2Ledger; V2_VAULT_NAMESPACE: string; V2_VAULT_STATE_KEY: string; V2_VAULT_ADMISSIONS: VaultAdmissions; V2_ISSUER_PROOF: { assertEpoch(input: Admission): Promise<void> };
   V2_VAULT_HISTORY: {
     current(): Promise<{ revision:number; digest:string; stateDigest:string }>;
@@ -77,12 +77,13 @@ export class VaultV2 extends Vault {
       // Inspect the entire namespace before creating anything. Legacy tables,
       // arbitrary schema objects, Durable Object KV and alarms all require an
       // explicit authenticated migration, including an apparently empty v1 DB.
-      const objects=sql.exec<{name:string;type:string;sql:string | null}>("SELECT name,type,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name").toArray();
+      const objects=sql.exec<{name:string;type:string;sql:string | null}>("SELECT name,type,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name <> '_cf_METADATA' ORDER BY name").toArray();
       if ((await ctx.storage.list({limit:1})).size || await ctx.storage.getAlarm() !== null) fail('legacy storage requires an authenticated migration');
       const v2Schema=[
         'CREATE TABLE v2_vault_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), namespace TEXT NOT NULL)',
         'CREATE TABLE v2_vault_admission (singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL, kind TEXT NOT NULL, capability TEXT NOT NULL, epoch INTEGER, phase TEXT NOT NULL)',
         'CREATE TABLE v2_vault_head (singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL, digest TEXT NOT NULL, state_digest TEXT NOT NULL, dirty INTEGER NOT NULL)',
+        'CREATE TABLE v2_vault_commit_intents (singleton INTEGER PRIMARY KEY CHECK(singleton=1), admission_id TEXT NOT NULL, previous_revision INTEGER NOT NULL, previous_digest TEXT NOT NULL, state_digest TEXT NOT NULL, intents_commitment TEXT NOT NULL)',
         'CREATE TABLE v2_capacity_reservations (path TEXT PRIMARY KEY, job_id TEXT UNIQUE NOT NULL, version INTEGER NOT NULL, remaining INTEGER NOT NULL)',
         'CREATE TABLE v2_cancel_intents (singleton INTEGER PRIMARY KEY CHECK(singleton=1), path TEXT NOT NULL, job_id TEXT NOT NULL, version INTEGER NOT NULL, ledger_revision INTEGER NOT NULL)',
         'CREATE TABLE v2_ledger_intents (admission_id TEXT NOT NULL, revision INTEGER NOT NULL, step TEXT NOT NULL, operation_id TEXT NOT NULL, intent_digest TEXT NOT NULL, phase TEXT NOT NULL, PRIMARY KEY(admission_id,revision))',
@@ -155,8 +156,17 @@ export class VaultV2 extends Vault {
     }
     return 'hmac-sha256:v2:' + chain;
   }
+  #ledgerIntents(): Array<{admission_id:string;revision:number;step:string;operation_id:string;intent_digest:string;phase:string}> {
+    return this.ctx.storage.sql.exec<{admission_id:string;revision:number;step:string;operation_id:string;intent_digest:string;phase:string}>('SELECT admission_id,revision,step,operation_id,intent_digest,phase FROM v2_ledger_intents ORDER BY admission_id,revision').toArray();
+  }
+  async #commitment(admission:Admission, previous:{revision:number;digest:string}, stateDigest:string, intents:Array<{admission_id:string;revision:number;step:string;operation_id:string;intent_digest:string;phase:string}>):Promise<string> {
+    const key=await crypto.subtle.importKey('raw',Uint8Array.from(atob(this.#env().V2_VAULT_STATE_KEY),c=>c.charCodeAt(0)),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+    const payload=JSON.stringify(['cygnus.v2-vault-completed-boundary.v1',this.#env().V2_VAULT_NAMESPACE,admission.id,admission.kind,admission.epoch,previous.revision,previous.digest,stateDigest,intents.length,intents.map(x=>[x.admission_id,x.revision,x.step,x.operation_id,x.intent_digest,x.phase])]);
+    const sig=await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(payload));
+    return 'hmac-sha256:v2:'+Array.from(new Uint8Array(sig),x=>x.toString(16).padStart(2,'0')).join('');
+  }
   #empty(): boolean {
-    for (const table of ['paths','versions','pending','audit_outbox','operations','stage_attempts','rotation_receipts','publication_outbox','deletion_outbox','quarantined_paths','v2_capacity_reservations','v2_cancel_intents','v2_ledger_intents','v2_issuer_receipt_intents','v2_issuer_receipt_absences']) {
+    for (const table of ['paths','versions','pending','audit_outbox','operations','stage_attempts','rotation_receipts','publication_outbox','deletion_outbox','quarantined_paths','v2_capacity_reservations','v2_cancel_intents','v2_ledger_intents','v2_issuer_receipt_intents','v2_issuer_receipt_absences','v2_vault_commit_intents']) {
       if (this.ctx.storage.sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).toArray().length) return false;
     }
     return true;
@@ -409,15 +419,26 @@ export class VaultV2 extends Vault {
       catch (error) { if (!(error instanceof LocalRejection)) throw error; rejection=error; }
       if (this.ctx.storage.sql.exec("SELECT revision FROM v2_ledger_intents WHERE admission_id=? AND phase!='acknowledged' LIMIT 1",admission.id).toArray().length) fail('ledger intent unresolved');
       const stateDigest=await this.#stateDigest();
+      const intents=this.#ledgerIntents();
+      if (intents.some(x=>x.admission_id!==admission.id || x.phase!=='acknowledged')) fail('ledger intent unresolved');
+      const intentsCommitment=await this.#commitment(admission,previous,stateDigest,intents);
+      // Only a returned operation with every ledger call acknowledged reaches
+      // this durable boundary. It is safe to archive, never to replay.
+      this.ctx.storage.transactionSync(() => {
+        if (JSON.stringify(this.#head())!==JSON.stringify({...previous,dirty:1}) || this.#local()?.id!==admission.id || JSON.stringify(this.#ledgerIntents())!==JSON.stringify(intents)) fail('commit boundary changed');
+        this.ctx.storage.sql.exec('INSERT INTO v2_vault_commit_intents VALUES (1,?,?,?,?,?)',admission.id,previous.revision,previous.digest,stateDigest,intentsCommitment);
+      });
       const next=await history.record({revision:previous.revision+1,previousDigest:previous.digest,stateDigest,admission});
       if (!next || next.revision!==previous.revision+1 || next.stateDigest!==stateDigest || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(next.digest)) fail('history acknowledgement differs');
       await this.#env().V2_VAULT_ADMISSIONS.assertEpoch(admission);
-      if (stateDigest!==await this.#stateDigest()) fail('snapshot changed');
+      if (stateDigest!==await this.#stateDigest() || JSON.stringify(intents)!==JSON.stringify(this.#ledgerIntents())) fail('snapshot changed');
       this.ctx.storage.transactionSync(() => {
         const head=this.#head();
         if (!head || head.revision!==previous.revision || head.digest!==previous.digest || head.state_digest!==previous.state_digest || head.dirty!==1) fail('head changed');
         this.ctx.storage.sql.exec('UPDATE v2_vault_head SET revision=?,digest=?,state_digest=?,dirty=0 WHERE singleton=1',next.revision,next.digest,stateDigest);
         this.ctx.storage.sql.exec("DELETE FROM v2_ledger_intents WHERE admission_id=? AND phase='acknowledged'",admission.id);
+        this.ctx.storage.sql.exec('DELETE FROM v2_vault_commit_intents WHERE singleton=1 AND admission_id=?',admission.id);
+        this.ctx.storage.sql.exec("UPDATE v2_vault_admission SET phase='finishing' WHERE singleton=1");
       });
       await this.#finish(admission);
       if (rejection) throw rejection;
@@ -484,6 +505,41 @@ export class VaultV2 extends Vault {
       if (JSON.stringify(this.#local())!==JSON.stringify(local) || JSON.stringify(this.#head())!==JSON.stringify(head)) fail('dirty admission changed');
       if (row.phase==='pending' && !this.ctx.storage.sql.exec("UPDATE v2_ledger_intents SET phase=? WHERE admission_id=? AND revision=? AND step=? AND operation_id=? AND intent_digest=? AND phase='pending' RETURNING revision",outcome,admission.id,row.revision,row.step,row.operation_id,row.intent_digest).toArray().length) fail('ledger intent changed');
       return {outcome,revision:row.revision};
+    } finally { this.#inFlight=false; }
+  }
+
+  /** Drain only a mutation that persisted its completed boundary. No provider
+   * or adapter RPC is issued here; all earlier interruptions remain fenced. */
+  async reconcileCompletedV2Mutation(): Promise<{revision:number}> {
+    if (this.#inFlight || this.#issuerInFlight) fail('admission in flight');
+    this.#inFlight=true;
+    try {
+      const local=this.#local(), head=this.#head();
+      const rows=this.ctx.storage.sql.exec<{admission_id:string;previous_revision:number;previous_digest:string;state_digest:string;intents_commitment:string}>('SELECT admission_id,previous_revision,previous_digest,state_digest,intents_commitment FROM v2_vault_commit_intents').toArray();
+      const row=rows[0];
+      if (!local || local.phase!=='active' || !local.epoch || !head?.dirty || rows.length!==1 || row.admission_id!==local.id || row.previous_revision!==head.revision || row.previous_digest!==head.digest || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(row.state_digest)) fail('completed mutation boundary unavailable');
+      const admission:Admission={id:local.id,kind:local.kind,epoch:local.epoch,capability:local.capability};
+      const proof=this.#env().V2_VAULT_RECONCILE_PROOF;
+      const intents=this.#ledgerIntents();
+      if (intents.some(intent=>intent.admission_id!==admission.id || intent.phase!=='acknowledged') || row.intents_commitment!==await this.#commitment(admission,head,row.state_digest,intents)) fail('ledger intent commitment differs');
+      await proof.assertReconcile(admission);
+      if (intents.length) await this.#env().V2_LEDGER.verifyCommittedBatch({admission,intents:intents.map(intent=>({revision:intent.revision,step:intent.step,intentDigest:intent.intent_digest}))});
+      if (await this.#stateDigest()!==row.state_digest) fail('completed mutation state differs');
+      const revision=head.revision+1;
+      if (!Number.isSafeInteger(revision)) fail('revision exhausted');
+      const signature=await this.#signRecoveryProof(['cygnus.v2-vault-dirty-proof.v1',this.#env().V2_VAULT_NAMESPACE,revision,head.digest,row.state_digest,admission.id,admission.kind,admission.epoch,admission.capability]);
+      const next=await this.#env().V2_VAULT_HISTORY.recordReconcile({revision,previousDigest:head.digest,stateDigest:row.state_digest,admission,proof:signature});
+      await proof.assertReconcile(admission);
+      if (!next || next.revision!==revision || next.stateDigest!==row.state_digest || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(next.digest) || await this.#stateDigest()!==row.state_digest || JSON.stringify(intents)!==JSON.stringify(this.#ledgerIntents())) fail('recovered history differs');
+      this.ctx.storage.transactionSync(() => {
+        if (JSON.stringify(this.#head())!==JSON.stringify(head) || JSON.stringify(this.#local())!==JSON.stringify(local) || JSON.stringify(this.ctx.storage.sql.exec('SELECT admission_id,previous_revision,previous_digest,state_digest,intents_commitment FROM v2_vault_commit_intents').toArray())!==JSON.stringify(rows) || JSON.stringify(this.#ledgerIntents())!==JSON.stringify(intents)) fail('completed mutation changed');
+        this.ctx.storage.sql.exec('UPDATE v2_vault_head SET revision=?,digest=?,state_digest=?,dirty=0 WHERE singleton=1',revision,next.digest,row.state_digest);
+        this.ctx.storage.sql.exec('DELETE FROM v2_ledger_intents WHERE admission_id=?',admission.id);
+        this.ctx.storage.sql.exec('DELETE FROM v2_vault_commit_intents WHERE singleton=1 AND admission_id=?',admission.id);
+        this.ctx.storage.sql.exec("UPDATE v2_vault_admission SET phase='finishing' WHERE singleton=1");
+      });
+      await this.#finish(admission);
+      return {revision};
     } finally { this.#inFlight=false; }
   }
 
@@ -853,6 +909,7 @@ export class AuditKVV2 extends WorkerEntrypoint<ProofEnv> {
 /** Bind only to the maintenance recovery coordinator. */
 export class VaultLedgerRecovery extends WorkerEntrypoint<ProofEnv> {
   reconcileLedgerIntent() { return this.env.VAULT.getByName('default').reconcileV2LedgerIntent(); }
+  reconcileCompletedMutation() { return this.env.VAULT.getByName('default').reconcileCompletedV2Mutation(); }
   reconcileIssuerReceipt(input: {admission:Admission;path:string;jobId:string;version:number;digest:string}) { return this.env.VAULT.getByName('default').reconcileV2IssuerReceipt(input); }
   fenceAbsentIssuerReceipt(input: {admission:Admission;path:string;jobId:string;version:number;digest:string}) { return this.env.VAULT.getByName('default').fenceAbsentIssuerReceipt(input); }
   inspectIssuerReceiptRecovery(input: {admission:Admission;path:string;jobId:string;version:number;digest:string}) { return this.env.VAULT.getByName('default').inspectIssuerReceiptRecovery(input); }

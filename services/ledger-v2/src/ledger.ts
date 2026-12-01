@@ -349,6 +349,24 @@ export class V2Ledger {
       await this.#finishGenesis(admission,verifier,intent.state_digest,true);
     } finally { this.#busy=false; }
   }
+  /** Verify all caller-persisted actions against one authenticated current
+   * snapshot. Older receipt rows alone are not independent high-water proof. */
+  async verifyCommittedBatch(input: {admission:Admission;intents:Array<{revision:number;step:string;intentDigest:string}>}): Promise<void> {
+    if (this.#busy) fail('operation in flight'); this.#busy=true;
+    try {
+      if (!input || !Array.isArray(input.intents) || !input.intents.length || input.intents.length>100 || input.intents.some((x,i,a)=>!version(x.revision) || typeof x.step!=='string' || !/^sha256:[0-9a-f]{64}$/.test(x.intentDigest) || (i>0 && x.revision!==a[i-1].revision+1))) fail('invalid completed batch');
+      await this.#ensureInitialized(); await this.gate.assertReconcile(input.admission);
+      const verifier=await this.#admissionVerifier(input.admission), last=input.intents[input.intents.length-1];
+      await this.#verifyCompleted(input.admission,verifier,last.revision,'mutation',{step:last.step,intentDigest:last.intentDigest});
+      const head=this.#head(), digest=await this.#digest();
+      for (const action of input.intents) {
+        if (this.storage.sql.exec('SELECT admission_id FROM ledger_operation_intents WHERE admission_id=? AND revision=? AND action_step=? AND intent_digest=?',input.admission.id,action.revision,action.step,action.intentDigest).toArray().length!==1) fail('completed batch differs');
+      }
+      await this.gate.assertReconcile(input.admission);
+      if (JSON.stringify(head)!==JSON.stringify(this.#head()) || digest!==await this.#digest()) fail('completed batch changed');
+    } finally { this.#busy=false; }
+  }
+
   /** Acknowledges only the exact previously committed head under its live paused admission. */
   async #verifyCompleted(admission: Admission, verifier: string, revision: number, phase: 'genesis'|'mutation'|'absence', action?: Action, jobId?: string): Promise<void> {
     const sql=this.storage.sql;
