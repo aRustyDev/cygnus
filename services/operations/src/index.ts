@@ -33,6 +33,12 @@ export class OperationsState extends DurableObject<Env> {
       ctx.storage.sql.exec('UPDATE token_replay SET next_generation = MAX(next_generation, COALESCE((SELECT MAX(generation) FROM token_registry), 0)) WHERE id = 1');
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS admissions (id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, kind TEXT NOT NULL, completed INTEGER NOT NULL DEFAULT 0)');
       ctx.storage.sql.exec('CREATE INDEX IF NOT EXISTS admissions_outstanding ON admissions(id) WHERE completed = 0');
+      // Any active history admission without a marker could have been created
+      // by an older binary. Conservatively fence it on every object startup.
+      ctx.storage.transactionSync(() => {
+        ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS scheduler_history_dispatch (id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, revision INTEGER, snapshot TEXT, state TEXT NOT NULL)");
+        ctx.storage.sql.exec("INSERT OR IGNORE INTO scheduler_history_dispatch SELECT id,epoch,NULL,NULL,'legacy' FROM admissions WHERE completed=0 AND (kind='scheduler-history-recovery' OR kind='scheduler-history-archive')");
+      });
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS retirement (id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, reason TEXT NOT NULL, operator TEXT NOT NULL, request_id TEXT NOT NULL, created_at TEXT NOT NULL, state TEXT NOT NULL, evidence TEXT NOT NULL)');
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS retirement_admissions (id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, kind TEXT NOT NULL)');
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS bridge_cutovers (id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, operator TEXT NOT NULL, request_id TEXT NOT NULL, evidence TEXT NOT NULL, state TEXT NOT NULL, proof TEXT, commit_operator TEXT, commit_request_id TEXT)');
@@ -592,22 +598,37 @@ export class OperationsState extends DurableObject<Env> {
 
   async recordSchedulerHistory(input: { revision: number; snapshot: string }): Promise<void> {
     input=structuredClone(input);
+    this.validateSchedulerHistoryInput(input);
     const id = crypto.randomUUID();
-    const admission=this.begin({ id, kind: 'scheduler-history-archive' });
-    await this.archiveSchedulerHistory(input,()=>{this.assertNotRetired();this.assertEpoch(admission);});
-    this.finish({ id });
+    const admission=this.ctx.storage.transactionSync(()=>{
+      this.assertNotRetired();const current=this.status(),sql=this.ctx.storage.sql;
+      if(current.maintenance)throw new Error('maintenance: service unavailable');
+      if(sql.exec('SELECT id FROM scheduler_history_dispatch LIMIT 1').toArray().length)throw new Error('conflict: scheduler history dispatch requires reconciliation');
+      sql.exec("INSERT INTO admissions (id,epoch,kind) VALUES (?,?,'scheduler-history-archive')",id,current.epoch);
+      sql.exec("INSERT INTO scheduler_history_dispatch VALUES (?,?,?,?,'inflight')",id,current.epoch,input.revision,input.snapshot);
+      return {id,epoch:current.epoch,kind:'scheduler-history-archive'};
+    });
+    await this.archiveSchedulerHistory(input,admission,()=>{this.assertNotRetired();this.assertEpoch(admission);},true);
   }
 
-  private async archiveSchedulerHistory(input: { revision: number; snapshot: string }, assertAdmission:()=>void): Promise<void> {
-    if (!Number.isSafeInteger(input.revision) || input.revision < 1 || typeof input.snapshot !== 'string' || !input.snapshot) throw new Error('invalid scheduler history');
+  private validateSchedulerHistoryInput(input:{revision:number;snapshot:string}):void {
+    if (!input || !Number.isSafeInteger(input.revision) || input.revision < 1 || typeof input.snapshot !== 'string' || !input.snapshot || new TextEncoder().encode(input.snapshot).byteLength>4*1024*1024) throw new Error('invalid scheduler history');
+  }
+
+  private reserveSchedulerHistoryDispatch(admission:Admission,input:{revision:number;snapshot:string},assertAdmission:()=>void):void {
+    this.ctx.storage.transactionSync(()=>{
+      assertAdmission();const sql=this.ctx.storage.sql;
+      if(sql.exec('SELECT id FROM scheduler_history_dispatch LIMIT 1').toArray().length)throw new Error('conflict: scheduler history dispatch requires reconciliation');
+      sql.exec("INSERT INTO scheduler_history_dispatch VALUES (?,?,?,?,'inflight')",admission.id,admission.epoch,input.revision,input.snapshot);
+    });
+  }
+
+  private async archiveSchedulerHistory(input: { revision: number; snapshot: string }, admission:Admission, assertAdmission:()=>void, finish:boolean): Promise<void> {
+    this.validateSchedulerHistoryInput(input);
     const key = `scheduler-history/${input.revision}.json`;
     const content = JSON.stringify({ revision: input.revision, snapshot: input.snapshot });
-    let written: R2Object | null = null;
-    try {
-      written = await this.env.OPERATIONS_ARCHIVE.put(key, content, { onlyIf: new Headers({ 'If-None-Match': '*' }), httpMetadata: { contentType: 'application/json' } });
-    } catch (error) {
-      if (!await this.env.OPERATIONS_ARCHIVE.head(key)) throw error;
-    }
+    // A rejected PUT remains uncertain even if readback matches.
+    const written = await this.env.OPERATIONS_ARCHIVE.put(key, content, { onlyIf: new Headers({ 'If-None-Match': '*' }), httpMetadata: { contentType: 'application/json' } });
     if (!written) {
       const existing = await this.env.OPERATIONS_ARCHIVE.get(key);
       if (!existing || await existing.text() !== content) throw new Error('conflict: scheduler history differs');
@@ -620,6 +641,9 @@ export class OperationsState extends DurableObject<Env> {
       const old = sql.exec<{ snapshot: string }>('SELECT snapshot FROM scheduler_history WHERE revision = ?', input.revision).toArray()[0];
       if (old && old.snapshot !== input.snapshot) throw new Error('conflict: scheduler history differs');
       if (!old) sql.exec('INSERT INTO scheduler_history VALUES (?, ?)', input.revision, input.snapshot);
+      const removed=sql.exec("DELETE FROM scheduler_history_dispatch WHERE id=? AND epoch=? AND revision=? AND snapshot=? AND state='inflight' RETURNING id",admission.id,admission.epoch,input.revision,input.snapshot).toArray();
+      if(removed.length!==1)throw new Error('conflict: scheduler history dispatch changed');
+      if(finish && sql.exec("UPDATE admissions SET completed=1 WHERE id=? AND epoch=? AND kind='scheduler-history-archive' AND completed=0 RETURNING id",admission.id,admission.epoch).toArray().length!==1)throw new Error('conflict: scheduler history admission changed');
     });
   }
 
@@ -629,6 +653,7 @@ export class OperationsState extends DurableObject<Env> {
       this.assertNotRetired();
       const status = this.status();
       if (!status.maintenance) throw new Error('conflict: maintenance is not active');
+      if(this.ctx.storage.sql.exec('SELECT id FROM scheduler_history_dispatch LIMIT 1').toArray().length)throw new Error('conflict: scheduler history dispatch requires reconciliation');
       if (this.ctx.storage.sql.exec("SELECT id FROM bootstrap_sessions WHERE state NOT IN ('committed', 'cancelled') LIMIT 1").toArray().length) throw new Error('conflict: a bootstrap is pending');
       if (this.ctx.storage.sql.exec("SELECT id FROM restore_previews WHERE state IN ('preparing', 'preview', 'cancelling', 'claiming', 'claimed', 'consumed', 'baseline_recorded', 'undo_recorded', 'verifying') LIMIT 1").toArray().length) throw new Error('conflict: a restore is pending');
       if (this.ctx.storage.sql.exec("SELECT id FROM admissions WHERE completed = 0 AND kind NOT LIKE 'quarantine-reapply:%' AND kind != 'scheduler-history-recovery' LIMIT 1").toArray().length) throw new Error('conflict: normal admissions have not drained');
@@ -645,15 +670,33 @@ export class OperationsState extends DurableObject<Env> {
       if (!status.maintenance || status.epoch !== input.epoch || !row || row.completed || row.epoch !== input.epoch || row.kind !== 'scheduler-history-recovery') throw new Error('conflict: scheduler history recovery admission unavailable');
       this.assertNotRetired();
     };
-    assertAdmission();
-    await this.archiveSchedulerHistory(input,assertAdmission);
+    this.validateSchedulerHistoryInput(input);
+    const admission={id:input.id,epoch:input.epoch,kind:'scheduler-history-recovery'};
+    this.reserveSchedulerHistoryDispatch(admission,input,assertAdmission);
+    await this.archiveSchedulerHistory(input,admission,assertAdmission,false);
+  }
+
+  /** Exact readback is informational. Neither absence nor a match proves drain. */
+  async schedulerHistoryDispatchStatus(input:{id:string;epoch:number;revision:number;snapshot:string}):Promise<{state:'inflight'|'legacy';archive:'matched'|'not_observed'|'different'|'unknown';quiescenceProven:false;retryAuthorized:false;abandonAuthorized:false}> {
+    input=structuredClone(input);
+    if(!input||typeof input.id!=='string'||!input.id||!Number.isSafeInteger(input.epoch)||input.epoch<1)throw new Error('invalid scheduler history dispatch');
+    const read=()=>this.ctx.storage.sql.exec<{id:string;epoch:number;revision:number|null;snapshot:string|null;state:string}>('SELECT id,epoch,revision,snapshot,state FROM scheduler_history_dispatch WHERE id=?',input.id).toArray()[0];
+    const before=read();if(!before||before.epoch!==input.epoch)throw new Error('conflict: scheduler history dispatch unavailable');
+    if(before.state==='legacy')return {state:'legacy',archive:'unknown',quiescenceProven:false,retryAuthorized:false,abandonAuthorized:false};
+    this.validateSchedulerHistoryInput(input);
+    if(before.state!=='inflight'||before.revision!==input.revision||before.snapshot!==input.snapshot)throw new Error('conflict: scheduler history dispatch differs');
+    const item=await this.env.OPERATIONS_ARCHIVE.get(`scheduler-history/${input.revision}.json`);
+    let archive:'matched'|'not_observed'|'different'='not_observed';
+    if(item){if(!Number.isSafeInteger(item.size)||item.size<1||item.size>8*1024*1024)throw new Error('conflict: scheduler history archive invalid');const value=await item.text();if(new TextEncoder().encode(value).byteLength!==item.size)throw new Error('conflict: scheduler history archive invalid');archive=value===JSON.stringify({revision:input.revision,snapshot:input.snapshot})?'matched':'different';}
+    if(JSON.stringify(read())!==JSON.stringify(before))throw new Error('conflict: scheduler history dispatch changed');
+    return {state:'inflight',archive,quiescenceProven:false,retryAuthorized:false,abandonAuthorized:false};
   }
 
   async verifySchedulerRebase(input: { id: string; epoch: number; baseRevision: number; snapshot: string }): Promise<boolean> {
     const validateAdmission = () => {
       const status = this.status();
       const admission = this.ctx.storage.sql.exec<{ epoch: number; kind: string; completed: number }>('SELECT epoch, kind, completed FROM admissions WHERE id = ?', input.id).toArray()[0];
-      if (!status.maintenance || status.epoch !== input.epoch || !admission || admission.completed || admission.epoch !== input.epoch || admission.kind !== 'scheduler-history-recovery') throw new Error('conflict: scheduler history recovery admission unavailable');
+      if (!status.maintenance || status.epoch !== input.epoch || !admission || admission.completed || admission.epoch !== input.epoch || admission.kind !== 'scheduler-history-recovery' || this.ctx.storage.sql.exec('SELECT id FROM scheduler_history_dispatch LIMIT 1').toArray().length) throw new Error('conflict: scheduler history recovery admission unavailable');
     };
     validateAdmission();
     if (!Number.isSafeInteger(input.baseRevision) || input.baseRevision < 1 || typeof input.snapshot !== 'string' || !this.schedulerHistoryStatus().complete) return false;
@@ -716,7 +759,8 @@ export class OperationsState extends DurableObject<Env> {
     const status = this.status();
     const admission = this.ctx.storage.sql.exec<{ epoch: number; kind: string; completed: number }>('SELECT epoch, kind, completed FROM admissions WHERE id = ?', input.id).toArray()[0];
     if (!status.maintenance || status.epoch !== input.epoch || status.outstanding !== 1 || !admission ||
-        admission.epoch !== input.epoch || admission.completed !== 0 || admission.kind !== 'scheduler-history-recovery') throw new Error('conflict: scheduler migration fence changed');
+        admission.epoch !== input.epoch || admission.completed !== 0 || admission.kind !== 'scheduler-history-recovery' ||
+        this.ctx.storage.sql.exec('SELECT id FROM scheduler_history_dispatch LIMIT 1').toArray().length) throw new Error('conflict: scheduler migration fence changed');
     return { end: this.schedulerHistoryHighWater() };
   }
 
@@ -1159,7 +1203,7 @@ export class OperationsState extends DurableObject<Env> {
 
   status(): { epoch: number; maintenance: boolean; outstanding: number } {
     const state = this.ctx.storage.sql.exec<{ epoch: number; maintenance: number }>('SELECT epoch, maintenance FROM control WHERE id = 1').one();
-    const outstanding = this.ctx.storage.sql.exec<{ count: number }>('SELECT count(*) AS count FROM admissions WHERE completed = 0').one().count;
+    const outstanding = this.ctx.storage.sql.exec<{ count: number }>('SELECT count(*) AS count FROM (SELECT id FROM admissions WHERE completed = 0 UNION SELECT id FROM scheduler_history_dispatch)').one().count;
     return { epoch: state.epoch, maintenance: !!state.maintenance, outstanding };
   }
 
@@ -1169,7 +1213,7 @@ export class OperationsState extends DurableObject<Env> {
     const registry = sql.exec('SELECT 1 FROM token_registry LIMIT 1001').toArray().length;
     const writers = sql.exec('SELECT 1 FROM token_writers LIMIT 1001').toArray().length;
     const admissions = sql.exec('SELECT 1 FROM admissions LIMIT 1001').toArray().length;
-    const outstanding = sql.exec('SELECT 1 FROM admissions WHERE completed = 0 LIMIT 1001').toArray().length;
+    const outstanding = sql.exec('SELECT id FROM (SELECT id FROM admissions WHERE completed = 0 UNION SELECT id FROM scheduler_history_dispatch) LIMIT 1001').toArray().length;
     return { registryCountLowerBound: registry, registryCountCapped: registry === 1001,
       tokenWritersLowerBound: writers, tokenWritersCapped: writers === 1001,
       admissionsCountLowerBound: admissions, admissionsCountCapped: admissions === 1001,
@@ -1182,8 +1226,9 @@ export class OperationsState extends DurableObject<Env> {
         (input.after !== undefined && (typeof input.after !== 'string' || input.after.length > 256))) {
       throw new Error('invalid admissions page');
     }
+    if(this.ctx.storage.sql.exec("SELECT d.id FROM scheduler_history_dispatch d LEFT JOIN admissions a ON a.id=d.id WHERE a.id IS NULL OR a.epoch!=d.epoch OR a.kind NOT IN ('scheduler-history-recovery','scheduler-history-archive') LIMIT 1").toArray().length)throw new Error('conflict: scheduler history dispatch requires reconciliation');
     return this.ctx.storage.sql.exec<{ id: string; epoch: number; kind: string }>(
-      'SELECT id, epoch, kind FROM admissions WHERE completed = 0 AND id > ? ORDER BY id LIMIT ?', input.after ?? '', input.limit,
+      'SELECT id, epoch, kind FROM admissions WHERE (completed = 0 OR id IN (SELECT id FROM scheduler_history_dispatch)) AND id > ? ORDER BY id LIMIT ?', input.after ?? '', input.limit,
     ).toArray();
   }
 
@@ -1223,6 +1268,7 @@ export class OperationsState extends DurableObject<Env> {
         if (previous.id !== input.id || previous.reason !== input.reason || JSON.stringify(original.admissions.map(row => row.id).sort()) !== JSON.stringify(expected)) throw new Error('conflict: namespace is already retired');
         return previous.evidence;
       }
+      if(sql.exec('SELECT id FROM scheduler_history_dispatch LIMIT 1').toArray().length)throw new Error('conflict: scheduler history dispatch requires reconciliation');
       const admissions = sql.exec<{ id: string; epoch: number; kind: string }>('SELECT id, epoch, kind FROM admissions WHERE completed = 0 ORDER BY id').toArray();
       if (JSON.stringify(admissions.map(row => row.id)) !== JSON.stringify(expected)) throw new Error('conflict: outstanding admissions changed');
       // Advance even if already paused: any in-flight recovery admission must
@@ -1260,7 +1306,7 @@ export class OperationsState extends DurableObject<Env> {
   begin(input: { id: string; kind: string }): Admission {
     if (!input.id || !input.kind) throw new Error('invalid admission');
     const normalizedKind = input.kind.toLowerCase();
-    if (normalizedKind.startsWith('quarantine-reapply:') || normalizedKind === 'scheduler-history-recovery' || normalizedKind === 'recovery-manifest' || normalizedKind === 'bridge-cutover') throw new Error('invalid reserved admission kind');
+    if (normalizedKind.startsWith('quarantine-reapply:') || normalizedKind === 'scheduler-history-recovery' || normalizedKind === 'scheduler-history-archive' || normalizedKind === 'recovery-manifest' || normalizedKind === 'bridge-cutover') throw new Error('invalid reserved admission kind');
     const launch = normalizedKind.startsWith('rotation-workflow-launch:');
     if (launch && !/^rotation-workflow-launch:[0-9a-f-]{36}$/.test(normalizedKind)) throw new Error('invalid workflow launch admission');
     const kind = launch ? normalizedKind : input.kind;
@@ -1311,6 +1357,7 @@ export class OperationsState extends DurableObject<Env> {
     this.ctx.storage.transactionSync(() => {
       if (this.ctx.storage.sql.exec('SELECT id FROM retirement_admissions WHERE id = ?', input.id).toArray().length) throw new Error('conflict: retired admission is preserved');
       const row = this.ctx.storage.sql.exec<{ kind: string }>('SELECT kind FROM admissions WHERE id = ?', input.id).toArray()[0];
+      if (row?.kind.toLowerCase()==='scheduler-history-archive' || this.ctx.storage.sql.exec('SELECT id FROM scheduler_history_dispatch WHERE id=?',input.id).toArray().length) throw new Error('conflict: scheduler history dispatch requires reconciliation');
       if (row && (row.kind.toLowerCase().startsWith('quarantine-reapply:') || row.kind.toLowerCase() === 'scheduler-history-recovery' || row.kind.toLowerCase() === 'recovery-manifest' || row.kind.toLowerCase() === 'bridge-cutover')) throw new Error('conflict: recovery admission requires recovery entrypoint');
       this.ctx.storage.sql.exec('UPDATE admissions SET completed = 1 WHERE id = ?', input.id);
     });
@@ -1407,6 +1454,7 @@ export class OperationsState extends DurableObject<Env> {
       this.assertNotRetired();
       const status = this.status();
       if (!status.maintenance) throw new Error('conflict: maintenance is not active');
+      if(this.ctx.storage.sql.exec('SELECT id FROM scheduler_history_dispatch LIMIT 1').toArray().length)throw new Error('conflict: scheduler history dispatch requires reconciliation');
       if (this.ctx.storage.sql.exec("SELECT id FROM bootstrap_sessions WHERE state NOT IN ('committed', 'cancelled') LIMIT 1").toArray().length) throw new Error('conflict: a bootstrap is pending');
       if (this.ctx.storage.sql.exec("SELECT id FROM admissions WHERE completed = 0 AND kind NOT LIKE 'quarantine-reapply:%' LIMIT 1").toArray().length) throw new Error('conflict: normal admissions have not drained');
       if (this.ctx.storage.sql.exec("SELECT id FROM restore_previews WHERE state IN ('preparing', 'preview', 'cancelling', 'claiming', 'claimed', 'consumed', 'baseline_recorded', 'undo_recorded', 'verifying') LIMIT 1").toArray().length) throw new Error('conflict: a restore is pending');
@@ -1419,6 +1467,7 @@ export class OperationsState extends DurableObject<Env> {
 
   authorizeQuarantineReapply(input: { id: string; target: 'vault' | 'scheduler'; path: string; jobId: string; epoch: number }): { schedulerRevision: number } {
     const status = this.status();
+    if(this.ctx.storage.sql.exec('SELECT id FROM scheduler_history_dispatch LIMIT 1').toArray().length)throw new Error('conflict: scheduler history dispatch requires reconciliation');
     const kind = `quarantine-reapply:${input.target}:${input.jobId}`;
     const admission = this.ctx.storage.sql.exec<{ epoch: number; kind: string; completed: number }>('SELECT epoch, kind, completed FROM admissions WHERE id = ?', input.id).toArray()[0];
     if (!status.maintenance || status.epoch !== input.epoch || !admission || admission.completed || admission.epoch !== input.epoch || admission.kind !== kind ||
@@ -1430,6 +1479,7 @@ export class OperationsState extends DurableObject<Env> {
     this.ctx.storage.transactionSync(() => {
       if (this.ctx.storage.sql.exec('SELECT id FROM retirement_admissions WHERE id = ?', input.id).toArray().length) throw new Error('conflict: retired admission is preserved');
       const admission = this.ctx.storage.sql.exec<{ kind: string; completed: number }>('SELECT kind, completed FROM admissions WHERE id = ?', input.id).toArray()[0];
+      if (this.ctx.storage.sql.exec('SELECT id FROM scheduler_history_dispatch WHERE id=?',input.id).toArray().length) throw new Error('conflict: scheduler history dispatch requires reconciliation');
       if (!admission || (!admission.kind.startsWith('quarantine-reapply:') && admission.kind !== 'scheduler-history-recovery')) throw new Error('conflict: recovery admission unavailable');
       this.ctx.storage.sql.exec('UPDATE admissions SET completed = 1 WHERE id = ?', input.id);
     });
@@ -1528,6 +1578,7 @@ export class OperationsRecovery extends WorkerEntrypoint<Env> {
   authorizeQuarantineReapply(input: { id: string; target: 'vault' | 'scheduler'; path: string; jobId: string; epoch: number }) { return this.#state().authorizeQuarantineReapply(input); }
   beginSchedulerHistoryRecovery(input: { id: string }) { return this.#state().beginSchedulerHistoryRecovery(input); }
   recordSchedulerHistoryRecovery(input: { id: string; epoch: number; revision: number; snapshot: string }) { return this.#state().recordSchedulerHistoryRecovery(input); }
+  schedulerHistoryDispatchStatus(input:{id:string;epoch:number;revision:number;snapshot:string}) { return this.#state().schedulerHistoryDispatchStatus(input); }
   verifySchedulerRebase(input: { id: string; epoch: number; baseRevision: number; snapshot: string }) { return this.#state().verifySchedulerRebase(input); }
   finish(input: { id: string }) { return this.#state().finishRecovery(input); }
 }
