@@ -25,6 +25,7 @@ function fixture() {
   const env = { TARGET_NAMESPACE: target,
     GATE_ADMIN: { async pause() { if (!gate.paused) gate = { ...gate, paused: true, epoch: gate.epoch + 1, drained: gate.outstanding === 0 }; return { ...gate }; }, async status() { return { ...gate }; } },
     GATE_RESTORE: { async acquire(input) { if (!gate.drained) throw new Error('gate not drained'); if (lease && JSON.stringify(lease) !== JSON.stringify({ ...input, generation: gate.generation, epoch: gate.epoch, state: 'held' })) throw new Error('lease differs'); lease = { ...input, generation: gate.generation, epoch: gate.epoch, state: 'held' }; return { ...gate }; }, async lease({ id }) { return lease?.id === id ? { ...lease } : null; },
+      async claim() { return claim ? {claim, claimDigest:'sha256:'+'e'.repeat(64)} : null; },
       async claimRelease(input) { if (claim && JSON.stringify(claim) !== JSON.stringify(input)) throw new Error('claim differs'); claim = input; return { claimDigest: 'sha256:' + 'e'.repeat(64) }; } },
     OPERATIONS_CONTROL: { async pause() { if (!ops.maintenance) ops = { ...ops, maintenance: true, epoch: ops.epoch + 1 }; return { ...ops }; }, async status() { return { ...ops }; },
       async acquireRestore({ id, expectedRevision, expectedDigest }) { if (!ops.maintenance || ops.outstanding || expectedRevision !== authority.revision || expectedDigest !== authority.digest) throw new Error('ops unavailable');
@@ -197,6 +198,8 @@ test('release freezes the verified operation, Operations lease and bookmark; fur
     assert.equal(f.state.status({ id }).phase, 'release_frozen');
     assert.equal(f.claim().operationId, id);
     assert.equal(f.claim().operationsRevision, 6);
+    const evidence=await f.state.frozenEvidence({id}); assert.equal(evidence.claimDigest, 'sha256:'+'e'.repeat(64)); assert.equal(evidence.undo, '0012'); assert.equal(evidence.activationAuthorized,false);
+    await assert.rejects(f.state.frozenEvidence({id:undoId}), /unavailable/);
     await assert.rejects(f.state.prepareUndo({ id: undoId, undoOf: id }), /undo unavailable/);
     await assert.rejects(f.state.dispatch({ id }), /dispatch unavailable/);
     assert.deepEqual(await f.state.freezeRelease({ id, claimId }), { claimDigest: 'sha256:' + 'e'.repeat(64) });

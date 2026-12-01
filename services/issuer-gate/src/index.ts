@@ -263,6 +263,15 @@ export class IssuanceGate extends DurableObject<Env> {
     return row ? { id: row.id, generation: row.generation, epoch: row.epoch, target: row.target, selected: row.selected, before: row.before_bookmark, state: row.state } : null;
   }
 
+  /** Read-only observation of an already frozen claim; never creates one. */
+  restoreClaim(input: { id: string }): { claim: RestoreReleaseClaim; claimDigest: string } | null {
+    if (!input || !uuid(input.id)) throw new Error('invalid issuer restore lease');
+    this.status();
+    const row = this.ctx.storage.sql.exec<RestoreLease>('SELECT * FROM issuer_gate_restores WHERE id = ?', input.id.toLowerCase()).toArray()[0];
+    if (!row || row.state !== 'held' || !row.release_claim || !row.release_digest) return null;
+    return { claim: parseReleaseClaim(row.release_claim), claimDigest: row.release_digest };
+  }
+
   /** Persist exactly one coordinator-frozen release claim; it never releases the lease. */
   async claimRestoreRelease(input: RestoreReleaseClaim): Promise<{ claimDigest: string }> {
     const content = canonicalReleaseClaim(input);
@@ -377,6 +386,7 @@ export class IssuanceGateRestore extends WorkerEntrypoint<Env> {
   #gate() { return this.env.GATE.getByName('issuance'); }
   acquire(input: { id: string; target: string; selected: string; before: string }) { return this.#gate().acquireRestore(input); }
   lease(input: { id: string }) { return this.#gate().restoreLease(input); }
+  claim(input: { id: string }) { return this.#gate().restoreClaim(input); }
   claimRelease(input: RestoreReleaseClaim) { return this.#gate().claimRestoreRelease(input); }
 }
 

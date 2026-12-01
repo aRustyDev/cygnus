@@ -12,14 +12,14 @@ test('workerd RPC does not expose private gate and restore implementation helper
   const caller = `export default { async fetch(request, env) {
     const { target, method } = await request.json();
     const endpoints = { gateAdmin: env.GATE_ADMIN, gateRestore: env.GATE_RESTORE, restoreAdmin: env.RESTORE_ADMIN,
-      restoreControl: env.RESTORE_CONTROL, gateDo: env.GATE_DO.getByName('test'), restoreDo: env.RESTORE_DO.getByName('test') };
+      restoreControl: env.RESTORE_CONTROL, restoreEvidence: env.RESTORE_EVIDENCE, gateDo: env.GATE_DO.getByName('test'), restoreDo: env.RESTORE_DO.getByName('test') };
     try { await endpoints[target][method](); return Response.json({ exposed: true }); }
     catch (error) { return Response.json({ exposed: false, error: String(error) }); }
   } };`;
   const mf = new Miniflare(convertV4MiniflareOptions({ workers: [
     { name: 'caller', modules: true, script: caller, compatibilityDate: '2026-11-30',
       serviceBindings: { GATE_ADMIN: { name: 'gate', entrypoint: 'IssuanceGateAdmin' }, GATE_RESTORE: { name: 'gate', entrypoint: 'IssuanceGateRestore' },
-        RESTORE_ADMIN: { name: 'restore', entrypoint: 'RestoreAdmin' }, RESTORE_CONTROL: { name: 'restore', entrypoint: 'SchedulerRestoreControl' } },
+        RESTORE_ADMIN: { name: 'restore', entrypoint: 'RestoreAdmin' }, RESTORE_CONTROL: { name: 'restore', entrypoint: 'SchedulerRestoreControl' }, RESTORE_EVIDENCE: { name:'restore', entrypoint:'RestoreEvidence' } },
       durableObjects: { GATE_DO: { className: 'IssuanceGate', scriptName: 'gate', useSQLite: true }, RESTORE_DO: { className: 'RestoreCoordinator', scriptName: 'restore', useSQLite: true } } },
     { name: 'gate', modules: true, script: gate, compatibilityDate: '2026-11-30', durableObjects: { GATE: { className: 'IssuanceGate', useSQLite: true } } },
     { name: 'restore', modules: true, script: restore, compatibilityDate: '2026-11-30', durableObjects: { RESTORE: { className: 'RestoreCoordinator', useSQLite: true } }, bindings: { TARGET_NAMESPACE: 'a'.repeat(32) } },
@@ -31,7 +31,7 @@ test('workerd RPC does not expose private gate and restore implementation helper
     assert.match((await call('gateDo', 'begin')).error, /invalid issuer gate admission/);
     for (const [target, method] of [['gateAdmin', 'gate'], ['gateAdmin', 'activate'], ['gateRestore', 'gate'], ['gateRestore', 'complete'],
       ['gateDo', 'activate'], ['gateDo', 'completeRestore'], ['gateDo', 'reconcileRestoreCompletion'],
-      ['restoreAdmin', 'state'], ['restoreAdmin', 'freezeRelease'], ['restoreControl', 'state'],
+      ['restoreAdmin', 'state'], ['restoreAdmin', 'freezeRelease'], ['restoreControl', 'state'], ['restoreEvidence', 'state'], ['restoreEvidence', 'freezeRelease'], ['restoreEvidence', 'dispatch'],
       ['restoreDo', 'read'], ['restoreDo', 'active'], ['restoreDo', 'cas'], ['restoreDo', 'held'], ['restoreDo', 'freezeRelease']]) {
       const result = await call(target, method);
       assert.equal(result.exposed, false, `${target}.${method} must not be RPC-visible`);

@@ -5,7 +5,7 @@ import { bindings, defineConfig, exports } from 'cf/config';
 export default defineConfig({ worker: {
   name: 'cygnus-v2-restore', entrypoint: './src/index.ts', compatibilityDate: '2026-11-30',
   workersDev: false, previewUrls: false, observability: { enabled: true, redactQueryString: true, traces: { enabled: true } },
-  exports: { RestoreCoordinator: exports.durableObject({ storage: 'sqlite' }), RestoreAdmin: exports.worker(), SchedulerRestoreControl: exports.worker() },
+  exports: { RestoreCoordinator: exports.durableObject({ storage: 'sqlite' }), RestoreAdmin: exports.worker(), SchedulerRestoreControl: exports.worker(), RestoreEvidence: exports.worker() },
   env: { RESTORE: bindings.durableObject({ worker: 'cygnus-v2-restore', exportName: 'RestoreCoordinator' }),
     GATE_ADMIN: bindings.worker({ worker: 'cygnus-v2-gate-placeholder', exportName: 'IssuanceGateAdmin' }),
     GATE_RESTORE: bindings.worker({ worker: 'cygnus-v2-gate-placeholder', exportName: 'IssuanceGateRestore' }),

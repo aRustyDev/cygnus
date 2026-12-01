@@ -13,7 +13,7 @@ type Restore = { id: string; rootId: string; target: string; selected: string; p
 interface Env {
   RESTORE: DurableObjectNamespace<RestoreCoordinator>;
   GATE_ADMIN: { pause(): Promise<GateState>; status(): Promise<GateState> };
-  GATE_RESTORE: { acquire(input: { id: string; target: string; selected: string; before: string }): Promise<GateState>; lease(input: { id: string }): Promise<Lease | null>; claimRelease(input: FrozenClaim): Promise<{ claimDigest: string }> };
+  GATE_RESTORE: { acquire(input: { id: string; target: string; selected: string; before: string }): Promise<GateState>; lease(input: { id: string }): Promise<Lease | null>; claimRelease(input: FrozenClaim): Promise<{ claimDigest: string }>; claim(input: { id: string }): Promise<{ claim: FrozenClaim; claimDigest: string } | null> };
   OPERATIONS_CONTROL: { pause(): Promise<OperationsState>; status(): Promise<OperationsState>; acquireRestore(input: { id: string; expectedRevision: number; expectedDigest: string }): Promise<OperationsLease>; assertRestore(input: { id: string; epoch: number }): Promise<OperationsLease> };
   OPERATIONS_AUTHORITY: { current(): Promise<AuthorityState> };
   SCHEDULER: { currentBookmark(): Promise<string>; applyRestore(input: { id: string }): Promise<void>; verifyRestore(input: { id: string }): Promise<void> };
@@ -259,6 +259,21 @@ export class RestoreCoordinator extends DurableObject<Env> {
     if (after.epoch !== ops.epoch || after.revision !== ops.revision || after.digest !== ops.digest || after.anchorId !== ops.anchorId || JSON.stringify(this.#active()) !== JSON.stringify(state)) throw new Error('restore state changed');
     return result;
   }
+  /** Read-only frozen facts. This cannot create a claim or authorize release. */
+  async frozenEvidence(input: { id: string }): Promise<{ rootId: string; operationId: string; target: string; selected: string; before: string; restored: string; undo: string; claim: FrozenClaim; claimDigest: string; activationAuthorized: false }> {
+    if (!input || !uuid(input.id)) throw new Error('invalid restore id');
+    const state = this.#active();
+    if (!state || state.id !== input.id || state.phase !== 'release_frozen' || !state.release || !state.restored || !state.undo) throw new Error('restore frozen evidence unavailable');
+    const root = this.#read(state.rootId);
+    if (!root || !root.before) throw new Error('restore root unavailable');
+    await this.#held(state);
+    if (await this.env.SCHEDULER.currentBookmark() !== state.restored) throw new Error('restore Scheduler changed');
+    const claim = await this.env.GATE_RESTORE.claim({ id: state.rootId });
+    if (!claim || JSON.stringify(claim.claim) !== JSON.stringify(state.release) || !/^sha256:[0-9a-f]{64}$/.test(claim.claimDigest)) throw new Error('restore gate claim unavailable');
+    await this.#held(state);
+    if (await this.env.SCHEDULER.currentBookmark() !== state.restored || JSON.stringify(this.#active()) !== JSON.stringify(state)) throw new Error('restore state changed');
+    return { rootId: state.rootId, operationId: state.id, target: state.target, selected: root.selected, before: root.before, restored: state.restored, undo: state.undo, claim: state.release, claimDigest: claim.claimDigest, activationAuthorized: false };
+  }
   status(input: { id: string }): { id: string; phase: Phase; undoAvailable: boolean; maintenanceRequired: true; restoreAuthorized: false; activationAuthorized: false } | null {
     if (!input || !uuid(input.id)) throw new Error('invalid restore id');
     const state = this.#read(input.id);
@@ -288,3 +303,9 @@ export class SchedulerRestoreControl extends WorkerEntrypoint<Env> {
   recordRestoreVerified(input: { id: string; bookmark: string }) { return this.#state().recordRestoreVerified(input); }
 }
 export default { fetch(): Response { return new Response('Not Found', { status: 404 }); } };
+
+/** Read-only signer binding, never carries restore or release authority. */
+export class RestoreEvidence extends WorkerEntrypoint<Env> {
+  #state() { return this.env.RESTORE.getByName('restore'); }
+  frozen(input: { id: string }) { return this.#state().frozenEvidence(input); }
+}
