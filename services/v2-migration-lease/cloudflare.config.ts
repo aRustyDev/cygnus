@@ -12,5 +12,6 @@ export default defineConfig({ worker: {
     TARGET_VAULT_IDENTITY:bindings.worker({worker:'cygnus-v2-vault-identity-unconfigured'}),
     MIGRATION_NAMES:bindings.text(''),SOURCE_LEASE_ID:bindings.text(''),SOURCE_LEASE_EPOCH:bindings.text(''),
     CONTEXT_KEY:bindings.secret(),SIGNER_KEY_ID:bindings.text(''),SIGNER_PUBLIC_KEY:bindings.text(''),
+    TARGET_LEDGER_PUBLIC_KEY:bindings.text(''),TARGET_VAULT_PUBLIC_KEY:bindings.text(''),
   },
 } });
