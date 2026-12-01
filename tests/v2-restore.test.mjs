@@ -44,7 +44,7 @@ function fixture({real=false}={}) {
   let authority = { revision: 6, digest: 'sha256:' + 'd'.repeat(64), anchorId: 'anchor-1', restoreAuthorized: false };
   const evidence=new Map();let lostUndo=false,lostArm=false,lostConsume=false;
   const archive={async get(key){const body=evidence.get(key);return body===undefined?null:{size:Buffer.byteLength(body),async text(){return body;}};},async put(key,body){if(evidence.has(key))return null;evidence.set(key,body);if((lostUndo&&key.endsWith('/undo.json'))||(lostArm&&key.endsWith('/armed.json'))||(lostConsume&&key.endsWith('/consumed.json'))){lostUndo=false;lostArm=false;lostConsume=false;throw Error('lost evidence acknowledgment');}return {};}};
-  const env = { TARGET_NAMESPACE: target, PITR_EVIDENCE:archive,PITR_EVIDENCE_KEY:Buffer.alloc(32,55).toString('base64'),
+  const env = { TARGET_NAMESPACE: target, EXPECTED_SCHEDULER_OBJECT_ID:'a'.repeat(64), PITR_EVIDENCE:archive,PITR_EVIDENCE_KEY:Buffer.alloc(32,55).toString('base64'),
     GATE_ADMIN: { async pause() { if (!gate.paused) gate = { ...gate, paused: true, epoch: gate.epoch + 1, drained: gate.outstanding === 0 }; return { ...gate }; }, async status() { return { ...gate }; } },
     GATE_RESTORE: { async acquire(input) { if (!gate.drained) throw new Error('gate not drained'); if (lease && JSON.stringify(lease) !== JSON.stringify({ ...input, generation: gate.generation, epoch: gate.epoch, state: 'held' })) throw new Error('lease differs'); lease = { ...input, generation: gate.generation, epoch: gate.epoch, state: 'held' }; return { ...gate }; }, async lease({ id }) { return lease?.id === id ? { ...lease } : null; },
       async claim() { return claim ? {claim, claimDigest:'sha256:'+'e'.repeat(64)} : null; },
@@ -54,7 +54,7 @@ function fixture({real=false}={}) {
         const next = { id, epoch: ops.epoch, revision: authority.revision, digest: authority.digest, anchorId: authority.anchorId }; if (opsLease && JSON.stringify(opsLease) !== JSON.stringify(next)) throw new Error('ops lease differs'); opsLease = next; return { ...next }; },
       async assertRestore({ id, epoch }) { if (!ops.maintenance || ops.outstanding || !opsLease || opsLease.id !== id || opsLease.epoch !== epoch) throw new Error('ops lease unavailable'); return { ...opsLease }; } },
     OPERATIONS_AUTHORITY: { async current() { return { ...authority }; } },
-    SCHEDULER: { async currentBookmark() { return String(mark).padStart(4, '0'); }, async applyRestore({ id }) {
+    SCHEDULER: { async observeRestoreIdentity(){return 'a'.repeat(64);}, async currentBookmark() { return String(mark).padStart(4, '0'); }, async applyRestore({ id }) {
       calls++; await state.consumeRestore({ id }); mark++; await state.recordRestoreBaseline({ id, bookmark: String(mark).padStart(4, '0') });
       mark++; await state.recordRestoreUndo({ id, bookmark: String(mark).padStart(4, '0') }); mark++; throw new Error('scheduled abort');
     }, async verifyRestore({ id }) { await state.authorizeRestoreVerification({ id }); await state.recordRestoreVerified({ id, bookmark: String(mark).padStart(4, '0') }); } } };
@@ -146,6 +146,20 @@ test('legacy dispatched undo can reconcile exact journal evidence without anothe
   assert.equal(state.status({id:undoId}).phase,'undo_recorded');
   await assert.rejects(state.recordRestoreVerified({id:undoId,bookmark:'0020'}),/independent restore verification receipt required/);
   assert.equal(f.calls(),2);assert.equal(f.lease().state,'held');
+ }finally{f.db.close();}
+});
+
+test('coordinator rejects a different Scheduler object before verification',async()=>{
+ const f=fixture();
+ try {
+  await f.state.prepare({id,target,bookmark:'0001'});await f.state.dispatch({id});
+  let calls=0,observations=0;f.env.SCHEDULER.observeRestoreIdentity=async()=>{observations++;return 'b'.repeat(64);};
+  f.env.SCHEDULER.verifyRestore=async()=>{calls++;};
+  f.env.EXPECTED_SCHEDULER_OBJECT_ID='';
+  await assert.rejects(f.state.verify({id}),/expected Scheduler identity unavailable/);
+  assert.equal(observations,0);f.env.EXPECTED_SCHEDULER_OBJECT_ID='a'.repeat(64);
+  await assert.rejects(f.state.verify({id}),/Scheduler identity differs/);
+  assert.equal(calls,0);assert.equal(f.state.status({id}).phase,'undo_recorded');assert.equal(f.lease().state,'held');
  }finally{f.db.close();}
 });
 
@@ -433,4 +447,10 @@ test('synthetic verifier races undo atomically against private release freeze', 
     assert.equal(f.claim(), null);
     assert.equal(f.lease().state, 'held');
   } finally { f.db.close(); }
+});
+
+test('restore coordinator has no raw Scheduler namespace binding',async()=>{
+ const source=await readFile(new URL('../services/v2-restore/cloudflare.config.ts',import.meta.url),'utf8');
+ assert.match(source,/EXPECTED_SCHEDULER_OBJECT_ID: bindings\.text\(''\)/);
+ assert.doesNotMatch(source,/SCHEDULER_IDENTITY|RotationSchedulerV2|SCHEDULER_V2/);
 });

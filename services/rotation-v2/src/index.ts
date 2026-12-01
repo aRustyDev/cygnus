@@ -1040,6 +1040,16 @@ export class RotationSchedulerV2 extends RotationScheduler {
     if(this.#admissionInFlight || this.#historyPageInFlight || JSON.stringify(after)!==JSON.stringify(high) || JSON.stringify(readLocal())!==JSON.stringify(local)) throw new Error('conflict: restore verification changed');
   }
 
+  // Identity only: neither an independent state proof nor release authority.
+  async observeRestoreIdentity(input: { id: string }): Promise<string> {
+    if (!input || !RESTORE_ID.test(input.id)) throw new Error('invalid v2 restore id');
+    const control = (this.env as V2Env).RESTORE_CONTROL;
+    await control.authorizeRestoreVerification(input);
+    const id = this.ctx.id.toString();
+    await control.authorizeRestoreVerification(input);
+    return id;
+  }
+
   async verifyFencedRestore(input: { id: string }): Promise<void> {
     if (!input || !RESTORE_ID.test(input.id)) throw new Error('invalid v2 restore id');
     const control = (this.env as V2Env).RESTORE_CONTROL;
@@ -1088,6 +1098,7 @@ export class SchedulerV2Recovery extends WorkerEntrypoint<V2Env> {
   currentBookmark() { return this.#scheduler().currentBookmark(); }
   bookmarkForTime(input: { timestamp: number }) { return this.#scheduler().bookmarkForTime(input.timestamp); }
   applyRestore(input: { id: string }) { return this.#scheduler().applyFencedRestore(input); }
+  observeRestoreIdentity(input: { id: string }) { return this.#scheduler().observeRestoreIdentity(input); }
   verifyRestore(input: { id: string }) { return this.#scheduler().verifyFencedRestore(input); }
 }
 

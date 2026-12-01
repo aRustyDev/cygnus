@@ -17,7 +17,9 @@ interface Env {
   GATE_RESTORE: { acquire(input: { id: string; target: string; selected: string; before: string }): Promise<GateState>; lease(input: { id: string }): Promise<Lease | null>; claimRelease(input: FrozenClaim): Promise<{ claimDigest: string }>; claim(input: { id: string }): Promise<{ claim: FrozenClaim; claimDigest: string } | null> };
   OPERATIONS_CONTROL: { pause(): Promise<OperationsState>; status(): Promise<OperationsState>; acquireRestore(input: { id: string; expectedRevision: number; expectedDigest: string }): Promise<OperationsLease>; assertRestore(input: { id: string; epoch: number }): Promise<OperationsLease> };
   OPERATIONS_AUTHORITY: { current(): Promise<AuthorityState> };
-  SCHEDULER: { currentBookmark(): Promise<string>; applyRestore(input: { id: string }): Promise<void>; verifyRestore(input: { id: string }): Promise<void> };
+  SCHEDULER: { currentBookmark(): Promise<string>; applyRestore(input: { id: string }): Promise<void>; observeRestoreIdentity(input: { id: string }): Promise<string>; verifyRestore(input: { id: string }): Promise<void> };
+  // Derived and pinned by an independent deployment topology check.
+  EXPECTED_SCHEDULER_OBJECT_ID: string;
   TARGET_NAMESPACE: string;
   PITR_EVIDENCE: R2Bucket;
   PITR_EVIDENCE_KEY: string;
@@ -246,6 +248,11 @@ export class RestoreCoordinator extends DurableObject<Env> {
     if (!input || !state || state.id !== input.id || !['undo_recorded', 'verified'].includes(state.phase)) throw new Error('restore verification unavailable');
     if(state.phase==='verified' && !this.#independentVerificationPresent(state)) throw new Error('conflict: independent restore verification receipt required');
     await this.#held(state);
+    const expected = this.env.EXPECTED_SCHEDULER_OBJECT_ID;
+    if (typeof expected !== 'string' || !/^[0-9a-f]{64}$/.test(expected)) throw new Error('conflict: expected Scheduler identity unavailable');
+    const observed = await this.env.SCHEDULER.observeRestoreIdentity(input);
+    await this.#held(state);
+    if (JSON.stringify(this.#active()) !== JSON.stringify(state) || observed !== expected) throw new Error('conflict: restore Scheduler identity differs');
     await this.env.SCHEDULER.verifyRestore(input);
     const after = this.#active();
     if (!after || after.id !== input.id || after.phase !== 'verified') throw new Error('restore verification incomplete');

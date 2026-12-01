@@ -108,3 +108,34 @@ test('real Scheduler calls scoped Operations over Workers RPC', async () => {
     assert.equal((await call('RESTORE','status',{})).body.value.restoreLease.id,'restore-one');
   } finally { await mf.dispose(); }
 });
+
+test('actual Scheduler reports its object ID only under the operation restore fence', async () => {
+  const opts={compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}};
+  const load=async file=>ts.transpileModule(await readFile(new URL(file,import.meta.url),'utf8'),opts).outputText;
+  const scheduler=(await load('../services/rotation-v2/src/index.ts')).replace("'../../rotation/src/index'","'../../rotation/src/index.js'")
+    .replace("'../../shared/scheduler-history-receipt'","'../../shared/scheduler-history-receipt.js'")
+    .replace("'../../shared/scheduler-history-v2'","'../../shared/scheduler-history-v2.js'")
+    .replace("'../../shared/scheduler-history-target'","'../../shared/scheduler-history-target.js'");
+  const target=(await load('../services/shared/scheduler-history-target.ts')).replace("'./scheduler-history-v2'","'./scheduler-history-v2.js'").replace("'./scheduler-history-receipt'","'./scheduler-history-receipt.js'");
+  const id='11111111-1111-4111-8111-111111111111';
+  const fixture=`import {WorkerEntrypoint} from 'cloudflare:workers'; export class Control extends WorkerEntrypoint { authorizeRestoreVerification(input){if(input?.id!=='${id}')throw Error('restore fence denied');} } export default {fetch(){return new Response(null,{status:404})}}`;
+  const client=`export default {async fetch(req,env){try{const input=await req.json(); const observed=await env.RECOVERY.observeRestoreIdentity(input);return Response.json({observed,expected:env.EXPECTED.idFromName('rotation-scheduler').toString(),other:env.EXPECTED.idFromName('other-scheduler').toString()});}catch(e){return Response.json({error:String(e)},{status:409})}}}`;
+  const mf=new Miniflare(convertV4MiniflareOptions({workers:[
+    {name:'control',modules:true,script:fixture,compatibilityDate:'2026-11-30'},
+    {name:'scheduler',compatibilityDate:'2026-11-30',modules:[
+      {type:'ESModule',path:'services/rotation-v2/src/index.js',contents:scheduler},
+      {type:'ESModule',path:'services/rotation/src/index.js',contents:await load('../services/rotation/src/index.ts')},
+      {type:'ESModule',path:'services/shared/scheduler-history-v2.js',contents:await load('../services/shared/scheduler-history-v2.ts')},
+      {type:'ESModule',path:'services/shared/scheduler-history-receipt.js',contents:await load('../services/shared/scheduler-history-receipt.ts')},
+      {type:'ESModule',path:'services/shared/scheduler-history-target.js',contents:target}],
+      durableObjects:{SCHEDULER_V2:{className:'RotationSchedulerV2',useSQLite:true}},serviceBindings:{RESTORE_CONTROL:{name:'control',entrypoint:'Control'}}},
+    {name:'client',modules:true,script:client,compatibilityDate:'2026-11-30',serviceBindings:{RECOVERY:{name:'scheduler',entrypoint:'SchedulerV2Recovery'}},
+      durableObjects:{EXPECTED:{className:'RotationSchedulerV2',scriptName:'scheduler',useSQLite:true}}},
+  ]}));
+  try{
+    const worker=await mf.getWorker('client');
+    const call=async input=>{const r=await worker.fetch('http://localhost/',{method:'POST',body:JSON.stringify(input)});return {status:r.status,body:await r.json()};};
+    const ok=await call({id});assert.equal(ok.status,200,JSON.stringify(ok.body));assert.equal(ok.body.observed,ok.body.expected);assert.notEqual(ok.body.observed,ok.body.other);
+    const denied=await call({id:'22222222-2222-4222-8222-222222222222'});assert.equal(denied.status,409);assert.match(denied.body.error,/restore fence denied/);
+  }finally{await mf.dispose();}
+});
