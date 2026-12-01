@@ -11,12 +11,12 @@ const restoreId = '22222222-2222-4222-8222-222222222222';
 const input = { jobId, path: 'test', version: 1, accountId: 'account', serviceTokenId: 'token', probeUrl: 'https://example.com', previousExpiresAt: 1, refreshSeconds: 60 };
 const result = { itemId: 'item', digest: 'hmac-sha256:v2:' + 'a'.repeat(64) };
 function fixture() {
-  let state, held, tombstone, failBegin = false, providerCalls = 0, finishCalls = 0, schedulerCurrent = true, lostFinish = false, lostProvider = false, lostCancel = false, loseLedger = false, maintenance = false, ledgerReconciles = 0;
-  const storage = { async get() { return structuredClone(state); }, async put(_key, value) { state = structuredClone(value); } };
+  let state, held, tombstone, failBegin = false, providerCalls = 0, finishCalls = 0, schedulerCurrent = true, lostFinish = false, lostProvider = false, lostCancel = false, loseLedger = false, loseCompleted = false, maintenance = false, ledgerReconciles = 0;
+  const storage = { async get() { return structuredClone(state); }, async put(_key, value) { state = structuredClone(value); }, async transaction(fn) { let written; const out=await fn({async get(){return structuredClone(state);},async put(_k,value){written=structuredClone(value);}});if(written)state=written;return out;} };
   const env = {
     DISPATCH_ENABLED: 'true',
     OPERATIONS_RESTORE: { async pause() { maintenance = true; return { maintenance:true, epoch:2, outstanding:1 }; }, async status() { return { maintenance, epoch:2, outstanding:1, restoreLease:null }; } },
-    ISSUER_LEDGER: { async reconcile({admission,expectedRevision}) { assert.deepEqual(admission,held); assert.equal(expectedRevision,1); ledgerReconciles++; } },
+    ISSUER_LEDGER: { async reconcile({admission,expectedRevision,step}) { assert.deepEqual(admission,held); assert.equal(expectedRevision,step==='complete'?4:1); ledgerReconciles++; } },
     ADMISSIONS: { async runningEpoch(){return {epoch:1};},async fencedAbsent(){throw Error('legacy fixture uses tombstones');}, async begin(a) { if (tombstone) throw Error('cancelled'); if (failBegin) throw Error('begin response unknown'); if (held) throw Error('duplicate'); held = { id:a.id,kind:a.kind,capability:a.capability,epoch:1 }; return held; },
       async reconcile(a) { return this.lookup(a); },
       async lookup(a) { if (held) return { state: 'active', epoch: held.epoch }; if (tombstone) { if (tombstone.capability !== a.capability) throw Error('false capability'); return { state: 'cancelled', epoch: 2 }; } return { state: 'absent' }; },
@@ -24,9 +24,12 @@ function fixture() {
       async assertEpoch(a) { if (!held || held.id !== a.id || held.kind !== a.kind || held.epoch !== a.epoch || held.capability !== a.capability) throw Error('false capability'); },
       async finish(a) { if (!held || held.id !== a.id || held.kind !== a.kind || held.epoch !== a.epoch || held.capability !== a.capability) throw Error('false capability'); finishCalls++; if (lostFinish) throw Error('finish response lost'); } },
     SCHEDULER_PROOF: { async assertIssuance({ admission: a, issuance }) { await env.ADMISSIONS.assertEpoch(a); if (JSON.stringify(issuance) !== JSON.stringify(input)) throw Error('job or reservation differs'); if (!schedulerCurrent) throw Error('scheduler authority diverged'); } },
-    GUARDED_ISSUER: { async issue(request) { assert.deepEqual(request.admission, held); assert.deepEqual(request.issuance, input); providerCalls++; if (lostProvider) throw Error('provider outcome unknown'); const d = new Dispatch({ storage }, env); if (loseLedger) { await d.prepareLedgerIntent({ admission: held, step:'capacity', revision:1, intentDigest:'sha256:'+'f'.repeat(64) }); throw Error('ledger response unknown'); } for (const [step,revision] of [['capacity',1],['claim',2],['receipt',3],['complete',4]]) { if(step==='receipt'){const r={admission:held,path:input.path,jobId,version:input.version,digest:result.digest};await d.prepareReceiptIntent(r);await d.acknowledgeReceiptIntent(r);} await d.prepareLedgerIntent({ admission: held, step, revision, intentDigest:'sha256:'+'f'.repeat(64) }); await d.acknowledgeLedgerIntent({ admission: held, step, revision, intentDigest:'sha256:'+'f'.repeat(64) }); } return result; } },
+    GUARDED_ISSUER: { async issue(request) { assert.deepEqual(request.admission, held); assert.deepEqual(request.issuance, input); providerCalls++; if (lostProvider) throw Error('provider outcome unknown'); const d = new Dispatch({ storage }, env); if (loseLedger) { await d.prepareLedgerIntent({ admission: held, step:'capacity', revision:1, intentDigest:'sha256:'+'f'.repeat(64) }); throw Error('ledger response unknown'); } for (const [step,revision] of [['capacity',1],['claim',2],['receipt',3],['complete',4]]) { if(step==='receipt'){const r={admission:held,path:input.path,jobId,version:input.version,digest:result.digest};await d.prepareReceiptIntent(r);await d.acknowledgeReceiptIntent(r);} await d.prepareLedgerIntent({ admission: held, step, revision, intentDigest:'sha256:'+'f'.repeat(64) }); await d.acknowledgeLedgerIntent({ admission: held, step, revision, intentDigest:'sha256:'+'f'.repeat(64) }); } if(loseCompleted)throw Error('gate completion response lost'); return result; } },
+    ISSUER_RECONCILE_PROOF:{async assertReconcile(a){if(!maintenance || !held || a.id!==held.id || a.kind!==held.kind || a.epoch!==held.epoch || a.capability!==held.capability)throw Error('reconcile fenced');}},
+    GATE_COMPLETION_RECOVERY:{async reconcile({issuance,admission}){if(JSON.stringify(issuance)!==JSON.stringify(input) || !held || admission.id!==held.id || admission.kind!==held.kind || admission.epoch!==held.epoch || admission.capability!==held.capability)throw Error('completion differs');return {...result,receiptDigest:result.digest,quiescenceProven:false,promotionAuthorized:false};}},
+    VAULT_RECEIPT_RECOVERY:{async inspectIssuerReceiptRecovery(){return {outcome:'committed',revision:1};}},
   };
-  return { env, storage, newDispatch: () => new Dispatch({ storage }, env), state: () => state, calls: () => ({ providerCalls, finishCalls }), stale: () => { schedulerCurrent = false; }, loseFinish: () => { lostFinish = true; }, restoreFinish: () => { lostFinish = false; }, loseProvider: () => { lostProvider = true; }, loseLedger: () => { loseLedger = true; }, ledgerReconciles: () => ledgerReconciles, failBegin: () => { failBegin = true; }, loseCancel: value => { lostCancel = value; }, clearHeld: () => { held = undefined; } };
+  return { env, storage, newDispatch: () => new Dispatch({ storage }, env), state: () => state, calls: () => ({ providerCalls, finishCalls }), stale: () => { schedulerCurrent = false; }, loseFinish: () => { lostFinish = true; }, restoreFinish: () => { lostFinish = false; }, loseProvider: () => { lostProvider = true; }, loseLedger: () => { loseLedger = true; }, loseCompleted: () => { loseCompleted = true; }, ledgerReconciles: () => ledgerReconciles, failBegin: () => { failBegin = true; }, loseCancel: value => { lostCancel = value; }, clearHeld: () => { held = undefined; } };
 }
 test('queued issuance after out-of-band scheduler restore is fenced before provider', async () => {
   const f = fixture(), d = f.newDispatch(); f.stale();
@@ -164,4 +167,74 @@ test('receipt intent rejects a different job, target, capability or digest befor
   };
   await assert.rejects(f.newDispatch().issue(input),/stop after test/);
   assert.equal(f.state().receiptIntent.digest,digest);assert.equal(f.state().receiptIntent.state,'pending');
+});
+
+test('completion recovery records the exact result and retains the Operations admission',async()=>{
+ const f=fixture();f.loseCompleted();await assert.rejects(f.newDispatch().issue(input),/completion response lost/);
+ assert.equal(f.state().phase,'dispatching');assert.equal(f.state().ledgerIntent.step,'complete');
+ await assert.rejects(f.newDispatch().reconcileCompleted({issuance:input}),/disabled/);f.env.DISPATCH_COMPLETION_RECOVERY_ENABLED='true';
+ await assert.rejects(f.newDispatch().reconcileCompleted({issuance:input}),/maintenance unavailable/);await f.env.OPERATIONS_RESTORE.pause();
+ await assert.rejects(f.newDispatch().reconcileCompleted({issuance:{...input,path:'other'}}),/state unavailable/);
+ const saved=structuredClone(f.state());const recovered=await f.newDispatch().reconcileCompleted({issuance:input});
+ assert.deepEqual(recovered,{...result,quiescenceProven:false,promotionAuthorized:false});assert.equal(f.state().phase,'recovered');assert.deepEqual(f.calls(),{providerCalls:1,finishCalls:0});
+ assert.deepEqual(await f.newDispatch().reconcileCompleted({issuance:input}),recovered);assert.deepEqual(f.calls(),{providerCalls:1,finishCalls:0});
+ await assert.rejects(f.newDispatch().reconcile({jobId}),/requires recovery/);
+ // Simulated local rollback never dispatches the provider: exact independent
+ // gate, ledger and Vault observations must be repeated before restoring state.
+ await f.storage.put('state',saved);assert.deepEqual(await f.newDispatch().reconcileCompleted({issuance:input}),recovered);assert.deepEqual(f.calls(),{providerCalls:1,finishCalls:0});
+});
+
+test('completion recovery rejects a mismatched receipt and lost admission before persisting result',async()=>{
+ const f=fixture();f.loseCompleted();await assert.rejects(f.newDispatch().issue(input));f.env.DISPATCH_COMPLETION_RECOVERY_ENABLED='true';await f.env.OPERATIONS_RESTORE.pause();
+ const saved=f.env.GATE_COMPLETION_RECOVERY.reconcile;f.env.GATE_COMPLETION_RECOVERY.reconcile=async()=>({...result,receiptDigest:'hmac-sha256:v2:'+'f'.repeat(64),quiescenceProven:false,promotionAuthorized:false});
+ await assert.rejects(f.newDispatch().reconcileCompleted({issuance:input}),/result differs/);assert.equal(f.state().phase,'dispatching');f.env.GATE_COMPLETION_RECOVERY.reconcile=saved;
+ f.env.VAULT_RECEIPT_RECOVERY.inspectIssuerReceiptRecovery=async()=>({outcome:'absent',revision:3});await assert.rejects(f.newDispatch().reconcileCompleted({issuance:input}),/receipt differs/);assert.equal(f.state().phase,'dispatching');
+ f.env.VAULT_RECEIPT_RECOVERY.inspectIssuerReceiptRecovery=async()=>({outcome:'committed',revision:3});f.clearHeld();await assert.rejects(f.newDispatch().reconcileCompleted({issuance:input}),/reconcile fenced/);assert.equal(f.state().phase,'dispatching');assert.deepEqual(f.calls(),{providerCalls:1,finishCalls:0});
+});
+
+test('completion recovery never creates evidence for an unknown provider result',async()=>{
+ const f=fixture();f.loseProvider();await assert.rejects(f.newDispatch().issue(input));await f.env.OPERATIONS_RESTORE.pause();f.env.DISPATCH_COMPLETION_RECOVERY_ENABLED='true';let called=0;f.env.GATE_COMPLETION_RECOVERY.reconcile=async()=>{called++;throw Error('must not call');};
+ await assert.rejects(f.newDispatch().reconcileCompleted({issuance:input}),/state unavailable/);assert.equal(called,0);assert.deepEqual(f.calls(),{providerCalls:1,finishCalls:0});
+});
+
+test('lost recovered-state acknowledgement revalidates exact evidence without finishing or issuing',async()=>{
+ const f=fixture();f.loseCompleted();await assert.rejects(f.newDispatch().issue(input));await f.env.OPERATIONS_RESTORE.pause();f.env.DISPATCH_COMPLETION_RECOVERY_ENABLED='true';
+ const transaction=f.storage.transaction;let lose=true;f.storage.transaction=async(fn)=>{const out=await transaction(fn);if(lose){lose=false;throw Error('lost recovered state response');}return out;};
+ await assert.rejects(f.newDispatch().reconcileCompleted({issuance:input}),/lost recovered state response/);assert.equal(f.state().phase,'recovered');
+ assert.deepEqual(await f.newDispatch().reconcileCompleted({issuance:input}),{...result,quiescenceProven:false,promotionAuthorized:false});assert.deepEqual(f.calls(),{providerCalls:1,finishCalls:0});
+});
+
+test('completion recovery snapshots the issuance while remote checks are in flight',async()=>{
+ const f=fixture();f.loseCompleted();await assert.rejects(f.newDispatch().issue(input));await f.env.OPERATIONS_RESTORE.pause();f.env.DISPATCH_COMPLETION_RECOVERY_ENABLED='true';let enter,release;
+ const started=new Promise(r=>enter=r),wait=new Promise(r=>release=r),original=f.env.GATE_COMPLETION_RECOVERY.reconcile;f.env.GATE_COMPLETION_RECOVERY.reconcile=async args=>{enter();await wait;return original(args);};
+ const request={issuance:{...input}},pending=f.newDispatch().reconcileCompleted(request);await started;request.issuance.path='changed';request.issuance.version=10;release();assert.deepEqual(await pending,{...result,quiescenceProven:false,promotionAuthorized:false});
+});
+
+test('completion recovery uses the exact persisted issuance bytes despite reordered caller keys',async()=>{
+ const f=fixture();f.loseCompleted();await assert.rejects(f.newDispatch().issue(input),/completion response lost/);
+ assert.equal(f.state().issuanceBytes,JSON.stringify(input));await f.env.OPERATIONS_RESTORE.pause();f.env.DISPATCH_COMPLETION_RECOVERY_ENABLED='true';
+ const reordered=Object.fromEntries(Object.entries(input).reverse());assert.notEqual(JSON.stringify(reordered),JSON.stringify(input));
+ assert.deepEqual(await f.newDispatch().reconcileCompleted({issuance:reordered}),{...result,quiescenceProven:false,promotionAuthorized:false});
+ assert.equal(f.state().issuanceBytes,JSON.stringify(input));assert.deepEqual(f.calls(),{providerCalls:1,finishCalls:0});
+});
+
+test('legacy completion recovery requires the caller to supply the original signed byte order',async()=>{
+ const f=fixture();f.loseCompleted();await assert.rejects(f.newDispatch().issue(input));const legacy=structuredClone(f.state());delete legacy.issuanceBytes;await f.storage.put('state',legacy);
+ await f.env.OPERATIONS_RESTORE.pause();f.env.DISPATCH_COMPLETION_RECOVERY_ENABLED='true';const reordered=Object.fromEntries(Object.entries(input).reverse());
+ await assert.rejects(f.newDispatch().reconcileCompleted({issuance:reordered}),/completion differs/);assert.equal(f.state().phase,'dispatching');
+ assert.deepEqual(await f.newDispatch().reconcileCompleted({issuance:input}),{...result,quiescenceProven:false,promotionAuthorized:false});assert.equal(Object.hasOwn(f.state(),'issuanceBytes'),false);assert.deepEqual(f.calls(),{providerCalls:1,finishCalls:0});
+});
+
+test('unknown or corrupted issuance data cannot become a stored or recovered proof',async()=>{
+ const f=fixture();await assert.rejects(f.newDispatch().issue({...input,unexpected:'secret'}),/invalid issuer job/);assert.equal(f.state(),undefined);assert.deepEqual(f.calls(),{providerCalls:0,finishCalls:0});
+ f.loseCompleted();await assert.rejects(f.newDispatch().issue(input));await f.env.OPERATIONS_RESTORE.pause();f.env.DISPATCH_COMPLETION_RECOVERY_ENABLED='true';
+ await assert.rejects(f.newDispatch().reconcileCompleted({issuance:{...input,unexpected:'secret'}}),/invalid issuer job/);await assert.rejects(f.newDispatch().reconcileCompleted({issuance:input,unexpected:'secret'}),/recovery unavailable/);assert.equal(f.state().phase,'dispatching');
+ const original=structuredClone(f.state());await f.storage.put('state',{...original,issuanceBytes:'{}'});await assert.rejects(f.newDispatch().reconcileCompleted({issuance:input}));assert.equal(f.calls().finishCalls,0);
+ await f.storage.put('state',{...original,issuanceBytes:undefined});await assert.rejects(f.newDispatch().reconcileCompleted({issuance:input}),/original request unavailable/);
+ const reordered=Object.fromEntries(Object.entries(input).reverse());await f.storage.put('state',{...original,issuanceBytes:JSON.stringify(reordered)});await assert.rejects(f.newDispatch().reconcileCompleted({issuance:input}),/completion differs/);assert.equal(f.calls().providerCalls,1);
+});
+
+test('a mutated proof argument cannot change the persisted or dispatched issuance bytes',async()=>{
+ const f=fixture();f.env.SCHEDULER_PROOF.assertIssuance=async({issuance})=>{issuance.path='changed';issuance.version=50;};
+ assert.deepEqual(await f.newDispatch().issue(input),result);assert.equal(f.state().issuanceBytes,JSON.stringify(input));assert.equal(f.calls().providerCalls,1);
 });

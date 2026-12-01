@@ -21,6 +21,9 @@ interface Env {
     inspectToken(input: { accountId: string; serviceTokenId: string }): Promise<{ createdAt: string; expiresAt: string | null }>;
   };
   V2_ISSUER_PROOF: { assertEpoch(input: IssuerAdmission): Promise<void> };
+  V2_ISSUER_RECONCILE_PROOF: { assertReconcile(input:IssuerAdmission):Promise<void> };
+  V2_STAGE_RECOVERY: { observe(input:{admission:IssuerAdmission;operationId:string;path:string;version:number}):Promise<{itemId:string;itemDigest:string;receiptDigest:string;quiescenceProven:false;promotionAuthorized:false}> };
+  ISSUER_COMPLETION_RECOVERY_ENABLED:string;
   ISSUER_GENERATION: string;
   ISSUER_GATE_PROOF_KEY: string;
   ISSUER_DISPATCH_JOURNAL: R2Bucket;
@@ -400,6 +403,13 @@ export class IssuanceGate extends DurableObject<Env> {
     const state=this.status(),row=this.ctx.storage.sql.exec<{generation:number;epoch:number;completed:number}>('SELECT generation,epoch,completed FROM issuer_gate_admissions WHERE job_id=?',input.jobId.toLowerCase()).toArray()[0];
     if(!row || row.completed!==2 || row.generation!==input.generation || row.epoch!==input.epoch || state.generation!==input.generation || state.epoch<input.epoch) throw new Error('conflict: issuer gate consumption unavailable');
   }
+  /** Read the exact paused admission; this is not a global drain proof. */
+  recoveryState(input:Admission):{state:'consumed'|'completed'} {
+    if(!input || !uuid(input.jobId) || !integer(input.generation) || !integer(input.epoch)) throw new Error('invalid issuer gate admission');
+    const state=this.status(),row=this.ctx.storage.sql.exec<{generation:number;epoch:number;completed:number}>('SELECT generation,epoch,completed FROM issuer_gate_admissions WHERE job_id=?',input.jobId.toLowerCase()).toArray()[0];
+    if(!state.paused || state.generation!==input.generation || state.epoch<=input.epoch || !row || ![1,2].includes(row.completed) || row.generation!==input.generation || row.epoch!==input.epoch)throw new Error('issuer gate reconciliation unavailable');
+    return {state:row.completed===2?'consumed':'completed'};
+  }
   /** A completed gate row requires an independently retained exact result. */
   async completeV2(source:{gate:Admission;targetId:string;signature:string;result:CompletedResult}):Promise<void> {
     const input=structuredClone(source);this.assertReturned(input?.gate);
@@ -515,6 +525,12 @@ async function assertCompletionRecord(env:Env,gate:Admission,targetId:string,sig
 async function mintProof(secret:string,issuance:Issuance,admission:IssuerAdmission,gate:Admission):Promise<GateProof> {
   const key=await proofKey(secret,['sign']),bytes=await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(JSON.stringify(proofFields(issuance,admission,gate))));return {gate,signature:'hmac-sha256:v2:'+Array.from(new Uint8Array(bytes),x=>x.toString(16).padStart(2,'0')).join('')};
 }
+async function verifyGateSignature(secret:string,issuance:Issuance,admission:IssuerAdmission,gate:Admission,signature:string):Promise<boolean>{
+  if(typeof signature!=='string'||!proofTag.test(signature))return false;
+  const fields=proofFields(issuance,admission,gate),key=await proofKey(secret,['verify']);
+  const bytes=Uint8Array.from(signature.slice('hmac-sha256:v2:'.length).match(/../g)!,v=>parseInt(v,16));
+  return crypto.subtle.verify('HMAC',key,bytes,encoder.encode(JSON.stringify(fields)));
+}
 /** Proof and one-shot consumption are separate; only the issuer binds this entrypoint. */
 export class IssuerGateProof extends WorkerEntrypoint<Env> {
   async #verify(input:{issuance:Issuance;admission:IssuerAdmission;gateProof:GateProof}):Promise<Admission> {
@@ -601,6 +617,28 @@ export class IssuerTargetSuccessorObservation extends WorkerEntrypoint<Env> {
     await this.env.V2_ISSUER_PROOF.assertEpoch(a);await owner.assertCompleted(record.gate);
     await exactJournal(this.env.ISSUER_DISPATCH_JOURNAL,`v2-issuer-completion/${x.previousJobId}.json`,expected);
     return {completionVerified:true,quiescenceProven:false,successorAuthorized:false};
+  }
+}
+
+/** Maintenance-only reconciliation of an already returned and retained result. */
+export class IssuerCompletionRecovery extends WorkerEntrypoint<Env> {
+  async reconcile(source:{issuance:Issuance;admission:IssuerAdmission}):Promise<{itemId:string;digest:string;receiptDigest:string;quiescenceProven:false;promotionAuthorized:false}>{
+    if(this.env.ISSUER_COMPLETION_RECOVERY_ENABLED!=='true')throw Error('issuer completion recovery disabled');
+    const x=structuredClone(source),i=x?.issuance,a=x?.admission;
+    if(!i || !a || !uuid(i.jobId) || a.kind!=='issuer-v2-dispatch' || a.id!==`issuer:${i.jobId}` || typeof i.path!=='string' || !i.path || i.path.length>512 || !Number.isSafeInteger(i.version) || i.version<1 || typeof i.accountId!=='string' || !/^[0-9a-f]{32}$/i.test(i.accountId) || !uuid(i.serviceTokenId))throw Error('invalid issuer completion recovery');
+    const ops=()=>this.env.V2_ISSUER_RECONCILE_PROOF.assertReconcile(a),owner=this.env.GATE.getByName('issuance');
+    await ops();const targetId=await targetIdentifier(this.env,i),record=await readCompletion(this.env,i.jobId,targetId);
+    if(!await verifyGateSignature(this.env.ISSUER_GATE_PROOF_KEY,i,a,record.gate,record.signature))throw Error('issuer completion proof differs');
+    await owner.recoveryState(record.gate);
+    const observed=await this.env.V2_STAGE_RECOVERY.observe({admission:a,operationId:i.jobId,path:i.path,version:i.version});
+    if(!observed || observed.quiescenceProven!==false || observed.promotionAuthorized!==false || typeof observed.itemId!=='string' || !observed.itemId || observed.itemId.length>512 || !proofTag.test(observed.itemDigest) || !proofTag.test(observed.receiptDigest))throw Error('issuer stage observation differs');
+    const result={itemId:observed.itemId,digest:observed.itemDigest,receiptDigest:observed.receiptDigest};
+    await assertCompletionRecord(this.env,record.gate,targetId,record.signature,result);
+    await ops();const current=await owner.recoveryState(record.gate);
+    if(current.state==='consumed')await owner.completeV2({gate:record.gate,targetId,signature:record.signature,result});
+    await ops();const after=await owner.recoveryState(record.gate);if(after.state!=='completed')throw Error('issuer completion recovery changed');
+    await assertCompletionRecord(this.env,record.gate,targetId,record.signature,result);await ops();
+    return {...result,quiescenceProven:false,promotionAuthorized:false};
   }
 }
 

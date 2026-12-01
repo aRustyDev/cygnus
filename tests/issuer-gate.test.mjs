@@ -527,3 +527,78 @@ test('a rejected completion write that arrives later cannot clear an unresolved 
   release();await late;assert.ok(f.env.ISSUER_DISPATCH_JOURNAL.records.has(`v2-issuer-completion/${jobId}.json`));assert.equal(f.gate.status().outstanding,1);assert.equal(posts,1);
  }finally{f.db.close();}
 });
+
+test('paused gate reconciles only an exact retained staged result without repeating the issuer',async()=>{
+ const f=fixture();try{
+  f.gate.activate({id:activationId,expectedGeneration:0,expectedEpoch:0});const held={id:`issuer:${jobId}`,kind:'issuer-v2-dispatch',epoch:4,capability:'cap:v1:'+'a'.repeat(64)};
+  f.env.V2_ISSUER_PROOF={async assertEpoch(){}};const proof=new IssuerGateProof({},f.env),put=f.env.ISSUER_DISPATCH_JOURNAL.put;let posts=0,opsPaused=false,stage={itemId:v2Result.itemId,itemDigest:v2Result.digest,receiptDigest:v2Result.receiptDigest,quiescenceProven:false,promotionAuthorized:false};
+  f.env.ISSUER_COMPLETION_RECOVERY_ENABLED='true';f.env.V2_ISSUER_RECONCILE_PROOF={async assertReconcile(a){if(!opsPaused || JSON.stringify(a)!==JSON.stringify(held))throw Error('operations fenced');}};
+  f.env.V2_STAGE_RECOVERY={async observe(req){assert.deepEqual(req,{admission:held,operationId:jobId,path:input.path,version:input.version});return {...stage};}};
+  f.env.PROVIDER_V2={async issue(req){await proof.consume(req);posts++;return v2Result;}};
+  f.env.ISSUER_DISPATCH_JOURNAL.put=async(key,...args)=>{const value=await put(key,...args);if(key.startsWith('v2-issuer-completion/'))throw Error('lost completion reply');return value;};
+  const issuer=new GuardedIssuerV2({},f.env);await assert.rejects(issuer.issue({issuance:input,admission:held}),/completion journal outcome unknown/);assert.equal(posts,1);
+  const recovery=new rawExports.IssuerCompletionRecovery({},f.env);
+  await assert.rejects(recovery.reconcile({issuance:input,admission:held}),/operations fenced/);
+  f.admin.pause();opsPaused=true;
+  await assert.rejects(recovery.reconcile({issuance:{...input,path:'wrong'},admission:held}),/proof differs/);
+  await assert.rejects(recovery.reconcile({issuance:input,admission:{...held,capability:'cap:v1:'+'c'.repeat(64)}}),/operations fenced/);
+  stage={...stage,receiptDigest:'hmac-sha256:v2:'+'d'.repeat(64)};await assert.rejects(recovery.reconcile({issuance:input,admission:held}),/completion evidence differs/);assert.equal(f.gate.status().outstanding,1);
+  stage={...stage,receiptDigest:v2Result.receiptDigest};const key=`v2-issuer-completion/${jobId}.json`,body=f.env.ISSUER_DISPATCH_JOURNAL.records.get(key);f.env.ISSUER_DISPATCH_JOURNAL.records.set(key,'tampered');await assert.rejects(recovery.reconcile({issuance:input,admission:held}));f.env.ISSUER_DISPATCH_JOURNAL.records.set(key,body);
+  const finish=f.gate.completeV2.bind(f.gate);let lost=true;f.gate.completeV2=async(x)=>{await finish(x);if(lost){lost=false;throw Error('lost gate completion');}};
+  await assert.rejects(recovery.reconcile({issuance:input,admission:held}),/lost gate completion/);
+  assert.equal(f.gate.status().paused,true);assert.equal(f.gate.status().outstanding,0);
+  assert.deepEqual(await recovery.reconcile({issuance:input,admission:held}),{...v2Result,quiescenceProven:false,promotionAuthorized:false});
+  assert.equal(posts,1);assert.equal(opsPaused,true);assert.equal(f.gate.status().paused,true);await assert.rejects(issuer.issue({issuance:input,admission:held}));assert.equal(posts,1);
+ }finally{f.db.close();}
+});
+
+test('completion recovery cannot use an absent record or a stale gate row and rechecks Operations after stage read',async()=>{
+ const f=fixture();try{
+  f.gate.activate({id:activationId,expectedGeneration:0,expectedEpoch:0});const held={id:`issuer:${jobId}`,kind:'issuer-v2-dispatch',epoch:4,capability:'cap:v1:'+'a'.repeat(64)};
+  f.env.V2_ISSUER_PROOF={async assertEpoch(){}};const proof=new IssuerGateProof({},f.env);let posts=0,opsPaused=true,stageEntered,release;
+  f.env.ISSUER_COMPLETION_RECOVERY_ENABLED='true';f.env.V2_ISSUER_RECONCILE_PROOF={async assertReconcile(){if(!opsPaused)throw Error('operations changed');}};
+  f.env.PROVIDER_V2={async issue(req){await proof.consume(req);posts++;throw Error('provider outcome unknown');}};
+  await assert.rejects(new GuardedIssuerV2({},f.env).issue({issuance:input,admission:held}),/provider outcome unknown/);f.admin.pause();
+  const recovery=new rawExports.IssuerCompletionRecovery({},f.env);f.env.V2_STAGE_RECOVERY={async observe(){throw Error('must not observe missing completion');}};
+  await assert.rejects(recovery.reconcile({issuance:input,admission:held}),/completion unavailable/);assert.equal(f.gate.status().outstanding,1);
+  // A record from a truly successful delegate is created in a second isolated fixture.
+ }finally{f.db.close();}
+});
+
+test('completion recovery rechecks the held Operations admission after a delayed stage read',async()=>{
+ const f=fixture();try{
+  f.gate.activate({id:activationId,expectedGeneration:0,expectedEpoch:0});const held={id:`issuer:${jobId}`,kind:'issuer-v2-dispatch',epoch:4,capability:'cap:v1:'+'a'.repeat(64)};
+  f.env.V2_ISSUER_PROOF={async assertEpoch(){}};const proof=new IssuerGateProof({},f.env),put=f.env.ISSUER_DISPATCH_JOURNAL.put;let opsPaused=true,release,entered;
+  f.env.PROVIDER_V2={async issue(req){await proof.consume(req);return v2Result;}};f.env.ISSUER_DISPATCH_JOURNAL.put=async(key,...args)=>{const out=await put(key,...args);if(key.startsWith('v2-issuer-completion/'))throw Error('lost');return out;};
+  await assert.rejects(new GuardedIssuerV2({},f.env).issue({issuance:input,admission:held}));f.admin.pause();
+  f.env.ISSUER_COMPLETION_RECOVERY_ENABLED='true';f.env.V2_ISSUER_RECONCILE_PROOF={async assertReconcile(){if(!opsPaused)throw Error('operations changed');}};
+  const waiting=new Promise(r=>release=r),started=new Promise(r=>entered=r);f.env.V2_STAGE_RECOVERY={async observe(){entered();await waiting;return {itemId:v2Result.itemId,itemDigest:v2Result.digest,receiptDigest:v2Result.receiptDigest,quiescenceProven:false,promotionAuthorized:false};}};
+  const work=new rawExports.IssuerCompletionRecovery({},f.env).reconcile({issuance:input,admission:held});await started;opsPaused=false;release();await assert.rejects(work,/operations changed/);assert.equal(f.gate.status().outstanding,1);
+ }finally{f.db.close();}
+});
+
+test('legacy extra fields recover only with the original gate-signed serialization',async()=>{
+ const source=(await readFile(new URL('../services/v2-issuer-dispatch/src/index.ts',import.meta.url),'utf8')).replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';",'const DurableObject = globalThis.IssuanceGateTestBase, WorkerEntrypoint = globalThis.IssuanceGateTestBase;');
+ const code=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;
+ const {Dispatch}=await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+ const f=fixture();try{
+  f.gate.activate({id:activationId,expectedGeneration:0,expectedEpoch:0});const held={id:`issuer:${jobId}`,kind:'issuer-v2-dispatch',epoch:4,capability:'cap:v1:'+'a'.repeat(64)};
+  f.env.V2_ISSUER_PROOF={async assertEpoch(){}};const proof=new IssuerGateProof({},f.env),put=f.env.ISSUER_DISPATCH_JOURNAL.put;let posts=0;
+  const legacy={...input,legacyContext:{label:'original-extra',revision:7}};
+  f.env.PROVIDER_V2={async issue(req){await proof.consume(req);posts++;return v2Result;}};
+  f.env.ISSUER_DISPATCH_JOURNAL.put=async(key,...args)=>{const result=await put(key,...args);if(key.startsWith('v2-issuer-completion/'))throw Error('lost completion');return result;};
+  await assert.rejects(new GuardedIssuerV2({},f.env).issue({issuance:legacy,admission:held}),/completion journal outcome unknown/);f.admin.pause();
+  f.env.ISSUER_COMPLETION_RECOVERY_ENABLED='true';f.env.V2_ISSUER_RECONCILE_PROOF={async assertReconcile(a){assert.deepEqual(a,held);}};
+  f.env.V2_STAGE_RECOVERY={async observe(){return {itemId:v2Result.itemId,itemDigest:v2Result.digest,receiptDigest:v2Result.receiptDigest,quiescenceProven:false,promotionAuthorized:false};}};
+  const gateRecovery=new rawExports.IssuerCompletionRecovery({},f.env);
+  let state={id:held.id,capability:held.capability,epoch:held.epoch,target:{path:legacy.path,version:legacy.version},phase:'dispatching',ledgerIntent:{step:'complete',revision:4,intentDigest:'sha256:'+'f'.repeat(64),state:'acknowledged'},receiptIntent:{path:legacy.path,version:legacy.version,digest:v2Result.receiptDigest,state:'acknowledged'}};
+  const storage={async get(){return structuredClone(state);},async put(_key,value){state=structuredClone(value);},async transaction(fn){let update;const out=await fn({async get(){return structuredClone(state);},async put(_key,value){update=structuredClone(value);}});if(update)state=update;return out;}};
+  const env={DISPATCH_COMPLETION_RECOVERY_ENABLED:'true',ISSUER_RECONCILE_PROOF:f.env.V2_ISSUER_RECONCILE_PROOF,OPERATIONS_RESTORE:{async status(){return {maintenance:true,restoreLease:null};}},GATE_COMPLETION_RECOVERY:{reconcile(x){return gateRecovery.reconcile(x);}},ISSUER_LEDGER:{async reconcile(){}},VAULT_RECEIPT_RECOVERY:{async inspectIssuerReceiptRecovery(){return {outcome:'committed',revision:4};}}};
+  const dispatch=new Dispatch({storage},env),initial=structuredClone(state);
+  await assert.rejects(dispatch.reconcileCompleted({issuance:{...legacy,legacyContext:{...legacy.legacyContext,revision:8}}}),/proof differs/);
+  assert.deepEqual(state,initial);assert.equal(f.gate.status().outstanding,1);assert.equal(posts,1);
+  await assert.rejects(dispatch.reconcileCompleted({issuance:{...legacy,legacyContext:'x'.repeat(33000)}}),/invalid issuer job/);assert.deepEqual(state,initial);
+  assert.deepEqual(await dispatch.reconcileCompleted({issuance:legacy}),{...validResult,quiescenceProven:false,promotionAuthorized:false});
+  assert.equal(state.phase,'recovered');assert.equal(Object.hasOwn(state,'issuanceBytes'),false);assert.ok(!JSON.stringify(state).includes('original-extra'));assert.equal(posts,1);assert.equal(f.gate.status().paused,true);
+ }finally{f.db.close();}
+});

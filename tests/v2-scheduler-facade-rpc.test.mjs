@@ -124,7 +124,8 @@ test('real Rotation facade configures and acknowledges via the v2 Scheduler', as
     await(await mf.getR2Bucket('CONTROL_ARCHIVE','control')).put(`v2-control/control-one/${String(paused.seq+1).padStart(16,'0')}.json`,resumedBody);
     await controlStorage.exec('UPDATE v2_control SET state=? WHERE id=1',JSON.stringify({...paused,seq:paused.seq+1,maintenance:false,head:resumedDigest,lastBody:resumedBody}));
     await mf.unsafeEvictDurableObject('control','ControlState',{name:'control'});
-    const stale=await call('DISPATCHER','issue',{...lateClaim.body.value,version:1});
+    const staleJob={...lateClaim.body.value,version:1},issuanceFields=['jobId','path','version','accountId','serviceTokenId','probeUrl','previousExpiresAt','refreshSeconds'];
+    const stale=await call('DISPATCHER','issue',Object.fromEntries(issuanceFields.map(field=>[field,staleJob[field]])));
     assert.equal(stale.status,409);assert.match(stale.body.error,/issuer job differs/);
     assert.equal((await call('PROVIDER','count',{})).body.value,1);
     assert.equal((await call('RESTORE','status',{})).body.value.outstanding,1);
