@@ -82,6 +82,13 @@ class MigrationLeaseService {
     if(JSON.stringify(first)!==JSON.stringify(second)) fail();
     await this.env.GATE.assert({id:input.id,epoch:input.epoch,capability:input.capability,contextDigest:ctx.digest});
   }
+  /** Check the signer's actual public key against the independently pinned lease context. */
+  async assertSignerKey(input:{lease:Lease;names:Names;publicKey:string}):Promise<void> {
+    if(!input || !input.lease) fail();
+    const ctx=await this.#context();
+    if(await signerFingerprint(input.publicKey)!==ctx.fingerprints[0]) fail();
+    await this.assertMigration({...input.lease,names:input.names});
+  }
   async #validate(input:{lease:Lease;bundle:SignedMigrationBundle}):Promise<{gate:GateInput;evidenceDigest:string}> {
     if(!input || !input.bundle) fail(); validLease(input.lease);
     const ctx=await this.#context(), proof={...input.lease,names:ctx.names};
@@ -122,6 +129,7 @@ class MigrationLeaseService {
 /** Private signer proof: cannot acquire, bind evidence, import, or release. */
 export class V2MigrationProof extends WorkerEntrypoint<Env> {
   assertMigration(input:Lease & {names:Names}) { return new MigrationLeaseService(this.env).assertMigration(input); }
+  assertSignerKey(input:{lease:Lease;names:Names;publicKey:string}) { return new MigrationLeaseService(this.env).assertSignerKey(input); }
 }
 /** Private import proof: only checks the already bound exact signed bundle. */
 export class V2MigrationImportProof extends WorkerEntrypoint<Env> {

@@ -2,6 +2,7 @@ import { createServer } from "node:http";
 import sdk from "@1password/sdk";
 import { readJsonBody } from "./body.mjs";
 import { createStageQueue } from "./stage-queue.mjs";
+import { readStagedMetadata } from "./item-metadata.mjs";
 
 const vaultId = process.env.OP_VAULT_ID;
 const token = process.env.OP_SERVICE_ACCOUNT_TOKEN;
@@ -65,6 +66,14 @@ async function read(itemId) {
   return { data };
 }
 
+// Used by the isolated v2 bridge only. Validate unique item metadata as well
+// as the concealed payload; do not trust a title-only search result.
+async function readStaged(itemId) {
+  if (typeof itemId !== "string" || !itemId || itemId.length > 512) throw new Error("invalid item ID");
+  const item = await client.items.get(vaultId, itemId);
+  return readStagedMetadata(item,sdk.ItemFieldType,itemId);
+}
+
 // Serialize creation inside the bridge so simultaneous attempts see the same item.
 const stageQueue = createStageQueue();
 async function serializedStage(input) { return stageQueue(() => stage(input)); }
@@ -79,7 +88,7 @@ createServer(async (request, response) => {
     return;
   }
   response.setHeader("Content-Type", "application/json");
-  if (request.method !== "POST" || !["/stage", "/find", "/find-after-local-stage", "/read"].includes(request.url)) {
+  if (request.method !== "POST" || !["/stage", "/find", "/find-after-local-stage", "/read", "/read-staged"].includes(request.url)) {
     response.writeHead(404).end(JSON.stringify({ error: "not found" }));
     return;
   }
@@ -90,6 +99,7 @@ createServer(async (request, response) => {
     if (request.url === "/find") result = await find(input.operationId);
     if (request.url === "/find-after-local-stage") result = await findAfterLocalStage(input);
     if (request.url === "/read") result = await read(input.itemId);
+    if (request.url === "/read-staged") result = await readStaged(input.itemId);
     response.writeHead(200).end(JSON.stringify(result));
   } catch {
     // SDK errors can include sensitive data, so never propagate them.

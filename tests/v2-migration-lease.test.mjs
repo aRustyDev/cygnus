@@ -152,6 +152,10 @@ test('nonempty signer uses a separately journaled target migration gate and exac
  env.SIGNER_KEY_ID='signer-key-one'; env.SIGNER_PUBLIC_KEY=publicKey+'=';
  await assert.rejects(proof.assertMigration({...lease,names}),/unavailable/);
  env.SIGNER_PUBLIC_KEY=publicKey; await proof.assertMigration({...lease,names});
+ await proof.assertSignerKey({lease,names,publicKey});
+ await assert.rejects(proof.assertSignerKey({lease,names,publicKey:otherPublic}),/unavailable/);
+ await assert.rejects(proof.assertSignerKey({lease:{...lease,epoch:lease.epoch+1},names,publicKey}),/unavailable/);
+ await assert.rejects(proof.assertSignerKey({lease,names:{...names,targetLedgerNamespace:'sha256:'+'9'.repeat(64)},publicKey}),/unavailable/);
  assert.deepEqual(await admin.acquire({id:lease.id,capability:lease.capability}),opened);
  await assert.rejects(gate.beginVault({id:'writer',kind:'vault-v2-mutation',capability:'cap:v1:'+'b'.repeat(64)}),/admission unavailable/);
  await assert.rejects(gate.assertRestore({id:lease.id,epoch:lease.epoch}),/restore lease unavailable/);
