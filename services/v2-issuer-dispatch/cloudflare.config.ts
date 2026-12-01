@@ -11,7 +11,7 @@ export default defineConfig({ worker: {
     OPERATIONS_RESTORE: bindings.worker({ worker: 'cygnus-v2-control-unconfigured', exportName: 'V2OperationsRestore' }),
     ADMISSIONS: bindings.worker({ worker: 'cygnus-v2-control-unconfigured', exportName: 'V2IssuerAdmissions' }),
     VAULT_RECEIPT_RECOVERY: bindings.worker({ worker: 'cygnus-v2-kv-unconfigured', exportName: 'VaultLedgerRecovery' }),
-    ISSUER_LEDGER: bindings.worker({ worker: 'cygnus-v2-ledger-unconfigured', exportName: 'V2IssuerLedgerRecovery' }),
+    ISSUER_LEDGER: bindings.worker({ worker: 'cygnus-v2-ledger-unconfigured', exportName: 'LedgerIssuerRecoveryV2' }),
     SCHEDULER_PROOF: bindings.worker({ worker: 'cygnus-v2-scheduler-unconfigured', exportName: 'SchedulerV2IssuerProof' }),
     GUARDED_ISSUER: bindings.worker({ worker: 'cygnus-issuer-gate-unconfigured', exportName: 'GuardedIssuerV2' }),
   },

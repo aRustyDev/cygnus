@@ -1,0 +1,92 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import ts from 'typescript';
+import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
+
+test('private ledger RPC enforces scoped capabilities with real control, ledger and authority',async()=>{
+ const opts={compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}};
+ const module=async p=>({type:'ESModule',path:p.replace(/\.ts$/,'.js'),contents:ts.transpileModule(await readFile(new URL(`../${p}`,import.meta.url),'utf8'),opts).outputText.replace(/(from ['"])(\.{1,2}\/[^'"]+)(['"])/g,'$1$2.js$3')});
+ const files=['services/ledger-v2/src/index.ts','services/ledger-v2/src/ledger.ts','services/ledger-v2/src/history-authority.ts','services/ledger-v2/src/reconcile-source.ts','services/shared/v2-migration-target.ts','services/shared/migration-inventory-schema.ts','services/shared/v2-migration-rpc.ts'];
+ const modules=[{type:'ESModule',path:'entry.js',contents:`export * from './services/ledger-v2/src/index.js';export default {fetch(){return new Response('not found',{status:404})}};`},...await Promise.all(files.map(module))];
+ const vaultFiles=['services/kv-v2/src/index.ts','services/kv/src/index.ts','services/shared/integrity.ts','services/shared/v2-migration-target.ts','services/shared/migration-inventory-schema.ts','services/ledger-v2/src/reconcile-source.ts'];
+ const vaultModules=[{type:'ESModule',path:'vault-entry.js',contents:`export * from './services/kv-v2/src/index.js';export {default as KVWorkerV2} from './services/kv-v2/src/index.js';export default {fetch(){return new Response(null,{status:404})}};`},...await Promise.all(vaultFiles.map(module))];
+ const controlModules=await Promise.all(['services/v2-control/src/index.ts','services/shared/v2-operations-control.ts'].map(module));
+ const history=`import {WorkerEntrypoint} from 'cloudflare:workers';export class History extends WorkerEntrypoint{current(){return {revision:1,digest:'hmac-sha256:v2:'+'e'.repeat(64),anchorId:'anchor',restoreAuthorized:false}}} export default {fetch(){return new Response('ok')}}`;
+ const vaultFixture=`import {DurableObject,WorkerEntrypoint} from 'cloudflare:workers';export class State extends DurableObject {async bootstrap(x){const h={revision:0,digest:'hmac-sha256:v2:'+'1'.repeat(64),stateDigest:x.stateDigest};await this.ctx.storage.put('head',h);return h}current(){return this.ctx.storage.get('head')}async record(x){const h={revision:x.revision,digest:'hmac-sha256:v2:'+'2'.repeat(64),stateDigest:x.stateDigest};await this.ctx.storage.put('head',h);return h}}export class History extends WorkerEntrypoint{assertEmptyReady(){}bootstrap(x){return this.env.S.getByName('default').bootstrap(x)}current(){return this.env.S.getByName('default').current()}record(x){return this.env.S.getByName('default').record(x)}}const items=new Map();export class Adapter extends WorkerEntrypoint{findStagedVersion({operationId}){return items.has(operationId)?{itemId:operationId}:null}stageVersion({operationId,data}){items.set(operationId,data);return {itemId:operationId}}readVersion({itemId}){return {data:items.get(itemId)}}}export default {fetch(){return new Response(null,{status:404})}};`;
+ const client=`export default {async fetch(req,env){const {binding,method,input}=await req.json();try{const target=binding==='RAW'?env.LEDGER.getByName('default'):binding==='RAW_HISTORY'?env.LEDGER_HISTORY.getByName('default'):binding==='RAW_VAULT'?env.VAULT_DO.getByName('default'):env[binding];return Response.json({value:(await target[method](input))??null});}catch(e){return Response.json({error:String(e)},{status:409});}}}`;
+ const hkey=Buffer.alloc(32,11).toString('base64'),akey=Buffer.alloc(32,12).toString('base64'), namespace='sha256:'+'f'.repeat(64),controlNamespace='sha256:'+'b'.repeat(64);
+ const pair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']),privateKey=Buffer.from(await crypto.subtle.exportKey('pkcs8',pair.privateKey)).toString('base64'),publicKey=Buffer.from(await crypto.subtle.exportKey('spki',pair.publicKey)).toString('base64');
+ const keys={VAULT_RPC_KEY:Buffer.alloc(32,21).toString('base64'),ISSUER_RPC_KEY:Buffer.alloc(32,22).toString('base64'),VAULT_RECOVERY_RPC_KEY:Buffer.alloc(32,23).toString('base64'),ISSUER_RECOVERY_RPC_KEY:Buffer.alloc(32,24).toString('base64'),MIGRATION_RPC_KEY:Buffer.alloc(32,25).toString('base64'),HISTORY_RPC_KEY:Buffer.alloc(32,26).toString('base64')};
+ const directory=await mkdtemp(join(tmpdir(),'cygnus-ledger-rpc-'));
+ const spec={unsafeInspectDurableObjects:true,durableObjectsPersist:join(directory,'do'),r2Persist:join(directory,'r2'),workers:[
+  {name:'control-history',modules:true,script:history,compatibilityDate:'2026-11-30'},
+  {name:'control',modules:controlModules,compatibilityDate:'2026-11-30',durableObjects:{CONTROL:{className:'ControlState',useSQLite:true}},r2Buckets:{CONTROL_ARCHIVE:'control-archive'},bindings:{CONTROL_ID:'ledger-test',TARGET_NAMESPACE:controlNamespace,HISTORY_KEY:hkey,ADMISSION_KEY:akey},serviceBindings:{HISTORY:{name:'control-history',entrypoint:'History'}}},
+  {name:'ledger-history',modules,compatibilityDate:'2026-11-30',durableObjects:{LEDGER_HISTORY:{className:'LedgerHistoryV2',useSQLite:true}},r2Buckets:{HISTORY_ARCHIVE:'ledger-history'},bindings:{NAMESPACE:namespace,HISTORY_KEY:Buffer.alloc(32,31).toString('base64'),HISTORY_RPC_KEY:keys.HISTORY_RPC_KEY,PROOF_PUBLIC_KEY:publicKey},serviceBindings:{VAULT_PROOF:{name:'control',entrypoint:'V2VaultProof'},ISSUER_PROOF:{name:'control',entrypoint:'V2IssuerProof'}}},
+  {name:'ledger',modules,compatibilityDate:'2026-11-30',durableObjects:{LEDGER:{className:'LedgerStateV2',useSQLite:true}},r2Buckets:{ARCHIVE:'ledger-archive'},bindings:{NAMESPACE:namespace,STATE_KEY:Buffer.alloc(32,32).toString('base64'),PROOF_PRIVATE_KEY:privateKey,...keys},serviceBindings:{LEDGER_HISTORY:{name:'ledger-history',entrypoint:'LedgerHistoryWriterV2'},VAULT_PROOF:{name:'control',entrypoint:'V2VaultProof'},ISSUER_PROOF:{name:'control',entrypoint:'V2IssuerProof'}}},
+  {name:'vault-fixture',modules:true,script:vaultFixture,compatibilityDate:'2026-11-30',durableObjects:{S:{className:'State',useSQLite:true}}},
+  {name:'vault',modules:vaultModules,compatibilityDate:'2026-11-30',durableObjects:{VAULT:{className:'VaultV2',useSQLite:true}},bindings:{V2_VAULT_NAMESPACE:'sha256:'+'1'.repeat(64),V2_VAULT_STATE_KEY:Buffer.alloc(32,35).toString('base64'),INTEGRITY_KEY:Buffer.alloc(32,36).toString('base64'),V2_VAULT_RECEIPT_SIGNING_KEY:privateKey},serviceBindings:{V2_VAULT_HISTORY:{name:'vault-fixture',entrypoint:'History'},ADAPTER:{name:'vault-fixture',entrypoint:'Adapter'},V2_LEDGER:{name:'ledger',entrypoint:'LedgerVaultV2'},V2_LEDGER_RECOVERY:{name:'ledger',entrypoint:'LedgerVaultRecoveryV2'},V2_VAULT_ADMISSIONS:{name:'control',entrypoint:'V2VaultAdmissions'},V2_VAULT_RECONCILE_PROOF:{name:'control',entrypoint:'V2VaultProof'},V2_ISSUER_PROOF:{name:'control',entrypoint:'V2IssuerProof'},V2_ISSUER_RECONCILE_PROOF:{name:'control',entrypoint:'V2IssuerProof'}}},
+  {name:'client',modules:true,script:client,compatibilityDate:'2026-11-30',durableObjects:{LEDGER:{className:'LedgerStateV2',scriptName:'ledger'},LEDGER_HISTORY:{className:'LedgerHistoryV2',scriptName:'ledger-history'},VAULT_DO:{className:'VaultV2',scriptName:'vault'}},serviceBindings:{KV:{name:'vault',entrypoint:'KVWorkerV2'},HISTORY_WRITER:{name:'ledger-history',entrypoint:'LedgerHistoryWriterV2'},ADMIN:{name:'control',entrypoint:'V2OperationsBootstrap'},RESTORE:{name:'control',entrypoint:'V2OperationsRestore'},VA:{name:'control',entrypoint:'V2VaultAdmissions'},IA:{name:'control',entrypoint:'V2IssuerAdmissions'},VAULT:{name:'ledger',entrypoint:'LedgerVaultV2'},ISSUER:{name:'ledger',entrypoint:'LedgerIssuerV2'},VREC:{name:'ledger',entrypoint:'LedgerVaultRecoveryV2'},IREC:{name:'ledger',entrypoint:'LedgerIssuerRecoveryV2'}}},
+ ]};
+ const options=convertV4MiniflareOptions(spec);
+ const mf=new Miniflare(options);
+ const call=async(binding,method,input)=>{const res=await (await mf.getWorker('client')).fetch('http://localhost/',{method:'POST',body:JSON.stringify({binding,method,input})});return {status:res.status,body:await res.json()};};
+ const action=async(step,id,fields)=>'sha256:'+Buffer.from(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(['cygnus.v2-issuer-ledger-intent.v1',step,id,...fields])))).toString('hex');
+ try{
+  assert.equal((await call('ADMIN','bootstrap',{})).status,200);
+  const storage=await mf.unsafeGetDurableObjectStorage('control','ControlState',{name:'control'}),before=JSON.parse([...(await storage.exec('SELECT state FROM v2_control WHERE id=1'))][0].state);
+  const fields=['cygnus.v2-operations.control-event.v1','ledger-test',controlNamespace,1,before.head,'test-activation',{},[2,false,0,0,null]], key=await crypto.subtle.importKey('raw',Buffer.from(hkey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+  const digest='hmac-sha256:v2:'+Buffer.from(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(JSON.stringify(fields)))).toString('hex'),body=JSON.stringify([...fields,digest]);
+  await (await mf.getR2Bucket('CONTROL_ARCHIVE','control')).put('v2-control/ledger-test/0000000000000001.json',body);await storage.exec('UPDATE v2_control SET state=? WHERE id=1',JSON.stringify({...before,seq:1,epoch:2,maintenance:false,head:digest,lastBody:body}));
+  // Inspection creates a synthetic metadata table. Disable it before the real
+  // ledger initializes so namespace preflight sees the actual runtime state.
+  await mf.setOptions(convertV4MiniflareOptions({...spec,unsafeInspectDurableObjects:false}));
+  const identity={id:'vault-bootstrap',kind:'vault-v2-mutation',capability:'cap:v1:'+'a'.repeat(64)};
+  const adm=(await call('VA','begin',identity)).body.value;assert.ok(adm);
+  assert.equal((await call('RAW','invoke',{role:'vault',method:'bootstrapEmpty',input:adm,mac:'0'.repeat(64)})).status,409);
+  assert.equal((await call('RAW','bootstrapMigration',{})).status,409);
+  const fakeHistory={role:'history',method:'bootstrap',input:{stateDigest:'hmac-sha256:v2:'+'0'.repeat(64),admission:adm},mac:'0'.repeat(64)};
+  assert.equal((await call('RAW_HISTORY','invoke',fakeHistory)).status,409);
+  assert.equal((await call('HISTORY_WRITER','invoke',fakeHistory)).status,409);
+  assert.equal((await call('RAW_HISTORY','bootstrap',fakeHistory.input)).status,409);
+  assert.equal((await call('ISSUER','nextRevision',{admission:adm})).status,409);
+  const boot=await call('VAULT','bootstrapEmpty',adm);assert.equal(boot.status,200,JSON.stringify(boot));assert.equal((await call('VA','finish',adm)).status,200);
+  const vaultBoot=await call('RAW_VAULT','bootstrapEmpty',{});assert.equal(vaultBoot.status,200,JSON.stringify(vaultBoot));
+  const valueWrite=await call('KV','write',{path:'application',requestId:'kv-operation',data:{value:'secret'}});assert.equal(valueWrite.status,200,JSON.stringify(valueWrite));
+  const valueRead=await call('KV','read',{path:'application'});assert.equal(valueRead.status,200,JSON.stringify(valueRead));assert.equal(valueRead.body.value.data.value,'secret');
+  const write=(await call('VA','begin',{...identity,id:'vault-write'})).body.value;
+  const pub={admission:write,operationId:'write',path:'secret',version:1,itemId:'item',digest:'hmac-sha256:v2:'+'c'.repeat(64)};
+  let revision=(await call('VAULT','nextRevision',{admission:write})).body.value;
+  let x=await call('VAULT','preparePublication',{...pub,expectedRevision:revision,intentDigest:await action('vault-prepare-publication','write',['secret',1,'item',pub.digest])});assert.equal(x.status,200,JSON.stringify(x));
+  revision=(await call('VAULT','nextRevision',{admission:write})).body.value;
+  x=await call('VAULT','completePublication',{...pub,expectedRevision:revision,intentDigest:await action('vault-complete-publication','write',['secret',1,'item',pub.digest])});assert.equal(x.status,200,JSON.stringify(x));
+  assert.equal((await call('VAULT','publicationHighWater',{admission:write,path:'secret'})).body.value,1);
+  const deletion={admission:write,operationId:'deletion',path:'secret',version:1,deletedAt:'2026-11-30T00:00:00.000Z'};
+  revision=(await call('VAULT','nextRevision',{admission:write})).body.value;
+  x=await call('VAULT','prepareDeletion',{...deletion,expectedRevision:revision,intentDigest:await action('vault-prepare-deletion','deletion',['secret',1,deletion.deletedAt])});assert.equal(x.status,200,JSON.stringify(x));
+  revision=(await call('VAULT','nextRevision',{admission:write})).body.value;
+  const deleteIntent=await action('vault-complete-deletion','deletion',['secret',1,deletion.deletedAt]);
+  assert.equal((await call('VAULT','completeDeletion',{...deletion,expectedRevision:revision+1,intentDigest:deleteIntent})).status,409);
+  x=await call('VAULT','completeDeletion',{...deletion,expectedRevision:revision,intentDigest:deleteIntent});assert.equal(x.status,200,JSON.stringify(x));
+  assert.equal((await call('VA','finish',write)).status,200);
+  await mf.setOptions(convertV4MiniflareOptions({...spec,unsafeInspectDurableObjects:false}));
+  const issuer=(await call('IA','begin',{id:'issuer:job',kind:'issuer-v2-dispatch',capability:'cap:v1:'+'b'.repeat(64)})).body.value;
+  assert.equal((await call('VAULT','nextRevision',{admission:issuer})).status,409);
+  assert.equal((await call('ISSUER','reserveIssuerCapacity',{admission:issuer,jobId:'other',path:'managed',version:1,expectedRevision:3,intentDigest:'sha256:'+'0'.repeat(64)})).status,409);
+  revision=(await call('ISSUER','nextRevision',{admission:issuer})).body.value;
+  const capacity={admission:issuer,jobId:'job',path:'managed',version:1,expectedRevision:revision,intentDigest:await action('capacity','job',['managed',1])};
+  x=await call('ISSUER','reserveIssuerCapacity',capacity);assert.equal(x.status,200,JSON.stringify(x));
+  revision=(await call('ISSUER','nextRevision',{admission:issuer})).body.value;
+  const claim={admission:issuer,jobId:'job',path:'managed',version:1,accountId:'a'.repeat(32),serviceTokenId:'b'.repeat(36),expectedRevision:revision,intentDigest:await action('claim','job',['managed',1,'a'.repeat(32),'b'.repeat(36)])};
+  x=await call('ISSUER','claimIssue',claim);assert.equal(x.status,200,JSON.stringify(x));assert.equal(x.body.value,true);
+  assert.equal((await call('RAW','invoke',{role:'issuer',method:'completeIssue',input:{admission:issuer,jobId:'job'},mac:'0'.repeat(64)})).status,409);
+  assert.equal((await call('VREC','reconcile',{admission:issuer,expectedRevision:revision,step:'claim',intentDigest:claim.intentDigest})).status,409);
+  assert.equal((await call('ISSUER','reconcile',{admission:issuer,expectedRevision:revision,step:'claim',intentDigest:claim.intentDigest})).status,409);
+  assert.equal((await call('RESTORE','pause',{})).status,200);
+  x=await call('IREC','reconcile',{admission:issuer,expectedRevision:revision,step:'claim',intentDigest:claim.intentDigest});assert.equal(x.status,200,JSON.stringify(x));
+  assert.equal((await call('IREC','reconcile',{admission:issuer,expectedRevision:revision,step:'claim',intentDigest:'sha256:'+'0'.repeat(64)})).status,409);
+  assert.equal((await call('RESTORE','status',{})).body.value.outstanding,1);
+ }finally{await mf.dispose();await rm(directory,{recursive:true,force:true});}
+});

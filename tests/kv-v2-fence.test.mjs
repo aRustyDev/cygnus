@@ -60,7 +60,7 @@ async function fixture(legacyState = false, realHistory = false, options = {}) {
   v2Ledger.assertNeverIssued=async ({admission})=>{await gate.assertEpoch(admission);};
   v2Ledger.nextRevision=async ({admission})=>{await gate.assertEpoch(admission);return ledgerRevision+1;};
   v2Ledger.fenceNeverIssued=async ({admission})=>{await gate.assertEpoch(admission);ledgerRevision++;};
-  const env = { V2_VAULT_RECEIPT_SIGNING_KEY:recoveryPrivate, V2_LEDGER:v2Ledger, INTEGRITY_KEY:Buffer.alloc(32,7).toString('base64'), ADAPTER:{ async readVersion() { throw Error('unconfigured adapter'); } }, V2_VAULT_STATE_KEY: Buffer.alloc(32,3).toString('base64'), V2_VAULT_NAMESPACE: 'sha256:' + '1'.repeat(64), OPERATIONS: legacy, RECOVERY_OPERATIONS: {}, V2_VAULT_ADMISSIONS: gate, V2_ISSUER_PROOF: { assertEpoch: gate.assertEpoch.bind(gate) }, V2_VAULT_HISTORY: { head:null, async assertEmptyReady() {}, async assertRecoveryReady() {}, async bootstrap({stateDigest}) { return this.head={revision:0,digest:'hmac-sha256:v2:'+'1'.repeat(64),stateDigest}; }, async current() { return this.head; }, async record({revision,stateDigest}) { return this.head={revision,digest:'hmac-sha256:v2:'+(revision%10).toString().repeat(64),stateDigest}; } } };
+  const env = { V2_VAULT_RECEIPT_SIGNING_KEY:recoveryPrivate, V2_LEDGER:v2Ledger, V2_LEDGER_RECOVERY:v2Ledger, INTEGRITY_KEY:Buffer.alloc(32,7).toString('base64'), ADAPTER:{ async readVersion() { throw Error('unconfigured adapter'); } }, V2_VAULT_STATE_KEY: Buffer.alloc(32,3).toString('base64'), V2_VAULT_NAMESPACE: 'sha256:' + '1'.repeat(64), OPERATIONS: legacy, RECOVERY_OPERATIONS: {}, V2_VAULT_ADMISSIONS: gate, V2_ISSUER_PROOF: { assertEpoch: gate.assertEpoch.bind(gate) }, V2_VAULT_HISTORY: { head:null, async assertEmptyReady() {}, async assertRecoveryReady() {}, async bootstrap({stateDigest}) { return this.head={revision:0,digest:'hmac-sha256:v2:'+'1'.repeat(64),stateDigest}; }, async current() { return this.head; }, async record({revision,stateDigest}) { return this.head={revision,digest:'hmac-sha256:v2:'+(revision%10).toString().repeat(64),stateDigest}; } } };
   let historyArchive;
   if (realHistory) {
     const journalDb = new DatabaseSync(':memory:'), journal=new Map();
@@ -411,7 +411,7 @@ test('real Ops tombstones an in-flight losing Vault begin before issuer receipt 
   let entered,release;const started=new Promise(r=>entered=r),held=new Promise(r=>release=r);
   f.env.V2_VAULT_ADMISSIONS={async begin(input){entered();await held;return control.beginVault(input);},assertEpoch:control.assertVault.bind(control),finish:control.finishVault.bind(control),reconcile:control.reconcileVault.bind(control),cancel:control.cancelVault.bind(control),cancelUnderRestore:control.cancelVaultUnderRestore.bind(control)};
   f.env.V2_ISSUER_PROOF={assertEpoch:control.assertIssuer.bind(control)};
-  const ledger={};for(const name of ['publicationHighWater','publicationRecord','preparePublication','completePublication','deletionStatus','deletionStatuses','prepareDeletion','completeDeletion']) ledger[name]=async ({admission,...input})=>{await (admission.kind==='issuer-v2-dispatch'?control.assertIssuer(admission):control.assertVault(admission));return f.legacy[name](input);};ledger.assertNeverIssued=async ({admission})=>control.assertVault(admission);ledger.nextRevision=async ({admission})=>{await control.assertVault(admission);return 1;};ledger.fenceNeverIssued=async ({admission})=>control.assertVault(admission);f.env.V2_LEDGER=ledger;
+  const ledger={};for(const name of ['publicationHighWater','publicationRecord','preparePublication','completePublication','deletionStatus','deletionStatuses','prepareDeletion','completeDeletion']) ledger[name]=async ({admission,...input})=>{await (admission.kind==='issuer-v2-dispatch'?control.assertIssuer(admission):control.assertVault(admission));return f.legacy[name](input);};ledger.assertNeverIssued=async ({admission})=>control.assertVault(admission);ledger.nextRevision=async ({admission})=>{await control.assertVault(admission);return 1;};ledger.fenceNeverIssued=async ({admission})=>control.assertVault(admission);f.env.V2_LEDGER=ledger;f.env.V2_LEDGER_RECOVERY=ledger;
   const loser=f.vault.delete({path:'ordinary',requestId:'loser'});await started;
   const receipt='hmac-sha256:v2:'+'b'.repeat(64);
   await receipts.recordIssuerReceipt({admission,path:'managed',jobId:'job',version:1,digest:receipt});
@@ -516,7 +516,7 @@ async function actualLedgerFixture(realVaultHistory=false,skipVaultBootstrap=fal
   const ledgerHistory={assertBootstrapReady:authority.assertBootstrapReady.bind(authority),current:authority.current.bind(authority),bootstrap:authority.bootstrap.bind(authority),bootstrapReconcile:authority.bootstrapReconcile.bind(authority),recordReconcile:authority.recordReconcile.bind(authority),async record(input){const result=await authority.record(input);if(loseAck==='any'||loseAck===input.revision){loseAck=null;throw Error('lost ledger acknowledgement');}return result;}};
   const ledger=new V2Ledger(ledgerStore,gate,ledgerHistory,ledgerArchive,namespace,Buffer.alloc(32,1).toString('base64'),privateKey);
   const setup=await control.beginVault({id:'ledger-bootstrap',kind:'vault-v2-mutation',capability:'cap:v1:'+'c'.repeat(64)});await ledger.bootstrapEmpty(setup);await control.finishVault(setup);
-  f.env.V2_VAULT_ADMISSIONS=admissionApi;f.env.V2_VAULT_RECONCILE_PROOF={assertReconcile:control.assertVaultReconcile.bind(control)};f.env.V2_ISSUER_PROOF=issuerProof;f.env.V2_ISSUER_RECONCILE_PROOF={assertReconcile:control.assertIssuerReconcile.bind(control)};f.env.V2_LEDGER=ledger;
+  f.env.V2_VAULT_ADMISSIONS=admissionApi;f.env.V2_VAULT_RECONCILE_PROOF={assertReconcile:control.assertVaultReconcile.bind(control)};f.env.V2_ISSUER_PROOF=issuerProof;f.env.V2_ISSUER_RECONCILE_PROOF={assertReconcile:control.assertIssuerReconcile.bind(control)};f.env.V2_LEDGER=ledger;f.env.V2_LEDGER_RECOVERY=ledger;
   let loseVaultAck=null, vaultArchive;
   if (realVaultHistory) {
     const pair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
@@ -1102,4 +1102,20 @@ test('genesis recovery survives lost admission release acknowledgement without a
  assert.equal(f.db.prepare('SELECT phase FROM v2_vault_admission').get().phase,'finishing');assert.equal((await control.status()).outstanding,0);
  f.env.V2_VAULT_ADMISSIONS.finish=finish;restarted=new VaultV2(f.context,f.env);await Promise.all(f.startups);await restarted.reconcileV2Admission();
  assert.equal(vaultArchive.objects.size,1);assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_vault_admission').get().n,0);
+});
+
+test('ordinary stage proof binds active admission, path, operation and version and fences pause',async()=>{
+ const {f,control}=await actualLedgerFixture(true),items=new Map();let started,release;
+ const ready=new Promise(resolve=>started=resolve),hold=new Promise(resolve=>release=resolve);
+ f.env.ADAPTER={async findStagedVersion({operationId}){return items.has(operationId)?{itemId:operationId}:null;},async stageVersion({operationId,path,version,data}){
+   const row=f.db.prepare('SELECT id,kind,epoch,capability FROM v2_vault_admission').get(),admission={...row},input={admission,operationId,path,version};
+   await f.vault.assertStage(input);
+   await assert.rejects(f.vault.assertStage({...input,path:'other'}),/reservation differs/);
+   await assert.rejects(f.vault.assertStage({...input,version:version+1}),/reservation differs/);
+   await assert.rejects(f.vault.assertStage({...input,operationId:'other'}),/reservation differs/);
+   await assert.rejects(f.vault.assertStage({...input,admission:{...admission,capability:'cap:v1:'+'0'.repeat(64)}}),/admission unavailable/);
+   started();await hold;await assert.rejects(f.vault.assertStage(input),/fenced|maintenance|admission/);throw Error('stage outcome unknown');
+ },async readVersion({itemId}){return {data:items.get(itemId)};}};
+ const api=new KVWorkerV2({}, {VAULT:{getByName:()=>f.vault}}),pending=api.write({path:'key',requestId:'operation',data:{value:'secret'}});
+ await ready;await control.pause();release();await assert.rejects(pending,/stage outcome unknown/);assert.equal((await control.status()).outstanding,1);
 });

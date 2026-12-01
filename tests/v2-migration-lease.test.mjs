@@ -10,7 +10,8 @@ const url=source=>`data:text/javascript;base64,${Buffer.from(source).toString('b
 const compile=source=>ts.transpileModule(source,options).outputText;
 const schemaUrl=url(compile(await loadText('../services/shared/migration-inventory-schema.ts')));
 const reconcileUrl=url(compile((await loadText('../services/ledger-v2/src/reconcile-source.ts')).replace("'../../shared/migration-inventory-schema'",`'${schemaUrl}'`)));
-const signerJs=compile(await loadText('../services/ledger-v2/src/migration-signer.ts')).replace("'./reconcile-source'",`'${reconcileUrl}'`);
+const migrationRpcUrl=url(compile(await loadText('../services/shared/v2-migration-rpc.ts')));
+const signerJs=compile(await loadText('../services/ledger-v2/src/migration-signer.ts')).replace("'./reconcile-source'",`'${reconcileUrl}'`).replace("'../../shared/v2-migration-rpc'",`'${migrationRpcUrl}'`);
 const {V2MigrationSigner,verifyMigrationBundle}=await import(url(signerJs));
 const {validateTargetIdentifiers}=await import(reconcileUrl);
 const integrityUrl=url(compile(await loadText('../services/shared/integrity.ts')));
@@ -68,7 +69,7 @@ async function fixture(){
 
 const controlUrl=url(compile(await loadText('../services/shared/v2-operations-control.ts')));
 const {V2OperationsControl}=await import(controlUrl);
-const leaseSource=(await loadText('../services/v2-migration-lease/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.MigrationDOBase;').replace("'../../ledger-v2/src/migration-signer'",`'${url(signerJs)}'`);
+const leaseSource=(await loadText('../services/v2-migration-lease/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.MigrationDOBase;').replace("'../../ledger-v2/src/migration-signer'",`'${url(signerJs)}'`).replace("'../../shared/v2-migration-rpc'",`'${migrationRpcUrl}'`);
 const {V2MigrationAdmin,V2MigrationProof,V2MigrationImportProof}=await import(url(compile(leaseSource)));
 const targetUrl=url(compile(await loadText('../services/shared/v2-migration-target.ts')));
 const ledgerSource=(await loadText('../services/ledger-v2/src/ledger.ts')).replace("'./reconcile-source'",`'${reconcileUrl}'`).replace("'../../shared/v2-migration-target'",`'${targetUrl}'`);
@@ -162,6 +163,13 @@ test('nonempty signer uses a separately journaled target migration gate and exac
  const signer=new V2MigrationSigner(source.operationsMigration,source.vaultSource,proof,archive(),{...source.config,targetLease:lease});
  const bundle=await signer.capture();
  assert.equal(JSON.stringify(bundle).includes('never-return-this-secret'),false);
+ // An oversized legacy bundle must not bind any new control event, even if
+ // a previous signer already created its anchor.
+ const beforeOversize=targetArchive.map.size;
+ const oversized={...bundle,vaultSnapshot:'x'.repeat(70_000)};
+ await assert.rejects(admin.bindEvidence({lease,bundle:oversized}),/migration bundle exceeds ledger RPC capacity/);
+ await assert.rejects(importProof.assertBound({lease,bundle:oversized}),/migration bundle exceeds ledger RPC capacity/);
+ assert.equal(targetArchive.map.size,beforeOversize);
  const read=targetArchive.get; let lost=true;
  targetArchive.get=async key=>{if(lost && key.endsWith('0000000000000002.json')){lost=false;return null;}return read.call(targetArchive,key);};
  await assert.rejects(admin.bindEvidence({lease,bundle}),/journal write unavailable/);

@@ -1,4 +1,5 @@
 import { reconcileLegacySource } from './reconcile-source';
+import { assertMigrationRpcFits } from '../../shared/v2-migration-rpc';
 
 /** No Worker entrypoint is provided: activation requires a real target lease. */
 type Names = {migrationId:string;sourceOpsNamespace:string;sourceVaultNamespace:string;targetLedgerNamespace:string;targetVaultNamespace:string};
@@ -93,6 +94,9 @@ export class V2MigrationSigner {
       await this.target.assertMigration(structuredClone(targetProof));
       const fields:SignedFields={names:{...names},sourceLease:{...sourceLease},targetLeaseId:targetLease.id,targetLeaseEpoch:targetLease.epoch,operationsBookmark:before.bookmark,vaultBookmark:vault.bookmark,
         operationsDigest:await digest(operationsSnapshot),archiveDigest:await digest(operationsArchive),vaultDigest:await digest(vault.snapshot)};
+      // Bound the exact largest authenticated transport before signing or
+      // anchoring; rejected sources keep their existing fences untouched.
+      assertMigrationRpcFits({lease:{...targetLease},bundle:{fields,operationsSnapshot,operationsArchive,vaultSnapshot:vault.snapshot,signature:'ecdsa-p256-sha256:'+'0'.repeat(128)}});
       const signed=await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},signingKey,encoder.encode(JSON.stringify(payload(fields))));
       if (!await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},verificationKey,signed,encoder.encode(JSON.stringify(payload(fields))))) fail('signing key differs');
       // Signing is not a substitute for the final live fence checks.

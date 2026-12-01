@@ -10,7 +10,8 @@ const url=source=>`data:text/javascript;base64,${Buffer.from(source).toString('b
 const compile=source=>ts.transpileModule(source,options).outputText;
 const schemaUrl=url(compile(await loadText('../services/shared/migration-inventory-schema.ts')));
 const reconcileUrl=url(compile((await loadText('../services/ledger-v2/src/reconcile-source.ts')).replace("'../../shared/migration-inventory-schema'",`'${schemaUrl}'`)));
-const signerJs=compile(await loadText('../services/ledger-v2/src/migration-signer.ts')).replace("'./reconcile-source'",`'${reconcileUrl}'`);
+const migrationRpcUrl=url(compile(await loadText('../services/shared/v2-migration-rpc.ts')));
+const signerJs=compile(await loadText('../services/ledger-v2/src/migration-signer.ts')).replace("'./reconcile-source'",`'${reconcileUrl}'`).replace("'../../shared/v2-migration-rpc'",`'${migrationRpcUrl}'`);
 const {V2MigrationSigner,verifyMigrationBundle}=await import(url(signerJs));
 const integrityUrl=url(compile(await loadText('../services/shared/integrity.ts')));
 globalThis.MigrationDOBase=class{constructor(ctx,env){this.ctx=ctx;this.env=env;}};

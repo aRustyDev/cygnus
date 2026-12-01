@@ -592,7 +592,7 @@ export class V2Ledger {
     validateDeletion(input); if (input.admission?.kind !== 'vault-v2-mutation') fail('invalid admission');
     if (!version(input.expectedRevision)) fail('invalid expected revision');
     const action=await this.#intent('vault-complete-deletion',input.operationId,[input.path,input.version,input.deletedAt],input.intentDigest);
-    return this.#run(input.admission,true,()=>{ if (this.storage.sql.exec('UPDATE ledger_deletions SET completed=1 WHERE operation_id=? AND path=? AND version=? AND deleted_at=? RETURNING operation_id',input.operationId,input.path,input.version,input.deletedAt).toArray().length!==1) fail('deletion differs'); });
+    return this.#run(input.admission,true,()=>{ if (this.storage.sql.exec('UPDATE ledger_deletions SET completed=1 WHERE operation_id=? AND path=? AND version=? AND deleted_at=? RETURNING operation_id',input.operationId,input.path,input.version,input.deletedAt).toArray().length!==1) fail('deletion differs'); },input.expectedRevision,undefined,false,action);
   }
   async reserveIssuerCapacity(input: WithAdmission<{jobId:string;path:string;version:number;expectedRevision:number;intentDigest:string}>): Promise<void> {
     if (!input || input.admission?.kind!=='issuer-v2-dispatch' || !name(input.jobId) || !name(input.path) || !version(input.version) || !version(input.expectedRevision)) fail('invalid capacity reservation');

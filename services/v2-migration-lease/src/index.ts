@@ -1,5 +1,6 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { verifyMigrationBundle, type SignedMigrationBundle } from '../../ledger-v2/src/migration-signer';
+import { assertMigrationRpcFits } from '../../shared/v2-migration-rpc';
 
 type Names = {migrationId:string;sourceOpsNamespace:string;sourceVaultNamespace:string;targetLedgerNamespace:string;targetVaultNamespace:string};
 type Lease = {id:string;epoch:number;capability:string};
@@ -91,6 +92,7 @@ class MigrationLeaseService {
   }
   async #validate(input:{lease:Lease;bundle:SignedMigrationBundle}):Promise<{gate:GateInput;evidenceDigest:string}> {
     if(!input || !input.bundle) fail(); validLease(input.lease);
+    assertMigrationRpcFits(input);
     const ctx=await this.#context(), proof={...input.lease,names:ctx.names};
     await this.assertMigration(proof);
     if(!await verifyMigrationBundle(this.env.SIGNER_PUBLIC_KEY,{names:ctx.names,sourceLease:ctx.sourceLease,targetLeaseId:input.lease.id,targetLeaseEpoch:input.lease.epoch},input.bundle)) fail();
@@ -105,6 +107,7 @@ class MigrationLeaseService {
   }
   async bindEvidence(input:{lease:Lease;bundle:SignedMigrationBundle}):Promise<{bound:true;activationAuthorized:false}> {
     if(!input || !input.bundle) fail(); validLease(input.lease);
+    assertMigrationRpcFits(input);
     const ctx=await this.#context();
     if(!await verifyMigrationBundle(this.env.SIGNER_PUBLIC_KEY,{names:ctx.names,sourceLease:ctx.sourceLease,targetLeaseId:input.lease.id,targetLeaseEpoch:input.lease.epoch},input.bundle)) fail();
     await this.#identities(ctx.names); const source=await this.#source(ctx.sourceLease);

@@ -10,7 +10,7 @@ export default defineConfig({ worker: {
     ISSUER_ENABLED: bindings.text('false'),
     RECEIPT_INTENTS: bindings.worker({ worker: 'cygnus-v2-issuer-dispatch-unconfigured', exportName: 'V2IssuerReceiptIntents' }),
     LEDGER_INTENTS: bindings.worker({ worker: 'cygnus-v2-issuer-dispatch-unconfigured', exportName: 'V2IssuerLedgerIntents' }),
-    V2_LEDGER: bindings.worker({ worker: 'cygnus-v2-ledger-unconfigured', exportName: 'V2IssuerLedger' }),
+    V2_LEDGER: bindings.worker({ worker: 'cygnus-v2-ledger-unconfigured', exportName: 'LedgerIssuerV2' }),
     ADAPTER: bindings.worker({ worker: 'cygnus-v2-adapter-unconfigured' }),
     RECEIPTS: bindings.worker({ worker: 'cygnus-v2-kv-unconfigured', exportName: 'IssuerKVV2' }),
     INTEGRITY_KEY: bindings.secret(), CLOUDFLARE_API_TOKEN: bindings.secret(), ALLOWED_PROBE_HOSTS: bindings.text(''),

@@ -4,7 +4,7 @@ export default defineConfig({ worker: {
   name: 'cygnus-v2-vault-unconfigured', entrypoint: './src/index.ts', compatibilityDate: '2026-11-30', workersDev: false, previewUrls: false,
   exports: {
     VaultV2: exports.durableObject({ storage: 'sqlite' }), VaultIdentityV2: exports.worker(), VaultMigrationTargetV2: exports.worker(),
-    IssuerReservationProof: exports.worker(), KVReadV2: exports.worker(), RotationKVV2: exports.worker(), IssuerKVV2: exports.worker(),
+    IssuerReservationProof: exports.worker(), OrdinaryStageProof: exports.worker(), KVReadV2: exports.worker(), RotationKVV2: exports.worker(), IssuerKVV2: exports.worker(),
     AuditKVV2: exports.worker(), VaultLedgerRecovery: exports.worker(), ReplacementVaultReader: exports.worker(),
   },
   env: {
@@ -12,8 +12,9 @@ export default defineConfig({ worker: {
     ADAPTER: bindings.worker({ worker: 'cygnus-v2-adapter-unconfigured' }),
     OPERATIONS: bindings.worker({ worker: 'cygnus-v2-legacy-operations-unconfigured' }),
     RECOVERY_OPERATIONS: bindings.worker({ worker: 'cygnus-v2-recovery-operations-unconfigured' }),
-    // No live ledger RPC implementation exists yet. This placeholder must not be deployed as an operational ledger.
-    V2_LEDGER: bindings.worker({ worker: 'cygnus-v2-live-ledger-unconfigured' }),
+    // Placeholder binding; v2 remains disabled pending end-to-end proof.
+    V2_LEDGER: bindings.worker({ worker: 'cygnus-v2-ledger-unconfigured', exportName: 'LedgerVaultV2' }),
+    V2_LEDGER_RECOVERY: bindings.worker({ worker: 'cygnus-v2-ledger-unconfigured', exportName: 'LedgerVaultRecoveryV2' }),
     V2_VAULT_HISTORY: bindings.worker({ worker: 'cygnus-v2-vault-history-unconfigured', exportName: 'VaultHistoryWriter' }),
     V2_VAULT_ADMISSIONS: bindings.worker({ worker: 'cygnus-v2-control-unconfigured', exportName: 'V2VaultAdmissions' }),
     V2_VAULT_RECONCILE_PROOF: bindings.worker({ worker: 'cygnus-v2-control-unconfigured', exportName: 'V2VaultProof' }),

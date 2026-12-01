@@ -11,9 +11,10 @@ const compile = source => ts.transpileModule(source, { compilerOptions: { module
 const load = async (path, replacements = []) => { let source = await readFile(new URL(path, import.meta.url), 'utf8'); for (const [from, to] of replacements) source = source.replace(from, to); return compile(source); };
 const modules = [
   { type:'ESModule', path:'services/v2-migration-signer/src/index.js', contents:await load('../services/v2-migration-signer/src/index.ts', [["'../../ledger-v2/src/migration-signer'", "'../../ledger-v2/src/migration-signer.js'"]]) },
-  { type:'ESModule', path:'services/ledger-v2/src/migration-signer.js', contents:await load('../services/ledger-v2/src/migration-signer.ts', [["'./reconcile-source'", "'./reconcile-source.js'"]]) },
+  { type:'ESModule', path:'services/ledger-v2/src/migration-signer.js', contents:await load('../services/ledger-v2/src/migration-signer.ts', [["'./reconcile-source'", "'./reconcile-source.js'"],["'../../shared/v2-migration-rpc'", "'../../shared/v2-migration-rpc.js'"]]) },
   { type:'ESModule', path:'services/ledger-v2/src/reconcile-source.js', contents:await load('../services/ledger-v2/src/reconcile-source.ts', [["'../../shared/migration-inventory-schema'", "'../../shared/migration-inventory-schema.js'"]]) },
   { type:'ESModule', path:'services/shared/migration-inventory-schema.js', contents:await load('../services/shared/migration-inventory-schema.ts') },
+  { type:'ESModule', path:'services/shared/v2-migration-rpc.js', contents:await load('../services/shared/v2-migration-rpc.ts') },
 ];
 const names = { migrationId:'migration', sourceOpsNamespace:'sha256:'+'1'.repeat(64), sourceVaultNamespace:'sha256:'+'2'.repeat(64), targetLedgerNamespace:'sha256:'+'3'.repeat(64), targetVaultNamespace:'sha256:'+'4'.repeat(64) };
 const lease = { id:'target', epoch:3, capability:'cap:v1:'+'a'.repeat(64) };
@@ -22,7 +23,7 @@ const archive = JSON.stringify(['cygnus.v1-ledger-archive.v1', []]);
 const vault = JSON.stringify(['cygnus.v2-vault-state.v1', ['paths','versions','pending','audit_outbox','operations','stage_attempts','rotation_receipts','publication_outbox','deletion_outbox','quarantined_paths'].map(name=>[name,[]])]);
 const sources = `import {WorkerEntrypoint} from 'cloudflare:workers';
 export class Operations extends WorkerEntrypoint { sourceIdentity(){return this.env.OPS_ID;} sourceState(){return {epoch:2,bookmark:this.env.BOOKMARK,end:0,maintenance:true,outstanding:1};} vaultLedgerSnapshot(){return this.env.OPERATIONS;} vaultLedgerArchive(){return this.env.ARCHIVE;} }
-export class Vault extends WorkerEntrypoint { sourceIdentity(){return this.env.VAULT_ID;} capture(){return {bookmark:'vault-bookmark',snapshot:this.env.VAULT};} }
+export class Vault extends WorkerEntrypoint { sourceIdentity(){return this.env.VAULT_ID;} capture(){const value=JSON.parse(this.env.VAULT);value[1][0][1]=Array.from({length:Number(this.env.PAD_COUNT)},(_,i)=>({path:String(i).padStart(4,'0')+'x'.repeat(240),current_version:0,managed:0}));return {bookmark:'vault-bookmark',snapshot:JSON.stringify(value)};} }
 export class Proof extends WorkerEntrypoint { assertMigration(input){if(JSON.stringify(input)!==this.env.PROOF && JSON.stringify(input)!==this.env.ALT_PROOF)throw Error('invalid target lease');} assertSignerKey(input){this.assertMigration({...input.lease,names:input.names});if(input.publicKey!==this.env.SIGNER_KEY)throw Error('invalid signer key');} }
 export default {fetch(){return new Response(null,{status:404})}};`;
 const client = `export default { async fetch(req,env){try {const {method,lease}=await req.json();const result=await env.SIGNER[method](lease);return Response.json({ok:true,result});}catch(e){return Response.json({ok:false,error:String(e)});} } };`;
@@ -30,8 +31,8 @@ const keys = await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'}, 
 const privateKey = Buffer.from(await crypto.subtle.exportKey('pkcs8',keys.privateKey)).toString('base64');
 const publicKey = Buffer.from(await crypto.subtle.exportKey('spki',keys.publicKey)).toString('base64');
 const stateKey = Buffer.alloc(32,17).toString('base64');
-function options(directory, bookmark='ops-bookmark', inspect=false, signerPublicKey=publicKey, signerPrivateKey=privateKey) { return convertV4MiniflareOptions({ unsafeInspectDurableObjects:inspect, durableObjectsPersist:join(directory,'do'), r2Persist:join(directory,'r2'), workers:[
-  { name:'sources', compatibilityDate:'2026-11-30', modules:true, script:sources, bindings:{OPS_ID:names.sourceOpsNamespace,VAULT_ID:names.sourceVaultNamespace,OPERATIONS:operations,ARCHIVE:archive,VAULT:vault,BOOKMARK:bookmark,PROOF:JSON.stringify({...lease,names}),ALT_PROOF:JSON.stringify({...lease,epoch:4,names}),SIGNER_KEY:publicKey} },
+function options(directory, bookmark='ops-bookmark', inspect=false, signerPublicKey=publicKey, signerPrivateKey=privateKey, padCount=0) { return convertV4MiniflareOptions({ unsafeInspectDurableObjects:inspect, durableObjectsPersist:join(directory,'do'), r2Persist:join(directory,'r2'), workers:[
+  { name:'sources', compatibilityDate:'2026-11-30', modules:true, script:sources, bindings:{OPS_ID:names.sourceOpsNamespace,VAULT_ID:names.sourceVaultNamespace,OPERATIONS:operations,ARCHIVE:archive,VAULT:vault,PAD_COUNT:String(padCount),BOOKMARK:bookmark,PROOF:JSON.stringify({...lease,names}),ALT_PROOF:JSON.stringify({...lease,epoch:4,names}),SIGNER_KEY:publicKey} },
   { name:'signer', compatibilityDate:'2026-11-30', modules, durableObjects:{SIGNER:{className:'SignerState',useSQLite:true}}, r2Buckets:{SIGNER_ARCHIVE:'signer-anchor'}, bindings:{MIGRATION_NAMES:JSON.stringify(names),SOURCE_LEASE_ID:'source',SOURCE_LEASE_EPOCH:'2',SIGNER_PRIVATE_KEY:signerPrivateKey,SIGNER_PUBLIC_KEY:signerPublicKey,SIGNER_STATE_KEY:stateKey}, serviceBindings:{SOURCE_OPS:{name:'sources',entrypoint:'Operations'},SOURCE_VAULT:{name:'sources',entrypoint:'Vault'},TARGET_PROOF:{name:'sources',entrypoint:'Proof'}} },
   { name:'client', compatibilityDate:'2026-11-30', modules:true, script:client, serviceBindings:{SIGNER:{name:'signer',entrypoint:'V2SignerCapture'}} },
 ] }); }
@@ -112,4 +113,24 @@ test('a private key that does not match the pinned public key writes no context 
     assert.deepEqual(await store.exec("SELECT name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name <> '_cf_METADATA' AND name <> '__miniflare_do_name'"),[]);
     assert.equal(await (await mf.getR2Bucket('SIGNER_ARCHIVE','signer')).get('v2-migration-anchors/migration.json'),null);
   } finally { await mf.dispose(); await rm(directory,{recursive:true,force:true}); }
+});
+
+
+test('workerd signer rejects a valid >64 KiB source before the immutable anchor', async () => {
+  const directory=await mkdtemp(join(tmpdir(),'cygnus-signer-large-')),mf=new Miniflare(options(directory,'ops-bookmark',false,publicKey,privateKey,300));
+  try {
+    const result=await call(mf,'capture');assert.equal(result.ok,false);assert.match(result.error,/migration bundle exceeds ledger RPC capacity/);
+    assert.equal(await (await mf.getR2Bucket('SIGNER_ARCHIVE','signer')).get('v2-migration-anchors/migration.json'),null);
+    const again=await call(mf,'capture');assert.equal(again.ok,false);assert.match(again.error,/migration bundle exceeds ledger RPC capacity/);
+    assert.equal(await (await mf.getR2Bucket('SIGNER_ARCHIVE','signer')).get('v2-migration-anchors/migration.json'),null);
+  } finally {await mf.dispose();await rm(directory,{recursive:true,force:true});}
+});
+
+test('workerd signer accepts a nonempty source that fits the complete transport', async () => {
+  const directory=await mkdtemp(join(tmpdir(),'cygnus-signer-fits-')),mf=new Miniflare(options(directory,'ops-bookmark',false,publicKey,privateKey,100));
+  try {
+    const result=await call(mf,'capture');assert.equal(result.ok,true,result.error);
+    assert.equal(JSON.parse(result.result.vaultSnapshot)[1][0][1].length,100);
+    assert.ok(await (await mf.getR2Bucket('SIGNER_ARCHIVE','signer')).get('v2-migration-anchors/migration.json'));
+  } finally {await mf.dispose();await rm(directory,{recursive:true,force:true});}
 });
