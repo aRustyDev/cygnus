@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import ts from 'typescript';
 
@@ -15,17 +17,19 @@ test('maintenance reconciles lost issuer begin and failed pre-dispatch proof aga
   const historyKey = Buffer.alloc(32, 11).toString('base64'), admissionKey = Buffer.alloc(32, 12).toString('base64'), targetNamespace = 'sha256:'+'b'.repeat(64);
   const history = `import {WorkerEntrypoint} from 'cloudflare:workers'; export class History extends WorkerEntrypoint {current(){return {revision:12,digest:'hmac-sha256:v2:'+ 'e'.repeat(64),anchorId:'anchor-one',restoreAuthorized:false}}} export default {fetch(){return new Response('test')}}`;
   const shim = `import {WorkerEntrypoint} from 'cloudflare:workers'; export class Admissions extends WorkerEntrypoint {async begin(x){if(this.env.LOSE_BEGIN==='before')throw Error('lost begin reply');const r=await this.env.REAL.begin(x); if(this.env.LOSE_BEGIN==='yes') throw Error('lost begin reply'); return r;} assertEpoch(x){return this.env.REAL.assertEpoch(x)} async finish(x){const r=await this.env.REAL.finish(x);if(this.env.LOSE_FINISH==='yes')throw Error('lost finish reply');return r} reconcile(x){return this.env.REAL.reconcile(x)} lookup(x){return this.env.REAL.lookup(x)} cancel(x){return this.env.REAL.cancel(x)} cancelUnderRestore(x){return this.env.REAL.cancelUnderRestore(x)}} export default {fetch(){return new Response('test')}}`;
-  const proof = `import {WorkerEntrypoint} from 'cloudflare:workers'; export class Proof extends WorkerEntrypoint {assertIssuance(){if(!['provider','success','ledger'].includes(this.env.MODE))throw Error('proof failed')}} export class Issuer extends WorkerEntrypoint {async issue({issuance,admission}){if(this.env.MODE==='ledger'){await this.env.INTENTS.prepare({jobId:issuance.jobId,admission,step:'capacity',revision:1,intentDigest:'sha256:'+'f'.repeat(64)});throw Error('ledger outcome unknown')}if(this.env.MODE!=='success')throw Error('provider outcome unknown');for(const [step,revision] of [['capacity',1],['claim',2],['receipt',3],['complete',4]]){const intent={jobId:issuance.jobId,admission,step,revision,intentDigest:'sha256:'+'f'.repeat(64)};await this.env.INTENTS.prepare(intent);await this.env.INTENTS.acknowledge(intent)}return {itemId:'item',digest:'hmac-sha256:v2:'+'a'.repeat(64)}}} export class LedgerRecovery extends WorkerEntrypoint {reconcile(input){if(input.expectedRevision!==1||input.admission.kind!=='issuer-v2-dispatch')throw Error('revision differs')}} export default {fetch(){return new Response('test')}}`;
+  const proof = `import {WorkerEntrypoint} from 'cloudflare:workers'; export class Proof extends WorkerEntrypoint {assertIssuance(){if(!['provider','success','ledger','receipt-absent'].includes(this.env.MODE))throw Error('proof failed')}} export class Issuer extends WorkerEntrypoint {async issue({issuance,admission}){if(this.env.MODE==='ledger'){await this.env.INTENTS.prepare({jobId:issuance.jobId,admission,step:'capacity',revision:1,intentDigest:'sha256:'+'f'.repeat(64)});throw Error('ledger outcome unknown')}if(this.env.MODE==='receipt-absent'){for(const [step,revision] of [['capacity',1],['claim',2]]){const intent={jobId:issuance.jobId,admission,step,revision,intentDigest:'sha256:'+'f'.repeat(64)};await this.env.INTENTS.prepare(intent);await this.env.INTENTS.acknowledge(intent)}await this.env.RECEIPTS.prepare({jobId:issuance.jobId,admission,path:issuance.path,version:issuance.version,digest:'hmac-sha256:v2:'+'a'.repeat(64)});throw Error('receipt delivery unknown')}if(this.env.MODE!=='success')throw Error('provider outcome unknown');for(const [step,revision] of [['capacity',1],['claim',2],['receipt',3],['complete',4]]){if(step==='receipt'){const r={jobId:issuance.jobId,admission,path:issuance.path,version:issuance.version,digest:'hmac-sha256:v2:'+'a'.repeat(64)};await this.env.RECEIPTS.prepare(r);await this.env.RECEIPTS.acknowledge(r);}const intent={jobId:issuance.jobId,admission,step,revision,intentDigest:'sha256:'+'f'.repeat(64)};await this.env.INTENTS.prepare(intent);await this.env.INTENTS.acknowledge(intent)}return {itemId:'item',digest:'hmac-sha256:v2:'+'a'.repeat(64)}}} let receiptFenced=false; export class ReceiptRecovery extends WorkerEntrypoint {inspectIssuerReceiptRecovery(input){if(!receiptFenced)throw Error('receipt missing');return {outcome:'absent',revision:3}} reconcileIssuerReceipt(){throw Error('receipt missing')} fenceAbsentIssuerReceipt(input){receiptFenced=true;return {revision:3}}} export class LedgerRecovery extends WorkerEntrypoint {reconcile(input){if(input.expectedRevision!==1||input.admission.kind!=='issuer-v2-dispatch')throw Error('revision differs')}} export default {fetch(){return new Response('test')}}`;
   const client = `export default {async fetch(req,env){const {binding,method,input}=await req.json(); try{return Response.json({value:(await env[binding][method](input))??null});}catch(e){return Response.json({error:String(e)},{status:409})}}}`;
-  for (const mode of ['begin', 'absent', 'proof', 'finish', 'provider', 'ledger', 'success']) {
-    const mf = new Miniflare(convertV4MiniflareOptions({ unsafeInspectDurableObjects:true, workers: [
+  for (const mode of ['begin', 'absent', 'proof', 'finish', 'provider', 'ledger', 'receipt-absent', 'success']) {
+    const directory=await mkdtemp(join(tmpdir(),'cygnus-dispatch-rpc-'));
+    const runtimeOptions=convertV4MiniflareOptions({ unsafeInspectDurableObjects:true, durableObjectsPersist:join(directory,'do'), r2Persist:join(directory,'r2'), workers: [
       {name:'history',modules:true,script:history,compatibilityDate:'2026-11-30'},
       {name:'control',compatibilityDate:'2026-11-30',modules:[{type:'ESModule',path:'services/v2-control/src/index.js',contents:main},{type:'ESModule',path:'services/shared/v2-operations-control.js',contents:control}],durableObjects:{CONTROL:{className:'ControlState',useSQLite:true}},r2Buckets:{CONTROL_ARCHIVE:'archive'},bindings:{CONTROL_ID:'control-one',TARGET_NAMESPACE:targetNamespace,HISTORY_KEY:historyKey,ADMISSION_KEY:admissionKey},serviceBindings:{HISTORY:{name:'history',entrypoint:'History'}}},
       {name:'shim',modules:true,script:shim,compatibilityDate:'2026-11-30',bindings:{LOSE_BEGIN:mode==='begin'?'yes':mode==='absent'?'before':'no',LOSE_FINISH:mode==='finish'?'yes':'no'},serviceBindings:{REAL:{name:'control',entrypoint:'V2IssuerAdmissions'}}},
-      {name:'proof',modules:true,script:proof,compatibilityDate:'2026-11-30',bindings:{MODE:mode},serviceBindings:{INTENTS:{name:'dispatch',entrypoint:'V2IssuerLedgerIntents'}}},
-      {name:'dispatch',modules:true,script:dispatch,compatibilityDate:'2026-11-30',durableObjects:{DISPATCH:{className:'Dispatch',useSQLite:true}},bindings:{DISPATCH_ENABLED:'true'},serviceBindings:{ADMISSIONS:{name:'shim',entrypoint:'Admissions'},OPERATIONS_RESTORE:{name:'control',entrypoint:'V2OperationsRestore'},ISSUER_LEDGER:{name:'proof',entrypoint:'LedgerRecovery'},SCHEDULER_PROOF:{name:'proof',entrypoint:'Proof'},GUARDED_ISSUER:{name:'proof',entrypoint:'Issuer'}}},
+      {name:'proof',modules:true,script:proof,compatibilityDate:'2026-11-30',bindings:{MODE:mode},serviceBindings:{INTENTS:{name:'dispatch',entrypoint:'V2IssuerLedgerIntents'},RECEIPTS:{name:'dispatch',entrypoint:'V2IssuerReceiptIntents'}}},
+      {name:'dispatch',modules:true,script:dispatch,compatibilityDate:'2026-11-30',durableObjects:{DISPATCH:{className:'Dispatch',useSQLite:true}},bindings:{DISPATCH_ENABLED:'true'},serviceBindings:{ADMISSIONS:{name:'shim',entrypoint:'Admissions'},OPERATIONS_RESTORE:{name:'control',entrypoint:'V2OperationsRestore'},ISSUER_LEDGER:{name:'proof',entrypoint:'LedgerRecovery'},VAULT_RECEIPT_RECOVERY:{name:'proof',entrypoint:'ReceiptRecovery'},SCHEDULER_PROOF:{name:'proof',entrypoint:'Proof'},GUARDED_ISSUER:{name:'proof',entrypoint:'Issuer'}}},
       {name:'client',modules:true,script:client,compatibilityDate:'2026-11-30',serviceBindings:{ADMIN:{name:'control',entrypoint:'V2OperationsBootstrap'},RESTORE:{name:'control',entrypoint:'V2OperationsRestore'},ISSUER:{name:'control',entrypoint:'V2IssuerAdmissions'},DISPATCH:{name:'dispatch',entrypoint:'V2IssuerDispatch'},RECOVERY:{name:'dispatch',entrypoint:'V2IssuerDispatchRecovery'}}},
-    ]}));
+    ]});
+    const mf=new Miniflare(runtimeOptions);
     const call = async (binding,method,input) => {const w=await mf.getWorker('client'),res=await w.fetch('http://localhost/',{method:'POST',body:JSON.stringify({binding,method,input})}); return {status:res.status,body:await res.json()};};
     try {
       assert.equal((await call('ADMIN','bootstrap',{})).status,200);
@@ -45,9 +49,16 @@ test('maintenance reconciles lost issuer begin and failed pre-dispatch proof aga
         assert.equal((await call('RESTORE','status',{})).body.value.outstanding,0);
         continue;
       }
-      assert.equal(failed.status,409); assert.match(failed.body.error,['begin','absent'].includes(mode)?/lost begin reply/:mode==='provider'?/provider outcome unknown/:mode==='ledger'?/ledger outcome unknown/:/proof failed/);
+      assert.equal(failed.status,409); assert.match(failed.body.error,['begin','absent'].includes(mode)?/lost begin reply/:mode==='provider'?/provider outcome unknown/:mode==='ledger'?/ledger outcome unknown/:mode==='receipt-absent'?/receipt delivery unknown/:/proof failed/);
       assert.equal((await call('RESTORE','status',{})).body.value.outstanding,mode==='absent'?0:1);
       assert.equal((await call('ISSUER','finish',{id:`issuer:${jobId}`,kind:'issuer-v2-dispatch',epoch:2,capability:'cap:v1:'+'0'.repeat(64)})).status,409);
+      if (mode === 'receipt-absent') {
+        await mf.setOptions(runtimeOptions);
+        assert.deepEqual((await call('RECOVERY','reconcileReceipt',{jobId})).body.value,{outcome:'absent',requiresRecovery:true});
+        assert.equal((await call('RESTORE','status',{})).body.value.outstanding,1);
+        assert.equal((await call('DISPATCH','issue',input)).status,409);
+        continue;
+      }
       if (mode === 'ledger') {
         assert.deepEqual((await call('RECOVERY','reconcileLedger',{jobId})).body.value,{reconciled:true,requiresRecovery:true});
         assert.equal((await call('RESTORE','status',{})).body.value.outstanding,1);
@@ -68,6 +79,6 @@ test('maintenance reconciles lost issuer begin and failed pre-dispatch proof aga
       assert.deepEqual((await call('RECOVERY','reconcileUndispatched',{jobId})).body.value,{drained:true});
       assert.equal((await call('RESTORE','acquireRestore',{id:'restore-one',expectedRevision:12,expectedDigest:'hmac-sha256:v2:'+'e'.repeat(64)})).status,200);
       assert.equal((await call('DISPATCH','issue',input)).status,409);
-    } finally { await mf.dispose(); }
+    } finally { await mf.dispose(); await rm(directory,{recursive:true,force:true}); }
   }
 });

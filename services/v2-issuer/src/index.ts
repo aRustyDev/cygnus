@@ -12,6 +12,7 @@ type IssuerAdmission = { id: string; kind: 'issuer-v2-dispatch'; epoch: number; 
 interface Env {
   V2_ISSUER_PROOF: { assertEpoch(input: IssuerAdmission): Promise<void> };
   ISSUER_ENABLED: string;
+  RECEIPT_INTENTS: { prepare(input:{admission:IssuerAdmission;path:string;jobId:string;version:number;digest:string}):Promise<void>; acknowledge(input:{admission:IssuerAdmission;path:string;jobId:string;version:number;digest:string}):Promise<void> };
   LEDGER_INTENTS: { prepare(input: { jobId: string; admission: IssuerAdmission; step: LedgerStep; revision: number; intentDigest: string }): Promise<void>; acknowledge(input: { jobId: string; admission: IssuerAdmission; step: LedgerStep; revision: number; intentDigest: string }): Promise<void> };
   V2_LEDGER: {
     nextRevision(input: { admission: IssuerAdmission }): Promise<number>;
@@ -157,7 +158,10 @@ export class V2Issuer extends WorkerEntrypoint<Env> {
     // the provider response to this exact reservation even if the RPC reply is lost.
     const digest = await signSecret(this.env.INTEGRITY_KEY, input.path, data, input.version, `rotation-receipt:${input.jobId}`);
     await this.env.V2_ISSUER_PROOF.assertEpoch(issuerAdmission);
-    await this.env.RECEIPTS.recordIssuerReceipt({ admission: issuerAdmission, path: input.path, jobId: input.jobId, version: input.version, digest });
+    const receiptIntent={admission:issuerAdmission,path:input.path,jobId:input.jobId,version:input.version,digest};
+    await this.env.RECEIPT_INTENTS.prepare(receiptIntent);
+    await this.env.RECEIPTS.recordIssuerReceipt(receiptIntent);
+    await this.env.RECEIPT_INTENTS.acknowledge(receiptIntent);
     await this.#ledgerMutation(issuerAdmission, input.jobId, 'receipt', [digest], (expectedRevision, intentDigest) => this.env.V2_LEDGER.recordReceipt({ admission: issuerAdmission, jobId: input.jobId, digest, expectedRevision, intentDigest }));
     const staged = await this.env.ADAPTER.stageVersion({ operationId: input.jobId, path: input.path, version: input.version, data });
     await this.#ledgerMutation(issuerAdmission, input.jobId, 'complete', [], (expectedRevision, intentDigest) => this.env.V2_LEDGER.completeIssue({ admission: issuerAdmission, jobId: input.jobId, expectedRevision, intentDigest }));

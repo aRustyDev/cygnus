@@ -2,14 +2,15 @@
 export type VaultAdmission = { id: string; kind: string; epoch: number; capability: string };
 interface Storage { sql: SqlStorage; transactionSync<T>(fn: () => T): T }
 interface Archive { head(key: string): Promise<unknown>; get(key: string): Promise<{ size: number; text(): Promise<string> } | null>; put(key: string, body: string, options: { onlyIf: Headers }): Promise<unknown> }
-interface Control { assertEpoch(input: VaultAdmission): Promise<void> }
-type State = { revision: number; digest: string; stateDigest: string; body: string; pending: { revision: number; stateDigest: string; admission: VaultAdmission } | null };
+interface Control { assertEpoch(input: VaultAdmission): Promise<void>; assertReconcile?(input: VaultAdmission): Promise<void> }
+type AdmissionVerifier = {id:string;kind:string;epoch:number;verifier:string};
+type State = { revision: number; digest: string; stateDigest: string; body: string; pending: { revision: number; stateDigest: string; admission: AdmissionVerifier } | null };
 const tag = /^hmac-sha256:v2:[0-9a-f]{64}$/;
 const hash = /^sha256:[0-9a-f]{64}$/;
 const enc = new TextEncoder();
 function fail(message: string): never { throw new Error(`v2 vault authority: ${message}`); }
 export class V2VaultAuthority {
-  constructor(private storage: Storage, private archive: Archive, private control: Control, private namespace: string, private key: string) {
+  constructor(private storage: Storage, private archive: Archive, private control: Control, private namespace: string, private key: string, private proofPublicKey?: string) {
     if (!hash.test(namespace) || !/^[A-Za-z0-9+/]{43}=$/.test(key) || atob(key).length !== 32 || btoa(atob(key)) !== key) fail('invalid configuration');
     storage.sql.exec('CREATE TABLE IF NOT EXISTS v2_vault_authority (singleton INTEGER PRIMARY KEY CHECK(singleton=1), state TEXT NOT NULL)');
   }
@@ -29,6 +30,16 @@ export class V2VaultAuthority {
     const k = await crypto.subtle.importKey('raw', raw, { name:'HMAC', hash:'SHA-256' }, false, ['sign']);
     const sig = await crypto.subtle.sign('HMAC', k, enc.encode(JSON.stringify(fields)));
     return 'hmac-sha256:v2:' + Array.from(new Uint8Array(sig), x => x.toString(16).padStart(2,'0')).join('');
+  }
+  private async admissionVerifier(admission:VaultAdmission):Promise<AdmissionVerifier> {
+    return {id:admission.id,kind:admission.kind,epoch:admission.epoch,verifier:await this.sign(['cygnus.v2-vault-history-admission.v1',this.namespace,admission.id,admission.kind,admission.epoch,admission.capability])};
+  }
+  private async verifyProof(fields:unknown[], proof:string):Promise<void> {
+    if (!this.proofPublicKey || typeof proof!=='string' || !/^ecdsa-p256-sha256:[0-9a-f]{128}$/.test(proof)) fail('reconciliation proof unavailable');
+    let key:CryptoKey;
+    try { key=await crypto.subtle.importKey('spki',Uint8Array.from(atob(this.proofPublicKey),c=>c.charCodeAt(0)),{name:'ECDSA',namedCurve:'P-256'},false,['verify']); } catch { return fail('invalid reconciliation key'); }
+    const signature=Uint8Array.from(proof.slice('ecdsa-p256-sha256:'.length).match(/../g)!,x=>parseInt(x,16));
+    if (!await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},key,signature,enc.encode(JSON.stringify(fields)))) fail('invalid reconciliation proof');
   }
   private async exact(key: string, body: string): Promise<boolean> {
     const object = await this.archive.get(key);
@@ -51,6 +62,13 @@ export class V2VaultAuthority {
     try { await this.archive.put(this.path(revision), body, { onlyIf: new Headers({ 'If-None-Match': '*' }) }); } catch { /* Confirm the exact object below. */ }
     if (!await this.exact(this.path(revision), body)) fail('journal write unavailable or differs');
   }
+  /** Verify the private recovery key matches before any issuer call. */
+  async assertRecoveryReady(input: {admission:VaultAdmission;proof:string}):Promise<void> {
+    if (!input?.admission || input.admission.kind!=='issuer-v2-dispatch') fail('invalid issuer proof');
+    await this.control.assertEpoch(input.admission);
+    await this.verifyProof(['cygnus.v2-vault-recovery-ready.v1',this.namespace,input.admission.id,input.admission.kind,input.admission.epoch,input.admission.capability],input.proof);
+    await this.control.assertEpoch(input.admission);
+  }
   /** Trusted only when called by the isolated Vault for its verified empty genesis. */
   async bootstrap(input: { stateDigest: string; admission: VaultAdmission }): Promise<{ revision: number; digest: string; stateDigest: string }> {
     if (!input || !tag.test(input.stateDigest) || input.admission?.kind !== 'vault-v2-mutation') fail('invalid bootstrap');
@@ -60,7 +78,7 @@ export class V2VaultAuthority {
       let fields: unknown; try { fields = JSON.parse(s.body); } catch { return fail('invalid genesis'); }
       if (s.pending || s.revision !== 0 || s.stateDigest !== input.stateDigest || !Array.isArray(fields) || fields.length !== 7 ||
           JSON.stringify(fields) !== s.body || fields[0] !== 'cygnus.v2-vault-history.v1' || fields[1] !== this.namespace ||
-          fields[2] !== 0 || fields[3] !== null || fields[4] !== input.stateDigest || fields[5] !== input.admission.id ||
+          fields[2] !== 0 || fields[3] !== null || fields[4] !== input.stateDigest || JSON.stringify(fields[5]) !== JSON.stringify(await this.admissionVerifier(input.admission)) ||
           fields[6] !== s.digest || await this.sign(fields.slice(0,6)) !== s.digest || await this.archive.head(this.path(1))) fail('bootstrap differs');
       this.same(s);
       await this.createExact(0, s.body);
@@ -69,7 +87,7 @@ export class V2VaultAuthority {
       return {revision:s.revision,digest:s.digest,stateDigest:s.stateDigest};
     }
     if (await this.archive.head(this.path(0)) || await this.archive.head(this.path(1))) fail('journal already exists');
-    const fields = ['cygnus.v2-vault-history.v1', this.namespace, 0, null, input.stateDigest, input.admission.id];
+    const fields = ['cygnus.v2-vault-history.v1', this.namespace, 0, null, input.stateDigest, await this.admissionVerifier(input.admission)];
     const digest = await this.sign(fields), body = JSON.stringify([...fields,digest]);
     // Bootstrap is fail closed after a lost response: a durable genesis intent
     // precedes the conditional object write and can only be retried exactly.
@@ -87,17 +105,26 @@ export class V2VaultAuthority {
     return {revision:s.revision,digest:s.digest,stateDigest:s.stateDigest};
   }
   async record(input: { revision:number; previousDigest:string; stateDigest:string; admission:VaultAdmission }): Promise<{revision:number;digest:string;stateDigest:string}> {
+    return this.recordInner(input,false);
+  }
+  async recordReconcile(input: { revision:number;previousDigest:string;stateDigest:string;admission:VaultAdmission;proof:string }): Promise<{revision:number;digest:string;stateDigest:string}> {
+    if (!input?.admission) fail('invalid reconciliation proof');
+    await this.verifyProof(['cygnus.v2-vault-dirty-proof.v1',this.namespace,input.revision,input.previousDigest,input.stateDigest,input.admission.id,input.admission.kind,input.admission.epoch,input.admission.capability],input.proof);
+    return this.recordInner(input,true);
+  }
+  private async recordInner(input: {revision:number;previousDigest:string;stateDigest:string;admission:VaultAdmission}, recovery:boolean): Promise<{revision:number;digest:string;stateDigest:string}> {
     if (!input || !Number.isSafeInteger(input.revision) || input.revision < 1 || !tag.test(input.previousDigest) || !tag.test(input.stateDigest) || !['vault-v2-mutation','issuer-v2-dispatch'].includes(input.admission?.kind)) fail('invalid record');
-    await this.control.assertEpoch(input.admission);
+    await (recovery ? this.control.assertReconcile?.(input.admission) ?? Promise.reject(new Error('reconciliation proof unavailable')) : this.control.assertEpoch(input.admission));
     let s=this.state(); if (!s) fail('not bootstrapped');
     if (!s.pending && s.revision === input.revision) {
       await this.stable(s);
       let fields: unknown; try { fields=JSON.parse(s.body); } catch { return fail('invalid journal event'); }
-      if (!Array.isArray(fields) || fields[3] !== input.previousDigest || fields[4] !== input.stateDigest || fields[5] !== input.admission.id) fail('record differs');
-      await this.control.assertEpoch(input.admission);
+      if (!Array.isArray(fields) || fields[3] !== input.previousDigest || fields[4] !== input.stateDigest || JSON.stringify(fields[5]) !== JSON.stringify(await this.admissionVerifier(input.admission))) fail('record differs');
+      await (recovery ? this.control.assertReconcile?.(input.admission) ?? Promise.reject(new Error('reconciliation proof unavailable')) : this.control.assertEpoch(input.admission));
       return {revision:s.revision,digest:s.digest,stateDigest:s.stateDigest};
     }
-    const pending={revision:input.revision,stateDigest:input.stateDigest,admission:input.admission};
+    const verifier=await this.admissionVerifier(input.admission);
+    const pending={revision:input.revision,stateDigest:input.stateDigest,admission:verifier};
     if (!s.pending) {
       await this.stable(s);
       if (input.revision !== s.revision+1 || input.previousDigest !== s.digest) fail('head differs');
@@ -107,10 +134,10 @@ export class V2VaultAuthority {
     } else if (JSON.stringify(s.pending) !== JSON.stringify(pending) || input.previousDigest !== s.digest) fail('pending event differs');
     await this.verify(s);
     if (await this.archive.head(this.path(s.revision+2))) fail('journal rollback');
-    const fields=['cygnus.v2-vault-history.v1',this.namespace,input.revision,s.digest,input.stateDigest,input.admission.id];
+    const fields=['cygnus.v2-vault-history.v1',this.namespace,input.revision,s.digest,input.stateDigest,verifier];
     const digest=await this.sign(fields), body=JSON.stringify([...fields,digest]);
     await this.createExact(input.revision,body);
-    await this.control.assertEpoch(input.admission);
+    await (recovery ? this.control.assertReconcile?.(input.admission) ?? Promise.reject(new Error('reconciliation proof unavailable')) : this.control.assertEpoch(input.admission));
     if (await this.archive.head(this.path(input.revision+1))) fail('journal rollback');
     const before=s;
     const next: State={revision:input.revision,digest,stateDigest:input.stateDigest,body,pending:null};

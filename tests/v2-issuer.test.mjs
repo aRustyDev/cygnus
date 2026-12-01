@@ -16,6 +16,7 @@ function fixture() {
   const events = []; let revision = 0, failReceipt = false, rejectProof = false, failArchive = false, failClaim = false, failAck = null;
   const env = { ISSUER_ENABLED: 'true', INTEGRITY_KEY: Buffer.alloc(32, 5).toString('base64'), CLOUDFLARE_API_TOKEN: 'unused', ALLOWED_PROBE_HOSTS: 'probe.example',
     V2_ISSUER_PROOF: { async assertEpoch(a) { events.push('assert'); assert.deepEqual(a, held); if (rejectProof) throw Error('admission fenced'); } },
+    RECEIPT_INTENTS: { async prepare(i) { assert.deepEqual(i.admission,held); events.push('prepare:vault-receipt'); }, async acknowledge(i) { assert.deepEqual(i.admission,held); events.push('ack:vault-receipt'); } },
     LEDGER_INTENTS: { async prepare(i) { assert.deepEqual(i.admission, held); events.push('prepare:'+i.step); }, async acknowledge(i) { assert.deepEqual(i.admission, held); events.push('ack:'+i.step); if (i.step === failAck) throw Error('intent ack unknown'); } },
     V2_LEDGER: { async nextRevision() { return ++revision; }, async reserveIssuerCapacity({ admission, expectedRevision }) { assert.equal(expectedRevision,revision); assert.deepEqual(admission, held); events.push('capacity'); }, async publicationHighWater({ admission }) { assert.deepEqual(admission, held); return 0; }, async claimIssue({ admission, expectedRevision }) { assert.equal(expectedRevision,revision); assert.deepEqual(admission, held); events.push('claim'); if (failClaim) throw Error('claim outcome unknown'); return true; }, async recordReceipt({ admission, expectedRevision }) { assert.equal(expectedRevision,revision); assert.deepEqual(admission, held); events.push('archive'); if (failArchive) throw Error('archive outcome unknown'); }, async completeIssue({ admission, expectedRevision }) { assert.equal(expectedRevision,revision); assert.deepEqual(admission, held); events.push('settled'); } },
     RECEIPTS: { async recordIssuerReceipt(r) { events.push('receipt'); assert.deepEqual(r.admission, held); assert.equal(r.jobId, jobId); assert.equal(r.path, input.path); assert.equal(r.version, input.version); assert.match(r.digest, /^hmac-sha256:v2:/); if (failReceipt) throw Error('receipt unknown'); } },
@@ -88,4 +89,20 @@ test('grace is rechecked after a slow ledger claim and before provider rotation'
     assert.equal(posts,0);assert.ok(f.events.includes('claim'));assert.ok(f.events.includes('ack:claim'));
     assert.ok(!f.events.includes('stage'));assert.ok(!f.events.includes('settled'));
   } finally {Date.now=originalNow;globalThis.fetch=originalFetch;}
+});
+
+test('issuer persists the exact receipt commitment before Vault and stops on uncertain intent acknowledgements', async () => {
+  for (const failing of ['prepare','acknowledge']) {
+    const f=fixture(), original=globalThis.fetch;globalThis.fetch=providerFetch(f.events);
+    let prepared=false;
+    f.env.RECEIPT_INTENTS={async prepare(input){f.events.push('prepare:vault-receipt');assert.equal(input.jobId,jobId);assert.equal(input.path,inputPath());assert.match(input.digest,/^hmac-sha256:v2:/);prepared=true;if(failing==='prepare')throw Error('receipt intent unavailable');},async acknowledge(input){assert.equal(prepared,true);f.events.push('ack:vault-receipt');if(failing==='acknowledge')throw Error('receipt intent unavailable');}};
+    try {
+      await assert.rejects(f.issuer.issue({issuance:input,admission:held}),/receipt intent unavailable/);
+      assert.equal(f.events.filter(x=>x==='provider').length,1);
+      assert.equal(f.events.includes('stage'),false);
+      assert.equal(f.events.includes('archive'),false);
+      assert.equal(f.events.includes('receipt'),failing==='acknowledge');
+    } finally {globalThis.fetch=original;}
+  }
+  function inputPath(){return input.path;}
 });

@@ -13,13 +13,16 @@ type VaultAdmissions = {
   cancelUnderRestore(input: Identity & { restoreId: string; restoreEpoch: number }): Promise<{ state: 'cancelled'; epoch: number }>;
 };
 type LegacyLedger = ConstructorParameters<typeof Vault>[1]['OPERATIONS'];
-type LedgerFn<K extends keyof LegacyLedger> = LegacyLedger[K] extends (input: infer I) => infer R ? (input: I & {admission: Admission}) => R : never;
-type V2Ledger = { [K in Exclude<keyof LegacyLedger,'begin'|'finish'|'status'>]: LedgerFn<K> } & { assertNeverIssued(input: {admission:Admission;path:string;jobId:string;version:number}): Promise<void>; nextRevision(input: {admission:Admission}): Promise<number>; fenceNeverIssued(input: {admission:Admission;path:string;jobId:string;version:number;expectedRevision:number}): Promise<void> };
-type ExtraEnv = { V2_LEDGER: V2Ledger; V2_VAULT_NAMESPACE: string; V2_VAULT_STATE_KEY: string; V2_VAULT_ADMISSIONS: VaultAdmissions; V2_ISSUER_PROOF: { assertEpoch(input: Admission): Promise<void> };
+type MutationKind = 'preparePublication'|'completePublication'|'prepareDeletion'|'completeDeletion';
+type LedgerFn<K extends keyof LegacyLedger> = LegacyLedger[K] extends (input: infer I) => infer R ? (input: I & {admission: Admission} & (K extends MutationKind ? {expectedRevision:number;intentDigest:string} : object)) => R : never;
+type V2Ledger = { [K in Exclude<keyof LegacyLedger,'begin'|'finish'|'status'>]: LedgerFn<K> } & { assertNeverIssued(input: {admission:Admission;path:string;jobId:string;version:number}): Promise<void>; nextRevision(input: {admission:Admission}): Promise<number>; fenceNeverIssued(input: {admission:Admission;path:string;jobId:string;version:number;expectedRevision:number;intentDigest:string}): Promise<void>; reconcile(input: {admission:Admission;expectedRevision:number;step:string;intentDigest:string}): Promise<void>; fenceAbsent(input: {admission:Admission;expectedRevision:number;step:string;intentDigest:string;jobId:string}): Promise<void> };
+type ExtraEnv = { V2_VAULT_RECEIPT_SIGNING_KEY: string; V2_ISSUER_RECONCILE_PROOF: {assertReconcile(input:Admission):Promise<void>}; V2_VAULT_RECONCILE_PROOF: {assertReconcile(input:Admission):Promise<void>}; V2_LEDGER: V2Ledger; V2_VAULT_NAMESPACE: string; V2_VAULT_STATE_KEY: string; V2_VAULT_ADMISSIONS: VaultAdmissions; V2_ISSUER_PROOF: { assertEpoch(input: Admission): Promise<void> };
   V2_VAULT_HISTORY: {
     current(): Promise<{ revision:number; digest:string; stateDigest:string }>;
+    assertRecoveryReady(input:{admission:Admission;proof:string}):Promise<void>;
     bootstrap(input: { stateDigest:string; admission:Admission }): Promise<{revision:number;digest:string;stateDigest:string}>;
     record(input: { revision:number; previousDigest:string; stateDigest:string; admission:Admission }): Promise<{revision:number;digest:string;stateDigest:string}>;
+    recordReconcile(input: {revision:number;previousDigest:string;stateDigest:string;admission:Admission;proof:string}): Promise<{revision:number;digest:string;stateDigest:string}>;
   };
 };
 type LocalAdmission = Identity & { epoch: number | null; phase: 'beginning' | 'active' | 'finishing' };
@@ -55,12 +58,12 @@ export class VaultV2 extends Vault {
       status: async () => fail('legacy status disabled'),
       publicationHighWater: input => ledger.publicationHighWater({...input,admission}),
       publicationRecord: input => ledger.publicationRecord({...input,admission}),
-      preparePublication: input => ledger.preparePublication({...input,admission}),
-      completePublication: input => ledger.completePublication({...input,admission}),
+      preparePublication: input => this.#ledgerMutation('vault-prepare-publication',input.operationId,[input.path,input.version,input.itemId,input.digest], (expectedRevision,intentDigest) => ledger.preparePublication({...input,admission,expectedRevision,intentDigest})),
+      completePublication: input => this.#ledgerMutation('vault-complete-publication',input.operationId,[input.path,input.version,input.itemId,input.digest], (expectedRevision,intentDigest) => ledger.completePublication({...input,admission,expectedRevision,intentDigest})),
       deletionStatus: input => ledger.deletionStatus({...input,admission}),
       deletionStatuses: input => ledger.deletionStatuses({...input,admission}),
-      prepareDeletion: input => ledger.prepareDeletion({...input,admission}),
-      completeDeletion: input => ledger.completeDeletion({...input,admission}),
+      prepareDeletion: input => this.#ledgerMutation('vault-prepare-deletion',input.operationId,[input.path,input.version,input.deletedAt], (expectedRevision,intentDigest) => ledger.prepareDeletion({...input,admission,expectedRevision,intentDigest})),
+      completeDeletion: input => this.#ledgerMutation('vault-complete-deletion',input.operationId,[input.path,input.version,input.deletedAt], (expectedRevision,intentDigest) => ledger.completeDeletion({...input,admission,expectedRevision,intentDigest})),
     };
   };
 
@@ -82,6 +85,9 @@ export class VaultV2 extends Vault {
         'CREATE TABLE v2_vault_head (singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL, digest TEXT NOT NULL, state_digest TEXT NOT NULL, dirty INTEGER NOT NULL)',
         'CREATE TABLE v2_capacity_reservations (path TEXT PRIMARY KEY, job_id TEXT UNIQUE NOT NULL, version INTEGER NOT NULL, remaining INTEGER NOT NULL)',
         'CREATE TABLE v2_cancel_intents (singleton INTEGER PRIMARY KEY CHECK(singleton=1), path TEXT NOT NULL, job_id TEXT NOT NULL, version INTEGER NOT NULL, ledger_revision INTEGER NOT NULL)',
+        'CREATE TABLE v2_ledger_intents (admission_id TEXT NOT NULL, revision INTEGER NOT NULL, step TEXT NOT NULL, operation_id TEXT NOT NULL, intent_digest TEXT NOT NULL, phase TEXT NOT NULL, PRIMARY KEY(admission_id,revision))',
+        'CREATE TABLE v2_issuer_receipt_absences (path TEXT PRIMARY KEY, job_id TEXT UNIQUE NOT NULL, version INTEGER NOT NULL, admission_id TEXT NOT NULL, admission_epoch INTEGER NOT NULL, digest TEXT NOT NULL)',
+        'CREATE TABLE v2_issuer_receipt_intents (singleton INTEGER PRIMARY KEY CHECK(singleton=1), admission_id TEXT NOT NULL, admission_epoch INTEGER NOT NULL, admission_capability TEXT NOT NULL, path TEXT NOT NULL, job_id TEXT NOT NULL, version INTEGER NOT NULL, digest TEXT NOT NULL, previous_revision INTEGER NOT NULL, previous_digest TEXT NOT NULL, mode TEXT NOT NULL)',
       ];
       const expected=[...VAULT_SCHEMA.map(statement => statement.replace(' IF NOT EXISTS','')),...v2Schema];
       if (!objects.length) {
@@ -112,6 +118,12 @@ export class VaultV2 extends Vault {
   }
   // Incremental authenticated chain avoids a lifetime row-count cliff or an
   // unbounded whole-vault serialization. Keyset pagination has stable order.
+  async #signRecoveryProof(fields:unknown[]): Promise<string> {
+    let key:CryptoKey;
+    try { key=await crypto.subtle.importKey('pkcs8',Uint8Array.from(atob(this.#env().V2_VAULT_RECEIPT_SIGNING_KEY),c=>c.charCodeAt(0)),{name:'ECDSA',namedCurve:'P-256'},false,['sign']); } catch { return fail('receipt reconciliation key unavailable'); }
+    const signature=await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},key,new TextEncoder().encode(JSON.stringify(fields)));
+    return 'ecdsa-p256-sha256:'+Array.from(new Uint8Array(signature),x=>x.toString(16).padStart(2,'0')).join('');
+  }
   async #stateDigest(): Promise<string> {
     const raw=Uint8Array.from(atob(this.#env().V2_VAULT_STATE_KEY), c => c.charCodeAt(0));
     const key=await crypto.subtle.importKey('raw',raw,{name:'HMAC',hash:'SHA-256'},false,['sign']);
@@ -122,7 +134,7 @@ export class VaultV2 extends Vault {
       return Array.from(new Uint8Array(bytes), x => x.toString(16).padStart(2,'0')).join('');
     };
     let chain=await sign(['cygnus.v2-vault-state.v2',this.#env().V2_VAULT_NAMESPACE]);
-    const tables: Array<[string,string[]]>=[['paths',['path']],['versions',['path','version']],['pending',['path']],['audit_outbox',['id']],['operations',['operation_id']],['stage_attempts',['operation_id']],['rotation_receipts',['operation_id']],['publication_outbox',['operation_id']],['deletion_outbox',['operation_id']],['quarantined_paths',['path']],['v2_capacity_reservations',['path']],['v2_cancel_intents',['singleton']]];
+    const tables: Array<[string,string[]]>=[['paths',['path']],['versions',['path','version']],['pending',['path']],['audit_outbox',['id']],['operations',['operation_id']],['stage_attempts',['operation_id']],['rotation_receipts',['operation_id']],['publication_outbox',['operation_id']],['deletion_outbox',['operation_id']],['quarantined_paths',['path']],['v2_capacity_reservations',['path']],['v2_cancel_intents',['singleton']],['v2_issuer_receipt_absences',['path']]];
     for (const [table,keys] of tables) {
       let cursor: Array<string | number> | null=null, count=0;
       while (true) {
@@ -144,7 +156,7 @@ export class VaultV2 extends Vault {
     return 'hmac-sha256:v2:' + chain;
   }
   #empty(): boolean {
-    for (const table of ['paths','versions','pending','audit_outbox','operations','stage_attempts','rotation_receipts','publication_outbox','deletion_outbox','quarantined_paths','v2_capacity_reservations','v2_cancel_intents']) {
+    for (const table of ['paths','versions','pending','audit_outbox','operations','stage_attempts','rotation_receipts','publication_outbox','deletion_outbox','quarantined_paths','v2_capacity_reservations','v2_cancel_intents','v2_ledger_intents','v2_issuer_receipt_intents','v2_issuer_receipt_absences']) {
       if (this.ctx.storage.sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).toArray().length) return false;
     }
     return true;
@@ -167,12 +179,12 @@ export class VaultV2 extends Vault {
   // operation reserves a conservative worst-case number of additional rows;
   // cleanup operations remain available when the namespace is at capacity.
   #capacity(kind: string, input?: {path:string;jobId:string;version?:number}): void {
-    const growth: Record<string,number>={reserve:2,commit:4,delete:2,processDeletion:1,markManaged:2,quarantine:2,cancelRotation:1,recordRotationReceipt:1,beginStage:1,
-      'v2-write':7,'v2-recover':4,'v2-promote':4,'v2-reserveRotation':8,'v2-cancelRotation':0};
+    const growth: Record<string,number>={reserve:2,commit:6,delete:4,processDeletion:3,markManaged:2,quarantine:2,cancelRotation:1,recordRotationReceipt:2,beginStage:1,
+      'v2-write':9,'v2-recover':6,'v2-promote':6,'v2-reserveRotation':11,'v2-cancelRotation':1};
     const allowedWithoutGrowth=new Set(['ackPublication','cancelUnstarted','ackAudit','rearm']);
     if (!(kind in growth) && !allowedWithoutGrowth.has(kind)) throw new LocalRejection('conflict: unsupported v2 mutation');
     if (!(kind in growth)) return;
-    const tables=['paths','versions','pending','audit_outbox','operations','stage_attempts','rotation_receipts','publication_outbox','deletion_outbox','quarantined_paths','v2_capacity_reservations','v2_cancel_intents'];
+    const tables=['paths','versions','pending','audit_outbox','operations','stage_attempts','rotation_receipts','publication_outbox','deletion_outbox','quarantined_paths','v2_capacity_reservations','v2_cancel_intents','v2_ledger_intents','v2_issuer_receipt_intents','v2_issuer_receipt_absences'];
     const rows=tables.map(table => this.ctx.storage.sql.exec<{n:number}>(`SELECT COUNT(*) AS n FROM ${table}`).toArray()[0]);
     const total=rows.reduce((sum,row) => sum+row.n,0);
     const reserves=this.ctx.storage.sql.exec<{n:number}>('SELECT COALESCE(SUM(remaining),0) AS n FROM v2_capacity_reservations').toArray()[0]?.n;
@@ -216,6 +228,7 @@ export class VaultV2 extends Vault {
       if (!value.data || typeof value.data!=='object' || Array.isArray(value.data)) throw new LocalRejection('invalid: secret data');
       try { JSON.stringify(value.data); } catch { throw new LocalRejection('invalid: secret data'); }
     }
+    if (kind==='v2-reserveRotation' && (typeof value.operationId!=='string' || !/^[A-Za-z0-9-]{1,121}$/.test(value.operationId))) throw new LocalRejection('invalid: rotation operationId');
     if (kind==='reserve' && !['write','rotation'].includes(String(value.kind))) throw new LocalRejection('invalid: reservation kind');
     const path=value.path;
     const current=sql.exec<{current_version:number;managed:number}>('SELECT current_version,managed FROM paths WHERE path=?',path).toArray()[0];
@@ -271,6 +284,17 @@ export class VaultV2 extends Vault {
       const version=pending && pending.operation_id===value.jobId ? pending.version : completedRotation?.path===path ? completedRotation.version : undefined;
       if (!version || typeof value.jobId!=='string' || !super.rotationReceipt({path,jobId:value.jobId,version})) throw new LocalRejection('conflict: rotation receipt or reservation missing');
     }
+  }
+  async #ledgerMutation(step:string, operationId:string, fields:unknown[], run:(revision:number,intentDigest:string)=>Promise<void>, pinnedRevision?:number): Promise<void> {
+    const admission=this.#activeAdmission;
+    if (!admission) fail('ledger admission unavailable');
+    const revision=pinnedRevision ?? await this.#env().V2_LEDGER.nextRevision({admission});
+    if (!Number.isSafeInteger(revision) || revision<1) fail('ledger revision unavailable');
+    const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(['cygnus.v2-issuer-ledger-intent.v1',step,operationId,...fields])));
+    const intentDigest='sha256:'+Array.from(new Uint8Array(bytes),x=>x.toString(16).padStart(2,'0')).join('');
+    this.ctx.storage.sql.exec("INSERT INTO v2_ledger_intents VALUES (?,?,?,?,?,'pending')",admission.id,revision,step,operationId,intentDigest);
+    await run(revision,intentDigest);
+    if (!this.ctx.storage.sql.exec("UPDATE v2_ledger_intents SET phase='acknowledged' WHERE admission_id=? AND revision=? AND phase='pending' RETURNING revision",admission.id,revision).toArray().length) fail('ledger intent changed');
   }
   #local(): LocalAdmission | null {
     const rows = this.ctx.storage.sql.exec<LocalAdmission>('SELECT id,kind,capability,epoch,phase FROM v2_vault_admission WHERE singleton=1').toArray();
@@ -359,7 +383,7 @@ export class VaultV2 extends Vault {
           const pending=super.pending({path:target.path});
           if (pending) {
             const reservation=this.ctx.storage.sql.exec<{job_id:string;version:number;remaining:number}>('SELECT job_id,version,remaining FROM v2_capacity_reservations WHERE path=?',target.path).toArray()[0];
-            if (!reservation || reservation.job_id!==target.jobId || reservation.version!==pending.version || reservation.remaining!==5) throw new LocalRejection('conflict: rotation capacity requires recovery');
+            if (!reservation || reservation.job_id!==target.jobId || reservation.version!==pending.version || reservation.remaining!==8) throw new LocalRejection('conflict: rotation capacity requires recovery');
             // The independent current ledger rejects any issuer attempt and
             // quarantine. The exclusive Vault admission remains held through
             // local cancellation and the authenticated Vault history commit.
@@ -383,6 +407,7 @@ export class VaultV2 extends Vault {
       let result!: T, rejection: LocalRejection | undefined;
       try { result = await operation(); }
       catch (error) { if (!(error instanceof LocalRejection)) throw error; rejection=error; }
+      if (this.ctx.storage.sql.exec("SELECT revision FROM v2_ledger_intents WHERE admission_id=? AND phase!='acknowledged' LIMIT 1",admission.id).toArray().length) fail('ledger intent unresolved');
       const stateDigest=await this.#stateDigest();
       const next=await history.record({revision:previous.revision+1,previousDigest:previous.digest,stateDigest,admission});
       if (!next || next.revision!==previous.revision+1 || next.stateDigest!==stateDigest || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(next.digest)) fail('history acknowledgement differs');
@@ -392,6 +417,7 @@ export class VaultV2 extends Vault {
         const head=this.#head();
         if (!head || head.revision!==previous.revision || head.digest!==previous.digest || head.state_digest!==previous.state_digest || head.dirty!==1) fail('head changed');
         this.ctx.storage.sql.exec('UPDATE v2_vault_head SET revision=?,digest=?,state_digest=?,dirty=0 WHERE singleton=1',next.revision,next.digest,stateDigest);
+        this.ctx.storage.sql.exec("DELETE FROM v2_ledger_intents WHERE admission_id=? AND phase='acknowledged'",admission.id);
       });
       await this.#finish(admission);
       if (rejection) throw rejection;
@@ -423,19 +449,63 @@ export class VaultV2 extends Vault {
     } finally { this.#inFlight = false; }
   }
 
+  /** Reconciles only the exact last pending ledger action during maintenance.
+   * This does not clear the dirty Vault or release the admission. Provider and
+   * adapter outcomes remain separate and require independent reconciliation.
+   */
+  async reconcileV2LedgerIntent(): Promise<{outcome:'committed'|'absent';revision:number}> {
+    if (this.#inFlight || this.#issuerInFlight) fail('admission in flight');
+    const local=this.#local(),head=this.#head();
+    if (!local || local.phase!=='active' || !local.epoch || !head?.dirty) fail('dirty admission unavailable');
+    const admission:Admission={id:local.id,kind:local.kind,epoch:local.epoch,capability:local.capability};
+    const rows=this.ctx.storage.sql.exec<{admission_id:string;revision:number;step:string;operation_id:string;intent_digest:string;phase:string}>("SELECT * FROM v2_ledger_intents WHERE admission_id=? AND phase IN ('pending','committed','absent') ORDER BY revision",admission.id).toArray();
+    if (rows.length!==1 || !Number.isSafeInteger(rows[0].revision) || rows[0].revision<1 || !/^sha256:[0-9a-f]{64}$/.test(rows[0].intent_digest)) fail('ledger intent unavailable');
+    const row=rows[0], proof=this.#env().V2_VAULT_RECONCILE_PROOF;
+    this.#inFlight=true;
+    try {
+      await proof.assertReconcile(admission);
+      let outcome:'committed'|'absent';
+      if (row.phase==='absent') {
+        await this.#env().V2_LEDGER.fenceAbsent({admission,expectedRevision:row.revision,step:row.step,intentDigest:row.intent_digest,jobId:row.operation_id});
+        outcome='absent';
+      } else {
+        try {
+          await this.#env().V2_LEDGER.reconcile({admission,expectedRevision:row.revision,step:row.step,intentDigest:row.intent_digest});
+          outcome='committed';
+        } catch (error) {
+          if (row.phase==='committed') throw error;
+          // Only an independently authenticated tombstone establishes absence
+          // and fences any delayed request for this exact revision.
+          await this.#env().V2_LEDGER.fenceAbsent({admission,expectedRevision:row.revision,step:row.step,intentDigest:row.intent_digest,jobId:row.operation_id});
+          outcome='absent';
+        }
+      }
+      await proof.assertReconcile(admission);
+      if (JSON.stringify(this.#local())!==JSON.stringify(local) || JSON.stringify(this.#head())!==JSON.stringify(head)) fail('dirty admission changed');
+      if (row.phase==='pending' && !this.ctx.storage.sql.exec("UPDATE v2_ledger_intents SET phase=? WHERE admission_id=? AND revision=? AND step=? AND operation_id=? AND intent_digest=? AND phase='pending' RETURNING revision",outcome,admission.id,row.revision,row.step,row.operation_id,row.intent_digest).toArray().length) fail('ledger intent changed');
+      return {outcome,revision:row.revision};
+    } finally { this.#inFlight=false; }
+  }
+
   async #assertIssuerReservation(input: { admission: Admission; path: string; operationId: string; version: number }): Promise<void> {
     if (!input || input.admission?.kind !== 'issuer-v2-dispatch' || typeof input.path !== 'string' || !input.path ||
-        input.path.length > 512 || typeof input.operationId !== 'string' || !/^[A-Za-z0-9-]{1,128}$/.test(input.operationId) || !Number.isSafeInteger(input.version) || input.version < 1) fail('invalid issuer reservation');
+        input.path.length > 512 || typeof input.operationId !== 'string' || !/^[A-Za-z0-9-]{1,121}$/.test(input.operationId) || input.admission.id!==`issuer:${input.operationId}` || !Number.isSafeInteger(input.version) || input.version < 1) fail('invalid issuer reservation');
     await this.#env().V2_ISSUER_PROOF.assertEpoch(input.admission);
     if (this.#beginning) await this.#settleBeginning();
-    if (this.#inFlight || this.#local()) fail('admission requires reconciliation');
+    if (this.#inFlight || this.#local() || this.ctx.storage.sql.exec('SELECT singleton FROM v2_issuer_receipt_intents LIMIT 1').toArray().length) fail('admission requires reconciliation');
     const check = () => {
       const row = super.pending({ path: input.path });
+      if (this.ctx.storage.sql.exec('SELECT path FROM v2_issuer_receipt_absences WHERE job_id=? OR (path=? AND version=?) LIMIT 1',input.operationId,input.path,input.version).toArray().length) fail('issuer receipt was fenced absent');
       if (!row || row.path !== input.path || row.operation_id !== input.operationId || row.version !== input.version || row.kind !== 'rotation' || row.digest !== null) fail('reservation differs');
       const path = this.ctx.storage.sql.exec<{current_version:number;managed:number}>('SELECT current_version,managed FROM paths WHERE path=?',input.path).toArray()[0];
       if (!path || !path.managed || path.current_version + 1 !== row.version || super.recoveryQuarantine({ path: input.path }) || super.completed({ operationId: input.operationId })) fail('reservation unavailable');
       return JSON.stringify([row, path.current_version, path.managed]);
     };
+    await this.#env().V2_ISSUER_PROOF.assertEpoch(input.admission);
+    // Confirm that a durable receipt can be reconciled with the independently
+    // configured authority before any one-shot provider call.
+    const readyProof=await this.#signRecoveryProof(['cygnus.v2-vault-recovery-ready.v1',this.#env().V2_VAULT_NAMESPACE,input.admission.id,input.admission.kind,input.admission.epoch,input.admission.capability]);
+    await this.#env().V2_VAULT_HISTORY.assertRecoveryReady({admission:input.admission,proof:readyProof});
     await this.#env().V2_ISSUER_PROOF.assertEpoch(input.admission);
     // Reserve space for the issuer receipt before a one-shot provider call.
     this.#capacity('recordRotationReceipt',{path:input.path,jobId:input.operationId,version:input.version});
@@ -460,8 +530,8 @@ export class VaultV2 extends Vault {
       const row=await this.reserveAdmitted(input);
       if (super.completed({operationId:input.operationId})) return row;
       const existing=this.ctx.storage.sql.exec<{job_id:string;version:number;remaining:number}>('SELECT job_id,version,remaining FROM v2_capacity_reservations WHERE path=?',input.path).toArray()[0];
-      if (existing && (existing.job_id!==input.operationId || existing.version!==row.version || ![4,5].includes(existing.remaining))) fail('rotation capacity reservation differs');
-      if (!existing) this.ctx.storage.sql.exec('INSERT INTO v2_capacity_reservations VALUES (?,?,?,5)',input.path,input.operationId,row.version);
+      if (existing && (existing.job_id!==input.operationId || existing.version!==row.version || ![6,8].includes(existing.remaining))) fail('rotation capacity reservation differs');
+      if (!existing) this.ctx.storage.sql.exec('INSERT INTO v2_capacity_reservations VALUES (?,?,?,8)',input.path,input.operationId,row.version);
       return row;
     },input);
   }
@@ -473,7 +543,7 @@ export class VaultV2 extends Vault {
         if (!admission) fail('ledger admission unavailable');
         const intent=this.ctx.storage.sql.exec<{path:string;job_id:string;version:number;ledger_revision:number}>('SELECT path,job_id,version,ledger_revision FROM v2_cancel_intents WHERE singleton=1').toArray()[0];
         if (!intent || intent.path!==input.path || intent.job_id!==input.jobId || intent.version!==pending.version || !Number.isSafeInteger(intent.ledger_revision) || intent.ledger_revision<1) fail('cancellation intent differs');
-        await this.#env().V2_LEDGER.fenceNeverIssued({admission,path:input.path,jobId:input.jobId,version:pending.version,expectedRevision:intent.ledger_revision});
+        await this.#ledgerMutation('vault-fence-never-issued',input.jobId,[input.path,pending.version],(expectedRevision,intentDigest) => this.#env().V2_LEDGER.fenceNeverIssued({admission,path:input.path,jobId:input.jobId,version:pending.version,expectedRevision,intentDigest}),intent.ledger_revision);
         await this.#env().V2_VAULT_ADMISSIONS.assertEpoch(admission);
         if (JSON.stringify(super.pending({path:input.path}))!==JSON.stringify(pending)) fail('rotation reservation changed');
       }
@@ -576,11 +646,12 @@ export class VaultV2 extends Vault {
         const pending=super.pending({path:input.path});
         if (!pending || pending.kind!=='rotation' || pending.operation_id!==input.jobId || pending.version!==input.version || pending.digest!==null || JSON.stringify(this.#head())!==JSON.stringify(previous)) fail('reservation changed');
         this.ctx.storage.sql.exec('UPDATE v2_vault_head SET dirty=1 WHERE singleton=1');
+        this.ctx.storage.sql.exec("INSERT INTO v2_issuer_receipt_intents VALUES (1,?,?,?,?,?,?,?,?,?,'receipt')",input.admission.id,input.admission.epoch,input.admission.capability,input.path,input.jobId,input.version,input.digest,previous.revision,previous.digest);
         const row=this.ctx.storage.sql.exec<{path:string;version:number;digest:string}>('SELECT path,version,digest FROM rotation_receipts WHERE operation_id=?',input.jobId).toArray()[0];
         if (row && (row.path!==input.path || row.version!==input.version || row.digest!==input.digest)) fail('receipt differs');
         if (!row) {
           this.ctx.storage.sql.exec('INSERT INTO rotation_receipts VALUES (?,?,?,?)',input.jobId,input.path,input.version,input.digest);
-          if (!this.ctx.storage.sql.exec('UPDATE v2_capacity_reservations SET remaining=remaining-1 WHERE path=? AND job_id=? AND version=? AND remaining=5 RETURNING path',input.path,input.jobId,input.version).toArray().length) fail('receipt capacity reservation changed');
+          if (!this.ctx.storage.sql.exec('UPDATE v2_capacity_reservations SET remaining=remaining-2 WHERE path=? AND job_id=? AND version=? AND remaining=8 RETURNING path',input.path,input.jobId,input.version).toArray().length) fail('receipt capacity reservation changed');
         }
       });
       const stateDigest=await this.#stateDigest();
@@ -592,8 +663,92 @@ export class VaultV2 extends Vault {
         const head=this.#head();
         if (!head || head.revision!==previous.revision || head.digest!==previous.digest || head.state_digest!==previous.state_digest || head.dirty!==1) fail('head changed');
         this.ctx.storage.sql.exec('UPDATE v2_vault_head SET revision=?,digest=?,state_digest=?,dirty=0 WHERE singleton=1',next.revision,next.digest,stateDigest);
+        this.ctx.storage.sql.exec('DELETE FROM v2_issuer_receipt_intents WHERE singleton=1 AND admission_id=?',input.admission.id);
       });
     } finally { this.#inFlight=false; this.#issuerInFlight=false; }
+  }
+  /** Burn an absent receipt before any delayed receipt RPC can complete. */
+  async fenceAbsentIssuerReceipt(input: {admission:Admission;path:string;jobId:string;version:number;digest:string}): Promise<{revision:number}> {
+    if (!input || input.admission?.kind!=='issuer-v2-dispatch' || typeof input.path!=='string' || !input.path || input.path.length>512 || typeof input.jobId!=='string' || !/^[A-Za-z0-9-]{1,121}$/.test(input.jobId) || input.admission.id!==`issuer:${input.jobId}` || !Number.isSafeInteger(input.version) || input.version<1 || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(input.digest)) fail('invalid issuer receipt absence');
+    if (this.#inFlight || this.#issuerInFlight || this.#local()) fail('admission in flight');
+    this.#issuerInFlight=true;
+    try {
+      const proof=this.#env().V2_ISSUER_RECONCILE_PROOF;
+      await proof.assertReconcile(input.admission);
+      const existing=this.ctx.storage.sql.exec<{admission_id:string;admission_epoch:number;admission_capability:string;path:string;job_id:string;version:number;digest:string;mode:string}>('SELECT * FROM v2_issuer_receipt_intents WHERE singleton=1').toArray()[0];
+      if (existing) {
+        if (existing.mode!=='absence' || existing.admission_id!==input.admission.id || existing.admission_epoch!==input.admission.epoch || existing.admission_capability!==input.admission.capability || existing.path!==input.path || existing.job_id!==input.jobId || existing.version!==input.version || existing.digest!==input.digest) fail('issuer receipt intent differs');
+      } else {
+        const pending=super.pending({path:input.path});
+        if (!pending || pending.kind!=='rotation' || pending.operation_id!==input.jobId || pending.version!==input.version || super.rotationReceipt({path:input.path,jobId:input.jobId,version:input.version})) fail('issuer receipt not absent');
+        const priorFence=this.ctx.storage.sql.exec<{path:string;job_id:string;version:number;admission_id:string;admission_epoch:number;digest:string}>('SELECT * FROM v2_issuer_receipt_absences WHERE path=?',input.path).toArray()[0];
+        if (priorFence) {
+          if (priorFence.job_id!==input.jobId || priorFence.version!==input.version || priorFence.admission_id!==input.admission.id || priorFence.admission_epoch!==input.admission.epoch || priorFence.digest!==input.digest) fail('issuer receipt absence differs');
+          const head=await this.#assertHistory(() => proof.assertReconcile(input.admission));
+          return {revision:head.revision};
+        }
+        const previous=await this.#assertHistory(() => proof.assertReconcile(input.admission));
+        this.#capacity('recordRotationReceipt',{path:input.path,jobId:input.jobId,version:input.version});
+        this.ctx.storage.transactionSync(()=>{
+          if (JSON.stringify(this.#head())!==JSON.stringify(previous) || JSON.stringify(super.pending({path:input.path}))!==JSON.stringify(pending)) fail('reservation changed');
+          this.ctx.storage.sql.exec('UPDATE v2_vault_head SET dirty=1 WHERE singleton=1');
+          this.ctx.storage.sql.exec("INSERT INTO v2_issuer_receipt_intents VALUES (1,?,?,?,?,?,?,?,?,?,'absence')",input.admission.id,input.admission.epoch,input.admission.capability,input.path,input.jobId,input.version,input.digest,previous.revision,previous.digest);
+          this.ctx.storage.sql.exec('INSERT INTO v2_issuer_receipt_absences VALUES (?,?,?,?,?,?)',input.path,input.jobId,input.version,input.admission.id,input.admission.epoch,input.digest);
+          if (!this.ctx.storage.sql.exec('UPDATE v2_capacity_reservations SET remaining=remaining-2 WHERE path=? AND job_id=? AND version=? AND remaining=8 RETURNING path',input.path,input.jobId,input.version).toArray().length) fail('receipt capacity reservation changed');
+        });
+      }
+    } finally { this.#issuerInFlight=false; }
+    return this.reconcileV2IssuerReceipt(input);
+  }
+  /** Reconcile the exact already-written receipt; never reissue or release. */
+  async reconcileV2IssuerReceipt(input: {admission:Admission;path:string;jobId:string;version:number;digest:string}): Promise<{revision:number}> {
+    if (!input || input.admission?.kind!=='issuer-v2-dispatch' || input.admission.id!==`issuer:${input.jobId}` || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(input.digest)) fail('invalid issuer receipt recovery');
+    if (this.#inFlight || this.#issuerInFlight || this.#local()) fail('admission in flight');
+    const rows=this.ctx.storage.sql.exec<{admission_id:string;admission_epoch:number;admission_capability:string;path:string;job_id:string;version:number;digest:string;previous_revision:number;previous_digest:string;mode:string}>('SELECT * FROM v2_issuer_receipt_intents WHERE singleton=1').toArray();
+    const row=rows[0],head=this.#head();
+    if (rows.length!==1 || !row || !head?.dirty || head.revision!==row.previous_revision || head.digest!==row.previous_digest || !Number.isSafeInteger(row.admission_epoch) || row.admission_epoch<1 || !/^cap:v1:[0-9a-f]{64}$/.test(row.admission_capability) || row.admission_id!==`issuer:${row.job_id}` || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(row.digest) || !['receipt','absence'].includes(row.mode)) fail('issuer receipt intent unavailable');
+    const admission:Admission={id:row.admission_id,kind:'issuer-v2-dispatch',epoch:row.admission_epoch,capability:row.admission_capability};
+    if (admission.id!==input.admission.id || admission.kind!==input.admission.kind || admission.epoch!==input.admission.epoch || admission.capability!==input.admission.capability || row.path!==input.path || row.job_id!==input.jobId || row.version!==input.version || row.digest!==input.digest) fail('issuer receipt recovery differs');
+    this.#issuerInFlight=true;
+    try {
+      const proof=this.#env().V2_ISSUER_RECONCILE_PROOF;
+      await proof.assertReconcile(admission);
+      const pending=super.pending({path:row.path}),receipt=super.rotationReceipt({path:row.path,jobId:row.job_id,version:row.version});
+      if (!pending || pending.kind!=='rotation' || pending.operation_id!==row.job_id || pending.version!==row.version) fail('issuer receipt intent differs');
+      if (row.mode==='receipt' && receipt!==row.digest) fail('issuer receipt intent differs');
+      if (row.mode==='absence' && (receipt || !this.ctx.storage.sql.exec('SELECT path FROM v2_issuer_receipt_absences WHERE path=? AND job_id=? AND version=? AND admission_id=? AND admission_epoch=? AND digest=?',row.path,row.job_id,row.version,row.admission_id,row.admission_epoch,row.digest).toArray().length)) fail('issuer receipt absence differs');
+      const stateDigest=await this.#stateDigest(),revision=row.previous_revision+1;
+      if (!Number.isSafeInteger(revision)) fail('revision exhausted');
+      const fields=['cygnus.v2-vault-dirty-proof.v1',this.#env().V2_VAULT_NAMESPACE,revision,row.previous_digest,stateDigest,admission.id,admission.kind,admission.epoch,admission.capability];
+      const signed=await this.#signRecoveryProof(fields);
+      const next=await this.#env().V2_VAULT_HISTORY.recordReconcile({revision,previousDigest:row.previous_digest,stateDigest,admission,proof:signed});
+      await proof.assertReconcile(admission);
+      if (!next || next.revision!==revision || next.stateDigest!==stateDigest || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(next.digest) || stateDigest!==await this.#stateDigest()) fail('issuer receipt history differs');
+      this.ctx.storage.transactionSync(()=>{
+        if (JSON.stringify(this.#head())!==JSON.stringify(head) || !this.ctx.storage.sql.exec('SELECT singleton FROM v2_issuer_receipt_intents WHERE singleton=1 AND admission_id=? AND admission_epoch=? AND admission_capability=? AND path=? AND job_id=? AND version=? AND digest=? AND previous_revision=? AND previous_digest=? AND mode=?',row.admission_id,row.admission_epoch,row.admission_capability,row.path,row.job_id,row.version,row.digest,row.previous_revision,row.previous_digest,row.mode).toArray().length) fail('issuer receipt intent changed');
+        this.ctx.storage.sql.exec('UPDATE v2_vault_head SET revision=?,digest=?,state_digest=?,dirty=0 WHERE singleton=1',revision,next.digest,stateDigest);
+        this.ctx.storage.sql.exec('DELETE FROM v2_issuer_receipt_intents WHERE singleton=1');
+      });
+      return {revision};
+    } finally { this.#issuerInFlight=false; }
+  }
+  /** Inspect the exact completed receipt outcome after a lost recovery reply. */
+  async inspectIssuerReceiptRecovery(input: {admission:Admission;path:string;jobId:string;version:number;digest:string}): Promise<{outcome:'committed'|'absent';revision:number}> {
+    if (!input || input.admission?.kind!=='issuer-v2-dispatch' || typeof input.path!=='string' || !input.path || typeof input.jobId!=='string' || !/^[A-Za-z0-9-]{1,121}$/.test(input.jobId) || input.admission.id!==`issuer:${input.jobId}` || !Number.isSafeInteger(input.version) || input.version<1 || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(input.digest)) fail('invalid issuer receipt inspection');
+    if (this.#inFlight || this.#issuerInFlight || this.#local()) fail('admission in flight');
+    this.#issuerInFlight=true;
+    try {
+      const proof=this.#env().V2_ISSUER_RECONCILE_PROOF;
+      const head=await this.#assertHistory(() => proof.assertReconcile(input.admission));
+      const pending=super.pending({path:input.path});
+      if (!pending || pending.kind!=='rotation' || pending.operation_id!==input.jobId || pending.version!==input.version) fail('reservation differs');
+      const receipt=super.rotationReceipt({path:input.path,jobId:input.jobId,version:input.version});
+      const absent=this.ctx.storage.sql.exec('SELECT path FROM v2_issuer_receipt_absences WHERE path=? AND job_id=? AND version=? AND admission_id=? AND admission_epoch=? AND digest=?',input.path,input.jobId,input.version,input.admission.id,input.admission.epoch,input.digest).toArray().length;
+      if (!!absent === !!receipt || (receipt && receipt!==input.digest)) fail('receipt outcome differs');
+      await proof.assertReconcile(input.admission);
+      if (JSON.stringify(head)!==JSON.stringify(this.#head())) fail('history changed');
+      return {outcome:absent?'absent':'committed',revision:head.revision};
+    } finally { this.#issuerInFlight=false; }
   }
   async readReceipt(input: {path:string;jobId:string;version:number}): Promise<string | null> {
     return this.guardMutation('v2-read', async () => super.rotationReceipt(input), input);
@@ -693,4 +848,12 @@ export class AuditKVV2 extends WorkerEntrypoint<ProofEnv> {
   #vault() { return this.env.VAULT.getByName('default'); }
   auditEvents() { return this.#vault().readAuditEvents(); }
   ackAudit(input: {ids:string[]}) { return this.#vault().ackAudit(input); }
+}
+
+/** Bind only to the maintenance recovery coordinator. */
+export class VaultLedgerRecovery extends WorkerEntrypoint<ProofEnv> {
+  reconcileLedgerIntent() { return this.env.VAULT.getByName('default').reconcileV2LedgerIntent(); }
+  reconcileIssuerReceipt(input: {admission:Admission;path:string;jobId:string;version:number;digest:string}) { return this.env.VAULT.getByName('default').reconcileV2IssuerReceipt(input); }
+  fenceAbsentIssuerReceipt(input: {admission:Admission;path:string;jobId:string;version:number;digest:string}) { return this.env.VAULT.getByName('default').fenceAbsentIssuerReceipt(input); }
+  inspectIssuerReceiptRecovery(input: {admission:Admission;path:string;jobId:string;version:number;digest:string}) { return this.env.VAULT.getByName('default').inspectIssuerReceiptRecovery(input); }
 }

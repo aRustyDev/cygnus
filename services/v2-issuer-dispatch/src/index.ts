@@ -5,13 +5,15 @@ type Admission = { id: string; kind: 'issuer-v2-dispatch'; epoch: number; capabi
 type Result = { itemId: string; digest: string };
 type LedgerStep = 'capacity' | 'claim' | 'receipt' | 'complete';
 type LedgerIntent = { step: LedgerStep; revision: number; intentDigest: string; state: 'pending' | 'acknowledged' | 'reconciled' | 'fencing_absent' | 'absent' };
-type State = { ledgerIntent?: LedgerIntent; id: string; capability: string; epoch: number | null; phase: 'beginning' | 'admitted' | 'dispatching' | 'result' | 'finished' | 'cancelled' | 'draining' | 'drained' | 'cancelling'; result?: Result };
+type ReceiptIntent = {path:string;version:number;digest:string;state:'pending'|'acknowledged'|'reconciled'|'absent'};
+type State = { target:{path:string;version:number}; receiptIntent?:ReceiptIntent; ledgerIntent?: LedgerIntent; id: string; capability: string; epoch: number | null; phase: 'beginning' | 'admitted' | 'dispatching' | 'result' | 'finished' | 'cancelled' | 'draining' | 'drained' | 'cancelling'; result?: Result };
 interface Env {
   DISPATCH: DurableObjectNamespace<Dispatch>;
   DISPATCH_ENABLED: string;
   OPERATIONS_RESTORE: { pause(): Promise<{ epoch: number; maintenance: boolean; outstanding: number }>; status(): Promise<{ epoch: number; maintenance: boolean; outstanding: number; restoreLease: unknown | null }> };
   ADMISSIONS: { begin(input: { id: string; kind: 'issuer-v2-dispatch'; capability: string }): Promise<Admission>; assertEpoch(input: Admission): Promise<void>; finish(input: Admission): Promise<void>; reconcile(input: { id: string; kind: 'issuer-v2-dispatch'; capability: string }): Promise<{ state: 'absent' } | { state: 'active' | 'completed' | 'cancelled'; epoch: number }>; cancel(input: { id: string; kind: 'issuer-v2-dispatch'; capability: string }): Promise<{ state: 'cancelled'; epoch: number }>; lookup(input: { id: string; kind: 'issuer-v2-dispatch'; capability: string }): Promise<{ state: 'absent' } | { state: 'active' | 'completed' | 'cancelled'; epoch: number }>; cancelUnderRestore(input: { id: string; kind: 'issuer-v2-dispatch'; capability: string; restoreId: string; restoreEpoch: number }): Promise<{ state: 'cancelled'; epoch: number }> };
   ISSUER_LEDGER: { reconcile(input: { admission: Admission; expectedRevision: number; step: LedgerStep; intentDigest: string }): Promise<void>; fenceAbsent(input: { admission: Admission; expectedRevision: number; step: LedgerStep; intentDigest: string; jobId: string }): Promise<void> };
+  VAULT_RECEIPT_RECOVERY: {reconcileIssuerReceipt(input:{admission:Admission;path:string;jobId:string;version:number;digest:string}):Promise<{revision:number}>; fenceAbsentIssuerReceipt(input:{admission:Admission;path:string;jobId:string;version:number;digest:string}):Promise<{revision:number}>; inspectIssuerReceiptRecovery(input:{admission:Admission;path:string;jobId:string;version:number;digest:string}):Promise<{outcome:'committed'|'absent';revision:number}>};
   SCHEDULER_PROOF: { assertIssuance(input: { admission: Admission; issuance: Issuance }): Promise<void> };
   GUARDED_ISSUER: { issue(input: { issuance: Issuance; admission: Admission }): Promise<Result> };
 }
@@ -28,14 +30,14 @@ export class Dispatch extends DurableObject<Env> {
   #reconcilingLedger = false;
   async issue(input: Issuance): Promise<Result> {
     if (this.env.DISPATCH_ENABLED !== 'true') throw new Error('conflict: issuer dispatch disabled');
-    if (!input || !uuid(input.jobId)) throw new Error('invalid issuer job');
+    if (!input || !uuid(input.jobId) || typeof input.path!=='string' || !input.path || input.path.length>512 || !Number.isSafeInteger(input.version) || input.version<1) throw new Error('invalid issuer job');
     if (this.#busy) throw new Error('conflict: issuer dispatch busy');
     this.#busy = true;
     try {
       const id = `issuer:${input.jobId}`;
       if (await this.ctx.storage.get<State>('state')) throw new Error('conflict: issuer dispatch already recorded');
       const random = crypto.getRandomValues(new Uint8Array(32));
-      const state: State = { id, capability: `cap:v1:${Array.from(random, x => x.toString(16).padStart(2, '0')).join('')}`, epoch: null, phase: 'beginning' };
+      const state: State = { target:{path:input.path,version:input.version}, id, capability: `cap:v1:${Array.from(random, x => x.toString(16).padStart(2, '0')).join('')}`, epoch: null, phase: 'beginning' };
       await this.ctx.storage.put('state', state);
       const held = await this.env.ADMISSIONS.begin({ id, kind: 'issuer-v2-dispatch', capability: state.capability });
       if (!held || held.id !== id || held.kind !== 'issuer-v2-dispatch' || held.capability !== state.capability || !Number.isSafeInteger(held.epoch) || held.epoch < 1) throw new Error('conflict: issuer admission differs');
@@ -48,7 +50,7 @@ export class Dispatch extends DurableObject<Env> {
       const result = await this.env.GUARDED_ISSUER.issue({ issuance: input, admission: held });
       if (!validResult(result)) throw new Error('conflict: issuer result invalid');
       const finished = await this.ctx.storage.get<State>('state');
-      if (!finished || finished.phase !== 'dispatching' || finished.id !== state.id || finished.capability !== state.capability || finished.ledgerIntent?.step !== 'complete' || finished.ledgerIntent.state !== 'acknowledged') throw new Error('conflict: issuer ledger outcome requires recovery');
+      if (!finished || finished.phase !== 'dispatching' || finished.id !== state.id || finished.capability !== state.capability || finished.ledgerIntent?.step !== 'complete' || finished.ledgerIntent.state !== 'acknowledged' || finished.receiptIntent?.state !== 'acknowledged') throw new Error('conflict: issuer ledger outcome requires recovery');
       finished.result = result; finished.phase = 'result'; await this.ctx.storage.put('state', finished);
       await this.env.ADMISSIONS.finish(held);
       finished.phase = 'finished'; await this.ctx.storage.put('state', finished);
@@ -68,6 +70,7 @@ export class Dispatch extends DurableObject<Env> {
       if (prior && prior.step === input.step && prior.revision === input.revision && prior.intentDigest === input.intentDigest && prior.state === 'pending') return;
       const sequence: LedgerStep[] = ['capacity', 'claim', 'receipt', 'complete'];
       if ((!prior && input.step !== 'capacity') || (prior && (prior.state !== 'acknowledged' || sequence.indexOf(input.step) !== sequence.indexOf(prior.step) + 1 || input.revision !== prior.revision + 1))) throw new Error('conflict: issuer ledger intent differs');
+      if (input.step==='receipt' && state.receiptIntent?.state!=='acknowledged') throw new Error('conflict: Vault receipt intent unavailable');
       state.ledgerIntent = { step: input.step, revision: input.revision, intentDigest: input.intentDigest, state: 'pending' };
       await this.ctx.storage.put('state', state);
     } finally { this.#intentBusy = false; }
@@ -81,6 +84,56 @@ export class Dispatch extends DurableObject<Env> {
       if (!state || state.phase !== 'dispatching' || state.id !== input.admission.id || state.capability !== input.admission.capability || state.epoch !== input.admission.epoch || input.admission.kind !== 'issuer-v2-dispatch' || !current || current.step !== input.step || current.revision !== input.revision || current.intentDigest !== input.intentDigest || !['pending', 'acknowledged'].includes(current.state)) throw new Error('conflict: issuer ledger intent differs');
       current.state = 'acknowledged'; await this.ctx.storage.put('state', state);
     } finally { this.#intentBusy = false; }
+  }
+  /** The issuer stores only this digest and target before the Vault RPC. */
+  async prepareReceiptIntent(input: {admission:Admission;path:string;jobId:string;version:number;digest:string}): Promise<void> {
+    if (!input || !uuid(input.jobId) || input.admission?.id!==`issuer:${input.jobId}` || typeof input.path!=='string' || !input.path || input.path.length>512 || !Number.isSafeInteger(input.version) || input.version<1 || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(input.digest) || this.#intentBusy || this.#reconcilingLedger) throw new Error('conflict: issuer receipt intent unavailable');
+    this.#intentBusy=true;
+    try {
+      await this.env.ADMISSIONS.assertEpoch(input.admission);
+      const state=await this.ctx.storage.get<State>('state');
+      if (!state || state.phase!=='dispatching' || state.id!==input.admission.id || state.capability!==input.admission.capability || state.epoch!==input.admission.epoch || input.admission.kind!=='issuer-v2-dispatch' || state.target?.path!==input.path || state.target?.version!==input.version || state.ledgerIntent?.step!=='claim' || state.ledgerIntent.state!=='acknowledged') throw new Error('conflict: issuer receipt admission differs');
+      const prior=state.receiptIntent;
+      if (prior && prior.path===input.path && prior.version===input.version && prior.digest===input.digest && prior.state==='pending') return;
+      if (prior) throw new Error('conflict: issuer receipt intent differs');
+      state.receiptIntent={path:input.path,version:input.version,digest:input.digest,state:'pending'};
+      await this.ctx.storage.put('state',state);
+    } finally { this.#intentBusy=false; }
+  }
+  async acknowledgeReceiptIntent(input: {admission:Admission;path:string;jobId:string;version:number;digest:string}): Promise<void> {
+    if (!input || !uuid(input.jobId) || input.admission?.id!==`issuer:${input.jobId}` || this.#intentBusy || this.#reconcilingLedger) throw new Error('conflict: issuer receipt intent unavailable');
+    this.#intentBusy=true;
+    try {
+      await this.env.ADMISSIONS.assertEpoch(input.admission);
+      const state=await this.ctx.storage.get<State>('state'),intent=state?.receiptIntent;
+      if (!state || state.phase!=='dispatching' || state.id!==input.admission.id || state.capability!==input.admission.capability || state.epoch!==input.admission.epoch || input.admission.kind!=='issuer-v2-dispatch' || state.target?.path!==input.path || state.target?.version!==input.version || !intent || intent.path!==input.path || intent.version!==input.version || intent.digest!==input.digest || !['pending','acknowledged'].includes(intent.state)) throw new Error('conflict: issuer receipt intent differs');
+      intent.state='acknowledged';await this.ctx.storage.put('state',state);
+    } finally { this.#intentBusy=false; }
+  }
+  /** Resolve only the durable receipt tuple; provider outcome remains unknown. */
+  async reconcileReceipt(input:{jobId:string}):Promise<{outcome:'committed'|'absent';requiresRecovery:true}> {
+    if (!input || !uuid(input.jobId) || this.#busy || this.#intentBusy || this.#reconcilingLedger) throw new Error('conflict: issuer receipt recovery unavailable');
+    this.#reconcilingLedger=true;
+    try {
+      const state=await this.ctx.storage.get<State>('state'),intent=state?.receiptIntent;
+      if (!state || state.id!==`issuer:${input.jobId}` || state.phase!=='dispatching' || !intent || !state.target || state.target.path!==intent.path || state.target.version!==intent.version || !['pending','acknowledged','reconciled','absent'].includes(intent.state)) throw new Error('conflict: issuer receipt outcome requires recovery');
+      const held=admission(state),request={admission:held,path:intent.path,jobId:input.jobId,version:intent.version,digest:intent.digest};
+      try { await this.env.OPERATIONS_RESTORE.pause(); }
+      catch { await this.env.ADMISSIONS.reconcile({id:held.id,kind:held.kind,capability:held.capability});await this.env.OPERATIONS_RESTORE.pause(); }
+      const status=await this.env.OPERATIONS_RESTORE.status();
+      if (!status.maintenance || status.restoreLease) throw new Error('conflict: issuer maintenance unavailable');
+      let observed:{outcome:'committed'|'absent';revision:number};
+      try { observed=await this.env.VAULT_RECEIPT_RECOVERY.inspectIssuerReceiptRecovery(request); }
+      catch {
+        try { await this.env.VAULT_RECEIPT_RECOVERY.reconcileIssuerReceipt(request); observed=await this.env.VAULT_RECEIPT_RECOVERY.inspectIssuerReceiptRecovery(request); }
+        catch { await this.env.VAULT_RECEIPT_RECOVERY.fenceAbsentIssuerReceipt(request); observed=await this.env.VAULT_RECEIPT_RECOVERY.inspectIssuerReceiptRecovery(request); }
+      }
+      if (!observed || !['committed','absent'].includes(observed.outcome) || !Number.isSafeInteger(observed.revision) || observed.revision<1) throw new Error('conflict: issuer receipt recovery differs');
+      const after=await this.ctx.storage.get<State>('state');
+      if (!after || after.phase!=='dispatching' || after.id!==state.id || after.epoch!==state.epoch || after.capability!==state.capability || JSON.stringify(after.target)!==JSON.stringify(state.target) || JSON.stringify(after.receiptIntent)!==JSON.stringify(state.receiptIntent)) throw new Error('conflict: issuer receipt intent changed');
+      after.receiptIntent!.state=observed.outcome==='committed'?'reconciled':'absent';await this.ctx.storage.put('state',after);
+      return {outcome:observed.outcome,requiresRecovery:true};
+    } finally { this.#reconcilingLedger=false; }
   }
   async reconcileLedger(input: { jobId: string }): Promise<{ reconciled: true; requiresRecovery: true }> {
     if (!input || !uuid(input.jobId) || this.#busy || this.#intentBusy || this.#reconcilingLedger) throw new Error('conflict: issuer ledger recovery unavailable');
@@ -201,7 +254,13 @@ export class V2IssuerLedgerIntents extends WorkerEntrypoint<Env> {
   prepare(input: { jobId: string; admission: Admission; step: LedgerStep; revision: number; intentDigest: string }) { if (!input || !uuid(input.jobId)) throw new Error('invalid issuer job'); return this.env.DISPATCH.getByName(input.jobId).prepareLedgerIntent(input); }
   acknowledge(input: { jobId: string; admission: Admission; step: LedgerStep; revision: number; intentDigest: string }) { if (!input || !uuid(input.jobId)) throw new Error('invalid issuer job'); return this.env.DISPATCH.getByName(input.jobId).acknowledgeLedgerIntent(input); }
 }
+/** Only the issuer may persist a provider-response commitment. */
+export class V2IssuerReceiptIntents extends WorkerEntrypoint<Env> {
+  prepare(input:{admission:Admission;path:string;jobId:string;version:number;digest:string}) { if (!input || !uuid(input.jobId)) throw new Error('invalid issuer job');return this.env.DISPATCH.getByName(input.jobId).prepareReceiptIntent(input); }
+  acknowledge(input:{admission:Admission;path:string;jobId:string;version:number;digest:string}) { if (!input || !uuid(input.jobId)) throw new Error('invalid issuer job');return this.env.DISPATCH.getByName(input.jobId).acknowledgeReceiptIntent(input); }
+}
 export class V2IssuerDispatchRecovery extends WorkerEntrypoint<Env> {
+  reconcileReceipt(input:{jobId:string}) { if (!input || !uuid(input.jobId)) throw new Error('invalid issuer job'); return this.env.DISPATCH.getByName(input.jobId).reconcileReceipt(input); }
   fenceAbsentLedger(input: { jobId: string }) { if (!input || !uuid(input.jobId)) throw new Error('invalid issuer job'); return this.env.DISPATCH.getByName(input.jobId).fenceAbsentLedger(input); }
   reconcileLedger(input: { jobId: string }) { if (!input || !uuid(input.jobId)) throw new Error('invalid issuer job'); return this.env.DISPATCH.getByName(input.jobId).reconcileLedger(input); }
   reconcileUndispatched(input: { jobId: string }) {

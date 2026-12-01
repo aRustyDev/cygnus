@@ -259,7 +259,8 @@ export class V2Ledger {
    * outcome of an issuer/provider request.
    */
   async fenceAbsent(input: {admission:Admission;expectedRevision:number;step:string;intentDigest:string;jobId:string}): Promise<void> {
-    if (!input || input.admission?.kind!=='issuer-v2-dispatch' || !version(input.expectedRevision) || !['capacity','claim','receipt','complete'].includes(input.step) || !/^sha256:[0-9a-f]{64}$/.test(input.intentDigest) || !name(input.jobId)) fail('invalid absence fence');
+    const allowed = input?.admission?.kind==='issuer-v2-dispatch' ? ['capacity','claim','receipt','complete'] : input?.admission?.kind==='vault-v2-mutation' ? ['vault-prepare-publication','vault-complete-publication','vault-prepare-deletion','vault-complete-deletion','vault-fence-never-issued'] : [];
+    if (!input || !allowed.includes(input.step) || !version(input.expectedRevision) || !/^sha256:[0-9a-f]{64}$/.test(input.intentDigest) || !name(input.jobId)) fail('invalid absence fence');
     if (this.#busy) fail('operation in flight');this.#busy=true;
     try {
       await this.#ensureInitialized();await this.gate.assertReconcile(input.admission);
@@ -290,7 +291,7 @@ export class V2Ledger {
         const reservation=sql.exec<{remaining:number;receipt_slots:number;admission_id:string}>('SELECT remaining,receipt_slots,admission_id FROM ledger_capacity_reservations WHERE job_id=?',input.jobId).toArray()[0];
         if (reservation) {
           const delta=Math.max(0,after-before);
-          if (reservation.admission_id!==input.admission.id || reservation.remaining<delta || reservation.receipt_slots<1) fail('issuer capacity exhausted');
+          if ((reservation.admission_id!==input.admission.id && !(input.admission.kind==='vault-v2-mutation' && ['vault-prepare-publication','vault-complete-publication'].includes(input.step))) || reservation.remaining<delta || reservation.receipt_slots<1) fail('issuer capacity exhausted');
           sql.exec('UPDATE ledger_capacity_reservations SET remaining=remaining-?,receipt_slots=receipt_slots-1 WHERE job_id=?',delta,input.jobId);
         }
         this.#checkCapacity(1);
@@ -387,8 +388,10 @@ export class V2Ledger {
     });
   }
   /** Persist a permanent denial before acknowledging a never-issued cancellation. */
-  fenceNeverIssued(input: WithAdmission<{path:string;jobId:string;version:number;expectedRevision?:number}>): Promise<void> {
+  async fenceNeverIssued(input: WithAdmission<{path:string;jobId:string;version:number;expectedRevision:number;intentDigest:string}>): Promise<void> {
     if (input?.admission?.kind!=='vault-v2-mutation' || !name(input.path) || !name(input.jobId) || !version(input.version)) fail('invalid never-issued fence');
+    if (!version(input.expectedRevision)) fail('invalid expected revision');
+    const action=await this.#intent('vault-fence-never-issued',input.jobId,[input.path,input.version],input.intentDigest);
     return this.#run(input.admission,true,()=>{
       const sql=this.storage.sql;
       const existing=sql.exec<{path:string;job_id:string;version:number}>('SELECT path,job_id,version FROM ledger_issuance_fences WHERE job_id=? OR (path=? AND version=?)',input.jobId,input.path,input.version).toArray();
@@ -400,7 +403,7 @@ export class V2Ledger {
           sql.exec('SELECT path FROM ledger_publications WHERE path=? AND version>=? LIMIT 1',input.path,input.version).toArray().length ||
           sql.exec('SELECT path FROM ledger_quarantines WHERE path=? LIMIT 1',input.path).toArray().length) fail('issuer attempt, publication or quarantine exists');
       sql.exec('INSERT INTO ledger_issuance_fences VALUES (?,?,?)',input.path,input.jobId,input.version);
-    },input.expectedRevision);
+    },input.expectedRevision,undefined,false,action);
   }
   publicationHighWater(input: WithAdmission<{path:string}>): Promise<number> {
     if (!name(input?.path)) fail('invalid path');
@@ -410,8 +413,10 @@ export class V2Ledger {
     if (!name(input?.operationId)) fail('invalid operation');
     return this.#run(input.admission,false,()=>this.storage.sql.exec<{path:string;version:number}>('SELECT path,version FROM ledger_publications WHERE operation_id=?',input.operationId).toArray()[0] ?? null);
   }
-  preparePublication(input: WithAdmission<Publication>): Promise<void> {
+  async preparePublication(input: WithAdmission<Publication & {expectedRevision:number;intentDigest:string}>): Promise<void> {
     validatePublication(input); if (input.admission?.kind !== 'vault-v2-mutation') fail('invalid admission');
+    if (!version(input.expectedRevision)) fail('invalid expected revision');
+    const action=await this.#intent('vault-prepare-publication',input.operationId,[input.path,input.version,input.itemId,input.digest],input.intentDigest);
     return this.#run(input.admission,true,()=>{
       const sql=this.storage.sql;
       const row=sql.exec<{path:string;version:number;item_id:string;digest:string}>('SELECT path,version,item_id,digest FROM ledger_publications WHERE operation_id=?',input.operationId).toArray()[0];
@@ -426,17 +431,19 @@ export class V2Ledger {
       if (input.version<=high) fail('publication below high-water');
       sql.exec('INSERT INTO ledger_publications VALUES (?,?,?,?,?,0)',input.operationId,input.path,input.version,input.itemId,input.digest);
       if (reservation) sql.exec('UPDATE ledger_capacity_reservations SET publication_slot=0 WHERE job_id=?',input.operationId);
-    },undefined,input.operationId);
+    },input.expectedRevision,input.operationId,false,action);
   }
-  completePublication(input: WithAdmission<Publication>): Promise<void> {
+  async completePublication(input: WithAdmission<Publication & {expectedRevision:number;intentDigest:string}>): Promise<void> {
     validatePublication(input); if (input.admission?.kind !== 'vault-v2-mutation') fail('invalid admission');
+    if (!version(input.expectedRevision)) fail('invalid expected revision');
+    const action=await this.#intent('vault-complete-publication',input.operationId,[input.path,input.version,input.itemId,input.digest],input.intentDigest);
     return this.#run(input.admission,true,()=>{
       const sql=this.storage.sql;
       const reservation=sql.exec<{path:string;version:number;publication_slot:number}>('SELECT path,version,publication_slot FROM ledger_capacity_reservations WHERE job_id=?',input.operationId).toArray()[0];
       if (reservation && (reservation.path!==input.path || reservation.version!==input.version || reservation.publication_slot!==0)) fail('issuer publication reservation differs');
       const rows=sql.exec('UPDATE ledger_publications SET completed=1 WHERE operation_id=? AND path=? AND version=? AND item_id=? AND digest=? RETURNING operation_id',input.operationId,input.path,input.version,input.itemId,input.digest).toArray();
       if (rows.length!==1) fail('publication differs');
-    },undefined,input.operationId,true);
+    },input.expectedRevision,input.operationId,true,action);
   }
   deletionStatus(input: WithAdmission<{path:string;version:number}>): Promise<(Deletion & {completed:boolean})|null> {
     if (!name(input?.path) || !version(input.version)) fail('invalid deletion lookup');
@@ -452,16 +459,20 @@ export class V2Ledger {
       return this.storage.sql.exec<{operation_id:string;path:string;version:number;deleted_at:string;completed:number}>('SELECT * FROM ledger_deletions WHERE path=? ORDER BY version',input.path).toArray().filter(r=>wanted.has(r.version)).map(r=>({operationId:r.operation_id,path:r.path,version:r.version,deletedAt:r.deleted_at,completed:!!r.completed}));
     });
   }
-  prepareDeletion(input: WithAdmission<Deletion>): Promise<void> {
+  async prepareDeletion(input: WithAdmission<Deletion & {expectedRevision:number;intentDigest:string}>): Promise<void> {
     validateDeletion(input); if (input.admission?.kind !== 'vault-v2-mutation') fail('invalid admission');
+    if (!version(input.expectedRevision)) fail('invalid expected revision');
+    const action=await this.#intent('vault-prepare-deletion',input.operationId,[input.path,input.version,input.deletedAt],input.intentDigest);
     return this.#run(input.admission,true,()=>{
       const sql=this.storage.sql, old=sql.exec<{operation_id:string;deleted_at:string}>('SELECT operation_id,deleted_at FROM ledger_deletions WHERE path=? AND version=?',input.path,input.version).toArray()[0];
       if (old) { if (old.operation_id!==input.operationId || old.deleted_at!==input.deletedAt) fail('deletion differs'); return; }
       sql.exec('INSERT INTO ledger_deletions VALUES (?,?,?,?,0)',input.operationId,input.path,input.version,input.deletedAt);
-    });
+    },input.expectedRevision,undefined,false,action);
   }
-  completeDeletion(input: WithAdmission<Deletion>): Promise<void> {
+  async completeDeletion(input: WithAdmission<Deletion & {expectedRevision:number;intentDigest:string}>): Promise<void> {
     validateDeletion(input); if (input.admission?.kind !== 'vault-v2-mutation') fail('invalid admission');
+    if (!version(input.expectedRevision)) fail('invalid expected revision');
+    const action=await this.#intent('vault-complete-deletion',input.operationId,[input.path,input.version,input.deletedAt],input.intentDigest);
     return this.#run(input.admission,true,()=>{ if (this.storage.sql.exec('UPDATE ledger_deletions SET completed=1 WHERE operation_id=? AND path=? AND version=? AND deleted_at=? RETURNING operation_id',input.operationId,input.path,input.version,input.deletedAt).toArray().length!==1) fail('deletion differs'); });
   }
   async reserveIssuerCapacity(input: WithAdmission<{jobId:string;path:string;version:number;expectedRevision:number;intentDigest:string}>): Promise<void> {

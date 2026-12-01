@@ -16,6 +16,10 @@ const namespace='sha256:'+'a'.repeat(64), tag='hmac-sha256:v2:'+'f'.repeat(64);
 const intent=(step,job,...fields)=>'sha256:'+createHash('sha256').update(JSON.stringify(['cygnus.v2-issuer-ledger-intent.v1',step,job,...fields])).digest('hex');
 async function reserve(ledger,a){return ledger.reserveIssuerCapacity({...a,expectedRevision:await ledger.nextRevision({admission:a.admission}),intentDigest:intent('capacity',a.jobId,a.path,a.version)});}
 async function claimArgs(ledger,a){return {...a,expectedRevision:await ledger.nextRevision({admission:a.admission}),intentDigest:intent('claim',a.jobId,a.path,a.version,a.accountId.toLowerCase(),a.serviceTokenId.toLowerCase())};}
+function exactLedger(ledger) {
+  const specs={preparePublication:['vault-prepare-publication',i=>[i.path,i.version,i.itemId,i.digest]],completePublication:['vault-complete-publication',i=>[i.path,i.version,i.itemId,i.digest]],prepareDeletion:['vault-prepare-deletion',i=>[i.path,i.version,i.deletedAt]],completeDeletion:['vault-complete-deletion',i=>[i.path,i.version,i.deletedAt]],fenceNeverIssued:['vault-fence-never-issued',i=>[i.path,i.version]]};
+  return new Proxy(ledger,{get(target,name){const fn=target[name];if(name in specs)return async input=>{const [step,fields]=specs[name],id=input.jobId ?? input.operationId,revision=input.expectedRevision ?? await target.nextRevision({admission:input.admission});const intentDigest='sha256:'+createHash('sha256').update(JSON.stringify(['cygnus.v2-issuer-ledger-intent.v1',step,id,...fields(input)])).digest('hex');return fn.call(target,{...input,expectedRevision:revision,intentDigest});};return typeof fn==='function'?fn.bind(target):fn;}});
+}
 function storage(){const db=new DatabaseSync(':memory:');return {db,async getAlarm(){return null;},async list(){return new Map();},sql:{exec(query,...args){const s=db.prepare(query),rows=s.columns().length?s.all(...args):(s.run(...args),[]);return {toArray:()=>rows,one:()=>{if(rows.length!==1)throw Error('not one');return rows[0];}};}},transactionSync(f){db.exec('BEGIN');try{const r=f();db.exec('COMMIT');return r;}catch(e){db.exec('ROLLBACK');throw e;}}};}
 function bucket(){const objects=new Map();return {objects,async get(k){const v=objects.get(k);return v===undefined?null:{size:Buffer.byteLength(v),text:async()=>v};},async head(k){return objects.has(k)?{}:null;},async put(k,v){if(objects.has(k))return null;objects.set(k,v);return {};},async list({prefix,limit}){const keys=[...objects.keys()].filter(k=>k.startsWith(prefix)).sort();return {objects:keys.slice(0,limit).map(key=>({key})),truncated:keys.length>limit};}};}
 async function activate(control,store,archive){
@@ -32,7 +36,7 @@ for (const pausePoint of ['ledger snapshot','authority event']) test(`real Opera
  await control.bootstrap();await activate(control,cStore,cArchive);
  const gate={async assertEpoch(a){return a.kind==='vault-v2-mutation'?control.assertVault(a):control.assertIssuer(a);},async assertReconcile(a){return a.kind==='vault-v2-mutation'?control.assertVaultReconcile(a):control.assertIssuerReconcile(a);}};
  const authorityStore=storage(),authorityArchive=bucket(),authority=new V2LedgerAuthority(authorityStore,authorityArchive,gate,namespace,historyKey,publicKey);
- const ledgerStore=storage(),ledgerArchive=bucket(),ledger=new V2Ledger(ledgerStore,gate,authority,ledgerArchive,namespace,stateKey,privateKey);
+ const ledgerStore=storage(),ledgerArchive=bucket(),ledger=exactLedger(new V2Ledger(ledgerStore,gate,authority,ledgerArchive,namespace,stateKey,privateKey));
  const vault=await control.beginVault({id:'v',kind:'vault-v2-mutation',capability:'cap:v1:'+'b'.repeat(64)});await ledger.bootstrapEmpty(vault);await control.finishVault(vault);
  const issuer=await control.beginIssuer({id:'i',kind:'issuer-v2-dispatch',capability:'cap:v1:'+'c'.repeat(64)});
  const baseAttempt={jobId:'job',path:'path',version:1,accountId:'a'.repeat(32),serviceTokenId:'b'.repeat(36),admission:issuer};
@@ -62,7 +66,7 @@ for (const pausePoint of ['ledger genesis snapshot','authority genesis event']) 
  await control.bootstrap();await activate(control,cStore,cArchive);
  const gate={async assertEpoch(a){return control.assertVault(a);},async assertReconcile(a){return control.assertVaultReconcile(a);}};
  const authorityStore=storage(),authorityArchive=bucket(),authority=new V2LedgerAuthority(authorityStore,authorityArchive,gate,namespace,historyKey,publicKey);
- const ledgerStore=storage(),ledgerArchive=bucket(),ledger=new V2Ledger(ledgerStore,gate,authority,ledgerArchive,namespace,stateKey,privateKey);
+ const ledgerStore=storage(),ledgerArchive=bucket(),ledger=exactLedger(new V2Ledger(ledgerStore,gate,authority,ledgerArchive,namespace,stateKey,privateKey));
  const vault=await control.beginVault({id:'genesis',kind:'vault-v2-mutation',capability:'cap:v1:'+'e'.repeat(64)});
  const target=pausePoint==='ledger genesis snapshot'?ledgerArchive:authorityArchive,put=target.put;let once=true;
  target.put=async(k,v,o)=>{const r=await put(k,v,o);if(once && k.endsWith('0000000000000000.json')){once=false;await control.pause();}return r;};
@@ -91,10 +95,10 @@ test('lost genesis response after local commit reconciles after restart and paus
  await control.bootstrap();await activate(control,cStore,cArchive);
  const gate={async assertEpoch(a){return control.assertVault(a);},async assertReconcile(a){return control.assertVaultReconcile(a);}};
  const authorityStore=storage(),authorityArchive=bucket(),authority=new V2LedgerAuthority(authorityStore,authorityArchive,gate,namespace,historyKey,publicKey);
- const ledgerStore=storage(),ledgerArchive=bucket();let ledger=new V2Ledger(ledgerStore,gate,authority,ledgerArchive,namespace,stateKey,privateKey);
+ const ledgerStore=storage(),ledgerArchive=bucket();let ledger=exactLedger(new V2Ledger(ledgerStore,gate,authority,ledgerArchive,namespace,stateKey,privateKey));
  const vault=await control.beginVault({id:'genesis',kind:'vault-v2-mutation',capability:'cap:v1:'+'e'.repeat(64)});
  await ledger.bootstrapEmpty(vault); // response was lost after the final transaction
- await control.pause();ledger=new V2Ledger(ledgerStore,gate,authority,ledgerArchive,namespace,stateKey,privateKey);
+ await control.pause();ledger=exactLedger(new V2Ledger(ledgerStore,gate,authority,ledgerArchive,namespace,stateKey,privateKey));
  assert.equal(ledgerStore.sql.exec('SELECT COUNT(*) AS n FROM ledger_genesis_intent').one().n,0);
  await assert.rejects(ledger.reconcileGenesis({...vault,capability:'cap:v1:'+'f'.repeat(64)}),/fenced/);
  await ledger.reconcileGenesis(vault);await ledger.reconcileGenesis(vault);
@@ -108,13 +112,13 @@ test('lost dirty completion response reconciles exact revision after restart and
  await control.bootstrap();await activate(control,cStore,cArchive);
  const gate={async assertEpoch(a){return a.kind==='vault-v2-mutation'?control.assertVault(a):control.assertIssuer(a);},async assertReconcile(a){return a.kind==='vault-v2-mutation'?control.assertVaultReconcile(a):control.assertIssuerReconcile(a);}};
  const authorityStore=storage(),authorityArchive=bucket(),authority=new V2LedgerAuthority(authorityStore,authorityArchive,gate,namespace,historyKey,publicKey);
- const ledgerStore=storage(),ledgerArchive=bucket();let ledger=new V2Ledger(ledgerStore,gate,authority,ledgerArchive,namespace,stateKey,privateKey);
+ const ledgerStore=storage(),ledgerArchive=bucket();let ledger=exactLedger(new V2Ledger(ledgerStore,gate,authority,ledgerArchive,namespace,stateKey,privateKey));
  const vault=await control.beginVault({id:'genesis',kind:'vault-v2-mutation',capability:'cap:v1:'+'e'.repeat(64)});await ledger.bootstrapEmpty(vault);await control.finishVault(vault);
  const issuer=await control.beginIssuer({id:'issuer',kind:'issuer-v2-dispatch',capability:'cap:v1:'+'c'.repeat(64)});
  const baseAttempt={jobId:'job',path:'p',version:1,accountId:'a'.repeat(32),serviceTokenId:'b'.repeat(36),admission:issuer};
  await reserve(ledger,baseAttempt);const attempt=await claimArgs(ledger,baseAttempt);
  assert.equal(await ledger.claimIssue(attempt),true); // caller loses this acknowledgement
- await control.pause();ledger=new V2Ledger(ledgerStore,gate,authority,ledgerArchive,namespace,stateKey,privateKey);
+ await control.pause();ledger=exactLedger(new V2Ledger(ledgerStore,gate,authority,ledgerArchive,namespace,stateKey,privateKey));
  await assert.rejects(ledger.reconcile(issuer),/revision required/);
  await assert.rejects(ledger.reconcile({admission:issuer,expectedRevision:3,step:'claim',intentDigest:attempt.intentDigest}),/receipt differs/);
  await assert.rejects(ledger.reconcile({admission:{...issuer,capability:'cap:v1:'+'d'.repeat(64)},expectedRevision:2,step:'claim',intentDigest:attempt.intentDigest}),/fenced/);
@@ -132,7 +136,7 @@ test('never-issued proof remains under exclusive Vault admission and rejects cla
  const control=new V2OperationsControl(cStore,cArchive,schedulerHistory,{controlId:'control',targetNamespace:namespace,historyKey:controlKey,admissionKey});
  await control.bootstrap();await activate(control,cStore,cArchive);
  const gate={async assertEpoch(a){return a.kind==='vault-v2-mutation'?control.assertVault(a):control.assertIssuer(a);},async assertReconcile(a){return a.kind==='vault-v2-mutation'?control.assertVaultReconcile(a):control.assertIssuerReconcile(a);}};
- const authority=new V2LedgerAuthority(storage(),bucket(),gate,namespace,historyKey,publicKey),ledger=new V2Ledger(storage(),gate,authority,bucket(),namespace,stateKey,privateKey);
+ const authority=new V2LedgerAuthority(storage(),bucket(),gate,namespace,historyKey,publicKey),ledger=exactLedger(new V2Ledger(storage(),gate,authority,bucket(),namespace,stateKey,privateKey));
  const request={id:'v',kind:'vault-v2-mutation',capability:'cap:v1:'+'a'.repeat(64)};const vault=await control.beginVault(request);
  await ledger.bootstrapEmpty(vault);
  await ledger.assertNeverIssued({admission:vault,path:'p',jobId:'job',version:1});
@@ -185,7 +189,7 @@ async function absenceFixture(){
  await control.bootstrap();await activate(control,cStore,cArchive);
  const gate={async assertEpoch(a){return a.kind==='vault-v2-mutation'?control.assertVault(a):control.assertIssuer(a);},async assertReconcile(a){return a.kind==='vault-v2-mutation'?control.assertVaultReconcile(a):control.assertIssuerReconcile(a);}};
  const historyArchive=bucket(),ledgerArchive=bucket(),ledgerStore=storage(),authority=new V2LedgerAuthority(storage(),historyArchive,gate,namespace,historyKey,publicKey);
- const ledger=new V2Ledger(ledgerStore,gate,authority,ledgerArchive,namespace,stateKey,privateKey);
+ const ledger=exactLedger(new V2Ledger(ledgerStore,gate,authority,ledgerArchive,namespace,stateKey,privateKey));
  const vault=await control.beginVault({id:'v',kind:'vault-v2-mutation',capability:'cap:v1:'+'a'.repeat(64)});await ledger.bootstrapEmpty(vault);await control.finishVault(vault);
  const issuer=await control.beginIssuer({id:'i',kind:'issuer-v2-dispatch',capability:'cap:v1:'+'b'.repeat(64)});
  return {control,cStore,cArchive,gate,ledger,ledgerStore,ledgerArchive,historyArchive,authority,issuer};
@@ -194,7 +198,7 @@ test('absence fence journals exact action and burns revision before delayed deli
  const f=await absenceFixture();const req={admission:f.issuer,jobId:'j',path:'p',version:1,expectedRevision:1,intentDigest:intent('capacity','j','p',1)};
  const missing={admission:f.issuer,jobId:'j',expectedRevision:1,step:'capacity',intentDigest:req.intentDigest};
  await f.control.pause();await f.ledger.fenceAbsent(missing);await f.ledger.fenceAbsent(missing);
- const restarted=new V2Ledger(f.ledgerStore,f.gate,f.authority,f.ledgerArchive,namespace,stateKey,privateKey);
+ const restarted=exactLedger(new V2Ledger(f.ledgerStore,f.gate,f.authority,f.ledgerArchive,namespace,stateKey,privateKey));
  await restarted.fenceAbsent(missing); // acknowledgement lost after local commit
  await assert.rejects(f.ledger.fenceAbsent({...missing,intentDigest:'sha256:'+'0'.repeat(64)}),/not fenced|differs/);
  await assert.rejects(f.ledger.reserveIssuerCapacity(req),/fenced/);

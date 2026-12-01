@@ -13,6 +13,10 @@ const privateKey=Buffer.from(await crypto.subtle.exportKey('pkcs8',proofKeys.pri
 const mac='hmac-sha256:v2:'+'a'.repeat(64), namespace='sha256:'+'a'.repeat(64);
 const vault={id:'vault',kind:'vault-v2-mutation',epoch:1,capability:'cap:v1:'+'a'.repeat(64)};
 const issuer={id:'issue',kind:'issuer-v2-dispatch',epoch:1,capability:'cap:v1:'+'b'.repeat(64)};
+function exactLedger(ledger) {
+  const specs={preparePublication:['vault-prepare-publication',i=>[i.path,i.version,i.itemId,i.digest]],completePublication:['vault-complete-publication',i=>[i.path,i.version,i.itemId,i.digest]],prepareDeletion:['vault-prepare-deletion',i=>[i.path,i.version,i.deletedAt]],completeDeletion:['vault-complete-deletion',i=>[i.path,i.version,i.deletedAt]],fenceNeverIssued:['vault-fence-never-issued',i=>[i.path,i.version]]};
+  return new Proxy(ledger,{get(target,name){const fn=target[name];if(name in specs)return async input=>{const [step,fields]=specs[name],id=input.jobId ?? input.operationId,revision=input.expectedRevision ?? await target.nextRevision({admission:input.admission});const intentDigest='sha256:'+createHash('sha256').update(JSON.stringify(['cygnus.v2-issuer-ledger-intent.v1',step,id,...fields(input)])).digest('hex');return fn.call(target,{...input,expectedRevision:revision,intentDigest});};return typeof fn==='function'?fn.bind(target):fn;}});
+}
 function fixture() {
   const db=new DatabaseSync(':memory:');
   const storage={async getAlarm(){return null;},async list(){return new Map();},sql:{exec(sql,...args) {const s=db.prepare(sql); const rows=s.columns().length?s.all(...args):(s.run(...args),[]); return {toArray:()=>rows,one:()=>{if(rows.length!==1) throw Error('not one');return rows[0];}};}},transactionSync(f){db.exec('BEGIN');try{const r=f();db.exec('COMMIT');return r;}catch(e){db.exec('ROLLBACK');throw e;}}};
@@ -24,7 +28,7 @@ function fixture() {
   history.recordReconcile=async input=>{await gate.assertReconcile(input.admission);return history.record(input);};
   history.bootstrapReconcile=async input=>{await gate.assertReconcile(input.admission);if(head?.revision===0 && head.stateDigest===input.stateDigest)return head;return history.bootstrap(input);};
   const ledger=new V2Ledger(storage,gate,history,bucket,namespace,Buffer.alloc(32,1).toString('base64'),privateKey);
-  return {ledger,storage,db,bucket,gate,history,archive,rebaseForTest(stateDigest){head={...head,stateDigest};},accept(a){accepted=a;},fail(){failRecord=true;},recover(){failRecord=false;},loseAck(){loseAck=true;},pause(){paused=true;},resume(){paused=false;}};
+  return {ledger:exactLedger(ledger),storage,db,bucket,gate,history,archive,rebaseForTest(stateDigest){head={...head,stateDigest};},accept(a){accepted=a;},fail(){failRecord=true;},recover(){failRecord=false;},loseAck(){loseAck=true;},pause(){paused=true;},resume(){paused=false;}};
 }
 const publication={operationId:'one',path:'p',version:1,itemId:'item',digest:mac};
 const attempt={jobId:'job',path:'p',version:2,accountId:'a'.repeat(32),serviceTokenId:'b'.repeat(36)};

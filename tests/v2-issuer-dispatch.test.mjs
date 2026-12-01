@@ -24,7 +24,7 @@ function fixture() {
       async assertEpoch(a) { if (!held || held.id !== a.id || held.kind !== a.kind || held.epoch !== a.epoch || held.capability !== a.capability) throw Error('false capability'); },
       async finish(a) { if (!held || held.id !== a.id || held.kind !== a.kind || held.epoch !== a.epoch || held.capability !== a.capability) throw Error('false capability'); finishCalls++; if (lostFinish) throw Error('finish response lost'); } },
     SCHEDULER_PROOF: { async assertIssuance({ admission: a, issuance }) { await env.ADMISSIONS.assertEpoch(a); if (JSON.stringify(issuance) !== JSON.stringify(input)) throw Error('job or reservation differs'); if (!schedulerCurrent) throw Error('scheduler authority diverged'); } },
-    GUARDED_ISSUER: { async issue(request) { assert.deepEqual(request.admission, held); assert.deepEqual(request.issuance, input); providerCalls++; if (lostProvider) throw Error('provider outcome unknown'); const d = new Dispatch({ storage }, env); if (loseLedger) { await d.prepareLedgerIntent({ admission: held, step:'capacity', revision:1, intentDigest:'sha256:'+'f'.repeat(64) }); throw Error('ledger response unknown'); } for (const [step,revision] of [['capacity',1],['claim',2],['receipt',3],['complete',4]]) { await d.prepareLedgerIntent({ admission: held, step, revision, intentDigest:'sha256:'+'f'.repeat(64) }); await d.acknowledgeLedgerIntent({ admission: held, step, revision, intentDigest:'sha256:'+'f'.repeat(64) }); } return result; } },
+    GUARDED_ISSUER: { async issue(request) { assert.deepEqual(request.admission, held); assert.deepEqual(request.issuance, input); providerCalls++; if (lostProvider) throw Error('provider outcome unknown'); const d = new Dispatch({ storage }, env); if (loseLedger) { await d.prepareLedgerIntent({ admission: held, step:'capacity', revision:1, intentDigest:'sha256:'+'f'.repeat(64) }); throw Error('ledger response unknown'); } for (const [step,revision] of [['capacity',1],['claim',2],['receipt',3],['complete',4]]) { if(step==='receipt'){const r={admission:held,path:input.path,jobId,version:input.version,digest:result.digest};await d.prepareReceiptIntent(r);await d.acknowledgeReceiptIntent(r);} await d.prepareLedgerIntent({ admission: held, step, revision, intentDigest:'sha256:'+'f'.repeat(64) }); await d.acknowledgeLedgerIntent({ admission: held, step, revision, intentDigest:'sha256:'+'f'.repeat(64) }); } return result; } },
   };
   return { env, storage, newDispatch: () => new Dispatch({ storage }, env), state: () => state, calls: () => ({ providerCalls, finishCalls }), stale: () => { schedulerCurrent = false; }, loseFinish: () => { lostFinish = true; }, restoreFinish: () => { lostFinish = false; }, loseProvider: () => { lostProvider = true; }, loseLedger: () => { loseLedger = true; }, ledgerReconciles: () => ledgerReconciles, failBegin: () => { failBegin = true; }, loseCancel: value => { lostCancel = value; }, clearHeld: () => { held = undefined; } };
 }
@@ -128,4 +128,40 @@ test('lost acknowledgement after intent commit remains independently reconcilabl
   assert.equal(f.state().ledgerIntent.state,'acknowledged');
   assert.deepEqual(await f.newDispatch().reconcileLedger({jobId}),{reconciled:true,requiresRecovery:true});
   assert.equal(f.calls().finishCalls,0);
+});
+
+test('receipt intent survives dispatch restart and fences a never-delivered Vault RPC', async () => {
+  const f=fixture(), digest='hmac-sha256:v2:'+'c'.repeat(64);let providerCalls=0,fenced=false,requests=0;
+  f.env.GUARDED_ISSUER.issue=async ({admission})=>{
+    providerCalls++;const d=f.newDispatch();
+    for (const [step,revision] of [['capacity',1],['claim',2]]) {await d.prepareLedgerIntent({admission,step,revision,intentDigest:'sha256:'+'f'.repeat(64)});await d.acknowledgeLedgerIntent({admission,step,revision,intentDigest:'sha256:'+'f'.repeat(64)});}
+    await d.prepareReceiptIntent({admission,path:input.path,jobId,version:input.version,digest});
+    throw Error('Vault request was never delivered');
+  };
+  f.env.VAULT_RECEIPT_RECOVERY={async inspectIssuerReceiptRecovery(r){requests++;assert.equal(r.jobId,jobId);assert.equal(r.digest,digest);if(!fenced)throw Error('not recorded');return {outcome:'absent',revision:3};},async reconcileIssuerReceipt(){throw Error('not recorded');},async fenceAbsentIssuerReceipt(r){assert.equal(r.digest,digest);fenced=true;return {revision:3};}};
+  await assert.rejects(f.newDispatch().issue(input),/never delivered/);
+  assert.deepEqual(f.state().receiptIntent,{path:input.path,version:input.version,digest,state:'pending'});
+  assert.equal(JSON.stringify(f.state()).includes('client_secret'),false);
+  assert.deepEqual(await f.newDispatch().reconcileReceipt({jobId}),{outcome:'absent',requiresRecovery:true});
+  assert.equal(f.state().receiptIntent.state,'absent');
+  assert.equal(f.calls().finishCalls,0);assert.equal(providerCalls,1);assert.ok(requests>=2);
+  assert.deepEqual(await f.newDispatch().reconcileReceipt({jobId}),{outcome:'absent',requiresRecovery:true});
+  assert.equal(providerCalls,1);
+});
+
+test('receipt intent rejects a different job, target, capability or digest before Vault dispatch', async () => {
+  const f=fixture(), digest='hmac-sha256:v2:'+'c'.repeat(64), other='22222222-2222-4222-8222-222222222222';
+  f.env.GUARDED_ISSUER.issue=async ({admission})=>{
+    const d=f.newDispatch();
+    for (const [step,revision] of [['capacity',1],['claim',2]]) {await d.prepareLedgerIntent({admission,step,revision,intentDigest:'sha256:'+'f'.repeat(64)});await d.acknowledgeLedgerIntent({admission,step,revision,intentDigest:'sha256:'+'f'.repeat(64)});}
+    const good={admission,path:input.path,jobId,version:input.version,digest};
+    await assert.rejects(d.prepareReceiptIntent({...good,jobId:other}),/unavailable/);
+    await assert.rejects(d.prepareReceiptIntent({...good,path:'other'}),/differs/);
+    await assert.rejects(d.prepareReceiptIntent({...good,admission:{...admission,capability:'cap:v1:'+'b'.repeat(64)}}),/capability|differs/);
+    await d.prepareReceiptIntent(good);
+    await assert.rejects(d.acknowledgeReceiptIntent({...good,digest:'hmac-sha256:v2:'+'d'.repeat(64)}),/differs/);
+    throw Error('stop after test');
+  };
+  await assert.rejects(f.newDispatch().issue(input),/stop after test/);
+  assert.equal(f.state().receiptIntent.digest,digest);assert.equal(f.state().receiptIntent.state,'pending');
 });

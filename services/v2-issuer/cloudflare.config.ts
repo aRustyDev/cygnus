@@ -8,6 +8,7 @@ export default defineConfig({ worker: {
   env: {
     V2_ISSUER_PROOF: bindings.worker({ worker: 'cygnus-v2-control-unconfigured', exportName: 'V2IssuerProof' }),
     ISSUER_ENABLED: bindings.text('false'),
+    RECEIPT_INTENTS: bindings.worker({ worker: 'cygnus-v2-issuer-dispatch-unconfigured', exportName: 'V2IssuerReceiptIntents' }),
     LEDGER_INTENTS: bindings.worker({ worker: 'cygnus-v2-issuer-dispatch-unconfigured', exportName: 'V2IssuerLedgerIntents' }),
     V2_LEDGER: bindings.worker({ worker: 'cygnus-v2-ledger-unconfigured', exportName: 'V2IssuerLedger' }),
     ADAPTER: bindings.worker({ worker: 'cygnus-v2-adapter-unconfigured' }),
