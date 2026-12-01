@@ -47,6 +47,8 @@ let armed=false, releaseDelay=null; globalThis.__testDelay=async key=>{if(armed 
   const client=`export default {async fetch(req,env){const {binding,method,input}=await req.json();try{return Response.json({value:(await env[binding][method](input))??null});}catch(e){return Response.json({error:String(e)},{status:409});}}}`;
   const control=(await load('../services/v2-control/src/index.ts')).replace("'../../shared/v2-operations-control'","'../../shared/v2-operations-control.js'");
   let scheduler=(await load('../services/rotation-v2/src/index.ts')).replace("'../../rotation/src/index'","'../../rotation/src/index.js'").replace("'../../shared/scheduler-history-receipt'","'../../shared/scheduler-history-receipt.js'").replace("'../../shared/scheduler-history-v2'","'../../shared/scheduler-history-v2.js'").replace("'../../shared/scheduler-history-target'","'../../shared/scheduler-history-target.js'");
+  // Test-only legacy execution exercises journal failure behavior; production stays closed.
+  scheduler=scheduler.replace('#legacyIndexMutationAllowed() { return false; }','#legacyIndexMutationAllowed() { return true; }');
   scheduler += "\nexport class TestBootstrap extends WorkerEntrypoint {schedulerId(){return this.env.SCHEDULER_V2.idFromName('rotation-scheduler').toString()} begin(x){return this.env.SCHEDULER_V2.getByName('bootstrap-scheduler').bootstrapBegin(x)} verifyNext(){return this.env.SCHEDULER_V2.getByName('bootstrap-scheduler').bootstrapVerifyNext()} importBatch(){return this.env.SCHEDULER_V2.getByName('bootstrap-scheduler').bootstrapImportBatch()} historyBegin(){return this.env.SCHEDULER_V2.getByName('bootstrap-scheduler').bootstrapHistoryBegin()} historyNext(){return this.env.SCHEDULER_V2.getByName('bootstrap-scheduler').bootstrapHistoryNext()} historyStatus(){return this.env.SCHEDULER_V2.getByName('bootstrap-scheduler').bootstrapHistoryStatus()}} export { default as TestRotationFacade } from '../../rotation/src/index.js'; export class TestAudit extends WorkerEntrypoint { read(){return this.env.SCHEDULER_V2.getByName('rotation-scheduler').auditEvents();} }";
   const target=(await load('../services/shared/scheduler-history-target.ts')).replace("'./scheduler-history-v2'","'./scheduler-history-v2.js'").replace("'./scheduler-history-receipt'","'./scheduler-history-receipt.js'");
   const mf=new Miniflare(convertV4MiniflareOptions({unsafeInspectDurableObjects:true,workers:[
@@ -134,4 +136,19 @@ let armed=false, releaseDelay=null; globalThis.__testDelay=async key=>{if(armed 
     assert.equal((await sql.exec('SELECT COUNT(*) AS n FROM v2_scheduler_admission'))[0].n,0);
     assert.equal((await (await (await mf.getWorker('proxy')).fetch('http://localhost/')).json()).calls,1);
   } finally { await mf.dispose(); }
+});
+
+test('production workerd closes every legacy index mutation RPC on the DO and Worker',async()=>{
+ const opts={compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}};const load=async f=>ts.transpileModule(await readFile(new URL(f,import.meta.url),'utf8'),opts).outputText;
+ const scheduler=(await load('../services/rotation-v2/src/index.ts')).replace("'../../rotation/src/index'","'../../rotation/src/index.js'").replace("'../../shared/scheduler-history-receipt'","'../../shared/scheduler-history-receipt.js'").replace("'../../shared/scheduler-history-v2'","'../../shared/scheduler-history-v2.js'").replace("'../../shared/scheduler-history-target'","'../../shared/scheduler-history-target.js'");
+ const target=(await load('../services/shared/scheduler-history-target.ts')).replace("'./scheduler-history-v2'","'./scheduler-history-v2.js'").replace("'./scheduler-history-receipt'","'./scheduler-history-receipt.js'");
+ const client=`export default {async fetch(req,env){try{const {binding,method,input}=await req.json();const service=binding==='BOOT'?env.BOOT:env.RAW.getByName('rotation-scheduler');await service[method](input);return Response.json({ok:true})}catch(e){return Response.json({error:String(e)},{status:409})}}}`;
+ const mf=new Miniflare(convertV4MiniflareOptions({workers:[
+  {name:'scheduler',compatibilityDate:'2026-11-30',modules:[{type:'ESModule',path:'services/rotation-v2/src/index.js',contents:scheduler},{type:'ESModule',path:'services/rotation/src/index.js',contents:await load('../services/rotation/src/index.ts')},{type:'ESModule',path:'services/shared/scheduler-history-v2.js',contents:await load('../services/shared/scheduler-history-v2.ts')},{type:'ESModule',path:'services/shared/scheduler-history-receipt.js',contents:await load('../services/shared/scheduler-history-receipt.ts')},{type:'ESModule',path:'services/shared/scheduler-history-target.js',contents:target}],durableObjects:{SCHEDULER_V2:{className:'RotationSchedulerV2',useSQLite:true}}},
+  {name:'client',compatibilityDate:'2026-11-30',modules:true,script:client,serviceBindings:{BOOT:{name:'scheduler',entrypoint:'SchedulerV2Bootstrap'}},durableObjects:{RAW:{className:'RotationSchedulerV2',scriptName:'scheduler',useSQLite:true}}},
+ ]}));
+ try{
+  const calls=[['BOOT','historyBegin'],['BOOT','historyNext'],['BOOT','historicalLookupBegin'],['BOOT','historicalLookupNext'],['RAW','bootstrapHistoryBegin'],['RAW','bootstrapHistoryNext'],['RAW','bootstrapHistoricalLookupBegin'],['RAW','bootstrapHistoricalLookupNext']];
+  for(const [binding,method] of calls){const response=await (await mf.getWorker('client')).fetch('http://localhost/',{method:'POST',body:JSON.stringify({binding,method,input:{id:'lookup',jobId:'job',expectedRevision:1}})});const body=await response.json();assert.equal(response.status,409,`${binding}.${method}`);assert.match(body.error,/independent index guard required/,`${binding}.${method}`);}
+ }finally{await mf.dispose();}
 });

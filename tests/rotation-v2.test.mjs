@@ -13,16 +13,21 @@ const targetUrl = url((await load('../services/shared/scheduler-history-target.t
 globalThis.V2TestBase = class { constructor(ctx, env) { this.ctx = ctx; this.env = env; } };
 const base = (await load('../services/rotation/src/index.ts')).replace("import { DurableObject, WorkerEntrypoint, WorkflowEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.V2TestBase, WorkerEntrypoint = globalThis.V2TestBase, WorkflowEntrypoint = globalThis.V2TestBase;');
 const baseUrl = url(base);
-const code = (await load('../services/rotation-v2/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';", 'const WorkerEntrypoint = globalThis.V2TestBase;')
+const rawCode = (await load('../services/rotation-v2/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';", 'const WorkerEntrypoint = globalThis.V2TestBase;')
   .replace("'../../rotation/src/index'", `'${baseUrl}'`).replace("'../../shared/scheduler-history-receipt'", `'${receiptUrl}'`)
   .replace("'../../shared/scheduler-history-v2'", `'${codecUrl}'`).replace("'../../shared/scheduler-history-target'", `'${targetUrl}'`);
+// Synthetic legacy execution is test-only; production index mutation stays disabled.
+const code=rawCode.replace('#legacyIndexMutationAllowed() { return false; }','#legacyIndexMutationAllowed() { return true; }');
 const { RotationSchedulerV2, SchedulerV2ReplacementEvidence, SchedulerV2Issue, SchedulerV2RestoreSource, SchedulerV2IndexObservation } = await import(url(code));
+const { RotationSchedulerV2:ClosedRotationSchedulerV2, SchedulerV2Bootstrap:ClosedBootstrap } = await import(url(rawCode));
 const restoreValidationCode=(await load('../services/shared/scheduler-restore-validation.ts')).replace("'./scheduler-history-receipt'",`'${receiptUrl}'`).replace("'./scheduler-history-v2'",`'${codecUrl}'`).replace("'./scheduler-history-target'",`'${targetUrl}'`);
 const {verifyRestoreHistory}=await import(url(restoreValidationCode));
 const readOnlyAdapter=reader=>({async get(key){const item=await reader.get(key);return item?{size:item.size,text:async()=>item.body}:null;},list:input=>reader.list(input)});
 const restoreValidationUrl=url(restoreValidationCode);
 const verifierCode=(await load('../services/v2-restore-verifier/src/index.ts')).replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';",'const DurableObject = globalThis.V2TestBase, WorkerEntrypoint = globalThis.V2TestBase;').replace("'../../shared/scheduler-restore-validation'",`'${restoreValidationUrl}'`).replace("'../../shared/scheduler-history-receipt'",`'${receiptUrl}'`);
 const {RestoreVerifier}=await import(url(verifierCode));
+const indexWitnessCode=(await load('../services/v2-index-witness/src/index.ts')).replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';",'const DurableObject = globalThis.V2TestBase, WorkerEntrypoint = globalThis.V2TestBase;');
+const {IndexWitness}=await import(url(indexWitnessCode));
 const authorityCode=(await load('../services/shared/v2-history-authority.ts')).replaceAll("'./scheduler-history-receipt'",`'${receiptUrl}'`).replaceAll("'./scheduler-history-v2'",`'${codecUrl}'`);
 const {V2HistoryAuthority}=await import(url(authorityCode));
 const { createSchedulerHistorySegment } = await import(codecUrl);
@@ -874,8 +879,8 @@ test('guarded index observation pages bind actual rows, operation, owner and key
  f.env.INDEX_OBSERVATION_KEY=Buffer.alloc(32,22).toString('base64');f.env.RESTORE_OBSERVATION_KEY=Buffer.alloc(32,23).toString('base64');
  f.env.MIGRATION_ARCHIVE.get=async name=>{const value=await get(name);f.env.MIGRATION_SOURCE_EVIDENCE.observe=async()=>({...await observe(),operationsBookmark:'changed'});return value;};
  await assert.rejects(f.scheduler.bootstrapHistoryNext(),/source fence changed/);f.env.MIGRATION_SOURCE_EVIDENCE.observe=observe;
- const guard=JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state).historyGuard;
- assert.deepEqual(await f.scheduler.observeIndexGuard(),{id:guard.id,objectId:'c'.repeat(64),operation:'history-next',activationAuthorized:false});
+ const state=JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state),guard=state.historyGuard;
+ assert.deepEqual(await f.scheduler.observeIndexGuard(),{id:guard.id,objectId:'c'.repeat(64),operation:'history-next',action:guard.action,preCommitment:guard.preCommitment,tag:guard.tag,revision:state.evidence.end,authorityDigest:state.authorityDigest,anchorId:state.evidence.anchorId,activationAuthorized:false});
  f.db.exec('CREATE TRIGGER sqliteXevil AFTER DELETE ON scheduler_target_jobs BEGIN SELECT 1; END');
  const insert=f.db.prepare('INSERT INTO scheduler_target_jobs VALUES (?,?,?,?,?,?,?)');
  for(let i=0;i<40;i++)insert.run(`job-${String(i).padStart(3,'0')}`,1,i,'a'.repeat(64),'b'.repeat(64),'hmac-sha256:v2:'+'c'.repeat(64),null);
@@ -1171,4 +1176,68 @@ test('verifier restart rejects unexpected schema objects',()=>{
   const db=new DatabaseSync(':memory:');const storage={sql:{exec(query,...args){const stmt=db.prepare(query),rows=stmt.columns().length?stmt.all(...args):(stmt.run(...args),[]);return {toArray:()=>rows};}},transactionSync(fn){db.exec('BEGIN');try{const value=fn();db.exec('COMMIT');return value;}catch(e){db.exec('ROLLBACK');throw e;}}};
   try{new RestoreVerifier({storage},{});db.exec(ddl);assert.throws(()=>new RestoreVerifier({storage},{}),/schema incompatible/);}finally{db.close();}
  }
+});
+
+test('production index staging preserves pre-state and disables all legacy mutation methods',async()=>{
+ const f=await bootstrapFixture();
+ try {
+  await f.scheduler.bootstrapBegin(f.evidence);await f.scheduler.bootstrapVerifyNext();await f.scheduler.bootstrapVerifyNext();await f.scheduler.bootstrapImportBatch();await f.scheduler.bootstrapImportBatch();
+  const actual=new ClosedRotationSchedulerV2(f.scheduler.ctx,f.env);
+  for(const call of [()=>actual.bootstrapHistoryBegin(),()=>actual.bootstrapHistoryNext(),()=>actual.bootstrapHistoricalLookupBegin({id:'lookup',jobId:'job-old'}),()=>actual.bootstrapHistoricalLookupNext({id:'lookup',jobId:'job-old',expectedRevision:1})]) await assert.rejects(call(),/independent index guard required/);
+  const facade=new ClosedBootstrap({}, {SCHEDULER_V2:{getByName(){return actual;}}});
+  for(const call of [()=>facade.historyBegin(),()=>facade.historyNext(),()=>facade.historicalLookupBegin({id:'lookup',jobId:'job-old'}),()=>facade.historicalLookupNext({id:'lookup',jobId:'job-old',expectedRevision:1})]) await assert.rejects(call(),/independent index guard required/);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM sqlite_schema WHERE name='scheduler_target_import'").get().n,0);
+  const staged=await actual.prepareIndexGuard({operation:'history-begin'});assert.match(staged.id,/^[0-9a-f-]{36}$/);assert.equal(staged.activationAuthorized,false);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM sqlite_schema WHERE name='scheduler_target_import'").get().n,0);
+  const observed=await actual.observeIndexGuard();assert.equal(observed.id,staged.id);assert.equal(observed.operation,'history-begin');
+  await assert.rejects(actual.prepareIndexGuard({operation:'history-begin'}),/requires reconciliation/);
+  for(const call of [()=>actual.bootstrapHistoryBegin(),()=>actual.bootstrapHistoryNext()]) await assert.rejects(call(),/independent index guard required/);
+ }finally{f.db.close();}
+});
+
+test('independent target lock survives lost acknowledgment and source rollback',async()=>{
+ const f=await bootstrapFixture(),objects=new Map();let lost=true;
+ try{
+  await f.scheduler.bootstrapBegin(f.evidence);await f.scheduler.bootstrapVerifyNext();await f.scheduler.bootstrapVerifyNext();await f.scheduler.bootstrapImportBatch();await f.scheduler.bootstrapImportBatch();
+  const actual=new ClosedRotationSchedulerV2(f.scheduler.ctx,f.env),before=f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state;
+  const first=await actual.prepareIndexGuard({operation:'history-begin'});
+  const journal={async get(k){const body=objects.get(k);return body===undefined?null:{size:Buffer.byteLength(body),text:async()=>body};},async put(k,body){if(objects.has(k))return null;objects.set(k,body);if(lost){lost=false;throw Error('lost acknowledgment');}return {};}};
+  const env={EXPECTED_SCHEDULER_OBJECT_ID:'c'.repeat(64),WITNESS_KEY:Buffer.alloc(32,33).toString('base64'),INDEX_OBSERVATION_KEY:f.env.INDEX_OBSERVATION_KEY,SOURCE:{guard:()=>actual.observeIndexGuard(),page:input=>actual.observeIndexPage(input)},HISTORY:{current:()=>f.env.DELTA_AUTHORITY.current()},JOURNAL:journal};
+  const witness=()=>new IndexWitness({},env),locked=await witness().lock();assert.equal(locked.id,first.id);assert.equal(locked.locked,true);assert.equal(locked.activationAuthorized,false);
+  assert.equal((await witness().lock()).id,first.id);assert.equal(objects.size,1);
+  await assert.rejects(witness().page({id:first.id,offset:0,commitment:null}),/independent index witness unavailable/);
+  assert.equal((await witness().confirm()).id,first.id);
+  const guard=await actual.observeIndexGuard(),source=env.SOURCE.guard;env.SOURCE.guard=async()=>({...guard,action:{kind:'history-next'}});await assert.rejects(witness().lock(),/independent index witness unavailable/);env.SOURCE.guard=source;
+  let offset=0,commitment=null;const chunks=[];lost=true;
+  do{const page=await witness().page({id:first.id,offset,commitment});const record=JSON.parse(objects.get(`v2-index-witness/${'c'.repeat(64)}/page-${String(offset).padStart(8,'0')}.json`));chunks.push(Buffer.from(record[4].data,'base64'));offset=page.next;commitment=page.commitment;}while(offset!==null);
+  const observation=JSON.parse(Buffer.concat(chunks).toString());assert.equal(observation[2],first.id);const observedGuard=observation[3].historyGuard,pre=JSON.parse(observedGuard.preProjection),actualState={...observation[3]};delete actualState.historyGuard;
+  assert.deepEqual([observation[0],observation[1],observation[2],actualState,...observation.slice(4)],pre);
+  const path=`v2-index-witness/${'c'.repeat(64)}/lock.json`,saved=objects.get(path);
+  f.db.prepare('UPDATE v2_scheduler_bootstrap SET state=? WHERE id=1').run(before);
+  const next=await actual.prepareIndexGuard({operation:'history-begin'});assert.notEqual(next.id,first.id);
+  await assert.rejects(witness().lock(),/independent index witness unavailable/);await assert.rejects(witness().page({id:next.id,offset:0,commitment:null}),/independent index witness unavailable/);assert.equal(objects.get(path),saved);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM sqlite_schema WHERE name='scheduler_target_import'").get().n,0);
+ }finally{f.db.close();}
+});
+
+test('workerd independent index witness preserves one target lock',async()=>{
+ const {Miniflare,convertV4MiniflareOptions}=await import('miniflare');const f=await bootstrapFixture();let mf;
+ try{
+  await f.scheduler.bootstrapBegin(f.evidence);await f.scheduler.bootstrapVerifyNext();await f.scheduler.bootstrapVerifyNext();await f.scheduler.bootstrapImportBatch();await f.scheduler.bootstrapImportBatch();
+  const actual=new ClosedRotationSchedulerV2(f.scheduler.ctx,f.env),before=f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state;
+  const first=await actual.prepareIndexGuard({operation:'history-begin'}),guard=await actual.observeIndexGuard(),head=await f.env.DELTA_AUTHORITY.current();
+  f.db.prepare('UPDATE v2_scheduler_bootstrap SET state=? WHERE id=1').run(before);const second=await actual.prepareIndexGuard({operation:'history-begin'}),other=await actual.observeIndexGuard();assert.notEqual(first.id,second.id);
+  const fixture=`import {WorkerEntrypoint} from 'cloudflare:workers';let guard=${JSON.stringify(guard)};const head=${JSON.stringify(head)};export class Source extends WorkerEntrypoint{guard(){return guard}set(x){guard=x}}export class History extends WorkerEntrypoint{current(){return head}}export default {fetch(){return new Response(null,{status:404})}}`;
+  const client=`export default {async fetch(req,env){try{const {binding,method,input}=await req.json();return Response.json({value:(await env[binding][method](input))??null})}catch(e){return Response.json({error:String(e)},{status:409})}}}`;
+  const witness=await load('../services/v2-index-witness/src/index.ts');
+  mf=new Miniflare(convertV4MiniflareOptions({workers:[
+   {name:'fixture',compatibilityDate:'2026-11-30',modules:true,script:fixture},
+   {name:'witness',compatibilityDate:'2026-11-30',modules:true,script:witness,durableObjects:{WITNESS:{className:'IndexWitness',useSQLite:true}},r2Buckets:{JOURNAL:'journal'},bindings:{EXPECTED_SCHEDULER_OBJECT_ID:'c'.repeat(64),WITNESS_KEY:Buffer.alloc(32,33).toString('base64'),INDEX_OBSERVATION_KEY:f.env.INDEX_OBSERVATION_KEY},serviceBindings:{SOURCE:{name:'fixture',entrypoint:'Source'},HISTORY:{name:'fixture',entrypoint:'History'}}},
+   {name:'client',compatibilityDate:'2026-11-30',modules:true,script:client,serviceBindings:{WITNESS:{name:'witness',entrypoint:'IndexWitnessAdmin'},SOURCE:{name:'fixture',entrypoint:'Source'}}},
+  ]}));
+  const call=async(binding,method,input)=>{const r=await (await mf.getWorker('client')).fetch('http://localhost/',{method:'POST',body:JSON.stringify({binding,method,input})});return {status:r.status,body:await r.json()}};
+  const locked=await call('WITNESS','lock',{});assert.equal(locked.status,200,JSON.stringify(locked.body));assert.equal(locked.body.value.id,first.id);assert.equal(locked.body.value.activationAuthorized,false);
+  assert.equal((await call('WITNESS','confirm',{})).status,200);assert.equal((await call('WITNESS','lock',{})).status,200);await call('SOURCE','set',other);assert.equal((await call('WITNESS','lock',{})).status,409);
+  for(const method of ['release','apply','clear'])assert.equal((await call('WITNESS',method,{})).status,409);
+ }finally{if(mf)await mf.dispose();f.db.close();}
 });

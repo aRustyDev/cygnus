@@ -426,8 +426,8 @@ export class RotationSchedulerV2 extends RotationScheduler {
     if(new Set(keys).size!==keys.length) throw new Error('conflict: index observation key not separated');
     return keys[0];
   }
-  async #guardHistoryPage(state:Bootstrap, operation:string, action:IndexAction, run:(check:()=>void)=>Promise<void>):Promise<void> {
-    await this.#checkBootstrap(state);
+  async #guardHistoryPage(state:Bootstrap, operation:string, action:IndexAction, run:(check:()=>void)=>Promise<void>,execute:boolean):Promise<string> {
+    if(execute) await this.#checkBootstrap(state);
     const key=this.#indexObservationKeys(),id=crypto.randomUUID(),objectId=this.ctx.id.toString();
     if(!/^[0-9a-f]{64}$/.test(objectId)) throw new Error('conflict: index guard identity invalid');
     const before=this.#indexProjection(state,objectId,id,operation==='history-begin');
@@ -444,6 +444,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
       if(JSON.stringify(this.#bootstrapState())!==JSON.stringify(state) || this.#indexProjection(state,objectId,id,operation==='history-begin')!==before || this.ctx.id.toString()!==objectId) throw new Error('conflict: v2 index pre-state changed');
       this.ctx.storage.sql.exec('UPDATE v2_scheduler_bootstrap SET state=? WHERE id=1',guardedJson);
     });
+    if(!execute){await this.#checkBootstrap(guarded,guard.id);return id;}
     await run(()=>{if(JSON.stringify(this.#bootstrapState())!==JSON.stringify(guarded)) throw new Error('conflict: v2 index guard changed');this.#indexProjection(guarded,objectId,id,operation==='history-begin');});
     await this.#checkBootstrap(guarded,guard.id);
     // A post-state outside observation limits stays fenced; do not silently clear it.
@@ -452,40 +453,37 @@ export class RotationSchedulerV2 extends RotationScheduler {
       if(JSON.stringify(this.#bootstrapState())!==JSON.stringify(guarded)) throw new Error('conflict: v2 bootstrap cursor changed');
       this.ctx.storage.sql.exec('UPDATE v2_scheduler_bootstrap SET state=? WHERE id=1',JSON.stringify(state));
     });
+    return id;
   }
 
-  async #prepareHistoryPage(operation:string, prepare:(target:SchedulerHistoryTarget)=>Promise<{action:IndexAction;run:(check:()=>void)=>Promise<void>}|null>):Promise<void> {
+  async #prepareHistoryPage(operation:string, prepare:(target:SchedulerHistoryTarget)=>Promise<{action:IndexAction;run:(check:()=>void)=>Promise<void>}|null>,execute:boolean):Promise<string|null> {
     if(this.#historyPageInFlight) throw new Error('conflict: v2 history page in flight');
     this.#historyPageInFlight=true;
     try {
       const state=this.#bootstrapState(); if(!state || state.phase!=='imported') throw new Error('conflict: v2 snapshot import incomplete');
       await this.#checkBootstrap(state);
       const target=this.#historicalTarget(state), prepared=await prepare(target);
-      if(!prepared) { await this.#checkBootstrap(state); return; }
-      await this.#guardHistoryPage(state,operation,prepared.action,prepared.run);
+      if(!prepared) { await this.#checkBootstrap(state); return null; }
+      return await this.#guardHistoryPage(state,operation,prepared.action,prepared.run,execute);
     } finally {this.#historyPageInFlight=false;}
   }
-
-  /** Index the anchored legacy job history without opening the Scheduler. */
-  async bootstrapHistoryBegin():Promise<void> {
-    await this.#prepareHistoryPage('history-begin',async target=>{
+  async #historyBegin(execute:boolean):Promise<string|null> {
+    return await this.#prepareHistoryPage('history-begin',async target=>{
       const tables=this.ctx.storage.sql.exec<{name:string}>("SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('scheduler_target_import','scheduler_target_jobs','scheduler_target_lookup')").toArray();
       if(tables.length===0) return {action:{kind:'history-begin'},run:async check=>{target.initializeSchema(check);await target.begin(check);}};
       if(tables.length!==3) throw new Error('conflict: v2 historical index schema incomplete');
       return (await target.preflightBegin()) ? {action:{kind:'history-begin'},run:check=>target.begin(check)} : null;
-    });
+    },execute);
   }
-
-  async bootstrapHistoryNext():Promise<void> {
-    await this.#prepareHistoryPage('history-next',async target=>{
+  async #historyNext(execute:boolean):Promise<string|null> {
+    return await this.#prepareHistoryPage('history-next',async target=>{
       const status=await target.status();
       if(status.phase==='indexed') return null;
       if(status.phase==='segments') return {action:{kind:'segment',revision:status.revision},run:check=>target.importRevision(status.revision,check)};
       if(status.phase==='indexing') return {action:{kind:'index',revision:status.revision,cursor:status.cursor,limit:50},run:check=>target.indexBatch(status.revision,50,{rows:MAX_RESTORE_HISTORICAL_ROWS,bytes:MAX_BOOTSTRAP_SNAPSHOT},check)};
       throw new Error('conflict: v2 historical index unavailable');
-    });
+    },execute);
   }
-
   async bootstrapHistoryStatus() {
     const state = this.#bootstrapState();
     if (!state || state.phase !== 'imported') throw new Error('conflict: v2 snapshot import incomplete');
@@ -494,8 +492,6 @@ export class RotationSchedulerV2 extends RotationScheduler {
     await this.#checkBootstrap(state);
     return result;
   }
-
-  /** An anchored, historical observation; absence and current state remain unproven. */
   async bootstrapHistoricalJob(input: { jobId: string }) {
     const state = this.#bootstrapState();
     if (!state || state.phase !== 'imported' || !input || typeof input.jobId !== 'string') throw new Error('conflict: v2 historical index unavailable');
@@ -504,14 +500,28 @@ export class RotationSchedulerV2 extends RotationScheduler {
     await this.#checkBootstrap(state);
     return result;
   }
-
-  async bootstrapHistoricalLookupBegin(input:{id:string;jobId:string}):Promise<void> {
+  async #lookupBegin(input:{id:string;jobId:string},execute:boolean):Promise<string|null> {
     if(input) input={...input};
-    await this.#prepareHistoryPage('lookup-begin',async target=>(await target.preflightBeginLookup(input)) ? {action:{kind:'lookup-begin',id:input.id,jobId:input.jobId},run:check=>target.beginLookup(input,check)} : null);
+    return await this.#prepareHistoryPage('lookup-begin',async target=>(await target.preflightBeginLookup(input)) ? {action:{kind:'lookup-begin',id:input.id,jobId:input.jobId},run:check=>target.beginLookup(input,check)} : null,execute);
   }
-  async bootstrapHistoricalLookupNext(input:{id:string;jobId:string;expectedRevision:number}):Promise<void> {
+  async #lookupNext(input:{id:string;jobId:string;expectedRevision:number},execute:boolean):Promise<string|null> {
     if(input) input={...input};
-    await this.#prepareHistoryPage('lookup-next',async target=>{await target.preflightLookupNext(input);return {action:{kind:'lookup-next',id:input.id,jobId:input.jobId,expectedRevision:input.expectedRevision},run:check=>target.lookupNext(input,check)};});
+    return await this.#prepareHistoryPage('lookup-next',async target=>{await target.preflightLookupNext(input);return {action:{kind:'lookup-next',id:input.id,jobId:input.jobId,expectedRevision:input.expectedRevision},run:check=>target.lookupNext(input,check)};},execute);
+  }
+  #legacyIndexMutationAllowed():boolean {return false;}
+  async bootstrapHistoryBegin():Promise<void>{if(!this.#legacyIndexMutationAllowed()) throw new Error('conflict: independent index guard required');await this.#historyBegin(true);}
+  async bootstrapHistoryNext():Promise<void>{if(!this.#legacyIndexMutationAllowed()) throw new Error('conflict: independent index guard required');await this.#historyNext(true);}
+  async bootstrapHistoricalLookupBegin(input:{id:string;jobId:string}):Promise<void>{if(!this.#legacyIndexMutationAllowed()) throw new Error('conflict: independent index guard required');await this.#lookupBegin(input,true);}
+  async bootstrapHistoricalLookupNext(input:{id:string;jobId:string;expectedRevision:number}):Promise<void>{if(!this.#legacyIndexMutationAllowed()) throw new Error('conflict: independent index guard required');await this.#lookupNext(input,true);}
+  async prepareIndexGuard(input:{operation:string;id?:string;jobId?:string;expectedRevision?:number}):Promise<{id:string|null;activationAuthorized:false}> {
+    if(!input || typeof input.operation!=='string') throw new Error('invalid index guard request');
+    const keys=Object.keys(input).sort().join(',');let id:string|null;
+    if(input.operation==='history-begin' && keys==='operation') id=await this.#historyBegin(false);
+    else if(input.operation==='history-next' && keys==='operation') id=await this.#historyNext(false);
+    else if(input.operation==='lookup-begin' && keys==='id,jobId,operation') id=await this.#lookupBegin({id:input.id!,jobId:input.jobId!},false);
+    else if(input.operation==='lookup-next' && keys==='expectedRevision,id,jobId,operation') id=await this.#lookupNext({id:input.id!,jobId:input.jobId!,expectedRevision:input.expectedRevision!},false);
+    else throw new Error('invalid index guard request');
+    return {id,activationAuthorized:false};
   }
   async bootstrapHistoricalLookupStatus(input:{id:string;jobId:string}) {
     const state=this.#bootstrapState(); if(!state || state.phase!=='imported') throw new Error('conflict: v2 snapshot import incomplete');
@@ -1172,14 +1182,14 @@ export class RotationSchedulerV2 extends RotationScheduler {
     }
 
   /** Discover the retained guard without authorizing any operation. */
-  async observeIndexGuard():Promise<{id:string;objectId:string;operation:string;activationAuthorized:false}> {
+  async observeIndexGuard():Promise<{id:string;objectId:string;operation:string;action:IndexAction;preCommitment:string;tag:string;revision:number;authorityDigest:string;anchorId:string;activationAuthorized:false}> {
     if(this.#historyPageInFlight || this.#admissionInFlight) throw new Error('conflict: index observation invocation in flight');
     const state=this.#bootstrapState(),guard=state?.historyGuard;
     if(!state || state.phase!=='imported' || !guard || !RESTORE_ID.test(guard.id) || !['history-begin','history-next','lookup-begin','lookup-next'].includes(guard.operation)) throw new Error('conflict: index observation guard unavailable');
     const objectId=this.ctx.id.toString();if(!/^[0-9a-f]{64}$/.test(objectId)) throw new Error('conflict: index observation identity invalid');
     await this.#checkBootstrap(state,guard.id);
     if(this.#historyPageInFlight || this.#admissionInFlight || this.ctx.id.toString()!==objectId) throw new Error('conflict: index observation changed');
-    return {id:guard.id,objectId,operation:guard.operation,activationAuthorized:false};
+    return {id:guard.id,objectId,operation:guard.operation,action:guard.action,preCommitment:guard.preCommitment,tag:guard.tag,revision:state.evidence.end,authorityDigest:state.authorityDigest,anchorId:state.evidence.anchorId,activationAuthorized:false};
   }
 
   /** Operation-bound owner observation; an independent verifier must reconstruct the index. */
@@ -1268,6 +1278,11 @@ export class SchedulerV2Recovery extends WorkerEntrypoint<V2Env> {
 /** Read-only observation entrypoint for a separately scoped verifier. */
 export class SchedulerV2RestoreSource extends WorkerEntrypoint<V2Env> {
   observePage(input:{id:string;offset:number;commitment:string|null}) { return this.env.SCHEDULER_V2.getByName('rotation-scheduler').observeRestorePage(input); }
+}
+
+/** Preparation only: no index mutation or guard release. */
+export class SchedulerV2IndexGuardPrepare extends WorkerEntrypoint<V2Env> {
+ prepare(input:{operation:string;id?:string;jobId?:string;expectedRevision?:number}) {return this.env.SCHEDULER_V2.getByName('rotation-scheduler').prepareIndexGuard(input);}
 }
 
 /** Read-only, separately bound guarded index observation. */
