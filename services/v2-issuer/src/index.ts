@@ -10,6 +10,7 @@ type LedgerStep = 'capacity' | 'claim' | 'receipt' | 'complete';
 type IssuerAdmission = { id: string; kind: 'issuer-v2-dispatch'; epoch: number; capability: string };
 interface Env {
   V2_ISSUER_PROOF: { assertEpoch(input: IssuerAdmission): Promise<void> };
+  SCHEDULER_PROOF: { assertIssuance(input:{admission:IssuerAdmission;issuance:Issuance}):Promise<void> };
   ISSUER_ENABLED: string;
   V2_STAGE:{stage(input:{admission:IssuerAdmission;operationId:string;path:string;version:number;data:Record<string,string>}):Promise<{itemId:string}>};
   RECEIPT_INTENTS: { prepare(input:{admission:IssuerAdmission;path:string;jobId:string;version:number;digest:string}):Promise<void>; acknowledge(input:{admission:IssuerAdmission;path:string;jobId:string;version:number;digest:string}):Promise<void> };
@@ -89,6 +90,7 @@ export class V2Issuer extends WorkerEntrypoint<Env> {
     if (!request || !request.issuance || typeof request.issuance.jobId !== 'string' || !/^[A-Za-z0-9-]{1,121}$/.test(request.issuance.jobId) || !request.admission || request.admission.kind !== 'issuer-v2-dispatch' || request.admission.id !== `issuer:${request.issuance.jobId}`) throw new Error('invalid issuer admission');
     const { issuance: input, admission: issuerAdmission } = request;
     await this.env.V2_ISSUER_PROOF.assertEpoch(issuerAdmission);
+    await this.env.SCHEDULER_PROOF.assertIssuance({admission:issuerAdmission,issuance:input});
     if (!/^[0-9a-f]{32}$/i.test(input.accountId) || !/^[0-9a-f-]{36}$/i.test(input.serviceTokenId) ||
         !probeAllowed(input.probeUrl, this.env.ALLOWED_PROBE_HOSTS) || input.previousExpiresAt <= Date.now()) {
       throw new Error('invalid issuer configuration');
@@ -140,6 +142,9 @@ export class V2Issuer extends WorkerEntrypoint<Env> {
     await this.env.V2_ISSUER_PROOF.assertEpoch(issuerAdmission);
     // Capacity reservation and claim journaling can take longer than the
     // remaining grace period. The claim stays fenced on this failure.
+    if (input.previousExpiresAt <= Date.now() + (input.refreshSeconds + 30) * 1000) throw new Error('issuer grace period does not cover consumer refresh interval');
+    await this.env.SCHEDULER_PROOF.assertIssuance({admission:issuerAdmission,issuance:input});
+    await this.env.V2_ISSUER_PROOF.assertEpoch(issuerAdmission);
     if (input.previousExpiresAt <= Date.now() + (input.refreshSeconds + 30) * 1000) throw new Error('issuer grace period does not cover consumer refresh interval');
     const response = await fetch(endpoint, {
       method: 'POST',

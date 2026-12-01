@@ -11,6 +11,9 @@ import type { MigrationFence } from '../../shared/scheduler-history-migration';
 type BaseEnv = ConstructorParameters<typeof RotationScheduler>[1];
 type SchedulerAdmission = { id: string; kind: string; epoch: number; capability: string };
 type V2Env = BaseEnv & {
+  V2_CLAIM_ENABLED: string;
+  V2_ISSUE_ENABLED: string;
+  V2_ISSUER_DISPATCH: { issue(input:Issuance):Promise<{itemId:string;digest:string}> };
   REPLACEMENT_EVIDENCE_JOB_ID: string;
   V2_ISSUER_PROOF: { assertEpoch(input: SchedulerAdmission): Promise<void> };
   ISSUER_RESERVATION_PROOF: { assertReservation(input: { admission: SchedulerAdmission; path: string; operationId: string; version: number }): Promise<void> };
@@ -47,6 +50,7 @@ const MAX_DELTA_BYTES = 512 * 1024;
 const DIGEST = /^hmac-sha256:v2:[0-9a-f]{64}$/;
 const AUTHORITY_DOMAIN = 'cygnus.scheduler-history.authority-event.v1';
 const RESTORE_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const ISSUER_JOB_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const MAX_BOOTSTRAP_REVISIONS = 4096;
 const MAX_BOOTSTRAP_SNAPSHOT = 512 * 1024;
 type Bootstrap = { anchor: string; receipt: string; evidence: VerifiedMigrationEvidence; authorityDigest: string; phase: 'verifying' | 'importing' | 'imported'; revision: number; previous: string | null; snapshot: string | null; cursor: number; historyGuard?: {id:string;operation:string} };
@@ -443,6 +447,12 @@ export class RotationSchedulerV2 extends RotationScheduler {
   }
 
   #admissionInFlight = false;
+  #mutationAdmission: SchedulerAdmission | null = null;
+  protected override issuerClaimEpoch = (): number => {
+    const admission=this.#mutationAdmission;
+    if(!admission || admission.kind!=='scheduler-claimIssuer' || !Number.isSafeInteger(admission.epoch) || admission.epoch<1) throw new Error('conflict: v2 issuer claim admission unavailable');
+    return admission.epoch;
+  };
 
   async #beginAdmission(id: string, kind: string): Promise<SchedulerAdmission> {
     const capability = createAdmissionCapability(), sql = this.ctx.storage.sql;
@@ -552,13 +562,13 @@ export class RotationSchedulerV2 extends RotationScheduler {
       const admission = await this.#beginAdmission(id, kind);
       await this.#assertCurrent(admission, input => (this.env as V2Env).V2_OPERATIONS.assertEpoch(input));
       let result: T;
-      try { result = await operation(); }
+      try { this.#mutationAdmission=admission; result = await operation(); }
       catch (cause) {
         // Only explicit in-process checks inside a rolled-back SQLite
         // transaction are known to have no mutation or provider side effect.
         if (isSchedulerRejection(cause) || (typeof cause==='object' && cause!==null && auditCollisions.has(cause))) await this.#finishAdmission(admission);
         throw cause;
-      }
+      } finally { this.#mutationAdmission=null; }
       await this.#finishAdmission(admission);
       if (this.#historyPending()) await this.#drainHistoryOnce();
       return result;
@@ -584,13 +594,13 @@ export class RotationSchedulerV2 extends RotationScheduler {
     if (!input || !input.issuance || typeof input.issuance !== 'object') throw new Error('invalid v2 issuer request');
     const { admission, issuance } = input;
     const fields = ['jobId','path','accountId','serviceTokenId','probeUrl','previousExpiresAt','refreshSeconds'] as const;
-    if (typeof issuance.jobId !== 'string' || !issuance.jobId || typeof issuance.path !== 'string' || !issuance.path || !Number.isSafeInteger(issuance.version) || issuance.version < 1) throw new Error('invalid v2 issuer request');
+    if (typeof issuance.jobId !== 'string' || !ISSUER_JOB_ID.test(issuance.jobId) || admission?.id!==`issuer:${issuance.jobId}` || typeof issuance.path !== 'string' || !issuance.path || !Number.isSafeInteger(issuance.version) || issuance.version < 1) throw new Error('invalid v2 issuer request');
     const job = () => {
       const rows = this.ctx.storage.sql.exec<{ path: string; state: string; job: string }>('SELECT path,state,job FROM jobs WHERE id = ?', issuance.jobId).toArray();
       if (rows.length !== 1 || rows[0].state !== 'issuing' || rows[0].path !== issuance.path) throw new Error('conflict: v2 issuer job unavailable');
       let parsed: Record<string, unknown>;
       try { parsed = JSON.parse(rows[0].job) as Record<string, unknown>; } catch { throw new Error('conflict: v2 issuer job invalid'); }
-      if (!parsed || parsed.state !== 'issuing' || fields.some(field => parsed[field] !== issuance[field])) throw new Error('conflict: v2 issuer job differs');
+      if (!parsed || parsed.state !== 'issuing' || parsed.issuerEpoch!==admission.epoch || fields.some(field => parsed[field] !== issuance[field])) throw new Error('conflict: v2 issuer job differs');
       return rows[0].job;
     };
     await this.assertIssuerHead(admission);
@@ -610,6 +620,13 @@ export class RotationSchedulerV2 extends RotationScheduler {
   override async start(_path: string, _expected?: { accountId: string; serviceTokenId: string }, _requestId?: string): ReturnType<RotationScheduler['start']> { throw new Error('conflict: v2 issuer dispatch unavailable'); }
   override async startDue(_path: string): ReturnType<RotationScheduler['startDue']> { throw new Error('conflict: v2 issuer dispatch unavailable'); }
   override async claimIssuer(_jobId: string): ReturnType<RotationScheduler['claimIssuer']> { throw new Error('conflict: v2 issuer dispatch unavailable'); }
+
+  /** Private v2 claim, still disabled until the independently fenced workflow is configured. */
+  async claimIssuerV2(jobId:string): ReturnType<RotationScheduler['claimIssuer']> {
+    if ((this.env as V2Env).V2_CLAIM_ENABLED!=='true') throw new Error('conflict: v2 issuer claim disabled');
+    if (typeof jobId!=='string' || !ISSUER_JOB_ID.test(jobId)) throw new Error('invalid v2 issuer job');
+    return super.claimIssuer(jobId);
+  }
 
   async #readCurrent<T>(read: () => T): Promise<T> {
     this.#requireReady();
@@ -870,6 +887,23 @@ export class RotationSchedulerV2 extends RotationScheduler {
 export class SchedulerV2IssuerProof extends WorkerEntrypoint<V2Env> {
   assertHead(admission: SchedulerAdmission) { return this.env.SCHEDULER_V2.getByName('rotation-scheduler').assertIssuerHead(admission); }
   assertIssuance(input: { admission: SchedulerAdmission; issuance: Issuance }) { return this.env.SCHEDULER_V2.getByName('rotation-scheduler').assertIssuance(input); }
+}
+
+/** Bind only to the v2 dispatch coordinator; the legacy claim stays disabled. */
+export class SchedulerV2IssuerClaim extends WorkerEntrypoint<V2Env> {
+  claim(input:{jobId:string}) { if(!input) throw new Error('invalid v2 issuer job');return this.env.SCHEDULER_V2.getByName('rotation-scheduler').claimIssuerV2(input.jobId); }
+}
+
+/** One claim followed by the durable issuer dispatcher; no implicit retry. */
+export class SchedulerV2Issue extends WorkerEntrypoint<V2Env> {
+  async issue(input:{jobId:string;version:number}):Promise<{itemId:string;digest:string}> {
+    if(this.env.V2_ISSUE_ENABLED!=='true' || this.env.V2_CLAIM_ENABLED!=='true') throw new Error('conflict: v2 issuer workflow disabled');
+    if(!input || typeof input.jobId!=='string' || !ISSUER_JOB_ID.test(input.jobId) || !Number.isSafeInteger(input.version) || input.version<1) throw new Error('invalid v2 issuer request');
+    const job=await this.env.SCHEDULER_V2.getByName('rotation-scheduler').claimIssuerV2(input.jobId);
+    if(!job || job.jobId!==input.jobId || job.state!=='issuing' || !Number.isSafeInteger(job.issuerEpoch) || (job.issuerEpoch ?? 0)<1) throw new Error('conflict: v2 issuer claim unavailable');
+    const issuance:Issuance={jobId:job.jobId,path:job.path,version:input.version,accountId:job.accountId,serviceTokenId:job.serviceTokenId,probeUrl:job.probeUrl,previousExpiresAt:job.previousExpiresAt,refreshSeconds:job.refreshSeconds};
+    return this.env.V2_ISSUER_DISPATCH.issue(issuance);
+  }
 }
 
 /** Private recovery binding; it cannot resume the gate or authorize issuance. */

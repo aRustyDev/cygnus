@@ -16,7 +16,7 @@ const baseUrl = url(base);
 const code = (await load('../services/rotation-v2/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';", 'const WorkerEntrypoint = globalThis.V2TestBase;')
   .replace("'../../rotation/src/index'", `'${baseUrl}'`).replace("'../../shared/scheduler-history-receipt'", `'${receiptUrl}'`)
   .replace("'../../shared/scheduler-history-v2'", `'${codecUrl}'`).replace("'../../shared/scheduler-history-target'", `'${targetUrl}'`);
-const { RotationSchedulerV2, SchedulerV2ReplacementEvidence } = await import(url(code));
+const { RotationSchedulerV2, SchedulerV2ReplacementEvidence, SchedulerV2Issue } = await import(url(code));
 const { createSchedulerHistorySegment } = await import(codecUrl);
 const encoder = new TextEncoder(), hex = input => Buffer.from(input).toString('hex');
 const key = Buffer.alloc(32, 71).toString('base64');
@@ -226,7 +226,7 @@ test('external conflict-shaped mutation failures never release an uncertain admi
 
 test('issuer proof checks held issuer admission and rejects rolled-back ready head', async () => {
   const f = await readyFixture(); let checks = 0;
-  const admission = {id:'issuer-id', kind:'issuer-v2-dispatch', epoch:1, capability:'cap:v1:'+'1'.repeat(64)};
+  const admission = {id:'issuer:job-1', kind:'issuer-v2-dispatch', epoch:1, capability:'cap:v1:'+'1'.repeat(64)};
   f.env.V2_ISSUER_PROOF = { async assertEpoch(input) { assert.deepEqual(input, admission); checks++; } };
   await f.scheduler.assertIssuerHead(admission); assert.equal(checks,2);
   await assert.rejects(f.scheduler.assertIssuerHead({...admission,kind:'scheduler-start'}), /invalid v2 issuer/);
@@ -241,25 +241,76 @@ test('issuer proof checks held issuer admission and rejects rolled-back ready he
 });
 
 test('issuer request proof binds exact claimed job and versioned reservation', async () => {
-  const f = await readyFixture();
-  const admission = {id:'issuer-id', kind:'issuer-v2-dispatch', epoch:1, capability:'cap:v1:'+'1'.repeat(64)};
+  const f = await readyFixture(),jobId='11111111-1111-4111-8111-111111111111';
+  const admission = {id:`issuer:${jobId}`, kind:'issuer-v2-dispatch', epoch:1, capability:'cap:v1:'+'1'.repeat(64)};
   f.env.V2_ISSUER_PROOF = { async assertEpoch(input) { assert.deepEqual(input, admission); } };
   let proofs = 0;
-  f.env.ISSUER_RESERVATION_PROOF = { async assertReservation(input) { proofs++; assert.deepEqual(input, {admission,path:config.path,operationId:'job-1',version:42}); } };
-  const job = {...config, jobId:'job-1', state:'issuing', createdAt:1, previousExpiresAt:5000};
+  f.env.ISSUER_RESERVATION_PROOF = { async assertReservation(input) { proofs++; assert.deepEqual(input, {admission,path:config.path,operationId:jobId,version:42}); } };
+  const job = {...config, jobId, state:'issuing', issuerEpoch:1, createdAt:1, previousExpiresAt:5000};
   const issuance = {jobId:job.jobId,path:job.path,accountId:job.accountId,serviceTokenId:job.serviceTokenId,probeUrl:job.probeUrl,previousExpiresAt:job.previousExpiresAt,refreshSeconds:job.refreshSeconds,version:42};
   f.storage.sql.exec('UPDATE v2_scheduler_control SET ready=0');
   f.storage.sql.exec('INSERT INTO jobs VALUES (?, ?, ?, ?)', job.jobId, job.path, job.state, JSON.stringify(job));
   f.storage.sql.exec('UPDATE v2_scheduler_control SET ready=1');
   await f.scheduler.assertIssuance({admission,issuance}); assert.equal(proofs,1);
   for (const field of ['jobId','path','accountId','serviceTokenId','probeUrl','previousExpiresAt','refreshSeconds']) {
-    await assert.rejects(f.scheduler.assertIssuance({admission,issuance:{...issuance,[field]: typeof issuance[field] === 'number' ? issuance[field]+1 : issuance[field]+'x'}}), /issuer job/);
+    await assert.rejects(f.scheduler.assertIssuance({admission,issuance:{...issuance,[field]: typeof issuance[field] === 'number' ? issuance[field]+1 : issuance[field]+'x'}}), /issuer (?:job|request)/);
   }
   f.env.ISSUER_RESERVATION_PROOF.assertReservation = async () => { throw new Error('reservation differs'); };
   await assert.rejects(f.scheduler.assertIssuance({admission,issuance:{...issuance,version:43}}), /reservation differs/);
   f.env.ISSUER_RESERVATION_PROOF.assertReservation = async () => { f.storage.sql.exec('UPDATE v2_scheduler_control SET ready=0'); f.storage.sql.exec('UPDATE jobs SET job=? WHERE id=?', JSON.stringify({...job, probeUrl:'https://changed.example'}),job.jobId); f.storage.sql.exec('UPDATE v2_scheduler_control SET ready=1'); };
   await assert.rejects(f.scheduler.assertIssuance({admission,issuance}), /issuer job differs/);
   f.db.close();
+});
+
+test('v2 claim pins the Operations epoch and rejects stale workflow issuance', async () => {
+  const f=await readyFixture(),jobId='11111111-1111-4111-8111-111111111111';
+  try {
+    const reserved={...config,jobId,state:'reserved',createdAt:1,previousExpiresAt:0};
+    f.storage.sql.exec('UPDATE v2_scheduler_control SET ready=0');
+    f.storage.sql.exec('INSERT INTO jobs VALUES (?,?,?,?)',jobId,config.path,'reserved',JSON.stringify(reserved));
+    f.storage.sql.exec('UPDATE v2_scheduler_control SET ready=1');
+    await assert.rejects(f.scheduler.claimIssuer(jobId),/issuer dispatch unavailable/);
+    await assert.rejects(f.scheduler.claimIssuerV2(jobId),/claim disabled/);
+    f.env.V2_CLAIM_ENABLED='true';
+    const claimed=await f.scheduler.claimIssuerV2(jobId);
+    assert.equal(claimed.issuerEpoch,1);assert.equal(claimed.state,'issuing');
+    const event=f.calls.filter(x=>x[0]==='record').at(-1)[1];
+    const change=JSON.parse(event.delta).changes.find(x=>x.table==='jobs');
+    assert.equal(JSON.parse(change.row.job).issuerEpoch,1);
+    const current={id:`issuer:${jobId}`,kind:'issuer-v2-dispatch',epoch:1,capability:'cap:v1:'+'1'.repeat(64)};
+    const issuance={jobId,path:claimed.path,accountId:claimed.accountId,serviceTokenId:claimed.serviceTokenId,probeUrl:claimed.probeUrl,previousExpiresAt:claimed.previousExpiresAt,refreshSeconds:claimed.refreshSeconds,version:1};
+    f.env.V2_ISSUER_PROOF={async assertEpoch(){}};
+    f.env.ISSUER_RESERVATION_PROOF={async assertReservation(){}};
+    await f.scheduler.assertIssuance({admission:current,issuance});
+    // After a pause/restore, a late old Workflow cannot use the next epoch.
+    await assert.rejects(f.scheduler.assertIssuance({admission:{...current,epoch:2},issuance}),/issuer job differs/);
+    // A rolled-back Scheduler cannot make its old state match the retained
+    // independent high-water, even if its job JSON still carries epoch 1.
+    f.storage.sql.exec('UPDATE history_revision SET revision=2');
+    f.storage.sql.exec('UPDATE v2_scheduler_control SET acknowledged_revision=2,acknowledged_digest=?',f.evidence.genesis);
+    await assert.rejects(f.scheduler.assertIssuance({admission:current,issuance}),/authority diverged/);
+  } finally {f.db.close();}
+});
+
+test('v2 issue coordinator claims once and hands the exact job to the fenced dispatcher',async()=>{
+ for(const epoch of [1,2]) {
+  const f=await readyFixture(),jobId='33333333-3333-4333-8333-333333333333';let calls=0,issued=0;
+  try {
+   const reserved={...config,jobId,state:'reserved',createdAt:1,previousExpiresAt:0};
+   f.storage.sql.exec('UPDATE v2_scheduler_control SET ready=0');f.storage.sql.exec('INSERT INTO jobs VALUES (?,?,?,?)',jobId,config.path,'reserved',JSON.stringify(reserved));f.storage.sql.exec('UPDATE v2_scheduler_control SET ready=1');
+   f.env.SCHEDULER_V2={getByName:()=>f.scheduler};f.env.V2_ISSUER_PROOF={async assertEpoch(){}};f.env.ISSUER_RESERVATION_PROOF={async assertReservation(){}};
+   f.env.V2_ISSUER_DISPATCH={async issue(issuance){calls++;await f.scheduler.assertIssuance({admission:{id:`issuer:${jobId}`,kind:'issuer-v2-dispatch',epoch,capability:'cap:v1:'+'a'.repeat(64)},issuance});issued++;return {itemId:'synthetic-item',digest:'hmac-sha256:v2:'+'a'.repeat(64)};}};
+   const coordinator=new SchedulerV2Issue({},f.env);
+   await assert.rejects(coordinator.issue({jobId,version:1}),/workflow disabled/);assert.equal(calls,0);
+   f.env.V2_CLAIM_ENABLED='true';f.env.V2_ISSUE_ENABLED='true';
+   await assert.rejects(coordinator.issue({jobId:'ABCDEFAB-CDEF-4ABC-8ABC-ABCDEFABCDEF',version:1}),/invalid v2 issuer request/);
+   if(epoch===1)assert.equal((await coordinator.issue({jobId,version:1})).itemId,'synthetic-item');
+   else await assert.rejects(coordinator.issue({jobId,version:1}),/issuer job differs/);
+   assert.equal(calls,1);assert.equal(issued,epoch===1?1:0);
+   await assert.rejects(coordinator.issue({jobId,version:1}),/claim unavailable/);
+   assert.equal(calls,1);
+  } finally {f.db.close();}
+ }
 });
 
 test('a changed admission response fails closed without finishing the unknown claim', async () => {

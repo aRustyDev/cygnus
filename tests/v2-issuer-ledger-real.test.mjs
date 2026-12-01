@@ -76,7 +76,7 @@ test('real issuer and ledger execute capacity, claim, receipt and completion wit
  const issuerJs=ts.transpileModule(issuerRaw,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;
  const {V2Issuer}=await import(`data:text/javascript;base64,${Buffer.from(issuerJs).toString('base64')}`);
  let receipt=null;
- const ienv={ISSUER_ENABLED:'true',INTEGRITY_KEY:Buffer.alloc(32,3).toString('base64'),CLOUDFLARE_API_TOKEN:'not-a-real-token',ALLOWED_PROBE_HOSTS:'probe.example',V2_LEDGER:ledger,V2_ISSUER_PROOF:{assertEpoch:a=>control.assertIssuer(a)},
+ const ienv={ISSUER_ENABLED:'true',INTEGRITY_KEY:Buffer.alloc(32,3).toString('base64'),CLOUDFLARE_API_TOKEN:'not-a-real-token',ALLOWED_PROBE_HOSTS:'probe.example',V2_LEDGER:ledger,V2_ISSUER_PROOF:{assertEpoch:a=>control.assertIssuer(a)},SCHEDULER_PROOF:{async assertIssuance(){}},
   RECEIPT_INTENTS:{prepare:i=>new Dispatch({storage:ds},env).prepareReceiptIntent(i),acknowledge:i=>new Dispatch({storage:ds},env).acknowledgeReceiptIntent(i)},
   LEDGER_INTENTS:{prepare:i=>new Dispatch({storage:ds},env).prepareLedgerIntent(i),acknowledge:i=>new Dispatch({storage:ds},env).acknowledgeLedgerIntent(i)},
   RECEIPTS:{async recordIssuerReceipt(i){await control.assertIssuer(i.admission);receipt=i.digest;}},ADAPTER:{async ensureReady(){}},V2_STAGE:{async stage(){assert.ok(receipt);stages++;return {itemId:'item'};}}};

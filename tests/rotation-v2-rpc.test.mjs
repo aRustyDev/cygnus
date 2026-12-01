@@ -47,7 +47,7 @@ test('workerd exposes neither v1 internals nor v2 hooks through direct DO RPC', 
     assert.equal(closed.status, 409); assert.match(closed.body.error, /not bootstrapped/);
     const storage = await mf.unsafeGetDurableObjectStorage('v2-rpc-test','RotationSchedulerV2',{name:'scheduler'});
     await storage.exec("INSERT INTO audit_outbox(id,event) VALUES ('protected','{}')");
-    for (const name of ['configureAdmitted','activateAdmitted','ackAuditAdmitted','audit','admitMutation','scheduleAudit','drainAlarm','snapshot','historySizeEstimate','requireReady','bootstrapState','evidenceConfig','checkBootstrap','historicalTarget']) {
+    for (const name of ['configureAdmitted','activateAdmitted','ackAuditAdmitted','audit','admitMutation','issuerClaimEpoch','scheduleAudit','drainAlarm','snapshot','historySizeEstimate','requireReady','bootstrapState','evidenceConfig','checkBootstrap','historicalTarget']) {
       const attempt = await call(name, name === 'ackAuditAdmitted' ? [['protected']] : []);
       assert.equal(attempt.status, 409, name);
       assert.match(attempt.body.error, /does not implement|not a function|not found|not implemented|not exist/i, name);

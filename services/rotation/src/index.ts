@@ -18,6 +18,7 @@ interface Job extends Configuration {
   state: 'reserved' | 'issuing' | 'needs_recovery' | 'recovering' | 'quarantining' | 'complete' | 'superseded';
   createdAt: number;
   previousExpiresAt: number;
+  issuerEpoch?: number;
 }
 type SchedulerCapacity = { jobsLowerBound: number; scanCapped: boolean; estimatedSnapshotBytes: number; maxJobs: number; maxSnapshotBytes: number };
 type StartBlocked = 'configuration_pending' | 'target_changed' | 'schedule_missing' | 'schedule_not_due' | 'legacy_enrollment' |
@@ -259,6 +260,9 @@ export class RotationScheduler extends DurableObject<Env> {
       history:sql.exec('SELECT revision,rebased,base_revision FROM history_revision WHERE id=1').toArray(),
       adoption:sql.exec('SELECT path,version,job_id,deadline,consumers,acknowledgements FROM adoption WHERE path=?',path).toArray()});
   }
+
+  // V2 binds a claim to the held Operations epoch; V1 stores no epoch.
+  protected issuerClaimEpoch = (): number | undefined => undefined;
 
   protected audit = (requestId: string, path: string, phase: string, jobId?: string, historyChanged = true, proof?: {intent:string;keyId:string;auth:string}): void => {
     if (!proof || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(proof.intent) || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(proof.keyId) || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(proof.auth)) throw new Error('scheduler audit intent unavailable');
@@ -758,6 +762,8 @@ export class RotationScheduler extends DurableObject<Env> {
       throw new Error('conflict: service token has another active rotation');
     job.state = 'issuing';
     job.previousExpiresAt = claimedAt + job.graceSeconds * 1000;
+    const epoch=this.issuerClaimEpoch();
+    if(epoch!==undefined) job.issuerEpoch=epoch;
     this.ctx.storage.sql.exec('UPDATE jobs SET state = ?, job = ? WHERE id = ?', job.state, JSON.stringify(job), jobId);
     this.audit(jobId, job.path, 'rotation-issuing', jobId,true,intent);
     return job;
