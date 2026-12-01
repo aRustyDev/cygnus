@@ -937,10 +937,15 @@ export class RotationSchedulerV2 extends RotationScheduler {
     if(JSON.stringify(verified)!==JSON.stringify(state.evidence) || verified.end>MAX_RESTORE_MIGRATION_REVISIONS || state.revision!==verified.end || state.previous!==verified.finalCommitment || state.cursor!==bootstrapRows(state.snapshot).length || verified.end>local.head.revision || !await verifyAuthorityDigest(env.MIGRATION_HISTORY_KEY,state.authorityDigest,genesisFields(verified,state.anchor,state.receipt))) throw new Error('conflict: restore migration evidence differs or exceeds bound');
     await control.authorizeRestoreVerification(input);
     const high=await env.DELTA_AUTHORITY.current();
-    if(!high || high.restoreAuthorized!==false || high.anchorId!==verified.anchorId || !Number.isSafeInteger(high.revision) || high.revision<local.head.revision || high.revision-verified.end>MAX_RESTORE_DELTAS || high.revision+1>MAX_RESTORE_ARCHIVE_READS || !DIGEST.test(high.digest)) throw new Error('conflict: restore authority unavailable or exceeds bound');
+    // The budget includes all sequential GETs and the four prefix LISTs below.
+    if(!high || high.restoreAuthorized!==false || high.anchorId!==verified.anchorId || !Number.isSafeInteger(high.revision) || high.revision<local.head.revision || high.revision-verified.end>MAX_RESTORE_DELTAS || high.revision+5>MAX_RESTORE_ARCHIVE_READS || !DIGEST.test(high.digest)) throw new Error('conflict: restore authority unavailable or exceeds bound');
     const read=async(bucket:R2Bucket,key:string,max:number):Promise<string>=>{
       const object=await bucket.get(key);if(!object || !Number.isSafeInteger(object.size) || object.size<1 || object.size>max) throw new Error('conflict: restore history archive unavailable');
       const body=await object.text();if(new TextEncoder().encode(body).byteLength!==object.size) throw new Error('conflict: restore history archive size differs');return body;
+    };
+    const complete=async(bucket:R2Bucket,prefix:string,keys:string[]):Promise<void>=>{
+      const expected=new Set(keys),result=await bucket.list({prefix,limit:keys.length+1});
+      if(!result || result.truncated!==false || !Array.isArray(result.objects) || result.objects.length!==keys.length || new Set(result.objects.map(x=>x.key)).size!==keys.length || result.objects.some(x=>!expected.has(x.key))) throw new Error('conflict: restore archive inventory differs');
     };
     type IndexRow={job_id:string;revision:number;ordinal:number;identity_tag:string;payload_tag:string;segment_commitment:string;previous_commitment:string|null};
     const index=new Map<string,IndexRow>();let migrationPrevious:string|null=null,finalSnapshot:string|null=null,observedJobs=0,lastPrevious:string|null=null;
@@ -961,6 +966,8 @@ export class RotationSchedulerV2 extends RotationScheduler {
       if(revision===verified.end) finalSnapshot=segment.records[0].snapshot;
     }
     if(migrationPrevious!==verified.finalCommitment || finalSnapshot!==state.snapshot) throw new Error('conflict: restore baseline differs');
+    const migrationPrefix=`scheduler-history-v2/${verified.targetNamespace}/${verified.migrationId}/`,migrationKeys=Array.from({length:verified.end},(_,i)=>`${migrationPrefix}${i+1}.json`);
+    await complete(env.MIGRATION_ARCHIVE,migrationPrefix,migrationKeys);
     const expectedIndexState=JSON.stringify({config:verified,phase:'indexed',revision:verified.end,previous:lastPrevious,pending:verified.finalCommitment,jobCount:0,cursor:0});
     if(local.indexState!==expectedIndexState || local.index.length!==index.size) throw new Error('conflict: restore historical index differs');
     for(const row of local.index) if(JSON.stringify(index.get(row.job_id))!==JSON.stringify(row)) throw new Error('conflict: restore historical index differs');
@@ -987,6 +994,8 @@ export class RotationSchedulerV2 extends RotationScheduler {
       previous=event[10];if(revision===local.head.revision)localDigest=previous;
     }
     if(previous!==high.digest || localDigest!==local.head.acknowledged_digest) throw new Error('conflict: restore history high-water differs');
+    const historyKeys=Array.from({length:high.revision-verified.end+1},(_,i)=>`${prefix}${String(i).padStart(16,'0')}.json`);
+    await complete(env.RESTORE_HISTORY_ARCHIVE,prefix,historyKeys);
     const actual=new Map<string,Map<string,unknown[]>>();for(const table of tables)actual.set(table.name,new Map());
     for(const row of bootstrapRows(local.snapshot)){const table=tables.find(x=>x.name===row.table)!;actual.get(row.table)!.set(String(row.values[table.columns.indexOf(table.key)]),row.values);}
     for(const table of tables) {
@@ -996,6 +1005,9 @@ export class RotationSchedulerV2 extends RotationScheduler {
     }
     await control.authorizeRestoreVerification(input);
     const after=await env.DELTA_AUTHORITY.current();
+    await control.authorizeRestoreVerification(input);
+    await complete(env.MIGRATION_ARCHIVE,migrationPrefix,migrationKeys);
+    await complete(env.RESTORE_HISTORY_ARCHIVE,prefix,historyKeys);
     await control.authorizeRestoreVerification(input);
     await auxiliary();await preflightSchema(this.ctx.storage);
     if(this.#admissionInFlight || this.#historyPageInFlight || JSON.stringify(after)!==JSON.stringify(high) || JSON.stringify(readLocal())!==JSON.stringify(local)) throw new Error('conflict: restore verification changed');

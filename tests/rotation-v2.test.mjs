@@ -457,16 +457,16 @@ async function bootstrapFixture(extraRevisions=0) {
   Object.assign(f.env, { MIGRATION_SOURCE: baseId.sourceNamespace, MIGRATION_TARGET: baseId.targetNamespace, MIGRATION_ID: baseId.migrationId,
     MIGRATION_EPOCH: '3', MIGRATION_KEY_ID: baseId.keyId, MIGRATION_ANCHOR_ID: 'anchor-one', MIGRATION_ANCHOR_KEY_ID: 'anchor-key',
     MIGRATION_ANCHOR_PUBLIC_KEY: evidence.anchorPublic, MIGRATION_RECEIPT_KEY_ID: 'receipt-key', MIGRATION_RECEIPT_PUBLIC_KEY: evidence.receiptPublic,
-    MIGRATION_HISTORY_KEY: key, MIGRATION_ARCHIVE: { async get(name) { const value = objects.get(name); return value === undefined ? null : { size: Buffer.byteLength(value), text: async () => value }; } } });
+    MIGRATION_HISTORY_KEY: key, MIGRATION_ARCHIVE: { async get(name) { const value = objects.get(name); return value === undefined ? null : { size: Buffer.byteLength(value), text: async () => value }; }, async list({prefix,limit}) {const keys=[...objects.keys()].filter(x=>x.startsWith(prefix)).sort();return {objects:keys.slice(0,limit).map(key=>({key})),truncated:keys.length>limit};} } });
   f.env.MIGRATION_SOURCE_EVIDENCE = { async observe() { return {sourceNamespace:baseId.sourceNamespace,targetNamespace:baseId.targetNamespace,admissionId:'admission',epoch:baseId.epoch,operationsBookmark:'ops-bookmark',schedulerBookmark:'scheduler-bookmark',end:snapshots.length,maintenance:true,outstanding:1,schedulerPending:0,schedulerAuditPending:0,schedulerRebased:false,schedulerMatchesLedger:true}; } };
   f.env.DELTA_AUTHORITY.current = async () => ({ revision: snapshots.length, digest: evidence.genesis, anchorId: 'anchor-one', restoreAuthorized: false });
   return { ...f, evidence, objects, snapshots };
 }
 
-async function readyFixture(withHistory=false) {
-  const f = await bootstrapFixture();
+async function readyFixture(withHistory=false,extraRevisions=0) {
+  const f = await bootstrapFixture(extraRevisions);
   await f.scheduler.bootstrapBegin(f.evidence);
-  await f.scheduler.bootstrapVerifyNext(); await f.scheduler.bootstrapVerifyNext();
+  for(let i=0;i<2+extraRevisions;i++) await f.scheduler.bootstrapVerifyNext();
   await f.scheduler.bootstrapImportBatch(); await f.scheduler.bootstrapImportBatch();
   if(withHistory) {
     await f.scheduler.bootstrapHistoryBegin();
@@ -475,24 +475,24 @@ async function readyFixture(withHistory=false) {
   }
   f.storage.sql.exec('UPDATE v2_scheduler_control SET ready = 1 WHERE id = 1'); // Test-only simulation; no activation API exists.
   const signing = await crypto.subtle.importKey('raw', Buffer.from(key, 'base64'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  let previous = f.evidence.genesis, revision = 2;
+  const baseRevision=2+extraRevisions;let previous = f.evidence.genesis, revision = baseRevision;
   const history=new Map(),prefix=`v2-history-authority/${baseId.targetNamespace}/${baseId.migrationId}/`;
-  history.set(prefix+'0000000000000000.json',JSON.stringify(['cygnus.scheduler-history.authority-event.v1','genesis',baseId.sourceNamespace,baseId.targetNamespace,baseId.migrationId,'anchor-one',2,f.evidence.finalCommitment,previous]));
-  f.env.RESTORE_HISTORY_ARCHIVE={async get(name){const value=history.get(name);return value===undefined?null:{size:Buffer.byteLength(value),text:async()=>value};}};
+  history.set(prefix+'0000000000000000.json',JSON.stringify(['cygnus.scheduler-history.authority-event.v1','genesis',baseId.sourceNamespace,baseId.targetNamespace,baseId.migrationId,'anchor-one',baseRevision,f.evidence.finalCommitment,previous]));
+  f.env.RESTORE_HISTORY_ARCHIVE={async get(name){const value=history.get(name);return value===undefined?null:{size:Buffer.byteLength(value),text:async()=>value};},async list({prefix,limit}){const keys=[...history.keys()].filter(x=>x.startsWith(prefix)).sort();return {objects:keys.slice(0,limit).map(key=>({key})),truncated:keys.length>limit};}};
   f.env.DELTA_AUTHORITY.current = async () => ({ revision, digest: previous, anchorId: 'anchor-one', restoreAuthorized: false });
   f.env.DELTA_AUTHORITY.recordSchedulerDelta = async input => {
     f.calls.push(['record', input]);
-    const fields = ['cygnus.scheduler-history.authority-event.v1', baseId.sourceNamespace, baseId.targetNamespace, baseId.migrationId, 'anchor-one', 2, f.evidence.finalCommitment, input.revision, previous, input.delta];
+    const fields = ['cygnus.scheduler-history.authority-event.v1', baseId.sourceNamespace, baseId.targetNamespace, baseId.migrationId, 'anchor-one', baseRevision, f.evidence.finalCommitment, input.revision, previous, input.delta];
     previous = 'hmac-sha256:v2:' + hex(await crypto.subtle.sign('HMAC', signing, encoder.encode(JSON.stringify(fields))));
     revision = input.revision;
-    history.set(prefix+String(revision-2).padStart(16,'0')+'.json',JSON.stringify([...fields,previous]));
+    history.set(prefix+String(revision-baseRevision).padStart(16,'0')+'.json',JSON.stringify([...fields,previous]));
     return { revision: input.revision, digest: previous };
   };
   return {...f,history,prefix};
 }
 
-async function restoreHistoryFixture() {
- const f=await readyFixture(true),id='11111111-1111-4111-8111-111111111111';let authorized=true,recorded=0;
+async function restoreHistoryFixture(extraRevisions=0) {
+ const f=await readyFixture(true,extraRevisions),id='11111111-1111-4111-8111-111111111111';let authorized=true,recorded=0;
  f.env.RESTORE_CONTROL={async authorizeRestoreVerification(){if(!authorized)throw Error('restore fence changed');},async recordRestoreVerified(){recorded++;}};
  return {...f,id,setAuthorized(value){authorized=value;},recorded:()=>recorded};
 }
@@ -508,6 +508,13 @@ test('fenced restore verifies the imported baseline against independent genesis 
   f.db.prepare('UPDATE scheduler_target_jobs SET payload_tag=? WHERE job_id=?').run(indexRow.payload_tag,'job-old');
   const historical=`scheduler-history-v2/${baseId.targetNamespace}/${baseId.migrationId}/1.json`,archived=f.objects.get(historical);
   f.objects.delete(historical);await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/archive unavailable/);f.objects.set(historical,archived);
+  const extra=`scheduler-history-v2/${baseId.targetNamespace}/${baseId.migrationId}/unexpected.json`;
+  f.objects.set(extra,'{}');await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/inventory differs/);f.objects.delete(extra);
+  f.history.set(f.prefix+'extra.json','{}');await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/inventory differs/);f.history.delete(f.prefix+'extra.json');
+  const listing=f.env.MIGRATION_ARCHIVE.list;f.env.MIGRATION_ARCHIVE.list=async input=>({...await listing(input),truncated:undefined});
+  await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/inventory differs/);
+  let reads=0;f.env.MIGRATION_ARCHIVE.list=async input=>{if(++reads===2)f.objects.set(extra,'{}');return listing(input);};
+  await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/inventory differs/);f.objects.delete(extra);f.env.MIGRATION_ARCHIVE.list=listing;
   assert.equal(f.db.prepare('SELECT ready FROM v2_scheduler_control').get().ready,1);
   f.history.delete(f.prefix+'0000000000000000.json');
   await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/archive unavailable/);assert.equal(f.recorded(),1);
@@ -564,6 +571,16 @@ test('restored verification fails closed for advanced heads, untrusted state, an
   const current=f.env.DELTA_AUTHORITY.current;let count=0;
   f.env.DELTA_AUTHORITY.current=async()=>{const x=await current();return ++count===2?{...x,digest:'hmac-sha256:v2:'+'e'.repeat(64)}:x;};
   await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/verification changed/);
+  assert.equal(f.recorded(),0);
+ }finally{f.db.close();}
+});
+
+test('restore archive call limit includes all four inventory lists',async()=>{
+ const f=await restoreHistoryFixture(2);
+ try {
+  const bounded=f.env.DELTA_AUTHORITY.current;
+  f.env.DELTA_AUTHORITY.current=async()=>({...await bounded(),revision:36});
+  await assert.rejects(f.scheduler.verifyFencedRestore({id:f.id}),/exceeds bound/);
   assert.equal(f.recorded(),0);
  }finally{f.db.close();}
 });
