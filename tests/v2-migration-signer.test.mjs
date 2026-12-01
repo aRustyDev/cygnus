@@ -201,12 +201,13 @@ test('workerd retirement witness uses private RPC and retained journals',async()
  const witnessPublic=Buffer.from(await crypto.subtle.exportKey('spki',keys.publicKey)).toString('base64'),witnessPrivate=Buffer.from(await crypto.subtle.exportKey('pkcs8',keys.privateKey)).toString('base64');
  const module=async(path,replacements=[])=>{let content=await loadText(path);for(const [a,b] of replacements)content=content.replace(a,b);return compile(content);};
  const modules=[
-  {type:'ESModule',path:'services/v2-retirement-witness/src/index.js',contents:await module('../services/v2-retirement-witness/src/index.ts',[["'./witness'","'./witness.js'"]])},
+  {type:'ESModule',path:'services/v2-retirement-witness/src/index.js',contents:await module('../services/v2-retirement-witness/src/index.ts',[["'./witness'","'./witness.js'"],["'./quarantine'","'./quarantine.js'"]])},
   {type:'ESModule',path:'services/v2-retirement-witness/src/witness.js',contents:await module('../services/v2-retirement-witness/src/witness.ts',[["'../../ledger-v2/src/migration-signer'","'../../ledger-v2/src/migration-signer.js'"],["'../../shared/migration-inventory-schema'","'../../shared/migration-inventory-schema.js'"]])},
   {type:'ESModule',path:'services/ledger-v2/src/migration-signer.js',contents:await module('../services/ledger-v2/src/migration-signer.ts',[["'./reconcile-source'","'./reconcile-source.js'"],["'../../shared/v2-migration-rpc'","'../../shared/v2-migration-rpc.js'"]])},
   {type:'ESModule',path:'services/ledger-v2/src/reconcile-source.js',contents:await module('../services/ledger-v2/src/reconcile-source.ts',[["'../../shared/migration-inventory-schema'","'../../shared/migration-inventory-schema.js'"]])},
   {type:'ESModule',path:'services/shared/migration-inventory-schema.js',contents:await module('../services/shared/migration-inventory-schema.ts')},
   {type:'ESModule',path:'services/shared/v2-migration-rpc.js',contents:await module('../services/shared/v2-migration-rpc.ts')},
+  {type:'ESModule',path:'services/v2-retirement-witness/src/quarantine.js',contents:await module('../services/v2-retirement-witness/src/quarantine.ts',[["'../../shared/migration-inventory-schema'","'../../shared/migration-inventory-schema.js'"]])},
  ];
  const signerModules=[{type:'ESModule',path:'services/v2-migration-signer/src/index.js',contents:await module('../services/v2-migration-signer/src/index.ts',[["'../../ledger-v2/src/migration-signer'","'../../ledger-v2/src/migration-signer.js'"]])},...modules.slice(2)];
  const directory=await mkdtemp(join(tmpdir(),'cygnus-retirement-rpc-'));let mf;
@@ -214,14 +215,17 @@ test('workerd retirement witness uses private RPC and retained journals',async()
   mf=new Miniflare(convertV4MiniflareOptions({r2Persist:join(directory,'r2'),workers:[
    {name:'source',compatibilityDate:'2026-11-30',modules:true,script:`import {WorkerEntrypoint} from 'cloudflare:workers';export class Source extends WorkerEntrypoint {sourceIdentity(){return this.env.ID;} observe(){return JSON.parse(this.env.OBS);}} export default {fetch(){return new Response(null,{status:404})}};`,bindings:{ID:names.sourceOpsNamespace,OBS:JSON.stringify(observation)}},
    {name:'signer',compatibilityDate:'2026-11-30',modules:signerModules,r2Buckets:{SIGNER_ARCHIVE:'pre'},bindings:{MIGRATION_NAMES:JSON.stringify(names)}},
-   {name:'witness',compatibilityDate:'2026-11-30',modules,r2Buckets:{WITNESS_JOURNAL:'journal'},serviceBindings:{SOURCE:{name:'source',entrypoint:'Source'},PRE_ANCHORS:{name:'signer',entrypoint:'V2SignerAnchorRead'}},bindings:{MIGRATION_NAMES:JSON.stringify(names),SOURCE_LEASE_ID:f.expected.sourceLease.id,SOURCE_LEASE_EPOCH:String(f.expected.sourceLease.epoch),TARGET_LEASE_ID:f.expected.targetLeaseId,TARGET_LEASE_EPOCH:String(f.expected.targetLeaseEpoch),PRE_PUBLIC_KEY:publicKey,WITNESS_PUBLIC_KEY:witnessPublic,WITNESS_PRIVATE_KEY:witnessPrivate,WITNESS_COMMIT_KEY:Buffer.alloc(32,22).toString('base64')}},
-   {name:'client',compatibilityDate:'2026-11-30',modules:true,script:`export default {async fetch(req,env){try{const x=await req.json();return Response.json({ok:true,result:x.method?await env.PRE[x.method](x.input):await env.WITNESS.observe(x)});}catch(e){return Response.json({ok:false,error:String(e)});}}};`,serviceBindings:{WITNESS:{name:'witness',entrypoint:'RetirementWitness'},PRE:{name:'signer',entrypoint:'V2SignerAnchorRead'}}},
+   {name:'witness',compatibilityDate:'2026-11-30',modules,r2Buckets:{WITNESS_JOURNAL:'journal'},serviceBindings:{SOURCE:{name:'source',entrypoint:'Source'},PRE_ANCHORS:{name:'signer',entrypoint:'V2SignerAnchorRead'}},bindings:{MIGRATION_NAMES:JSON.stringify(names),SOURCE_LEASE_ID:f.expected.sourceLease.id,SOURCE_LEASE_EPOCH:String(f.expected.sourceLease.epoch),TARGET_LEASE_ID:f.expected.targetLeaseId,TARGET_LEASE_EPOCH:String(f.expected.targetLeaseEpoch),PRE_PUBLIC_KEY:publicKey,WITNESS_PUBLIC_KEY:witnessPublic,WITNESS_PRIVATE_KEY:witnessPrivate,WITNESS_COMMIT_KEY:Buffer.alloc(32,22).toString('base64'),QUARANTINE_CAPTURE_ENABLED:'true',QUARANTINE_SOURCE_NAMESPACE:names.sourceOpsNamespace,QUARANTINE_PUBLIC_KEY:witnessPublic,QUARANTINE_PRIVATE_KEY:witnessPrivate,QUARANTINE_COMMIT_KEY:Buffer.alloc(32,23).toString('base64'),QUARANTINE_ENCRYPTION_KEY:Buffer.alloc(32,24).toString('base64')}},
+   {name:'client',compatibilityDate:'2026-11-30',modules:true,script:`export default {async fetch(req,env){try{const x=await req.json();return Response.json({ok:true,result:x.quarantine?await env.QUARANTINE.capture(x.quarantine):x.method?await env.PRE[x.method](x.input):await env.WITNESS.observe(x)});}catch(e){return Response.json({ok:false,error:String(e)});}}};`,serviceBindings:{WITNESS:{name:'witness',entrypoint:'RetirementWitness'},QUARANTINE:{name:'witness',entrypoint:'QuarantineWitness'},PRE:{name:'signer',entrypoint:'V2SignerAnchorRead'}}},
   ]}));
   const pre=await mf.getR2Bucket('SIGNER_ARCHIVE','signer');await pre.put('v2-migration-anchors/migration.json',f.anchorArchive.map.get('v2-migration-anchors/migration.json'));
   const client=await mf.getWorker('client'),call=async()=>await (await client.fetch('http://local/',{method:'POST',body:JSON.stringify({retirementId,bundle})})).json();
   const first=await call();assert.equal(first.ok,true,first.error);assert.equal(first.result.quiescenceVerified,false);assert.equal(first.result.importAuthorized,false);
   for(const request of [{method:'readAnchor',input:{migrationId:'other'}},{method:'put',input:{}},{method:'delete',input:{}}]) {const response=await (await client.fetch('http://local/',{method:'POST',body:JSON.stringify(request)})).json();assert.equal(response.ok,false);}
   const journal=await mf.getR2Bucket('WITNESS_JOURNAL','witness');const retained=await journal.get('v2-retirement-witness/migration.json');assert.ok(retained);
+  const quarantined=await (await client.fetch('http://local/',{method:'POST',body:JSON.stringify({quarantine:{retirementId}})})).json();assert.equal(quarantined.ok,true,quarantined.error);assert.equal(quarantined.result.unresolvedAdmissions.length,1);assert.equal(quarantined.result.importAuthorized,false);
+  assert.ok(await journal.get('v1-quarantine-provisional/'+retirementId+'.json'));
+
   assert.deepEqual(await call(),first);await retained.text();
   await pre.delete('v2-migration-anchors/migration.json');assert.equal((await call()).ok,false);
  }finally{if(mf)await mf.dispose();await rm(directory,{recursive:true,force:true});}
@@ -244,4 +248,86 @@ test('source captures reject extra plaintext or generated columns without return
    assert.equal(String(error).includes('private-should-not-escape'),false);
    assert.equal(f.anchorArchive.map.size,0);
  }
+});
+
+test('read-only quarantine capture retains all thirteen admissions and reconciles exact retries',async()=>{
+ const code=compile((await loadText('../services/v2-retirement-witness/src/quarantine.ts')).replace("'../../shared/migration-inventory-schema'","'"+schemaUrl+"'"));
+ const {captureQuarantinedRetirement:capture}=await import(url(code));
+ const f=await fixture(),retirementId='11111111-1111-4111-8111-111111111111';
+ for(let i=0;i<12;i++)f.opStore.db.prepare('INSERT INTO admissions VALUES (?,1,?,0)').run('unresolved-'+String(i).padStart(2,'0'),'old-writer');
+ const ids=[f.config.sourceLease.id,...Array.from({length:12},(_,i)=>'unresolved-'+String(i).padStart(2,'0'))];
+ await f.state.retire({id:retirementId,expectedAdmissionIds:ids,reason:'migration',operator:'operator',requestId:'request',confirm:true});
+ const source=new OperationsRetiredMigration({}, {OPERATIONS:{getByName:()=>f.state,idFromName:()=>({toString:()=> '1'.repeat(64)})}});
+ const keys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+ const config={sourceNamespace:names.sourceOpsNamespace,privateKey:Buffer.from(await crypto.subtle.exportKey('pkcs8',keys.privateKey)).toString('base64'),publicKey:Buffer.from(await crypto.subtle.exportKey('spki',keys.publicKey)).toString('base64'),commitKey:Buffer.alloc(32,51).toString('base64'),encryptionKey:Buffer.alloc(32,52).toString('base64')};
+ const journal=archive(),put=journal.put;
+ journal.put=async(...args)=>{await put(...args);throw Error('lost acknowledgement');};
+ const captured=await capture({retirementId},source,journal,config);
+ assert.deepEqual(captured.unresolvedAdmissions.map(x=>x.id),ids.slice().sort());
+ assert.equal(captured.provisional,true);assert.equal(captured.quiescenceVerified,false);assert.equal(captured.importAuthorized,false);assert.equal(captured.currentSourceVerified,false);assert.equal(captured.activationAuthorized,false);
+ const saved=journal.map.get('v1-quarantine-provisional/'+retirementId+'.json');
+ assert.ok(saved);assert.equal(saved.includes('old-writer'),false);assert.equal(saved.includes('source-migration'),false);
+ const record=JSON.parse(saved);assert.equal(record[7].provisional,true);assert.equal(record[7].importAuthorized,false);
+ const decryptKey=await crypto.subtle.importKey('raw',Buffer.from(config.encryptionKey,'base64'),{name:'AES-GCM'},false,['decrypt']);
+ const plaintext=await crypto.subtle.decrypt({name:'AES-GCM',iv:Buffer.from(record[8],'hex'),additionalData:new TextEncoder().encode(JSON.stringify(record.slice(0,8)))},decryptKey,Buffer.from(record[9],'hex'));
+ const retained=JSON.parse(new TextDecoder().decode(plaintext)),tables=JSON.parse(retained[3].snapshot)[1],retainedAdmissions=tables.find(x=>x[0]==='retirement_admissions')[1];
+ assert.deepEqual(retainedAdmissions.map(x=>x.id),ids.slice().sort());assert.equal(retained[3].retirementArchive.includes('unresolved-00'),true);
+ const verifyKey=await crypto.subtle.importKey('spki',Buffer.from(config.publicKey,'base64'),{name:'ECDSA',namedCurve:'P-256'},false,['verify']);
+ assert.equal(await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},verifyKey,Buffer.from(record[10].slice('ecdsa-p256-sha256:'.length),'hex'),new TextEncoder().encode(JSON.stringify(record.slice(0,10)))),true);
+
+ assert.deepEqual(await capture({retirementId},source,journal,config),captured);
+ const results=await Promise.all([capture({retirementId},source,journal,config),capture({retirementId},source,journal,config)]);
+ assert.deepEqual(results,[captured,captured]);assert.equal(journal.map.size,1);
+ await assert.rejects(capture({retirementId},source,journal,{...config,encryptionKey:Buffer.alloc(32,53).toString('base64')}));
+ await assert.rejects(capture({retirementId},source,journal,{...config,commitKey:config.encryptionKey}));
+ journal.map.set('v1-quarantine-provisional/'+retirementId+'.json',saved.replace(/.$/,' '));await assert.rejects(capture({retirementId},source,journal,config));journal.map.set('v1-quarantine-provisional/'+retirementId+'.json',saved);
+ // A legacy writer that changes retained source evidence cannot turn an old observation into current authority.
+ f.opStore.db.prepare("UPDATE admissions SET completed=1 WHERE id='unresolved-00'").run();
+ await assert.rejects(capture({retirementId},source,journal,config));assert.equal(journal.map.get('v1-quarantine-provisional/'+retirementId+'.json'),saved);
+});
+test('quarantine capture rejects source changes during journal publication',async()=>{
+ const code=compile((await loadText('../services/v2-retirement-witness/src/quarantine.ts')).replace("'../../shared/migration-inventory-schema'","'"+schemaUrl+"'"));
+ const {captureQuarantinedRetirement:capture}=await import(url(code));const f=await fixture(),id='22222222-2222-4222-8222-222222222222';
+ await f.state.retire({id,expectedAdmissionIds:[f.config.sourceLease.id],reason:'migration',operator:'operator',requestId:'request',confirm:true});
+ const source=new OperationsRetiredMigration({}, {OPERATIONS:{getByName:()=>f.state,idFromName:()=>({toString:()=> '1'.repeat(64)})}}),journal=archive(),put=journal.put;
+ const keys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+ const config={sourceNamespace:names.sourceOpsNamespace,privateKey:Buffer.from(await crypto.subtle.exportKey('pkcs8',keys.privateKey)).toString('base64'),publicKey:Buffer.from(await crypto.subtle.exportKey('spki',keys.publicKey)).toString('base64'),commitKey:Buffer.alloc(32,51).toString('base64'),encryptionKey:Buffer.alloc(32,52).toString('base64')};
+ journal.put=async(...args)=>{const result=await put(...args);f.opStore.db.prepare("UPDATE admissions SET completed=1 WHERE id='source-migration'").run();return result;};
+ await assert.rejects(capture({retirementId:id},source,journal,config));assert.equal(journal.map.size,1);
+});
+
+test('workerd quarantine RPC observes a real retired Operations object with thirteen live admissions',async()=>{
+ const {Miniflare,convertV4MiniflareOptions}=await import('miniflare'),{mkdtemp,rm}=await import('node:fs/promises'),{tmpdir}=await import('node:os'),{join}=await import('node:path');
+ const module=async(path,replacements=[])=>{let content=await loadText(path);for(const [a,b] of replacements)content=content.replace(a,b);return compile(content);};
+ const schema={type:'ESModule',path:'services/shared/migration-inventory-schema.js',contents:await module('../services/shared/migration-inventory-schema.ts')};
+ const ops=[{type:'ESModule',path:'services/operations/src/index.js',contents:await module('../services/operations/src/index.ts',[["'../../shared/migration-inventory-schema'","'../../shared/migration-inventory-schema.js'"],["currentBookmark(): Promise<string> { return this.ctx.storage.getCurrentBookmark(); }","currentBookmark(): Promise<string> { return Promise.resolve('test-only-stable-bookmark'); }"]])},schema];
+ const witness=[
+  {type:'ESModule',path:'services/v2-retirement-witness/src/index.js',contents:await module('../services/v2-retirement-witness/src/index.ts',[["'./witness'","'./witness.js'"],["'./quarantine'","'./quarantine.js'"]])},
+  {type:'ESModule',path:'services/v2-retirement-witness/src/quarantine.js',contents:await module('../services/v2-retirement-witness/src/quarantine.ts',[["'../../shared/migration-inventory-schema'","'../../shared/migration-inventory-schema.js'"]])},
+  {type:'ESModule',path:'services/v2-retirement-witness/src/witness.js',contents:await module('../services/v2-retirement-witness/src/witness.ts',[["'../../ledger-v2/src/migration-signer'","'../../ledger-v2/src/migration-signer.js'"],["'../../shared/migration-inventory-schema'","'../../shared/migration-inventory-schema.js'"]])},
+  {type:'ESModule',path:'services/ledger-v2/src/migration-signer.js',contents:await module('../services/ledger-v2/src/migration-signer.ts',[["'./reconcile-source'","'./reconcile-source.js'"],["'../../shared/v2-migration-rpc'","'../../shared/v2-migration-rpc.js'"]])},
+  {type:'ESModule',path:'services/ledger-v2/src/reconcile-source.js',contents:await module('../services/ledger-v2/src/reconcile-source.ts',[["'../../shared/migration-inventory-schema'","'../../shared/migration-inventory-schema.js'"]])},
+  {type:'ESModule',path:'services/shared/v2-migration-rpc.js',contents:await module('../services/shared/v2-migration-rpc.ts')},schema];
+ const keys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+ const keyConfig={QUARANTINE_PUBLIC_KEY:Buffer.from(await crypto.subtle.exportKey('spki',keys.publicKey)).toString('base64'),QUARANTINE_PRIVATE_KEY:Buffer.from(await crypto.subtle.exportKey('pkcs8',keys.privateKey)).toString('base64'),QUARANTINE_COMMIT_KEY:Buffer.alloc(32,31).toString('base64'),QUARANTINE_ENCRYPTION_KEY:Buffer.alloc(32,32).toString('base64'),QUARANTINE_CAPTURE_ENABLED:'true'};
+ const dir=await mkdtemp(join(tmpdir(),'cygnus-quarantine-real-'));let mf;
+ const optionsFor=namespace=>convertV4MiniflareOptions({durableObjectsPersist:join(dir,'do'),r2Persist:join(dir,'r2'),workers:[
+  {name:'source-real',compatibilityDate:'2026-11-30',modules:ops,durableObjects:{OPERATIONS:{className:'OperationsState',useSQLite:true,uniqueKey:'quarantine-test'}},r2Buckets:{OPERATIONS_ARCHIVE:'source-archive'}},
+  {name:'witness-real',compatibilityDate:'2026-11-30',modules:witness,r2Buckets:{WITNESS_JOURNAL:'quarantine'},bindings:{...keyConfig,QUARANTINE_SOURCE_NAMESPACE:namespace},serviceBindings:{SOURCE:{name:'source-real',entrypoint:'OperationsRetiredMigration'}}},
+  {name:'client-real',compatibilityDate:'2026-11-30',modules:true,script:`export default {async fetch(req,env){try{return Response.json({ok:true,result:await env.WITNESS.capture(await req.json())})}catch(e){return Response.json({ok:false,error:String(e)})}}}`,serviceBindings:{WITNESS:{name:'witness-real',entrypoint:'QuarantineWitness'}}}
+ ]});
+ try {
+  mf=new Miniflare(optionsFor('sha256:'+'0'.repeat(64)));
+  let ns=await mf.getDurableObjectNamespace('OPERATIONS','source-real');const id=ns.idFromName('control').toString(),namespace=objectIdentity('operations',id);
+  await mf.setOptions(optionsFor(namespace));ns=await mf.getDurableObjectNamespace('OPERATIONS','source-real');const state=ns.get(ns.idFromName('control'));
+  const ids=Array.from({length:13},(_,i)=>'legacy-'+String(i).padStart(2,'0'));
+  for(const admissionId of ids)await state.begin({id:admissionId,kind:'old-writer'});
+  await state.pause();const retirementId='33333333-3333-4333-8333-333333333333';
+  await state.retire({id:retirementId,expectedAdmissionIds:ids,reason:'migration',operator:'operator',requestId:'request',confirm:true});
+  // Miniflare PITR is unsupported; this fixture replaces only currentBookmark with a constant.
+  assert.equal(await state.currentBookmark(),'test-only-stable-bookmark');
+  const client=await mf.getWorker('client-real'),call=async()=>await(await client.fetch('http://local/',{method:'POST',body:JSON.stringify({retirementId})})).json();
+  const result=await call();assert.equal(result.ok,true,result.error);assert.deepEqual(result.result.unresolvedAdmissions.map(x=>x.id),ids);assert.equal(result.result.importAuthorized,false);
+  assert.deepEqual(await call(),result);const archive=await mf.getR2Bucket('WITNESS_JOURNAL','witness-real');assert.ok(await archive.get('v1-quarantine-provisional/'+retirementId+'.json'));
+ } finally {if(mf)await mf.dispose();await rm(dir,{recursive:true,force:true});}
 });
