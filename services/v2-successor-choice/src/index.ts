@@ -1,0 +1,10 @@
+import {WorkerEntrypoint} from 'cloudflare:workers';
+import {SuccessorChoice,type Lease,type Targets,type ClosureBinding,type RetiredBinding} from './choice';
+import {observeRetiredCheckpoint} from './retired';
+interface Env{ENABLED:string;SOURCE_NAMESPACE:string;SOURCE_CONTROL_ID:string;SOURCE_GENERATION:string;CLOSURE_FENCE_ID:string;CLOSURE_SCOPE:'two-journal-slots'|'control-slot-and-quarantine-seed';RETIRED_SCHEDULER_ID:string;TARGET_IDENTITIES:string;CHOICE_KEY:string;JOURNAL:R2Bucket;CLOSURE:ClosureBinding;RETIRED:RetiredBinding;GENESIS_ARCHIVE:R2Bucket;CONTROL_JOURNAL:R2Bucket;GENESIS_KEY:string;CONTROL_KEY:string;CHECKPOINT_PUBLIC_KEY:string}
+function target(e:Env):Targets{try{return JSON.parse(e.TARGET_IDENTITIES) as Targets;}catch{throw Error('conflict: successor targets unavailable');}}
+function choice(e:Env):SuccessorChoice{if(e.ENABLED!=='true'||!/^[1-9][0-9]*$/.test(e.SOURCE_GENERATION))throw Error('conflict: successor choice disabled');return new SuccessorChoice(e.JOURNAL,e.CLOSURE,e.RETIRED,{sourceNamespace:e.SOURCE_NAMESPACE,sourceControlId:e.SOURCE_CONTROL_ID,sourceGeneration:Number(e.SOURCE_GENERATION),closureFenceId:e.CLOSURE_FENCE_ID,closureScope:e.CLOSURE_SCOPE,retiredSchedulerId:e.RETIRED_SCHEDULER_ID,targets:target(e),key:e.CHOICE_KEY});}
+/** Only a separately controlled migration operator may bind this entrypoint. */
+export class SuccessorChoiceAdmin extends WorkerEntrypoint<Env>{select(x:Lease){return choice(this.env).select(x);}observe(x:Lease){return choice(this.env).observe(x);}}
+export class RetiredCheckpointArchiveProof extends WorkerEntrypoint<Env>{observe(x:Lease){const e=this.env;if(e.ENABLED!=='true'||e.CHOICE_KEY===e.GENESIS_KEY||e.CHOICE_KEY===e.CONTROL_KEY)throw Error('conflict: retired checkpoint proof disabled');return observeRetiredCheckpoint(e.GENESIS_ARCHIVE,e.CONTROL_JOURNAL,{targetNamespace:e.SOURCE_NAMESPACE,controlId:e.SOURCE_CONTROL_ID,schedulerId:e.RETIRED_SCHEDULER_ID,genesisKey:e.GENESIS_KEY,controlKey:e.CONTROL_KEY,checkpointPublicKey:e.CHECKPOINT_PUBLIC_KEY},structuredClone(x));}}
+export default {fetch(){return new Response('Not Found',{status:404});}};
