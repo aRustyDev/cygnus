@@ -3,7 +3,7 @@ import { PitrEvidenceJournal, type PitrCapture } from '../../shared/v2-pitr-evid
 
 type GateState = { generation: number; epoch: number; paused: boolean; outstanding: number; drained: boolean };
 type Lease = { id: string; generation: number; epoch: number; target: string; selected: string; before: string; state: string };
-type Phase = 'preparing' | 'captured' | 'ready' | 'dispatching' | 'claimed' | 'baseline_recorded' | 'undo_recorded' | 'verified' | 'release_frozen';
+type Phase = 'preparing' | 'captured' | 'ready' | 'dispatching' | 'claimed' | 'baseline_recorded' | 'scheduling' | 'undo_recorded' | 'verified' | 'release_frozen';
 type OperationsState = { epoch: number; maintenance: boolean; outstanding: number };
 type OperationsLease = { id: string; epoch: number; revision: number; digest: string; anchorId: string };
 type AuthorityState = { revision: number; digest: string; anchorId: string; restoreAuthorized: false };
@@ -54,8 +54,8 @@ export class RestoreCoordinator extends DurableObject<Env> {
     const row = this.ctx.storage.sql.exec<{ record: string }>('SELECT record FROM v2_restore_ops WHERE id = ?', id).toArray()[0];
     if (!row) return null;
     const value = JSON.parse(row.record) as Restore;
-    const phases = ['preparing','captured','ready','dispatching','claimed','baseline_recorded','undo_recorded','verified','release_frozen'];
-    const needsBaseline = ['baseline_recorded','undo_recorded','verified','release_frozen'].includes(value?.phase);
+    const phases = ['preparing','captured','ready','dispatching','claimed','baseline_recorded','scheduling','undo_recorded','verified','release_frozen'];
+    const needsBaseline = ['baseline_recorded','scheduling','undo_recorded','verified','release_frozen'].includes(value?.phase);
     const needsUndo = ['undo_recorded','verified','release_frozen'].includes(value?.phase);
     if (!value || typeof value !== 'object' || Object.keys(value).sort().join(',') !== 'baseline,before,gateEpoch,gateGeneration,id,operationsAnchorId,operationsDigest,operationsEpoch,operationsRevision,phase,release,restored,rootId,selected,target,undo,undoOf' ||
         !uuid(value.id) || value.id !== id || !uuid(value.rootId) || !/^[0-9a-f]{32}$/.test(value.target) || value.target !== this.env.TARGET_NAMESPACE || !bookmark(value.selected) || !phases.includes(value.phase) ||
@@ -104,6 +104,8 @@ export class RestoreCoordinator extends DurableObject<Env> {
   #independentVerificationPresent(_state:Restore):boolean { return false; }
   // No new PITR can be dispatched until a separately bound verifier exists.
   #independentVerifierAvailable():boolean { return false; }
+  // Legacy nested dispatch cannot fit a safe invocation graph.
+  #legacyNestedDispatchAllowed():boolean { return false; }
   async #held(state: Restore): Promise<void> {
     if (state.before === null || state.gateGeneration === null || state.gateEpoch === null || state.operationsEpoch === null || state.operationsRevision === null || state.operationsDigest === null || state.operationsAnchorId === null) throw new Error('restore fence unavailable');
     const root = this.#read(state.rootId);
@@ -177,8 +179,8 @@ export class RestoreCoordinator extends DurableObject<Env> {
     if(JSON.stringify(this.#active())!==JSON.stringify(state)) throw new Error('restore state changed');
   }
 
-  /** Persist dispatch before calling Scheduler. Never retry a claimed or ambiguous PITR. */
-  async dispatch(input: { id: string }): Promise<{ scheduled: boolean; outcome: 'unknown' }> {
+  /** Arm a single restore in one request. This stage does not call Scheduler PITR. */
+  async stageDispatch(input: {id:string}):Promise<{armed:true;restoreAuthorized:false;activationAuthorized:false}> {
     input=structuredClone(input);
     const state = this.#active();
     if (!input || !uuid(input.id) || !state || state.id !== input.id || state.phase !== 'ready') throw new Error('restore dispatch unavailable');
@@ -196,10 +198,18 @@ export class RestoreCoordinator extends DurableObject<Env> {
     await this.#journal().armDispatch(this.#capture(state));
     await this.#held(state);
     this.#cas(state, { ...state, phase: 'dispatching' });
-    try { await this.env.SCHEDULER.applyRestore({ id: input.id }); } catch { /* abort and transport errors are both ambiguous */ }
-    const after = this.#active();
-    if (!after || after.id !== input.id || !['undo_recorded', 'verified'].includes(after.phase)) throw new Error('restore outcome unknown; gate remains fenced');
-    return { scheduled: true, outcome: 'unknown' };
+    return {armed:true,restoreAuthorized:false,activationAuthorized:false};
+  }
+  /** Legacy monolithic dispatch remains unconditionally closed. */
+  async dispatch(input:{id:string}):Promise<{scheduled:boolean;outcome:'unknown'}> {
+    input=structuredClone(input);const state=this.#active();
+    if(!input||!uuid(input.id)||!state||state.id!==input.id||state.phase!=='ready')throw new Error('restore dispatch unavailable');
+    if(!this.#independentVerifierAvailable()) throw new Error('conflict: independent restore verifier unavailable');
+    if(!this.#legacyNestedDispatchAllowed()) throw new Error('conflict: staged restore dispatch required');
+    await this.stageDispatch(input);
+    try { await this.env.SCHEDULER.applyRestore({id:input.id}); } catch { /* synthetic legacy exercise only */ }
+    const after=this.#active();if(!after||after.id!==input.id||!['undo_recorded','verified'].includes(after.phase)) throw new Error('restore outcome unknown; gate remains fenced');
+    return {scheduled:true,outcome:'unknown'};
   }
 
   // Called only by the private Scheduler recovery binding.
@@ -223,7 +233,9 @@ export class RestoreCoordinator extends DurableObject<Env> {
     await this.#held(state);
     this.#cas(state, { ...state, phase: 'baseline_recorded', baseline: input.bookmark });
   }
+  /** Legacy callback is not evidence of an actual staged PITR call. */
   async recordRestoreUndo(input: { id: string; bookmark: string }): Promise<void> {
+    if(!this.#legacyNestedDispatchAllowed()) throw new Error('conflict: legacy restore undo unavailable');
     input=structuredClone(input);
     const state = this.#active();
     if (!input || !state || state.id !== input.id || state.phase !== 'baseline_recorded' || !bookmark(input.bookmark) || !state.baseline || input.bookmark < state.baseline) throw new Error('restore undo unavailable');
@@ -231,6 +243,22 @@ export class RestoreCoordinator extends DurableObject<Env> {
     await this.#journal().recordUndo(this.#capture(state),state.baseline,input.bookmark);
     await this.#held(state);
     this.#cas(state, { ...state, phase: 'undo_recorded', undo: input.bookmark });
+  }
+  /** Issue a second one-shot permit after the Scheduler marker and baseline are durable. */
+  async consumeScheduling(input:{id:string}):Promise<{bookmark:string;baseline:string}> {
+    input=structuredClone(input);const state=this.#active();
+    if(!input||!state||state.id!==input.id||state.phase!=='baseline_recorded'||!state.baseline) throw new Error('restore scheduling permit unavailable');
+    if(!this.#independentVerifierAvailable()) throw new Error('conflict: independent restore verifier unavailable');
+    await this.#held(state);await this.#journal().consumeScheduling(this.#capture(state),state.baseline);await this.#held(state);
+    this.#cas(state,{...state,phase:'scheduling'});return {bookmark:state.selected,baseline:state.baseline};
+  }
+  /** Accept only an undo response for the exact independently consumed schedule. */
+  async recordScheduledUndo(input:{id:string;bookmark:string}):Promise<void> {
+    input=structuredClone(input);const state=this.#active();
+    if(!input||!state||state.id!==input.id||state.phase!=='scheduling'||!state.baseline||!bookmark(input.bookmark)||input.bookmark<state.baseline) throw new Error('restore scheduled undo unavailable');
+    await this.#held(state);await this.#journal().assertScheduling(this.#capture(state),state.baseline);
+    await this.#journal().recordUndo(this.#capture(state),state.baseline,input.bookmark);await this.#held(state);
+    this.#cas(state,{...state,phase:'undo_recorded',undo:input.bookmark});
   }
   /** Recover the recorded baseline only; no new PITR is dispatched or authorized. */
   async reconcileRestoreBaseline(input:{id:string}):Promise<void> {
@@ -246,8 +274,9 @@ export class RestoreCoordinator extends DurableObject<Env> {
   async reconcileRestoreUndo(input:{id:string}):Promise<void> {
     input=structuredClone(input);
     const state=this.#active();
-    if(!input || !state || state.id!==input.id || state.phase!=='baseline_recorded' || !state.baseline) throw new Error('restore undo reconciliation unavailable');
+    if(!input || !state || state.id!==input.id || !state.baseline || (state.phase!=='scheduling' && !(this.#legacyNestedDispatchAllowed() && state.phase==='baseline_recorded'))) throw new Error('restore undo reconciliation unavailable');
     await this.#held(state);
+    if(state.phase==='scheduling') await this.#journal().assertScheduling(this.#capture(state),state.baseline);
     const evidence=await this.#journal().readUndo(this.#capture(state),state.baseline);
     await this.#held(state);
     this.#cas(state,{...state,phase:'undo_recorded',undo:evidence.undo});
@@ -436,6 +465,7 @@ export class RestoreAdmin extends WorkerEntrypoint<Env> {
   #state() { return this.env.RESTORE.getByName('restore'); }
   prepare(input: { id: string; bookmark: string; target: string }) { return this.#state().prepare(input); }
   dispatch(input: { id: string }) { return this.#state().dispatch(input); }
+  stageDispatch(input:{id:string}) { return this.#state().stageDispatch(input); }
   verify(input: { id: string }) { return this.#state().verify(input); }
   reconcileBaseline(input: {id:string}) { return this.#state().reconcileRestoreBaseline(input); }
   reconcileUndo(input: {id:string}) { return this.#state().reconcileRestoreUndo(input); }
@@ -448,6 +478,8 @@ export class RestoreAdmin extends WorkerEntrypoint<Env> {
 export class SchedulerRestoreControl extends WorkerEntrypoint<Env> {
   #state() { return this.env.RESTORE.getByName('restore'); }
   consumeRestore(input: { id: string }) { return this.#state().consumeRestore(input); }
+  consumeScheduling(input:{id:string}) {return this.#state().consumeScheduling(input);}
+  recordScheduledUndo(input:{id:string;bookmark:string}) {return this.#state().recordScheduledUndo(input);}
   recordRestoreBaseline(input: { id: string; bookmark: string }) { return this.#state().recordRestoreBaseline(input); }
   recordRestoreUndo(input: { id: string; bookmark: string }) { return this.#state().recordRestoreUndo(input); }
   authorizeRestoreVerification(input: { id: string }) { return this.#state().authorizeRestoreVerification(input); }

@@ -21,7 +21,7 @@ const rawCode = (await load('../services/rotation-v2/src/index.ts')).replace("im
   .replace("'../../rotation/src/index'", `'${baseUrl}'`).replace("'../../shared/scheduler-history-receipt'", `'${receiptUrl}'`)
   .replace("'../../shared/scheduler-history-v2'", `'${codecUrl}'`).replace("'../../shared/scheduler-history-target'", `'${targetUrl}'`).replace("'../../shared/scheduler-index-proof'",`'${indexProofUrl}'`).replace("'../../shared/v2-replay-receipt'",`'${replayReceiptUrl}'`);
 // Synthetic legacy execution is test-only; production index mutation stays disabled.
-const code=rawCode.replace('#legacyIndexMutationAllowed() { return false; }','#legacyIndexMutationAllowed() { return true; }').replace('#replayIndexClosureVerified() { return false; }','#replayIndexClosureVerified() { return true; }');
+const code=rawCode.replace('#legacyIndexMutationAllowed() { return false; }','#legacyIndexMutationAllowed() { return true; }').replace('#replayIndexClosureVerified() { return false; }','#replayIndexClosureVerified() { return true; }').replace('#legacyNestedRestoreAllowed() { return false; }','#legacyNestedRestoreAllowed() { return true; }');
 const { RotationSchedulerV2, SchedulerV2ReplacementEvidence, SchedulerV2Issue, SchedulerV2RestoreSource, SchedulerV2IndexObservation } = await import(url(code));
 const { RotationSchedulerV2:ClosedRotationSchedulerV2, SchedulerV2Bootstrap:ClosedBootstrap, SchedulerV2IndexApply } = await import(url(rawCode));
 const restoreValidationCode=(await load('../services/shared/scheduler-restore-validation.ts')).replace("'./scheduler-history-receipt'",`'${receiptUrl}'`).replace("'./scheduler-history-v2'",`'${codecUrl}'`).replace("'./scheduler-history-target'",`'${targetUrl}'`);
@@ -1927,4 +1927,39 @@ test('independent replay guard rejects unexpected schema objects',()=>{
   const db=new DatabaseSync(':memory:'),storage={sql:{exec(query,...args){const stmt=db.prepare(query),rows=stmt.columns().length?stmt.all(...args):(stmt.run(...args),[]);return {toArray:()=>rows};}}};
   try{new ReplayGuard({storage},{});db.exec(ddl);assert.throws(()=>new ReplayGuard({storage},{}),/replay guard unavailable/);}finally{db.close();}
  }
+});
+
+test('staged Scheduler preparation and scheduling use separate calls with one-shot authorization',async()=>{
+ const f=await sqlFixture(),id='11111111-1111-4111-8111-111111111111';let consumed=false,scheduled=0,reported=0;
+ try {
+  f.env.RESTORE_CONTROL={async consumeRestore(){return {bookmark:'a'};},async recordRestoreBaseline(input){assert.equal(input.bookmark,'z');},async consumeScheduling(){if(consumed)throw Error('schedule permit unavailable');consumed=true;return {bookmark:'a',baseline:'z'};},async recordScheduledUndo(input){reported++;assert.equal(input.bookmark,'undo');}};
+  f.storage.onNextSessionRestoreBookmark=async value=>{scheduled++;assert.equal(value,'a');return 'undo';};
+  assert.deepEqual(await f.scheduler.prepareFencedRestore({id}),{prepared:true,activationAuthorized:false});assert.equal(scheduled,0);
+  await assert.rejects(f.scheduler.scheduleFencedRestore({id}),/scheduled or uncertain/);assert.equal(scheduled,1);assert.equal(reported,1);
+  await assert.rejects(f.scheduler.scheduleFencedRestore({id}),/schedule permit unavailable/);assert.equal(scheduled,1);
+ }finally{f.db.close();}
+});
+
+test('uncertain PITR scheduling always aborts and cannot issue another schedule',async()=>{
+ const f=await sqlFixture(),id='11111111-1111-4111-8111-111111111111';let consumed=false,scheduled=0,reported=0;
+ try {
+  f.env.RESTORE_CONTROL={async consumeRestore(){return {bookmark:'a'};},async recordRestoreBaseline(){},async consumeScheduling(){if(consumed)throw Error('schedule permit unavailable');consumed=true;return {bookmark:'a',baseline:'z'};},async recordScheduledUndo(){reported++;}};
+  f.storage.onNextSessionRestoreBookmark=async()=>{scheduled++;throw Error('unknown provider result');};
+  await f.scheduler.prepareFencedRestore({id});await assert.rejects(f.scheduler.scheduleFencedRestore({id}),/scheduled or uncertain/);
+  assert.equal(scheduled,1);assert.equal(reported,0);await assert.rejects(f.scheduler.scheduleFencedRestore({id}),/schedule permit unavailable/);assert.equal(scheduled,1);
+ }finally{f.db.close();}
+});
+
+test('staged PITR consumes but does not dispatch if its prepared marker or bookmark changed',async()=>{
+ const f=await sqlFixture(),id='11111111-1111-4111-8111-111111111111';let consumed=false,scheduled=0;
+ try {
+  f.env.RESTORE_CONTROL={async consumeRestore(){return {bookmark:'a'};},async recordRestoreBaseline(){},async consumeScheduling(){consumed=true;return {bookmark:'a',baseline:'z'};}};
+  f.storage.onNextSessionRestoreBookmark=async()=>{scheduled++;return 'undo';};await f.scheduler.prepareFencedRestore({id});
+  f.db.prepare('DELETE FROM cygnus_v2_restore_markers WHERE id=?').run(id);
+  await assert.rejects(f.scheduler.scheduleFencedRestore({id}),/prestate changed/);assert.equal(consumed,true);assert.equal(scheduled,0);
+ }finally{f.db.close();}
+});
+
+test('real Scheduler closes the old nested PITR entrypoint',async()=>{
+ const f=await sqlFixture();try{const closed=new ClosedRotationSchedulerV2(f.scheduler.ctx,f.env);await assert.rejects(closed.applyFencedRestore({id:'11111111-1111-4111-8111-111111111111'}),/staged restore dispatch required/);}finally{f.db.close();}
 });

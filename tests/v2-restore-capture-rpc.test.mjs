@@ -31,7 +31,11 @@ test('actual coordinator exposes only journal-verified capture under held restor
   await call('GATE','setBad',{bad:true});assert.equal((await call('ADMIN','reconcileBaseline',{id})).status,409);await call('GATE','setBad',{bad:false});
   assert.equal((await call('ADMIN','reconcileBaseline',{id})).status,200);assert.equal((await call('ADMIN','status',{id})).body.value.phase,'baseline_recorded');
   assert.equal((await call('ADMIN','reconcileBaseline',{id})).status,409);
-  await evidence.recordUndo(capture,'0011','0012');assert.equal((await call('ADMIN','reconcileUndo',{id})).status,200);
+  // Seed an authenticated scheduled state: the real verifier gate stays hard closed.
+  await evidence.consumeScheduling(capture,'0011');
+  await sql.exec('UPDATE v2_restore_ops SET record=? WHERE id=?',JSON.stringify({...state,phase:'scheduling',baseline:'0011'}),id);
+  await mf.unsafeEvictDurableObject('restore','RestoreCoordinator',{name:'restore'});
+  await evidence.recordUndo(capture,'0011','0012');{const attempt=await call('ADMIN','reconcileUndo',{id});assert.equal(attempt.status,200,JSON.stringify(attempt.body));}
   const result=await call('CAPTURE','capture',{id});assert.equal(result.status,200,JSON.stringify(result.body));
   assert.deepEqual(result.body.value,{...capture,baseline:'0011',undo:'0012',undoOf:null,schedulerObjectId:schedulerId,verifierPublicKey:publicKey,restoreAuthorized:false,activationAuthorized:false});
   const fields=['cygnus.restore-verifier.business-diagnostic.v1',result.body.value,'hmac-sha256:v2:'+'e'.repeat(64),{revision:6,digest:'hmac-sha256:v2:'+'f'.repeat(64),anchorId:'anchor-1',restoreAuthorized:false}];

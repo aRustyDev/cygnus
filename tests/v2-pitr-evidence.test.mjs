@@ -47,3 +47,14 @@ test('concurrent conflicting evidence cannot replace the first create-only recor
  const f=fixture();const results=await Promise.allSettled([f.journal.recordCapture(input),f.journal.recordCapture({...input,before:'0002-other'})]);
  assert.equal(results.filter(x=>x.status==='fulfilled').length,1);assert.equal(f.creates,1);
 });
+
+test('scheduling permit is independently consumed exactly once and uncertain writes remain fenced',async()=>{
+ for(const lost of [false,true]){
+  const f=fixture(),j=f.journal;await j.recordCapture(input);await j.armDispatch(input);await j.consumePermit(input);await j.recordDispatch(input,'0003-baseline');
+  if(lost)f.lose();
+  const attempts=await Promise.allSettled([j.consumeScheduling(input,'0003-baseline'),j.consumeScheduling(input,'0003-baseline')]);
+  assert.equal(attempts.filter(x=>x.status==='fulfilled').length,lost?0:1);
+  await j.assertScheduling(input,'0003-baseline');await assert.rejects(new PitrEvidenceJournal(f.archive,key).consumeScheduling(input,'0003-baseline'),/unavailable/);
+  await assert.rejects(j.consumeScheduling(input,'0004-different'),/unavailable/);
+ }
+});

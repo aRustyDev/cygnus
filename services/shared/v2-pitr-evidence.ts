@@ -8,7 +8,7 @@ export interface PitrEvidenceArchive {
   put(key:string,body:string,options:{onlyIf:Headers}):Promise<unknown|null>;
 }
 export type PitrCapture = {rootId:string;operationId:string;target:string;gateGeneration:number;gateEpoch:number;selected:string;before:string;operationsEpoch:number;operationsRevision:number;operationsDigest:string;operationsAnchorId:string};
-type Phase='capture'|'armed'|'consumed'|'dispatch'|'undo';
+type Phase='capture'|'armed'|'consumed'|'dispatch'|'scheduling'|'undo';
 type RecordValue = {capture:PitrCapture;phase:Phase;baseline:string|null;undo:string|null};
 const encoder=new TextEncoder();
 const uuid=(s:unknown):s is string=>typeof s==='string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(s);
@@ -25,7 +25,7 @@ function fields(value:RecordValue):unknown[] {
 }
 function record(c:PitrCapture,phase:Phase,baseline:string|null,undo:string|null):RecordValue {
   if((phase==='capture' || phase==='armed' || phase==='consumed') && (baseline!==null || undo!==null)) fail();
-  if(phase==='dispatch' && (!bookmark(baseline) || baseline<=c.before || undo!==null)) fail();
+  if((phase==='dispatch' || phase==='scheduling') && (!bookmark(baseline) || baseline<=c.before || undo!==null)) fail();
   if(phase==='undo' && (!bookmark(baseline) || baseline<=c.before || !bookmark(undo) || undo<baseline)) fail();
   return {capture:c,phase,baseline,undo};
 }
@@ -103,6 +103,18 @@ export class PitrEvidenceJournal {
   async recordDispatch(input:PitrCapture,baseline:string):Promise<{dispatchAuthorized:false}> {
     const c=capture(input), prior=record(c,'capture',null,null), next=record(c,'dispatch',baseline,null);
     if(!await this.#exact(prior) || !await this.#exact(record(c,'armed',null,null)) || !await this.#exact(record(c,'consumed',null,null))) fail();await this.#put(next);return {dispatchAuthorized:false};
+  }
+  /** A scheduling permit is returned only on the first confirmed create. */
+  async consumeScheduling(input:PitrCapture,baseline:string):Promise<void> {
+    const c=capture(input),pending=record(c,'scheduling',baseline,null);
+    if(!await this.#exact(record(c,'capture',null,null)) || !await this.#exact(record(c,'armed',null,null)) || !await this.#exact(record(c,'consumed',null,null)) || !await this.#exact(record(c,'dispatch',baseline,null)) || await this.#exact(pending)) fail();
+    const body=await this.#body(pending);let result:unknown;
+    try{result=await this.archive.put(this.#path(c,'scheduling'),body,{onlyIf:new Headers({'If-None-Match':'*'})});}catch{return fail();}
+    if(!result || !await this.#exact(pending)) fail();
+  }
+  /** Exact retained scheduling evidence; never grants another permit. */
+  async assertScheduling(input:PitrCapture,baseline:string):Promise<void> {
+    const c=capture(input);if(!await this.#exact(record(c,'capture',null,null)) || !await this.#exact(record(c,'armed',null,null)) || !await this.#exact(record(c,'consumed',null,null)) || !await this.#exact(record(c,'dispatch',baseline,null)) || !await this.#exact(record(c,'scheduling',baseline,null))) fail();
   }
   /** Records the supplied provider response; this primitive cannot authenticate its origin. */
   async recordUndo(input:PitrCapture,baseline:string,undo:string):Promise<{dispatchAuthorized:false;activationAuthorized:false}> {

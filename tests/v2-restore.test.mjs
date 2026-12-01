@@ -12,7 +12,8 @@ const rawSource = (await readFile(new URL('../services/v2-restore/src/index.ts',
 // Test the proposed release freeze without exposing its # method via RPC.
 const source = rawSource.replace('  async #freezeRelease(', '  async freezeRelease(')
   .replace('#independentVerificationPresent(_state:Restore):boolean { return false; }','#independentVerificationPresent(_state:Restore):boolean { return true; }')
-  .replace('#independentVerifierAvailable():boolean { return false; }','#independentVerifierAvailable():boolean { return true; }');
+  .replace('#independentVerifierAvailable():boolean { return false; }','#independentVerifierAvailable():boolean { return true; }')
+  .replace('#legacyNestedDispatchAllowed():boolean { return false; }','#legacyNestedDispatchAllowed():boolean { return true; }');
 const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
 const { RestoreCoordinator, RestoreAdmin, SchedulerRestoreControl } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 const rawJs = ts.transpileModule(rawSource, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -42,8 +43,8 @@ function fixture({real=false}={}) {
   let gate = { generation: 1, epoch: 1, paused: false, outstanding: 0, drained: false }, lease = null, mark = 10, calls = 0, pitrCalls = 0, claim = null;
   let ops = { epoch: 1, maintenance: true, outstanding: 0 }, opsLease = null, replaySession=null;
   let authority = { revision: 6, digest: 'sha256:' + 'd'.repeat(64), anchorId: 'anchor-1', restoreAuthorized: false };
-  const evidence=new Map();let lostUndo=false,lostArm=false,lostConsume=false,lostBaseline=false;
-  const archive={async get(key){const body=evidence.get(key);return body===undefined?null:{size:Buffer.byteLength(body),async text(){return body;}};},async put(key,body){if(evidence.has(key))return null;evidence.set(key,body);if((lostUndo&&key.endsWith('/undo.json'))||(lostArm&&key.endsWith('/armed.json'))||(lostConsume&&key.endsWith('/consumed.json'))||(lostBaseline&&key.endsWith('/dispatch.json'))){lostUndo=false;lostArm=false;lostConsume=false;lostBaseline=false;throw Error('lost evidence acknowledgment');}return {};}};
+  const evidence=new Map();let lostUndo=false,lostArm=false,lostConsume=false,lostBaseline=false,lostSchedule=false;
+  const archive={async get(key){const body=evidence.get(key);return body===undefined?null:{size:Buffer.byteLength(body),async text(){return body;}};},async put(key,body){if(evidence.has(key))return null;evidence.set(key,body);if((lostUndo&&key.endsWith('/undo.json'))||(lostArm&&key.endsWith('/armed.json'))||(lostConsume&&key.endsWith('/consumed.json'))||(lostBaseline&&key.endsWith('/dispatch.json'))||(lostSchedule&&key.endsWith('/scheduling.json'))){lostUndo=false;lostArm=false;lostConsume=false;lostBaseline=false;lostSchedule=false;throw Error('lost evidence acknowledgment');}return {};}};
   const env = { REPLAY_SESSION:{async open(input){if(replaySession)throw Error('replay session unavailable');replaySession={...input,phase:'open'};},async check(input){if(!replaySession||replaySession.rootId!==input.rootId||replaySession.operationId!==input.operationId||replaySession.phase!=='open')throw Error('replay session unavailable');},async advance(input){if(!replaySession||replaySession.rootId!==input.rootId||replaySession.operationId!==input.operationId||replaySession.phase!=='open')throw Error('replay session unavailable');replaySession={...replaySession,operationId:input.nextOperationId};},async freeze(input){if(!replaySession||replaySession.rootId!==input.rootId||replaySession.operationId!==input.operationId||replaySession.phase!=='open')throw Error('replay session unavailable');replaySession={...replaySession,phase:'frozen'};}}, TARGET_NAMESPACE: target, EXPECTED_SCHEDULER_OBJECT_ID:'a'.repeat(64), PITR_EVIDENCE:archive,PITR_EVIDENCE_KEY:Buffer.alloc(32,55).toString('base64'),
     GATE_ADMIN: { async pause() { if (!gate.paused) gate = { ...gate, paused: true, epoch: gate.epoch + 1, drained: gate.outstanding === 0 }; return { ...gate }; }, async status() { return { ...gate }; } },
     GATE_RESTORE: { async acquire(input) { if (!gate.drained) throw new Error('gate not drained'); if (lease && JSON.stringify(lease) !== JSON.stringify({ ...input, generation: gate.generation, epoch: gate.epoch, state: 'held' })) throw new Error('lease differs'); lease = { ...input, generation: gate.generation, epoch: gate.epoch, state: 'held' }; return { ...gate }; }, async lease({ id }) { return lease?.id === id ? { ...lease } : null; },
@@ -59,7 +60,7 @@ function fixture({real=false}={}) {
       pitrCalls++; mark++; await state.recordRestoreUndo({ id, bookmark: String(mark).padStart(4, '0') }); mark++; throw new Error('scheduled abort');
     }, async verifyRestore({ id }) { await state.authorizeRestoreVerification({ id }); await state.recordRestoreVerified({ id, bookmark: String(mark).padStart(4, '0') }); } } };
   const state = new (real ? rawExports.RestoreCoordinator : SyntheticVerifiedCoordinator)({ storage }, env);
-  return { db, storage, env, state, evidence,loseBaseline:()=>{lostBaseline=true;},loseUndo:()=>{lostUndo=true;},loseArm:()=>{lostArm=true;},loseConsume:()=>{lostConsume=true;},calls: () => calls, pitrCalls: () => pitrCalls, gate: () => gate, setGate: value => { gate = value; }, lease: () => lease,
+  return { db, storage, env, state, evidence,loseSchedule:()=>{lostSchedule=true;},loseBaseline:()=>{lostBaseline=true;},loseUndo:()=>{lostUndo=true;},loseArm:()=>{lostArm=true;},loseConsume:()=>{lostConsume=true;},calls: () => calls, pitrCalls: () => pitrCalls, gate: () => gate, setGate: value => { gate = value; }, lease: () => lease,
     setOps: value => { ops = value; }, setAuthority: value => { authority = value; }, claim: () => claim };
 }
 
@@ -134,7 +135,7 @@ test('pre-upgrade verified and release-frozen rows cannot authorize undo or evid
  }finally{f.db.close();}
 });
 
-test('legacy dispatched undo can reconcile exact journal evidence without another Scheduler call',async()=>{
+test('legacy undo evidence remains preserved and cannot advance the real coordinator',async()=>{
  const f=fixture();
  try {
   await f.state.prepare({id,target,bookmark:'0001'});await f.state.dispatch({id});await f.state.verify({id});
@@ -142,8 +143,9 @@ test('legacy dispatched undo can reconcile exact journal evidence without anothe
   await assert.rejects(f.state.dispatch({id:undoId}),/outcome unknown/);
   assert.equal(f.state.status({id:undoId}).phase,'baseline_recorded');
   const state=new rawExports.RestoreCoordinator({storage:f.storage},f.env);
-  await state.reconcileRestoreUndo({id:undoId});
-  assert.equal(state.status({id:undoId}).phase,'undo_recorded');
+  await assert.rejects(state.reconcileRestoreUndo({id:undoId}),/restore undo reconciliation unavailable/);
+  assert.equal(state.status({id:undoId}).phase,'baseline_recorded');
+  assert.ok(f.evidence.has(`v2-pitr-evidence/${undoId}/undo.json`));
   await assert.rejects(state.recordRestoreVerified({id:undoId,bookmark:'0020'}),/independent restore verification receipt required/);
   assert.equal(f.calls(),2);assert.equal(f.lease().state,'held');
  }finally{f.db.close();}
@@ -507,7 +509,7 @@ test('lost baseline acknowledgement reconciles authenticated evidence without re
   assert.equal(real.status({id}).phase,'baseline_recorded');
   assert.equal(JSON.parse(f.db.prepare('SELECT record FROM v2_restore_ops WHERE id=?').get(id).record).baseline,'0011');
   await assert.rejects(real.reconcileRestoreBaseline({id}),/baseline reconciliation unavailable/);
-  await assert.rejects(real.reconcileRestoreUndo({id}),/PITR evidence unavailable/);
+  await assert.rejects(real.reconcileRestoreUndo({id}),/restore undo reconciliation unavailable/);
   await assert.rejects(real.dispatch({id}),/dispatch unavailable/);
   assert.equal(f.calls(),1);assert.equal(f.lease().state,'held');
  }finally{f.db.close();}
@@ -542,7 +544,7 @@ test('baseline reconciliation racing an in-flight callback never reissues PITR',
   await real.reconcileRestoreBaseline({id});
   release();await assert.rejects(original,/outcome unknown/);
   assert.equal(real.status({id}).phase,'baseline_recorded');
-  await assert.rejects(real.reconcileRestoreUndo({id}),/PITR evidence unavailable/);
+  await assert.rejects(real.reconcileRestoreUndo({id}),/restore undo reconciliation unavailable/);
   await assert.rejects(real.dispatch({id}),/dispatch unavailable/);
   assert.equal(f.calls(),1);assert.equal(f.pitrCalls(),0);assert.equal(f.lease().state,'held');
  }finally{release?.();f.db.close();}
@@ -560,5 +562,88 @@ test('replay-only coordinator capture binds exact held lease and independent jou
   const prior=f.gate();f.setGate({...prior,epoch:prior.epoch+1});await assert.rejects(real.replayCapture({id}),/fence changed/);f.setGate(prior);
   const key=`v2-pitr-evidence/${id}/undo.json`,body=f.evidence.get(key);f.evidence.set(key,'tampered');await assert.rejects(real.replayCapture({id}),/PITR evidence unavailable/);f.evidence.set(key,body);
   assert.equal(real.status({id}).phase,'undo_recorded');assert.equal(real.status({id}).activationAuthorized,false);
+ }finally{f.db.close();}
+});
+
+test('staged PITR arm, marker baseline and scheduling consume distinct durable transitions',async()=>{
+ const f=fixture();
+ try {
+  await f.state.prepare({id,target,bookmark:'0001'});assert.deepEqual(await f.state.stageDispatch({id}),{armed:true,restoreAuthorized:false,activationAuthorized:false});
+  assert.equal(f.calls(),0);assert.equal(f.state.status({id}).phase,'dispatching');
+  assert.deepEqual(await f.state.consumeRestore({id}),{bookmark:'0001'});await f.state.recordRestoreBaseline({id,bookmark:'0011'});
+  assert.deepEqual(await f.state.consumeScheduling({id}),{bookmark:'0001',baseline:'0011'});assert.equal(f.state.status({id}).phase,'scheduling');
+  await assert.rejects(f.state.consumeScheduling({id}),/unavailable/);await f.state.recordScheduledUndo({id,bookmark:'0012'});
+  assert.equal(f.state.status({id}).phase,'undo_recorded');assert.equal(f.calls(),0);assert.equal(f.lease().state,'held');
+ }finally{f.db.close();}
+});
+
+test('a rolled-back coordinator cannot reissue the one-shot scheduling permit',async()=>{
+ const f=fixture();
+ try {
+  await f.state.prepare({id,target,bookmark:'0001'});await f.state.stageDispatch({id});await f.state.consumeRestore({id});await f.state.recordRestoreBaseline({id,bookmark:'0011'});
+  const baseline=f.db.prepare('SELECT record FROM v2_restore_ops WHERE id=?').get(id).record;await f.state.consumeScheduling({id});
+  f.db.prepare('UPDATE v2_restore_ops SET record=? WHERE id=?').run(baseline,id);
+  await assert.rejects(f.state.consumeScheduling({id}),/PITR evidence unavailable/);assert.equal(f.calls(),0);assert.equal(f.lease().state,'held');
+ }finally{f.db.close();}
+});
+
+test('lost scheduling acknowledgement cannot authorize a retry or infer a stopped call',async()=>{
+ const f=fixture();
+ try {
+  await f.state.prepare({id,target,bookmark:'0001'});await f.state.stageDispatch({id});await f.state.consumeRestore({id});await f.state.recordRestoreBaseline({id,bookmark:'0011'});
+  f.loseSchedule();await assert.rejects(f.state.consumeScheduling({id}),/PITR evidence unavailable/);
+  assert.equal(f.state.status({id}).phase,'baseline_recorded');
+  await assert.rejects(f.state.consumeScheduling({id}),/PITR evidence unavailable/);
+  await assert.rejects(f.state.reconcileRestoreUndo({id}),/PITR evidence unavailable/);
+  assert.equal(f.calls(),0);assert.equal(f.lease().state,'held');
+ }finally{f.db.close();}
+});
+
+test('real coordinator and legacy dispatch remain closed when staged activation is unavailable',async()=>{
+ const f=fixture();
+ try {
+  await f.state.prepare({id,target,bookmark:'0001'});const real=new rawExports.RestoreCoordinator({storage:f.storage},f.env);
+  await assert.rejects(real.stageDispatch({id}),/independent restore verifier unavailable/);
+  await assert.rejects(real.dispatch({id}),/independent restore verifier unavailable/);
+  assert.equal(real.status({id}).phase,'ready');assert.equal(f.calls(),0);
+ }finally{f.db.close();}
+});
+
+test('staged scheduled undo acknowledgement is reconciled only from the exact scheduling journal',async()=>{
+ const f=fixture();
+ try {
+  await f.state.prepare({id,target,bookmark:'0001'});await f.state.stageDispatch({id});await f.state.consumeRestore({id});await f.state.recordRestoreBaseline({id,bookmark:'0011'});await f.state.consumeScheduling({id});
+  f.loseUndo();await assert.rejects(f.state.recordScheduledUndo({id,bookmark:'0012'}),/PITR evidence unavailable/);assert.equal(f.state.status({id}).phase,'scheduling');
+  const scheduleKey=`v2-pitr-evidence/${id}/scheduling.json`,saved=f.evidence.get(scheduleKey);f.evidence.delete(scheduleKey);
+  await assert.rejects(f.state.reconcileRestoreUndo({id}),/PITR evidence unavailable/);assert.equal(f.state.status({id}).phase,'scheduling');f.evidence.set(scheduleKey,saved);
+  const restarted=new rawExports.RestoreCoordinator({storage:f.storage},f.env);await restarted.reconcileRestoreUndo({id});
+  assert.equal(restarted.status({id}).phase,'undo_recorded');await assert.rejects(restarted.consumeScheduling({id}),/unavailable/);assert.equal(f.lease().state,'held');
+ }finally{f.db.close();}
+});
+
+test('pre-schedule legacy undo callbacks and old undo records cannot advance staged PITR',async()=>{
+ const f=fixture();
+ try {
+  await f.state.prepare({id,target,bookmark:'0001'});await f.state.stageDispatch({id});await f.state.consumeRestore({id});await f.state.recordRestoreBaseline({id,bookmark:'0011'});
+  const real=new rawExports.RestoreCoordinator({storage:f.storage},f.env),control=new rawExports.SchedulerRestoreControl({}, {RESTORE:{getByName(){return real;}}});
+  await assert.rejects(control.recordRestoreUndo({id,bookmark:'0012'}),/legacy restore undo unavailable/);
+  assert.equal(f.evidence.has(`v2-pitr-evidence/${id}/undo.json`),false);
+  const {PitrEvidenceJournal}=await import(evidenceUrl),j=new PitrEvidenceJournal(f.env.PITR_EVIDENCE,f.env.PITR_EVIDENCE_KEY);
+  const state=JSON.parse(f.db.prepare('SELECT record FROM v2_restore_ops WHERE id=?').get(id).record);
+  const capture={rootId:state.rootId,operationId:state.id,target:state.target,gateGeneration:state.gateGeneration,gateEpoch:state.gateEpoch,selected:state.selected,before:state.before,operationsEpoch:state.operationsEpoch,operationsRevision:state.operationsRevision,operationsDigest:state.operationsDigest,operationsAnchorId:state.operationsAnchorId};
+  await j.recordUndo(capture,'0011','0012'); // Authenticated legacy-shaped record, with no scheduling permit or PITR call.
+  await assert.rejects(real.reconcileRestoreUndo({id}),/restore undo reconciliation unavailable/);
+  assert.equal(real.status({id}).phase,'baseline_recorded');assert.equal(f.calls(),0);assert.equal(f.pitrCalls(),0);assert.equal(f.lease().state,'held');
+ }finally{f.db.close();}
+});
+
+test('a retained legacy undo record cannot reconcile a staged baseline without scheduling',async()=>{
+ const f=fixture();
+ try {
+  await f.state.prepare({id,target,bookmark:'0001'});await f.state.stageDispatch({id});await f.state.consumeRestore({id});await f.state.recordRestoreBaseline({id,bookmark:'0011'});
+  const real=new rawExports.RestoreCoordinator({storage:f.storage},f.env),{PitrEvidenceJournal}=await import(evidenceUrl),j=new PitrEvidenceJournal(f.env.PITR_EVIDENCE,f.env.PITR_EVIDENCE_KEY),state=JSON.parse(f.db.prepare('SELECT record FROM v2_restore_ops WHERE id=?').get(id).record);
+  const capture={rootId:state.rootId,operationId:state.id,target:state.target,gateGeneration:state.gateGeneration,gateEpoch:state.gateEpoch,selected:state.selected,before:state.before,operationsEpoch:state.operationsEpoch,operationsRevision:state.operationsRevision,operationsDigest:state.operationsDigest,operationsAnchorId:state.operationsAnchorId};
+  await j.recordUndo(capture,'0011','0012');await assert.rejects(real.reconcileRestoreUndo({id}),/restore undo reconciliation unavailable/);
+  assert.equal(real.status({id}).phase,'baseline_recorded');assert.equal(f.pitrCalls(),0);assert.equal(f.lease().state,'held');
  }finally{f.db.close();}
 });
