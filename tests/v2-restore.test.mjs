@@ -10,14 +10,32 @@ const evidenceUrl = `data:text/javascript;base64,${Buffer.from(evidenceSource).t
 const rawSource = (await readFile(new URL('../services/v2-restore/src/index.ts', import.meta.url), 'utf8'))
   .replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.RestoreTestBase, WorkerEntrypoint = globalThis.RestoreTestBase;').replace("'../../shared/v2-pitr-evidence'", JSON.stringify(evidenceUrl));
 // Test the proposed release freeze without exposing its # method via RPC.
-const source = rawSource.replace('  async #freezeRelease(', '  async freezeRelease(');
+const source = rawSource.replace('  async #freezeRelease(', '  async freezeRelease(')
+  .replace('#independentVerificationPresent(_state:Restore):boolean { return false; }','#independentVerificationPresent(_state:Restore):boolean { return true; }')
+  .replace('#independentVerifierAvailable():boolean { return false; }','#independentVerifierAvailable():boolean { return true; }');
 const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
 const { RestoreCoordinator, RestoreAdmin, SchedulerRestoreControl } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 const rawJs = ts.transpileModule(rawSource, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
 const rawExports = await import(`data:text/javascript;base64,${Buffer.from(rawJs).toString('base64')}`);
 const id = '11111111-1111-4111-8111-111111111111', undoId = '22222222-2222-4222-8222-222222222222', target = 'a'.repeat(32);
 
-function fixture() {
+// Test-only stand-in for a future independently authenticated verifier. It is
+// deliberately not exported from product code or used by the denial tests.
+class SyntheticVerifiedCoordinator extends RestoreCoordinator {
+  async recordRestoreVerified(input) {
+    await this.authorizeRestoreVerification(input);
+    const sql=this.ctx.storage.sql;
+    this.ctx.storage.transactionSync(()=>{
+      const row=sql.exec('SELECT record FROM v2_restore_ops WHERE id=?',input.id).toArray()[0];
+      if(!row)throw Error('fixture missing restore');const state=JSON.parse(row.record);
+      if(state.phase==='verified'){if(state.restored!==input.bookmark)throw Error('fixture differs');return;}
+      if(state.phase!=='undo_recorded' || input.bookmark===state.before)throw Error('fixture unavailable');
+      sql.exec('UPDATE v2_restore_ops SET record=? WHERE id=?',JSON.stringify({...state,phase:'verified',restored:input.bookmark}),input.id);
+    });
+  }
+}
+
+function fixture({real=false}={}) {
   const db = new DatabaseSync(':memory:');
   const storage = { sql: { exec(query, ...params) { const statement = db.prepare(query), rows = statement.columns().length ? statement.all(...params) : (statement.run(...params), []); return { toArray: () => rows }; } },
     transactionSync(fn) { db.exec('BEGIN'); try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; } } };
@@ -40,12 +58,98 @@ function fixture() {
       calls++; await state.consumeRestore({ id }); mark++; await state.recordRestoreBaseline({ id, bookmark: String(mark).padStart(4, '0') });
       mark++; await state.recordRestoreUndo({ id, bookmark: String(mark).padStart(4, '0') }); mark++; throw new Error('scheduled abort');
     }, async verifyRestore({ id }) { await state.authorizeRestoreVerification({ id }); await state.recordRestoreVerified({ id, bookmark: String(mark).padStart(4, '0') }); } } };
-  const state = new RestoreCoordinator({ storage }, env);
+  const state = new (real ? rawExports.RestoreCoordinator : SyntheticVerifiedCoordinator)({ storage }, env);
   return { db, storage, env, state, evidence,loseUndo:()=>{lostUndo=true;},loseArm:()=>{lostArm=true;},loseConsume:()=>{lostConsume=true;},calls: () => calls, gate: () => gate, setGate: value => { gate = value; }, lease: () => lease,
     setOps: value => { ops = value; }, setAuthority: value => { authority = value; }, claim: () => claim };
 }
 
-test('restore and exact undo keep a durable gate lease and never authorize activation', async () => {
+test('real coordinator refuses preparation before pausing either service',async()=>{
+ const f=fixture({real:true});let gatePauses=0,opsPauses=0;
+ f.env.GATE_ADMIN.pause=async()=>{gatePauses++;throw Error('unexpected gate pause');};
+ f.env.OPERATIONS_CONTROL.pause=async()=>{opsPauses++;throw Error('unexpected Operations pause');};
+ try {
+  await assert.rejects(f.state.prepare({id,target,bookmark:'0001'}),/independent restore verifier unavailable/);
+  assert.equal(gatePauses,0);assert.equal(opsPauses,0);assert.equal(f.state.status({id}),null);
+  assert.equal(f.calls(),0);assert.equal(f.gate().paused,false);
+  const legacy={id,rootId:id,target,selected:'0001',phase:'preparing',before:null,gateGeneration:null,gateEpoch:null,operationsEpoch:null,operationsRevision:null,operationsDigest:null,operationsAnchorId:null,baseline:null,undo:null,restored:null,undoOf:null,release:null};
+  f.db.prepare('INSERT INTO v2_restore_ops VALUES (?,?)').run(id,JSON.stringify(legacy));
+  f.db.prepare('INSERT INTO v2_restore_active VALUES (1,?)').run(id);
+  await assert.rejects(f.state.prepare({id,target,bookmark:'0001'}),/independent restore verifier unavailable/);
+  assert.equal(gatePauses,0);assert.equal(opsPauses,0);assert.equal(f.state.status({id}).phase,'preparing');
+ } finally {f.db.close();}
+});
+
+test('legacy captured preparation cannot acquire new restore leases',async()=>{
+ const f=fixture();
+ try {
+  await f.state.prepare({id,target,bookmark:'0001'});
+  const row=JSON.parse(f.db.prepare('SELECT record FROM v2_restore_ops WHERE id=?').get(id).record);
+  f.db.prepare('UPDATE v2_restore_ops SET record=? WHERE id=?').run(JSON.stringify({...row,phase:'captured'}),id);
+  let opsAcquires=0,gateAcquires=0;
+  f.env.OPERATIONS_CONTROL.acquireRestore=async()=>{opsAcquires++;throw Error('unexpected Operations lease');};
+  f.env.GATE_RESTORE.acquire=async()=>{gateAcquires++;throw Error('unexpected gate lease');};
+  const state=new rawExports.RestoreCoordinator({storage:f.storage},f.env);
+  await assert.rejects(state.prepare({id,target,bookmark:'0001'}),/independent restore verifier unavailable/);
+  assert.equal(opsAcquires,0);assert.equal(gateAcquires,0);assert.equal(state.status({id}).phase,'captured');
+ }finally{f.db.close();}
+});
+
+test('real coordinator refuses old ready and delayed PITR dispatch',async()=>{
+ const f=fixture();
+ try {
+  await f.state.prepare({id,target,bookmark:'0001'});
+  const state=new rawExports.RestoreCoordinator({storage:f.storage},f.env);
+  await assert.rejects(state.dispatch({id}),/independent restore verifier unavailable/);
+  assert.equal(f.calls(),0);assert.equal(state.status({id}).phase,'ready');
+  const row=JSON.parse(f.db.prepare('SELECT record FROM v2_restore_ops WHERE id=?').get(id).record);
+  f.db.prepare('UPDATE v2_restore_ops SET record=? WHERE id=?').run(JSON.stringify({...row,phase:'dispatching'}),id);
+  await assert.rejects(state.consumeRestore({id}),/independent restore verifier unavailable/);
+  assert.equal(state.status({id}).phase,'dispatching');assert.equal(f.calls(),0);assert.equal(f.lease().state,'held');
+  await assert.rejects(state.recordRestoreVerified({id,bookmark:'0013'}),/independent restore verification receipt required/);
+ } finally {f.db.close();}
+});
+
+test('pre-upgrade verified and release-frozen rows cannot authorize undo or evidence',async()=>{
+ const f=fixture();
+ try {
+  await f.state.prepare({id,target,bookmark:'0001'});await f.state.dispatch({id});
+  const state=new rawExports.RestoreCoordinator({storage:f.storage},f.env);
+  const row=JSON.parse(f.db.prepare('SELECT record FROM v2_restore_ops WHERE id=?').get(id).record);
+  const verified={...row,phase:'verified',restored:'0013'};
+  f.db.prepare('UPDATE v2_restore_ops SET record=? WHERE id=?').run(JSON.stringify(verified),id);
+  let status=state.status({id});assert.equal(status.phase,'verified');assert.equal(status.verificationTrusted,false);assert.equal(status.undoAvailable,false);
+  await assert.rejects(state.prepareUndo({id:undoId,undoOf:id}),/independent restore verification receipt required/);
+  await assert.rejects(state.verify({id}),/independent restore verification receipt required/);
+  await assert.rejects(state.authorizeRestoreVerification({id}),/independent restore verification receipt required/);
+  const pendingUndo={...verified,id:undoId,selected:verified.undo,before:'0015',phase:'ready',baseline:null,undo:null,restored:null,undoOf:id,release:null};
+  f.db.prepare('INSERT INTO v2_restore_ops VALUES (?,?)').run(undoId,JSON.stringify(pendingUndo));
+  f.db.prepare('UPDATE v2_restore_active SET operation_id=? WHERE id=1').run(undoId);
+  await assert.rejects(state.dispatch({id:undoId}),/independent restore verifier unavailable/);
+  f.db.prepare('UPDATE v2_restore_active SET operation_id=? WHERE id=1').run(id);
+  const release={rootId:id,claimId:'33333333-3333-4333-8333-333333333333',operationId:id,target,generation:verified.gateGeneration,epoch:verified.gateEpoch,restored:verified.restored,undo:verified.undo,operationsEpoch:verified.operationsEpoch,operationsRevision:verified.operationsRevision,operationsDigest:verified.operationsDigest,anchorId:verified.operationsAnchorId};
+  f.db.prepare('UPDATE v2_restore_ops SET record=? WHERE id=?').run(JSON.stringify({...verified,phase:'release_frozen',release}),id);
+  status=state.status({id});assert.equal(status.phase,'release_frozen');assert.equal(status.verificationTrusted,false);assert.equal(status.undoAvailable,false);
+  await assert.rejects(state.frozenEvidence({id}),/independent restore verification receipt required/);
+  assert.equal(f.calls(),1);assert.equal(f.lease().state,'held');
+ }finally{f.db.close();}
+});
+
+test('legacy dispatched undo can reconcile exact journal evidence without another Scheduler call',async()=>{
+ const f=fixture();
+ try {
+  await f.state.prepare({id,target,bookmark:'0001'});await f.state.dispatch({id});await f.state.verify({id});
+  await f.state.prepareUndo({id:undoId,undoOf:id});f.loseUndo();
+  await assert.rejects(f.state.dispatch({id:undoId}),/outcome unknown/);
+  assert.equal(f.state.status({id:undoId}).phase,'baseline_recorded');
+  const state=new rawExports.RestoreCoordinator({storage:f.storage},f.env);
+  await state.reconcileRestoreUndo({id:undoId});
+  assert.equal(state.status({id:undoId}).phase,'undo_recorded');
+  await assert.rejects(state.recordRestoreVerified({id:undoId,bookmark:'0020'}),/independent restore verification receipt required/);
+  assert.equal(f.calls(),2);assert.equal(f.lease().state,'held');
+ }finally{f.db.close();}
+});
+
+test('synthetic verifier exercises exact undo while retaining the gate lease', async () => {
   const f = fixture();
   try {
     await f.state.prepare({ id, target, bookmark: '0001' });
@@ -56,7 +160,7 @@ test('restore and exact undo keep a durable gate lease and never authorize activ
     const restarted = new RestoreCoordinator({ storage: f.storage }, f.env);
     assert.equal(restarted.status({ id }).phase, 'undo_recorded');
     await f.state.verify({ id });
-    assert.deepEqual(f.state.status({ id }), { id, phase: 'verified', undoAvailable: true, maintenanceRequired: true, restoreAuthorized: false, activationAuthorized: false });
+    assert.deepEqual(f.state.status({ id }), { id, phase: 'verified', verificationTrusted:true, undoAvailable: true, maintenanceRequired: true, restoreAuthorized: false, activationAuthorized: false });
     await f.state.prepareUndo({ id: undoId, undoOf: id });
     assert.equal(f.state.status({ id }).undoAvailable, false);
     assert.equal(f.state.status({ id: undoId }).phase, 'ready');
@@ -292,7 +396,7 @@ test('partial schema or missing active pointer cannot silently reset restore his
   } finally { f.db.close(); }
 });
 
-test('release freezes the verified operation, Operations lease and bookmark; further undo is denied', async () => {
+test('synthetic verifier exercises private release freeze and denies further undo', async () => {
   const f = fixture();
   try {
     await f.state.prepare({ id, target, bookmark: '0001' }); await f.state.dispatch({ id }); await f.state.verify({ id });
@@ -313,7 +417,7 @@ test('release freezes the verified operation, Operations lease and bookmark; fur
   } finally { f.db.close(); }
 });
 
-test('a concurrent undo wins or loses atomically against release freeze', async () => {
+test('synthetic verifier races undo atomically against private release freeze', async () => {
   const f = fixture();
   try {
     await f.state.prepare({ id, target, bookmark: '0001' }); await f.state.dispatch({ id }); await f.state.verify({ id });

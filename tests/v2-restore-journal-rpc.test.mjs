@@ -5,7 +5,7 @@ import ts from 'typescript';
 import {Miniflare,convertV4MiniflareOptions} from 'miniflare';
 
 const compile=async(path)=>ts.transpileModule(await readFile(new URL(path,import.meta.url),'utf8'),{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;
-test('real coordinator and R2 journal fence a synthetic Scheduler restore and exact undo',async()=>{
+test('real coordinator fences PITR dispatch and unverified callbacks',async()=>{
  const restore=(await compile('../services/v2-restore/src/index.ts')).replace("'../../shared/v2-pitr-evidence'","'./journal.js'");
  const journal=await compile('../services/shared/v2-pitr-evidence.ts');
  const fixture=`import {WorkerEntrypoint} from 'cloudflare:workers';
@@ -21,21 +21,16 @@ test('real coordinator and R2 journal fence a synthetic Scheduler restore and ex
  const mf=new Miniflare(convertV4MiniflareOptions({workers:[
   {name:'restore',compatibilityDate:'2026-11-30',modules:[{type:'ESModule',path:'index.js',contents:restore},{type:'ESModule',path:'journal.js',contents:journal}],durableObjects:{RESTORE:{className:'RestoreCoordinator',useSQLite:true}},r2Buckets:{PITR_EVIDENCE:'evidence'},bindings:{TARGET_NAMESPACE:'a'.repeat(32),PITR_EVIDENCE_KEY:Buffer.alloc(32,55).toString('base64')},serviceBindings:{GATE_ADMIN:{name:'fixture',entrypoint:'GateAdmin'},GATE_RESTORE:{name:'fixture',entrypoint:'GateRestore'},OPERATIONS_CONTROL:{name:'fixture',entrypoint:'Ops'},OPERATIONS_AUTHORITY:{name:'fixture',entrypoint:'Authority'},SCHEDULER:{name:'fixture',entrypoint:'Scheduler'}}},
   {name:'fixture',compatibilityDate:'2026-11-30',modules:true,script:fixture,serviceBindings:{CONTROL:{name:'restore',entrypoint:'SchedulerRestoreControl'}}},
-  {name:'client',compatibilityDate:'2026-11-30',modules:true,script:client,serviceBindings:{ADMIN:{name:'restore',entrypoint:'RestoreAdmin'},SCHEDULER:{name:'fixture',entrypoint:'Scheduler'}}},
+  {name:'client',compatibilityDate:'2026-11-30',modules:true,script:client,serviceBindings:{ADMIN:{name:'restore',entrypoint:'RestoreAdmin'},CONTROL:{name:'restore',entrypoint:'SchedulerRestoreControl'},SCHEDULER:{name:'fixture',entrypoint:'Scheduler'}}},
  ]}));
  const call=async(binding,method,input)=>{const r=await (await mf.getWorker('client')).fetch('http://local/',{method:'POST',body:JSON.stringify({binding,method,input})});return {status:r.status,body:await r.json()}};
  const id='11111111-1111-4111-8111-111111111111',undo='22222222-2222-4222-8222-222222222222';
  try{
-  assert.equal((await call('ADMIN','prepare',{id,bookmark:'0001',target:'a'.repeat(32)})).status,200);
-  assert.equal((await call('ADMIN','dispatch',{id})).status,200);
-  assert.equal((await call('ADMIN','verify',{id})).status,200);
-  assert.equal((await call('ADMIN','prepareUndo',{id:undo,undoOf:id})).status,200);
-  const bucket=await mf.getR2Bucket('PITR_EVIDENCE','restore');const record=await bucket.get(`v2-pitr-evidence/${undo}/capture.json`);
-  assert.ok((await record.text()).includes('0012'));
-  assert.equal((await call('ADMIN','dispatch',{id:undo})).status,200);
-  assert.equal((await call('ADMIN','verify',{id:undo})).status,200);
-  assert.equal((await call('ADMIN','dispatch',{id:undo})).status,409);
-  assert.equal((await call('SCHEDULER','count',{})).body.value,2);
-  const status=await call('ADMIN','status',{id:undo});assert.equal(status.body.value.activationAuthorized,false);assert.equal(status.body.value.restoreAuthorized,false);
+  const prepare=await call('ADMIN','prepare',{id,bookmark:'0001',target:'a'.repeat(32)});assert.equal(prepare.status,409);assert.match(prepare.body.error,/independent restore verifier unavailable/);
+  const direct=await call('CONTROL','recordRestoreVerified',{id,bookmark:'0013'});assert.equal(direct.status,409);assert.match(direct.body.error,/independent restore verification receipt required/);
+  assert.equal((await call('ADMIN','dispatch',{id})).status,409);
+  assert.equal((await call('ADMIN','prepareUndo',{id:undo,undoOf:id})).status,409);
+  assert.equal((await call('SCHEDULER','count',{})).body.value,0);
+  assert.equal((await call('ADMIN','status',{id})).body.value,null);
  }finally{await mf.dispose();}
 });

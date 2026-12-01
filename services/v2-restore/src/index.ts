@@ -92,6 +92,12 @@ export class RestoreCoordinator extends DurableObject<Env> {
     if(state.before===null || state.gateGeneration===null || state.gateEpoch===null || state.operationsEpoch===null || state.operationsRevision===null || state.operationsDigest===null || state.operationsAnchorId===null) throw new Error('restore evidence unavailable');
     return {rootId:state.rootId,operationId:state.id,target:state.target,gateGeneration:state.gateGeneration,gateEpoch:state.gateEpoch,selected:state.selected,before:state.before,operationsEpoch:state.operationsEpoch,operationsRevision:state.operationsRevision,operationsDigest:state.operationsDigest,operationsAnchorId:state.operationsAnchorId};
   }
+  // There is no independently authenticated verifier receipt yet. This is
+  // intentionally not a configuration flag: old SQLite or PITR state cannot
+  // make an unverified bookmark authoritative.
+  #independentVerificationPresent(_state:Restore):boolean { return false; }
+  // No new PITR can be dispatched until a separately bound verifier exists.
+  #independentVerifierAvailable():boolean { return false; }
   async #held(state: Restore): Promise<void> {
     if (state.before === null || state.gateGeneration === null || state.gateEpoch === null || state.operationsEpoch === null || state.operationsRevision === null || state.operationsDigest === null || state.operationsAnchorId === null) throw new Error('restore fence unavailable');
     const root = this.#read(state.rootId);
@@ -116,6 +122,8 @@ export class RestoreCoordinator extends DurableObject<Env> {
         return;
       }
       if (this.#read(input.id)) throw new Error('conflict: restore id already used');
+      // Do not pause a live service for a restore that cannot be verified.
+      if (!this.#independentVerifierAvailable()) throw new Error('conflict: independent restore verifier unavailable');
       const state: Restore = { id: input.id, rootId: input.id, target: input.target, selected: input.bookmark, phase: 'preparing', before: null,
         gateGeneration: null, gateEpoch: null, operationsEpoch: null, operationsRevision: null, operationsDigest: null, operationsAnchorId: null,
         baseline: null, undo: null, restored: null, undoOf: null, release: null };
@@ -124,6 +132,7 @@ export class RestoreCoordinator extends DurableObject<Env> {
     });
     let state = this.#active()!;
     if (state.phase === 'preparing') {
+      if (!this.#independentVerifierAvailable()) throw new Error('conflict: independent restore verifier unavailable');
       const gate = await this.env.GATE_ADMIN.pause();
       if (!gate || !gate.paused || !gate.drained || gate.outstanding !== 0 || !Number.isSafeInteger(gate.generation) || !Number.isSafeInteger(gate.epoch)) throw new Error('restore gate not drained');
       const ops = await this.env.OPERATIONS_CONTROL.pause();
@@ -142,6 +151,7 @@ export class RestoreCoordinator extends DurableObject<Env> {
       state = this.#active()!;
     }
     if (state.phase === 'captured') {
+      if (!this.#independentVerifierAvailable()) throw new Error('conflict: independent restore verifier unavailable');
       const ops = await this.env.OPERATIONS_CONTROL.acquireRestore({ id: state.rootId, expectedRevision: state.operationsRevision!, expectedDigest: state.operationsDigest! });
       if (!ops || ops.id !== state.rootId || ops.epoch !== state.operationsEpoch || ops.revision !== state.operationsRevision || ops.digest !== state.operationsDigest || ops.anchorId !== state.operationsAnchorId) throw new Error('restore Operations fence changed');
       await this.env.GATE_RESTORE.acquire({ id: state.rootId, target: state.target, selected: state.selected, before: state.before! });
@@ -164,6 +174,7 @@ export class RestoreCoordinator extends DurableObject<Env> {
   async dispatch(input: { id: string }): Promise<{ scheduled: boolean; outcome: 'unknown' }> {
     const state = this.#active();
     if (!input || !uuid(input.id) || !state || state.id !== input.id || state.phase !== 'ready') throw new Error('restore dispatch unavailable');
+    if (!this.#independentVerifierAvailable()) throw new Error('conflict: independent restore verifier unavailable');
     await this.#held(state);
     if (await this.env.SCHEDULER.currentBookmark() !== state.before) throw new Error('restore source changed');
     await this.#held(state);
@@ -182,6 +193,7 @@ export class RestoreCoordinator extends DurableObject<Env> {
   async consumeRestore(input: { id: string }): Promise<{ bookmark: string }> {
     const state = this.#active();
     if (!input || !state || state.id !== input.id || state.phase !== 'dispatching') throw new Error('restore permit unavailable');
+    if (!this.#independentVerifierAvailable()) throw new Error('conflict: independent restore verifier unavailable');
     await this.#held(state);
     await this.#journal().consumePermit(this.#capture(state));
     await this.#held(state);
@@ -216,24 +228,23 @@ export class RestoreCoordinator extends DurableObject<Env> {
   async authorizeRestoreVerification(input: { id: string }): Promise<void> {
     const state = this.#active();
     if (!input || !state || state.id !== input.id || !['undo_recorded', 'verified'].includes(state.phase)) throw new Error('restore verification unavailable');
+    if(state.phase==='verified' && !this.#independentVerificationPresent(state)) throw new Error('conflict: independent restore verification receipt required');
     await this.#held(state);
     await this.#journal().assertUndo(this.#capture(state),state.baseline!,state.undo!);
     await this.#held(state);
     if (JSON.stringify(this.#active()) !== JSON.stringify(state)) throw new Error('restore state changed');
   }
-  async recordRestoreVerified(input: { id: string; bookmark: string }): Promise<void> {
-    const state = this.#active();
-    if (!input || !state || state.id !== input.id || !bookmark(input.bookmark) || !['undo_recorded', 'verified'].includes(state.phase)) throw new Error('restore verification unavailable');
-    await this.#held(state);
-    await this.#journal().assertUndo(this.#capture(state),state.baseline!,state.undo!);
-    await this.#held(state);
-    if (state.phase === 'verified') { if (state.restored !== input.bookmark) throw new Error('restore verification differs'); return; }
-    if (input.bookmark === state.before) throw new Error('restore marker not crossed');
-    this.#cas(state, { ...state, phase: 'verified', restored: input.bookmark });
+  async recordRestoreVerified(_input: { id: string; bookmark: string }): Promise<void> {
+    // A Scheduler-provided bookmark is not independent proof that PITR crossed
+    // its marker or that the authenticated history check actually ran. Until a
+    // separately scoped verifier issues an exact, pinned receipt, no caller may
+    // advance this state to verified or make undo dispatch available.
+    throw new Error('conflict: independent restore verification receipt required');
   }
   async verify(input: { id: string }): Promise<void> {
     const state = this.#active();
     if (!input || !state || state.id !== input.id || !['undo_recorded', 'verified'].includes(state.phase)) throw new Error('restore verification unavailable');
+    if(state.phase==='verified' && !this.#independentVerificationPresent(state)) throw new Error('conflict: independent restore verification receipt required');
     await this.#held(state);
     await this.env.SCHEDULER.verifyRestore(input);
     const after = this.#active();
@@ -246,6 +257,7 @@ export class RestoreCoordinator extends DurableObject<Env> {
     if (!input || !uuid(input.id) || !uuid(input.undoOf) || input.id === input.undoOf) throw new Error('invalid restore undo');
     const prior = this.#active();
     if (!prior || prior.id !== input.undoOf || prior.phase !== 'verified' || !prior.undo) throw new Error('restore undo unavailable');
+    if(!this.#independentVerificationPresent(prior)) throw new Error('conflict: independent restore verification receipt required');
     await this.#held(prior);
     await this.#journal().assertUndo(this.#capture(prior),prior.baseline!,prior.undo);
     const before = await this.env.SCHEDULER.currentBookmark();
@@ -271,6 +283,7 @@ export class RestoreCoordinator extends DurableObject<Env> {
     if (!input || !uuid(input.id) || !uuid(input.claimId)) throw new Error('invalid restore release claim');
     let state = this.#active();
     if (!state || state.id !== input.id || !['verified', 'release_frozen'].includes(state.phase)) throw new Error('restore release unavailable');
+    if(!this.#independentVerificationPresent(state)) throw new Error('conflict: independent restore verification receipt required');
     const observe = async (current: Restore): Promise<OperationsLease> => {
       await this.#held(current);
       if (await this.env.SCHEDULER.currentBookmark() !== current.restored) throw new Error('restore Scheduler changed');
@@ -306,6 +319,7 @@ export class RestoreCoordinator extends DurableObject<Env> {
     if (!input || !uuid(input.id)) throw new Error('invalid restore id');
     const state = this.#active();
     if (!state || state.id !== input.id || state.phase !== 'release_frozen' || !state.release || !state.restored || !state.undo) throw new Error('restore frozen evidence unavailable');
+    if(!this.#independentVerificationPresent(state)) throw new Error('conflict: independent restore verification receipt required');
     const root = this.#read(state.rootId);
     if (!root || !root.before) throw new Error('restore root unavailable');
     await this.#held(state);
@@ -316,11 +330,11 @@ export class RestoreCoordinator extends DurableObject<Env> {
     if (await this.env.SCHEDULER.currentBookmark() !== state.restored || JSON.stringify(this.#active()) !== JSON.stringify(state)) throw new Error('restore state changed');
     return { rootId: state.rootId, operationId: state.id, target: state.target, selected: root.selected, before: root.before, restored: state.restored, undo: state.undo, claim: state.release, claimDigest: claim.claimDigest, activationAuthorized: false };
   }
-  status(input: { id: string }): { id: string; phase: Phase; undoAvailable: boolean; maintenanceRequired: true; restoreAuthorized: false; activationAuthorized: false } | null {
+  status(input: { id: string }): { id: string; phase: Phase; verificationTrusted:boolean; undoAvailable: boolean; maintenanceRequired: true; restoreAuthorized: false; activationAuthorized: false } | null {
     if (!input || !uuid(input.id)) throw new Error('invalid restore id');
     const state = this.#read(input.id);
     const active = this.#active();
-    return state ? { id: state.id, phase: state.phase, undoAvailable: active?.id === state.id && state.phase === 'verified' && !!state.undo,
+    return state ? { id: state.id, phase: state.phase, verificationTrusted:(state.phase==='verified' || state.phase==='release_frozen') && this.#independentVerificationPresent(state), undoAvailable: active?.id === state.id && state.phase === 'verified' && !!state.undo && this.#independentVerificationPresent(state),
       maintenanceRequired: true, restoreAuthorized: false, activationAuthorized: false } : null;
   }
 }
