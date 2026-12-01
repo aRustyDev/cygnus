@@ -49,3 +49,16 @@ test('exact retry handles a lost acknowledgement; tampering, changed pins and la
 test('a downstream side effect already dispatched can finish after this fence',async()=>{
   const f=await fixture();let release;try{let writes=0;const later=new Promise(r=>release=r).then(()=>{writes++;});assert.deepEqual(await f.make().fence(),result);release();await later;assert.equal(writes,1);}finally{release?.();f.s.db.close();}
 });
+
+test('bound observation verifies the retained lease capability and both exact Operations objects',async()=>{
+  const f=await fixture();try{
+    await f.make().fence();const input={...request,epoch:f.lease.epoch};
+    const proof=await f.make().observeBound(input,config.admissionKey);
+    assert.equal(proof.historyRevision,12);assert.equal(proof.historyDigest,tag);assert.equal(proof.historyAnchorId,'anchor-one');assert.equal(proof.leaseCurrent,false);assert.equal(proof.activationAuthorized,false);
+    for(const bad of [{...input,capability:'cap:v1:'+'f'.repeat(64)},{...input,id:'other'},{...input,epoch:2},{...input,contextDigest:'hmac-sha256:v2:'+'f'.repeat(64)}])await assert.rejects(f.make().observeBound(bad,config.admissionKey),/unavailable/);
+    await assert.rejects(f.make().observeBound(input,config.historyKey),/unavailable/);
+    const marker='v2-control/control-one/0000000000000002.json',original=f.a.objects.get(marker);f.a.objects.set(marker,original+' ');await assert.rejects(f.make().observeBound(input,config.admissionKey),/unavailable/);f.a.objects.set(marker,original);
+    const predecessor='v2-control/control-one/0000000000000001.json',old=f.a.objects.get(predecessor);f.a.objects.set(predecessor,old+' ');await assert.rejects(f.make().observeBound(input,config.admissionKey),/unavailable/);f.a.objects.set(predecessor,old);
+    assert.deepEqual(await f.make().observeBound(input,config.admissionKey),proof);
+  }finally{f.s.db.close();}
+});
