@@ -5,8 +5,10 @@ import { readFile } from 'node:fs/promises';
 import ts from 'typescript';
 
 globalThis.RestoreTestBase = class { constructor(ctx, env) { this.ctx = ctx; this.env = env; } };
+const evidenceSource = ts.transpileModule(await readFile(new URL('../services/shared/v2-pitr-evidence.ts',import.meta.url),'utf8'),{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;
+const evidenceUrl = `data:text/javascript;base64,${Buffer.from(evidenceSource).toString('base64')}`;
 const rawSource = (await readFile(new URL('../services/v2-restore/src/index.ts', import.meta.url), 'utf8'))
-  .replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.RestoreTestBase, WorkerEntrypoint = globalThis.RestoreTestBase;');
+  .replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.RestoreTestBase, WorkerEntrypoint = globalThis.RestoreTestBase;').replace("'../../shared/v2-pitr-evidence'", JSON.stringify(evidenceUrl));
 // Test the proposed release freeze without exposing its # method via RPC.
 const source = rawSource.replace('  async #freezeRelease(', '  async freezeRelease(');
 const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -22,7 +24,9 @@ function fixture() {
   let gate = { generation: 1, epoch: 1, paused: false, outstanding: 0, drained: false }, lease = null, mark = 10, calls = 0, claim = null;
   let ops = { epoch: 1, maintenance: true, outstanding: 0 }, opsLease = null;
   let authority = { revision: 6, digest: 'sha256:' + 'd'.repeat(64), anchorId: 'anchor-1', restoreAuthorized: false };
-  const env = { TARGET_NAMESPACE: target,
+  const evidence=new Map();let lostUndo=false,lostArm=false,lostConsume=false;
+  const archive={async get(key){const body=evidence.get(key);return body===undefined?null:{size:Buffer.byteLength(body),async text(){return body;}};},async put(key,body){if(evidence.has(key))return null;evidence.set(key,body);if((lostUndo&&key.endsWith('/undo.json'))||(lostArm&&key.endsWith('/armed.json'))||(lostConsume&&key.endsWith('/consumed.json'))){lostUndo=false;lostArm=false;lostConsume=false;throw Error('lost evidence acknowledgment');}return {};}};
+  const env = { TARGET_NAMESPACE: target, PITR_EVIDENCE:archive,PITR_EVIDENCE_KEY:Buffer.alloc(32,55).toString('base64'),
     GATE_ADMIN: { async pause() { if (!gate.paused) gate = { ...gate, paused: true, epoch: gate.epoch + 1, drained: gate.outstanding === 0 }; return { ...gate }; }, async status() { return { ...gate }; } },
     GATE_RESTORE: { async acquire(input) { if (!gate.drained) throw new Error('gate not drained'); if (lease && JSON.stringify(lease) !== JSON.stringify({ ...input, generation: gate.generation, epoch: gate.epoch, state: 'held' })) throw new Error('lease differs'); lease = { ...input, generation: gate.generation, epoch: gate.epoch, state: 'held' }; return { ...gate }; }, async lease({ id }) { return lease?.id === id ? { ...lease } : null; },
       async claim() { return claim ? {claim, claimDigest:'sha256:'+'e'.repeat(64)} : null; },
@@ -37,7 +41,7 @@ function fixture() {
       mark++; await state.recordRestoreUndo({ id, bookmark: String(mark).padStart(4, '0') }); mark++; throw new Error('scheduled abort');
     }, async verifyRestore({ id }) { await state.authorizeRestoreVerification({ id }); await state.recordRestoreVerified({ id, bookmark: String(mark).padStart(4, '0') }); } } };
   const state = new RestoreCoordinator({ storage }, env);
-  return { db, storage, env, state, calls: () => calls, gate: () => gate, setGate: value => { gate = value; }, lease: () => lease,
+  return { db, storage, env, state, evidence,loseUndo:()=>{lostUndo=true;},loseArm:()=>{lostArm=true;},loseConsume:()=>{lostConsume=true;},calls: () => calls, gate: () => gate, setGate: value => { gate = value; }, lease: () => lease,
     setOps: value => { ops = value; }, setAuthority: value => { authority = value; }, claim: () => claim };
 }
 
@@ -101,10 +105,109 @@ test('lost exact undo receipt after PITR scheduling stays fenced across restart'
     assert.equal(restarted.status({ id }).phase, 'baseline_recorded');
     await assert.rejects(restarted.dispatch({ id }), /dispatch unavailable/);
     await assert.rejects(restarted.verify({ id }), /verification unavailable/);
+    await assert.rejects(restarted.reconcileRestoreUndo({ id }), /PITR evidence unavailable/);
     await assert.rejects(restarted.prepareUndo({ id: undoId, undoOf: id }), /undo unavailable/);
     assert.equal(f.lease().state, 'held');
     assert.equal(f.gate().drained, true);
   } finally { f.db.close(); }
+});
+
+test('lost undo journal acknowledgement is reconciled exactly without repeating PITR',async()=>{
+ const f=fixture();
+ try {
+   await f.state.prepare({id,target,bookmark:'0001'});
+   f.loseUndo();
+   await assert.rejects(f.state.dispatch({id}),/outcome unknown/);
+   assert.equal(f.state.status({id}).phase,'baseline_recorded');
+   const restarted=new RestoreCoordinator({storage:f.storage},f.env);
+   await restarted.reconcileRestoreUndo({id});
+   assert.equal(restarted.status({id}).phase,'undo_recorded');
+   await f.state.verify({id});
+   assert.equal(f.calls(),1);
+   assert.equal(f.lease().state,'held');
+   assert.equal(f.gate().drained,true);
+   await assert.rejects(restarted.reconcileRestoreUndo({id}),/unavailable/);
+ } finally {f.db.close();}
+});
+
+test('create-only dispatch intent fences a restored coordinator and lost acknowledgement',async()=>{
+ for(const lost of [false,true]) {
+  const f=fixture();
+  try {
+   await f.state.prepare({id,target,bookmark:'0001'});
+   const before=f.db.prepare('SELECT record FROM v2_restore_ops WHERE id=?').get(id).record;
+   if(lost) f.loseArm();
+   if(lost) await assert.rejects(f.state.dispatch({id}),/PITR evidence unavailable/);
+   else await f.state.dispatch({id});
+   const firstCalls=f.calls();
+   f.db.prepare('UPDATE v2_restore_ops SET record=? WHERE id=?').run(before,id);
+   // Simulate a rollback to the earlier Scheduler bookmark as well.
+   f.env.SCHEDULER.currentBookmark=async()=> '0010';
+   const restarted=new RestoreCoordinator({storage:f.storage},f.env);
+   await assert.rejects(restarted.dispatch({id}),/PITR evidence unavailable/);
+   assert.equal(f.calls(),firstCalls);
+   assert.equal(f.lease().state,'held');
+  } finally {f.db.close();}
+ }
+});
+
+test('Scheduler permit is consumed once across a stale coordinator rollback',async()=>{
+ const f=fixture();
+ try {
+  await f.state.prepare({id,target,bookmark:'0001'});
+  let dispatching;
+  f.env.SCHEDULER.applyRestore=async({id})=>{
+   dispatching=f.db.prepare('SELECT record FROM v2_restore_ops WHERE id=?').get(id).record;
+   const permit=await f.state.consumeRestore({id});assert.equal(permit.bookmark,'0001');
+   throw Error('lost scheduling response');
+  };
+  await assert.rejects(f.state.dispatch({id}),/outcome unknown/);
+  f.db.prepare('UPDATE v2_restore_ops SET record=? WHERE id=?').run(dispatching,id);
+  const stale=new RestoreCoordinator({storage:f.storage},f.env);
+  await assert.rejects(stale.consumeRestore({id}),/PITR evidence unavailable/);
+  assert.equal(stale.status({id}).phase,'dispatching');
+  assert.equal(f.lease().state,'held');
+ } finally {f.db.close();}
+});
+
+test('lost permit acknowledgement remains fenced and concurrent consumers cannot both win',async()=>{
+ for(const lost of [false,true]) {
+  const f=fixture();
+  try {
+   await f.state.prepare({id,target,bookmark:'0001'});
+   f.env.SCHEDULER.applyRestore=async({id})=>{
+    if(lost) {
+     f.loseConsume();await assert.rejects(f.state.consumeRestore({id}),/PITR evidence unavailable/);
+     await assert.rejects(f.state.consumeRestore({id}),/PITR evidence unavailable/);
+    } else {
+     const results=await Promise.allSettled([f.state.consumeRestore({id}),f.state.consumeRestore({id})]);
+     assert.equal(results.filter(x=>x.status==='fulfilled').length,1);
+    }
+    throw Error('no further provider call');
+   };
+   await assert.rejects(f.state.dispatch({id}),/outcome unknown/);
+   assert.equal(f.lease().state,'held');assert.equal(f.gate().drained,true);
+  } finally {f.db.close();}
+ }
+});
+
+test('a single independently journaled successor fences rollback and competing undo IDs',async()=>{
+ const f=fixture();
+ try {
+  await f.state.prepare({id,target,bookmark:'0001'});await f.state.dispatch({id});await f.state.verify({id});
+  const verified=f.db.prepare('SELECT record FROM v2_restore_ops WHERE id=?').get(id).record;
+  const other='33333333-3333-4333-8333-333333333333';
+  const attempts=await Promise.allSettled([f.state.prepareUndo({id:undoId,undoOf:id}),f.state.prepareUndo({id:other,undoOf:id})]);
+  assert.equal(attempts.filter(x=>x.status==='fulfilled').length,1);
+  const winner=attempts[0].status==='fulfilled'?undoId:other,loser=winner===undoId?other:undoId;
+  await f.state.dispatch({id:winner});
+  const count=f.calls();
+  f.db.prepare('UPDATE v2_restore_ops SET record=? WHERE id=?').run(verified,id);
+  f.db.prepare('UPDATE v2_restore_active SET operation_id=? WHERE id=1').run(id);
+  const stale=new RestoreCoordinator({storage:f.storage},f.env);
+  await assert.rejects(stale.prepareUndo({id:loser,undoOf:id}),/PITR evidence unavailable/);
+  assert.equal(f.calls(),count);assert.equal(f.lease().state,'held');
+ } finally {f.db.close();}
 });
 
 test('lost Scheduler acknowledgement after independently recorded undo never reschedules PITR', async () => {

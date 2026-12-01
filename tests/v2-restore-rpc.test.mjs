@@ -8,7 +8,8 @@ const compile = async path => ts.transpileModule(await readFile(new URL(path, im
   { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
 
 test('workerd RPC does not expose private gate and restore implementation helpers', async () => {
-  const [gate, restore] = await Promise.all([compile('../services/issuer-gate/src/index.ts'), compile('../services/v2-restore/src/index.ts')]);
+  const [gate, restoreRaw, evidence] = await Promise.all([compile('../services/issuer-gate/src/index.ts'), compile('../services/v2-restore/src/index.ts'), compile('../services/shared/v2-pitr-evidence.ts')]);
+  const restore=restoreRaw.replace("'../../shared/v2-pitr-evidence'","'./journal.js'");
   const caller = `export default { async fetch(request, env) {
     const { target, method } = await request.json();
     const endpoints = { gateAdmin: env.GATE_ADMIN, gateRestore: env.GATE_RESTORE, restoreAdmin: env.RESTORE_ADMIN,
@@ -22,7 +23,7 @@ test('workerd RPC does not expose private gate and restore implementation helper
         RESTORE_ADMIN: { name: 'restore', entrypoint: 'RestoreAdmin' }, RESTORE_CONTROL: { name: 'restore', entrypoint: 'SchedulerRestoreControl' }, RESTORE_EVIDENCE: { name:'restore', entrypoint:'RestoreEvidence' } },
       durableObjects: { GATE_DO: { className: 'IssuanceGate', scriptName: 'gate', useSQLite: true }, RESTORE_DO: { className: 'RestoreCoordinator', scriptName: 'restore', useSQLite: true } } },
     { name: 'gate', modules: true, script: gate, compatibilityDate: '2026-11-30', durableObjects: { GATE: { className: 'IssuanceGate', useSQLite: true } } },
-    { name: 'restore', modules: true, script: restore, compatibilityDate: '2026-11-30', durableObjects: { RESTORE: { className: 'RestoreCoordinator', useSQLite: true } }, bindings: { TARGET_NAMESPACE: 'a'.repeat(32) } },
+    { name: 'restore', modules: [{type:'ESModule',path:'index.js',contents:restore},{type:'ESModule',path:'journal.js',contents:evidence}], compatibilityDate: '2026-11-30', durableObjects: { RESTORE: { className: 'RestoreCoordinator', useSQLite: true } }, bindings: { TARGET_NAMESPACE: 'a'.repeat(32) } },
   ] }));
   try {
     const call = async (target, method) => await (await mf.dispatchFetch('http://localhost/', { method: 'POST', body: JSON.stringify({ target, method }) })).json();

@@ -8,7 +8,7 @@ export interface PitrEvidenceArchive {
   put(key:string,body:string,options:{onlyIf:Headers}):Promise<unknown|null>;
 }
 export type PitrCapture = {rootId:string;operationId:string;target:string;gateGeneration:number;gateEpoch:number;selected:string;before:string;operationsEpoch:number;operationsRevision:number;operationsDigest:string;operationsAnchorId:string};
-type Phase='capture'|'dispatch'|'undo';
+type Phase='capture'|'armed'|'consumed'|'dispatch'|'undo';
 type RecordValue = {capture:PitrCapture;phase:Phase;baseline:string|null;undo:string|null};
 const encoder=new TextEncoder();
 const uuid=(s:unknown):s is string=>typeof s==='string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(s);
@@ -24,7 +24,7 @@ function fields(value:RecordValue):unknown[] {
   return ['cygnus.v2-pitr-evidence.v1',value.phase,c.rootId,c.operationId,c.target,c.gateGeneration,c.gateEpoch,c.selected,c.before,value.baseline,value.undo,c.operationsEpoch,c.operationsRevision,c.operationsDigest,c.operationsAnchorId];
 }
 function record(c:PitrCapture,phase:Phase,baseline:string|null,undo:string|null):RecordValue {
-  if(phase==='capture' && (baseline!==null || undo!==null)) fail();
+  if((phase==='capture' || phase==='armed' || phase==='consumed') && (baseline!==null || undo!==null)) fail();
   if(phase==='dispatch' && (!bookmark(baseline) || baseline<=c.before || undo!==null)) fail();
   if(phase==='undo' && (!bookmark(baseline) || baseline<=c.before || !bookmark(undo) || undo<baseline)) fail();
   return {capture:c,phase,baseline,undo};
@@ -60,21 +60,60 @@ export class PitrEvidenceJournal {
   async recordCapture(input:PitrCapture):Promise<{dispatchAuthorized:false}> {
     await this.#put(record(capture(input),'capture',null,null));return {dispatchAuthorized:false};
   }
+  async assertCapture(input:PitrCapture):Promise<void> {
+    const c=capture(input);if(!await this.#exact(record(c,'capture',null,null))) fail();
+  }
+  /** One-shot durable dispatch fence. Never infer a permit from an existing record. */
+  async armDispatch(input:PitrCapture):Promise<void> {
+    const c=capture(input), prior=record(c,'capture',null,null), armed=record(c,'armed',null,null);
+    if(!await this.#exact(prior) || await this.#exact(armed)) fail();
+    const body=await this.#body(armed);let result:unknown;
+    try { result=await this.archive.put(this.#path(c,'armed'),body,{onlyIf:new Headers({'If-None-Match':'*'})}); } catch { return fail(); }
+    if(!result || !await this.#exact(armed) || !await this.#exact(prior)) fail();
+  }
+  async assertArmed(input:PitrCapture):Promise<void> {
+    const c=capture(input);
+    if(!await this.#exact(record(c,'capture',null,null)) || !await this.#exact(record(c,'armed',null,null))) fail();
+  }
+  /** A Scheduler receives the permit once, even after coordinator rollback. */
+  async consumePermit(input:PitrCapture):Promise<void> {
+    const c=capture(input),consumed=record(c,'consumed',null,null);
+    await this.assertArmed(c);
+    if(await this.#exact(consumed)) fail();
+    const body=await this.#body(consumed);let result:unknown;
+    try {result=await this.archive.put(this.#path(c,'consumed'),body,{onlyIf:new Headers({'If-None-Match':'*'})});}catch{return fail();}
+    if(!result || !await this.#exact(consumed)) fail();
+    await this.assertArmed(c);
+  }
+  /** One immutable successor per prior restore, even if coordinator state rolls back. */
+  async recordSuccessor(previous:PitrCapture,baseline:string,undo:string,next:PitrCapture):Promise<void> {
+    const a=capture(previous),b=capture(next);
+    if(a.operationId===b.operationId || a.rootId!==b.rootId || a.target!==b.target || a.gateGeneration!==b.gateGeneration || a.gateEpoch!==b.gateEpoch || a.operationsEpoch!==b.operationsEpoch || a.operationsRevision!==b.operationsRevision || a.operationsDigest!==b.operationsDigest || a.operationsAnchorId!==b.operationsAnchorId || b.selected!==undo) fail();
+    await this.assertUndo(a,baseline,undo);
+    const key=await crypto.subtle.importKey('raw',this.#key,{name:'HMAC',hash:'SHA-256'},false,['sign']);
+    const data=['cygnus.v2-pitr-successor.v1',fields(record(a,'undo',baseline,undo)),fields(record(b,'capture',null,null))];
+    const mac=await crypto.subtle.sign('HMAC',key,encoder.encode(JSON.stringify(data)));
+    const body=JSON.stringify([...data,'hmac-sha256:v2:'+Array.from(new Uint8Array(mac),x=>x.toString(16).padStart(2,'0')).join('')]);
+    const path=`v2-pitr-evidence/${a.operationId}/successor.json`;
+    const exact=async()=>{const item=await this.archive.get(path);if(!item)return false;if(item.size!==encoder.encode(body).byteLength || item.size>8192 || await item.text()!==body) fail();return true;};
+    if(!await exact()) {let created:unknown;try{created=await this.archive.put(path,body,{onlyIf:new Headers({'If-None-Match':'*'})});}catch{return fail();}if(!created || !await exact()) fail();}
+    await this.assertUndo(a,baseline,undo);
+  }
   /** A dispatch observation is not a permit and must not trigger provider calls. */
   async recordDispatch(input:PitrCapture,baseline:string):Promise<{dispatchAuthorized:false}> {
     const c=capture(input), prior=record(c,'capture',null,null), next=record(c,'dispatch',baseline,null);
-    if(!await this.#exact(prior)) fail();await this.#put(next);return {dispatchAuthorized:false};
+    if(!await this.#exact(prior) || !await this.#exact(record(c,'armed',null,null)) || !await this.#exact(record(c,'consumed',null,null))) fail();await this.#put(next);return {dispatchAuthorized:false};
   }
   /** Records the supplied provider response; this primitive cannot authenticate its origin. */
   async recordUndo(input:PitrCapture,baseline:string,undo:string):Promise<{dispatchAuthorized:false;activationAuthorized:false}> {
     const c=capture(input),prior=record(c,'dispatch',baseline,null),next=record(c,'undo',baseline,undo);
-    if(!await this.#exact(record(c,'capture',null,null)) || !await this.#exact(prior)) fail();
+    if(!await this.#exact(record(c,'capture',null,null)) || !await this.#exact(record(c,'armed',null,null)) || !await this.#exact(record(c,'consumed',null,null)) || !await this.#exact(prior)) fail();
     await this.#put(next);return {dispatchAuthorized:false,activationAuthorized:false};
   }
   /** Verify exact retained evidence. No method may release a fence or replay PITR. */
   async assertUndo(input:PitrCapture,baseline:string,undo:string):Promise<{activationAuthorized:false}> {
     const c=capture(input);
-    if(!await this.#exact(record(c,'capture',null,null)) || !await this.#exact(record(c,'dispatch',baseline,null)) || !await this.#exact(record(c,'undo',baseline,undo))) fail();
+    if(!await this.#exact(record(c,'capture',null,null)) || !await this.#exact(record(c,'armed',null,null)) || !await this.#exact(record(c,'consumed',null,null)) || !await this.#exact(record(c,'dispatch',baseline,null)) || !await this.#exact(record(c,'undo',baseline,undo))) fail();
     return {activationAuthorized:false};
   }
   /** Recover the exact retained undo after an interrupted acknowledgement. */

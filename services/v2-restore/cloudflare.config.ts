@@ -11,5 +11,6 @@ export default defineConfig({ worker: {
     GATE_RESTORE: bindings.worker({ worker: 'cygnus-v2-gate-placeholder', exportName: 'IssuanceGateRestore' }),
     OPERATIONS_CONTROL: bindings.worker({ worker: 'cygnus-v2-control-placeholder', exportName: 'V2OperationsRestore' }),
     OPERATIONS_AUTHORITY: bindings.worker({ worker: 'cygnus-v2-history-placeholder', exportName: 'V2HistoryRecorder' }),
-    SCHEDULER: bindings.worker({ worker: 'cygnus-v2-scheduler-placeholder', exportName: 'SchedulerV2Recovery' }), TARGET_NAMESPACE: bindings.text('') },
+    SCHEDULER: bindings.worker({ worker: 'cygnus-v2-scheduler-placeholder', exportName: 'SchedulerV2Recovery' }), TARGET_NAMESPACE: bindings.text(''),
+    PITR_EVIDENCE: bindings.r2({name:'cygnus-v2-pitr-evidence-unconfigured'}), PITR_EVIDENCE_KEY: bindings.secret() },
 } });
