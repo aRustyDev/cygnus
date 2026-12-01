@@ -591,13 +591,14 @@ export class OperationsState extends DurableObject<Env> {
   }
 
   async recordSchedulerHistory(input: { revision: number; snapshot: string }): Promise<void> {
+    input=structuredClone(input);
     const id = crypto.randomUUID();
-    this.begin({ id, kind: 'scheduler-history-archive' });
-    await this.archiveSchedulerHistory(input);
+    const admission=this.begin({ id, kind: 'scheduler-history-archive' });
+    await this.archiveSchedulerHistory(input,()=>{this.assertNotRetired();this.assertEpoch(admission);});
     this.finish({ id });
   }
 
-  private async archiveSchedulerHistory(input: { revision: number; snapshot: string }): Promise<void> {
+  private async archiveSchedulerHistory(input: { revision: number; snapshot: string }, assertAdmission:()=>void): Promise<void> {
     if (!Number.isSafeInteger(input.revision) || input.revision < 1 || typeof input.snapshot !== 'string' || !input.snapshot) throw new Error('invalid scheduler history');
     const key = `scheduler-history/${input.revision}.json`;
     const content = JSON.stringify({ revision: input.revision, snapshot: input.snapshot });
@@ -612,6 +613,9 @@ export class OperationsState extends DurableObject<Env> {
       if (!existing || await existing.text() !== content) throw new Error('conflict: scheduler history differs');
     }
     this.ctx.storage.transactionSync(() => {
+      // The R2 request may already have succeeded even if admission or source
+      // retirement changed. Preserve that uncertainty and never finish it here.
+      assertAdmission();
       const sql = this.ctx.storage.sql;
       const old = sql.exec<{ snapshot: string }>('SELECT snapshot FROM scheduler_history WHERE revision = ?', input.revision).toArray()[0];
       if (old && old.snapshot !== input.snapshot) throw new Error('conflict: scheduler history differs');
@@ -634,10 +638,15 @@ export class OperationsState extends DurableObject<Env> {
   }
 
   async recordSchedulerHistoryRecovery(input: { id: string; epoch: number; revision: number; snapshot: string }): Promise<void> {
-    const status = this.status();
-    const row = this.ctx.storage.sql.exec<{ epoch: number; kind: string; completed: number }>('SELECT epoch, kind, completed FROM admissions WHERE id = ?', input.id).toArray()[0];
-    if (!status.maintenance || status.epoch !== input.epoch || !row || row.completed || row.epoch !== input.epoch || row.kind !== 'scheduler-history-recovery') throw new Error('conflict: scheduler history recovery admission unavailable');
-    await this.archiveSchedulerHistory(input);
+    input=structuredClone(input);
+    const assertAdmission=()=>{
+      const status = this.status();
+      const row = this.ctx.storage.sql.exec<{ epoch: number; kind: string; completed: number }>('SELECT epoch, kind, completed FROM admissions WHERE id = ?', input.id).toArray()[0];
+      if (!status.maintenance || status.epoch !== input.epoch || !row || row.completed || row.epoch !== input.epoch || row.kind !== 'scheduler-history-recovery') throw new Error('conflict: scheduler history recovery admission unavailable');
+      this.assertNotRetired();
+    };
+    assertAdmission();
+    await this.archiveSchedulerHistory(input,assertAdmission);
   }
 
   async verifySchedulerRebase(input: { id: string; epoch: number; baseRevision: number; snapshot: string }): Promise<boolean> {

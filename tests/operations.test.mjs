@@ -1282,3 +1282,47 @@ test('Operations migration capture rejects an extra plaintext column before prod
   state.pause();const admission=state.beginSchedulerHistoryRecovery({id:'migration'});
   await assert.rejects(state.vaultLedgerMigrationSnapshot({...admission,bookmark:'ops-bookmark'}),error=>/schema differs/.test(String(error)) && !String(error).includes('private-should-not-escape'));
 });
+
+test('late scheduler-history archive acknowledgement cannot update retired source metadata',async()=>{
+ for(const recovery of [false,true]) {
+  const state=fixture(),archive=state.env.OPERATIONS_ARCHIVE,put=archive.put;
+  let release,entered;const wait=new Promise(resolve=>{release=resolve;}),started=new Promise(resolve=>{entered=resolve;});
+  archive.put=async(key,...args)=>{if(key==='scheduler-history/1.json'){entered();await wait;}return put(key,...args);};
+  let pending,id;
+  if(recovery){state.pause();const admission=state.beginSchedulerHistoryRecovery({id:'recovery'});id=admission.id;pending=state.recordSchedulerHistoryRecovery({...admission,revision:1,snapshot:'{}'});}
+  else{pending=state.recordSchedulerHistory({revision:1,snapshot:'{}'});id=state.outstandingAdmissions({limit:10})[0].id;state.pause();}
+  await started;
+  const retired=await state.retire({id:crypto.randomUUID(),expectedAdmissionIds:[id],reason:'test',operator:'op',requestId:'retire',confirm:true});
+  assert.equal(retired.outstanding,1);release();
+  await assert.rejects(pending,/retired|admission|maintenance/);
+  assert.ok(await archive.get('scheduler-history/1.json')); // a late upstream write remains ambiguous
+  assert.equal(state.ctx.storage.sql.exec('SELECT COUNT(*) AS n FROM scheduler_history').one().n,0);
+  assert.equal(state.retirementStatus().outstanding,1);
+  assert.throws(()=>state.finish({id}),/preserved/);
+ }
+});
+
+test('pause fences late scheduler-history SQLite commit and preserves its outstanding admission',async()=>{
+ const state=fixture(),archive=state.env.OPERATIONS_ARCHIVE,put=archive.put;
+ let release,entered;const wait=new Promise(resolve=>{release=resolve;}),started=new Promise(resolve=>{entered=resolve;});
+ archive.put=async(key,...args)=>{if(key==='scheduler-history/1.json'){entered();await wait;}return put(key,...args);};
+ const input={revision:1,snapshot:'original'},pending=state.recordSchedulerHistory(input);
+ await started;input.revision=2;input.snapshot='changed';state.pause();release();
+ await assert.rejects(pending,/maintenance|admission/);
+ assert.deepEqual(JSON.parse(await (await archive.get('scheduler-history/1.json')).text()),{revision:1,snapshot:'original'});
+ assert.equal(await archive.get('scheduler-history/2.json'),null);
+ assert.equal(state.ctx.storage.sql.exec('SELECT COUNT(*) AS n FROM scheduler_history').one().n,0);
+ assert.equal(state.status().outstanding,1);
+});
+
+test('a completed recovery admission does not prove a pending R2 history write drained',async()=>{
+ const state=fixture(),archive=state.env.OPERATIONS_ARCHIVE,put=archive.put;
+ state.pause();const admission=state.beginSchedulerHistoryRecovery({id:'recovery'});
+ let release,entered;const wait=new Promise(resolve=>{release=resolve;}),started=new Promise(resolve=>{entered=resolve;});
+ archive.put=async(key,...args)=>{if(key==='scheduler-history/1.json'){entered();await wait;}return put(key,...args);};
+ const pending=state.recordSchedulerHistoryRecovery({...admission,revision:1,snapshot:'{}'});
+ await started;state.finishRecovery({id:admission.id});assert.equal(state.status().outstanding,0);release();
+ await assert.rejects(pending,/admission unavailable/);
+ assert.ok(await archive.get('scheduler-history/1.json'));
+ assert.equal(state.ctx.storage.sql.exec('SELECT COUNT(*) AS n FROM scheduler_history').one().n,0);
+});
