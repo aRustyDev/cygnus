@@ -411,7 +411,7 @@ test('real Ops tombstones an in-flight losing Vault begin before issuer receipt 
   const control=new V2OperationsControl(storage,archive,{async current(){return {revision:1,digest:'hmac-sha256:v2:'+'e'.repeat(64),anchorId:'anchor',restoreAuthorized:false};}},{controlId:'test-control',targetNamespace:namespace,historyKey,admissionKey:Buffer.alloc(32,12).toString('base64')});
   await control.bootstrap();
   const before=JSON.parse(storage.sql.exec('SELECT state FROM v2_control').toArray()[0].state);
-  const fields=['cygnus.v2-operations.control-event.v1','test-control',namespace,1,before.head,'test-activation',{},[2,false,0,0,null]];
+  const fields=['cygnus.v2-operations.control-event.v2','test-control',namespace,1,before.head,'test-activation',{},[2,false,0,0,null,before.admissionSet]];
   const key=await crypto.subtle.importKey('raw',Buffer.from(historyKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
   const digest='hmac-sha256:v2:'+Buffer.from(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(JSON.stringify(fields)))).toString('hex');
   const body=JSON.stringify([...fields,digest]);objects.set('v2-control/test-control/0000000000000001.json',body);
@@ -511,7 +511,7 @@ async function actualLedgerFixture(realVaultHistory=false,skipVaultBootstrap=fal
   const controlStore=storageFactory(),controlArchive=archiveFactory(),historyKey=Buffer.alloc(32,11).toString('base64'),namespace='sha256:'+'f'.repeat(64);
   const control=new V2OperationsControl(controlStore,controlArchive,{async current(){return {revision:1,digest:'hmac-sha256:v2:'+'e'.repeat(64),anchorId:'anchor',restoreAuthorized:false};}},{controlId:'integrated-control',targetNamespace:namespace,historyKey,admissionKey:Buffer.alloc(32,12).toString('base64')});
   await control.bootstrap();const before=JSON.parse(controlStore.sql.exec('SELECT state FROM v2_control').toArray()[0].state);
-  const fields=['cygnus.v2-operations.control-event.v1','integrated-control',namespace,1,before.head,'test-activation',{},[2,false,0,0,null]];
+  const fields=['cygnus.v2-operations.control-event.v2','integrated-control',namespace,1,before.head,'test-activation',{},[2,false,0,0,null,before.admissionSet]];
   const key=await crypto.subtle.importKey('raw',Buffer.from(historyKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
   const digest='hmac-sha256:v2:'+Buffer.from(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(JSON.stringify(fields)))).toString('hex');
   const body=JSON.stringify([...fields,digest]);controlArchive.objects.set('v2-control/integrated-control/0000000000000001.json',body);

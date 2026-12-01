@@ -66,7 +66,7 @@ test('real Operations pause preserves the held admission across a delayed bridge
  c.archive.list=async({prefix,limit})=>{const keys=[...c.objects.keys()].filter(key=>key.startsWith(prefix)).sort();return {objects:keys.slice(0,limit).map(key=>({key})),truncated:keys.length>limit};};
  const control=new V2OperationsControl(c.storage,c.archive,{async current(){return {revision:1,digest:'hmac-sha256:v2:'+'e'.repeat(64),anchorId:'anchor',restoreAuthorized:false};}},{controlId:'bridge-control',targetNamespace:namespace,historyKey,admissionKey});
  await control.bootstrap();const before=JSON.parse(c.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state);
- const fields=['cygnus.v2-operations.control-event.v1','bridge-control',namespace,1,before.head,'test-activation',{},[2,false,0,0,null]];
+ const fields=['cygnus.v2-operations.control-event.v2','bridge-control',namespace,1,before.head,'test-activation',{},[2,false,0,0,null,before.admissionSet]];
  const key=await crypto.subtle.importKey('raw',Buffer.from(historyKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
  const digest='hmac-sha256:v2:'+Buffer.from(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(JSON.stringify(fields)))).toString('hex');
  const body=JSON.stringify([...fields,digest]);c.objects.set('v2-control/bridge-control/0000000000000001.json',body);

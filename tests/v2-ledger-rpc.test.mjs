@@ -57,7 +57,7 @@ export default {fetch(){return new Response(null,{status:404})}};`;
  try{
   assert.equal((await call('ADMIN','bootstrap',{})).status,200);
   const storage=await mf.unsafeGetDurableObjectStorage('control','ControlState',{name:'control'}),before=JSON.parse([...(await storage.exec('SELECT state FROM v2_control WHERE id=1'))][0].state);
-  const fields=['cygnus.v2-operations.control-event.v1','ledger-test',controlNamespace,1,before.head,'test-activation',{},[2,false,0,0,null]], key=await crypto.subtle.importKey('raw',Buffer.from(hkey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+  const fields=['cygnus.v2-operations.control-event.v2','ledger-test',controlNamespace,1,before.head,'test-activation',{},[2,false,0,0,null,before.admissionSet]], key=await crypto.subtle.importKey('raw',Buffer.from(hkey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
   const digest='hmac-sha256:v2:'+Buffer.from(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(JSON.stringify(fields)))).toString('hex'),body=JSON.stringify([...fields,digest]);
   await (await mf.getR2Bucket('CONTROL_ARCHIVE','control')).put('v2-control/ledger-test/0000000000000001.json',body);await storage.exec('UPDATE v2_control SET state=? WHERE id=1',JSON.stringify({...before,seq:1,epoch:2,maintenance:false,head:digest,lastBody:body}));
   // Inspection creates a synthetic metadata table. Disable it before the real

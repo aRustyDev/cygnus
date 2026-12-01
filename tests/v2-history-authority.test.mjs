@@ -295,7 +295,7 @@ async function simulateVerifiedActivation(f) {
   // Only test scaffolding simulates an eventual separately verified activation.
   // The production control intentionally has no activation method.
   const before = JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state);
-  const fields = ['cygnus.v2-operations.control-event.v1', f.config.controlId, f.config.targetNamespace, 1, before.head, 'test-activation', {}, [2, false, 0, 0, null]];
+  const fields = ['cygnus.v2-operations.control-event.v2', f.config.controlId, f.config.targetNamespace, 1, before.head, 'test-activation', {}, [2, false, 0, 0, null, before.admissionSet]];
   const key = await crypto.subtle.importKey('raw', Buffer.from(historyKey, 'base64'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const digest = 'hmac-sha256:v2:' + hex(await crypto.subtle.sign('HMAC', key, enc.encode(JSON.stringify(fields))));
   const body = JSON.stringify([...fields, digest]);
@@ -677,4 +677,83 @@ test('issuer proof helps finish an unrelated delayed tombstone and still detects
   await assert.rejects(f.instance.assertIssuer(issuer),/fenced/);
   await f.instance.assertIssuerReconcile(issuer);
   f.storage.db.close();
+});
+
+test('v2 control rejects same-count admission substitution and legacy uncommitted state', async () => {
+  const f=controlFixture(); await f.instance.bootstrap(); await simulateVerifiedActivation(f);
+  const a=await f.instance.beginScheduler({id:'first',kind:'scheduler-start',capability:'cap:v1:'+'a'.repeat(64)});
+  await f.instance.finishScheduler(a);
+  const b=await f.instance.beginScheduler({id:'second',kind:'scheduler-start',capability:'cap:v1:'+'b'.repeat(64)});
+  const rows=f.storage.sql.exec('SELECT id,completed FROM v2_control_admissions ORDER BY id').toArray();
+  assert.deepEqual(rows.map(x=>[x.id,x.completed]),[['first',1],['second',0]]);
+  f.storage.sql.exec('UPDATE v2_control_admissions SET completed=CASE completed WHEN 0 THEN 1 ELSE 0 END');
+  for(const operation of [()=>f.instance.status(),()=>f.instance.assertScheduler(b),()=>f.instance.lookupScheduler({id:b.id,kind:b.kind,capability:b.capability}),()=>f.instance.finishScheduler(b)]) await assert.rejects(operation(),/admission set differs/);
+  f.storage.sql.exec('UPDATE v2_control_admissions SET completed=CASE completed WHEN 0 THEN 1 ELSE 0 END');
+  await f.instance.assertScheduler(b);
+  const state=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state);
+  delete state.admissionSet; f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',JSON.stringify(state));
+  await assert.rejects(f.instance.status(),/invalid state/); f.storage.db.close();
+});
+
+test('v2 control rechecks admission contents after asynchronous archive and history observations', async () => {
+  const f=controlFixture(); await f.instance.bootstrap(); await simulateVerifiedActivation(f);
+  const a=await f.instance.beginScheduler({id:'first',kind:'scheduler-start',capability:'cap:v1:'+'a'.repeat(64)}); await f.instance.finishScheduler(a);
+  const original=f.storage.sql.exec('SELECT verifier FROM v2_control_admissions WHERE id=?','first').toArray()[0].verifier;
+  const head=f.archive.head; let mutate=true;
+  f.archive.head=async (...args)=>{const result=await head(...args); if(mutate){mutate=false;f.storage.sql.exec('UPDATE v2_control_admissions SET verifier=? WHERE id=?','hmac-sha256:v2:'+'f'.repeat(64),'first');} return result;};
+  await assert.rejects(f.instance.status(),/admission set changed/); f.storage.sql.exec('UPDATE v2_control_admissions SET verifier=? WHERE id=?',original,'first');
+  await f.instance.pause(); const lease=await f.instance.acquireRestore({id:'restore-one',expectedRevision:12,expectedDigest:f.current.digest});
+  const current=f.history.current; let race=true;
+  f.history.current=async ()=>{const result=await current();if(race){race=false;f.storage.sql.exec('UPDATE v2_control_admissions SET verifier=? WHERE id=?','hmac-sha256:v2:'+'f'.repeat(64),'first');}return result;};
+  await assert.rejects(f.instance.assertRestore({id:lease.id,epoch:lease.epoch}),/admission set changed/); f.storage.sql.exec('UPDATE v2_control_admissions SET verifier=? WHERE id=?',original,'first');
+  assert.deepEqual(await f.instance.assertRestore({id:lease.id,epoch:lease.epoch}),lease); f.storage.db.close();
+});
+
+test('admission capacity rejection occurs before pending and preserves pause', async () => {
+  // Use smaller test bounds to exercise the exact production transaction at its limits.
+  for (const [rowLimit,byteLimit,accepted] of [[2,1048576,2],[4096,300,1]]) {
+    const limited=controlCode.replace('MAX_ADMISSION_ROWS = 4096, MAX_ADMISSION_BYTES = 1024 * 1024',`MAX_ADMISSION_ROWS = ${rowLimit}, MAX_ADMISSION_BYTES = ${byteLimit}`);
+    assert.notEqual(limited,controlCode);
+    const {V2OperationsControl: Limited}=await import(`data:text/javascript;base64,${Buffer.from(limited).toString('base64')}`);
+    const f=controlFixture(); f.instance=new Limited(f.storage,f.archive,f.history,f.config); await f.instance.bootstrap(); await simulateVerifiedActivation(f);
+    for(let i=0;i<accepted;i++) await f.instance.cancelScheduler({id:`item-${i}`,kind:'scheduler-start',capability:'cap:v1:'+String(i).repeat(64)});
+    const prior=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state);
+    await assert.rejects(f.instance.cancelScheduler({id:'overflow',kind:'scheduler-start',capability:'cap:v1:'+'f'.repeat(64)}),/admission set exceeds bound/);
+    const after=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state);
+    assert.deepEqual(after,prior); assert.equal(after.pending,null); assert.equal((await f.instance.pause()).maintenance,true); f.storage.db.close();
+  }
+});
+
+test('begin and cancel retries reject rows substituted before their authenticated snapshot', async () => {
+  for(const operation of ['begin','cancel']) {
+    const f=controlFixture(); await f.instance.bootstrap(); await simulateVerifiedActivation(f);
+    const request={id:'same',kind:'scheduler-start',capability:'cap:v1:'+'a'.repeat(64)};
+    if(operation==='begin') await f.instance.beginScheduler(request); else await f.instance.cancelScheduler(request);
+    const fake={...request,capability:'cap:v1:'+'b'.repeat(64)};
+    const key=await crypto.subtle.importKey('raw',Buffer.from(f.config.admissionKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+    const fields=['cygnus.v2-operations.admission-verifier.v1',f.config.controlId,'scheduler-v2',fake.kind,fake.id,2,fake.capability];
+    const verifier='hmac-sha256:v2:'+hex(await crypto.subtle.sign('HMAC',key,enc.encode(JSON.stringify(fields))));
+    const exec=f.storage.sql.exec.bind(f.storage.sql); let injected=false;
+    f.storage.sql.exec=(query,...args)=>{const result=exec(query,...args); if(!injected&&query==='SELECT epoch, kind, owner, verifier, completed FROM v2_control_admissions WHERE id=?'){injected=true;const rows=result.toArray();return {toArray:()=>rows.map(row=>({...row,verifier}))};}return result;};
+    await assert.rejects(operation==='begin'?f.instance.beginScheduler(fake):f.instance.cancelScheduler(fake),/admission set changed/);
+    assert.equal(injected,true);f.storage.sql.exec=exec;
+    if(operation==='begin') assert.equal((await f.instance.beginScheduler(request)).epoch,2); else assert.equal((await f.instance.cancelScheduler(request)).state,'cancelled');
+    f.storage.db.close();
+  }
+});
+
+test('admission proof and completion use the authenticated row snapshot', async () => {
+  for(const operation of ['assert','lookup','finish']) {
+    const f=controlFixture(); await f.instance.bootstrap(); await simulateVerifiedActivation(f);
+    const request={id:'same',kind:'scheduler-start',capability:'cap:v1:'+'a'.repeat(64)}, admission=await f.instance.beginScheduler(request);
+    const fake={...admission,capability:'cap:v1:'+'b'.repeat(64)};
+    const key=await crypto.subtle.importKey('raw',Buffer.from(f.config.admissionKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+    const fields=['cygnus.v2-operations.admission-verifier.v1',f.config.controlId,'scheduler-v2',fake.kind,fake.id,2,fake.capability];
+    const verifier='hmac-sha256:v2:'+hex(await crypto.subtle.sign('HMAC',key,enc.encode(JSON.stringify(fields))));
+    const exec=f.storage.sql.exec.bind(f.storage.sql); let injected=false;
+    f.storage.sql.exec=(query,...args)=>{const result=exec(query,...args); if(query.includes('FROM v2_control_admissions WHERE id=?') && query.startsWith('SELECT epoch')){injected=true;const rows=result.toArray();return {toArray:()=>rows.map(row=>({...row,verifier}))};}return result;};
+    const call=operation==='assert'?()=>f.instance.assertScheduler(fake):operation==='lookup'?()=>f.instance.lookupScheduler(fake):()=>f.instance.finishScheduler(fake);
+    await assert.rejects(call(),/admission (?:fenced|unavailable)/); assert.equal(injected,false);
+    f.storage.sql.exec=exec; await f.instance.assertScheduler(admission); f.storage.db.close();
+  }
 });

@@ -35,7 +35,7 @@ test('maintenance reconciles lost issuer begin and failed pre-dispatch proof aga
       assert.equal((await call('ADMIN','bootstrap',{})).status,200);
       const storage=await mf.unsafeGetDurableObjectStorage('control','ControlState',{name:'control'});
       const before=JSON.parse([...(await storage.exec('SELECT state FROM v2_control WHERE id=1'))][0].state);
-      const fields=['cygnus.v2-operations.control-event.v1','control-one',targetNamespace,1,before.head,'test-activation',{},[2,false,0,0,null]];
+      const fields=['cygnus.v2-operations.control-event.v2','control-one',targetNamespace,1,before.head,'test-activation',{},[2,false,0,0,null,before.admissionSet]];
       const key=await crypto.subtle.importKey('raw',Buffer.from(historyKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
       const digest='hmac-sha256:v2:'+Buffer.from(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(JSON.stringify(fields)))).toString('hex');
       const body=JSON.stringify([...fields,digest]);

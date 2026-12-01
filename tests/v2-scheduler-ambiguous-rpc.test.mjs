@@ -53,7 +53,7 @@ test('ambiguous authority response remains fenced against real Operations and hi
     assert.equal((await call('ADMIN','bootstrap',{})).status,200);
     const controlStorage=await mf.unsafeGetDurableObjectStorage('control','ControlState',{name:'control'});
     const before=JSON.parse((await controlStorage.exec('SELECT state FROM v2_control WHERE id=1'))[0].state);
-    const fields=['cygnus.v2-operations.control-event.v1','control-one',base.targetNamespace,1,before.head,'test-activation',{},[2,false,0,0,null]], tag=await mac(fields), body=JSON.stringify([...fields,tag]);
+    const fields=['cygnus.v2-operations.control-event.v2','control-one',base.targetNamespace,1,before.head,'test-activation',{},[2,false,0,0,null,before.admissionSet]], tag=await mac(fields), body=JSON.stringify([...fields,tag]);
     await(await mf.getR2Bucket('CONTROL_ARCHIVE','control')).put('v2-control/control-one/0000000000000001.json',body);
     await controlStorage.exec('UPDATE v2_control SET state=? WHERE id=1',JSON.stringify({...before,seq:1,epoch:2,maintenance:false,head:tag,lastBody:body}));
     await mf.unsafeEvictDurableObject('control','ControlState',{name:'control'});

@@ -54,7 +54,7 @@ test('real Rotation facade configures and acknowledges via the v2 Scheduler', as
     assert.equal((await call('ADMIN','bootstrap',{})).status,200);
     const controlStorage=await mf.unsafeGetDurableObjectStorage('control','ControlState',{name:'control'});
     const before=JSON.parse((await controlStorage.exec('SELECT state FROM v2_control WHERE id=1'))[0].state);
-    const fields=['cygnus.v2-operations.control-event.v1','control-one',base.targetNamespace,1,before.head,'test-activation',{},[2,false,0,0,null]], tag=await mac(fields), body=JSON.stringify([...fields,tag]);
+    const fields=['cygnus.v2-operations.control-event.v2','control-one',base.targetNamespace,1,before.head,'test-activation',{},[2,false,0,0,null,before.admissionSet]], tag=await mac(fields), body=JSON.stringify([...fields,tag]);
     await(await mf.getR2Bucket('CONTROL_ARCHIVE','control')).put('v2-control/control-one/0000000000000001.json',body);
     await controlStorage.exec('UPDATE v2_control SET state=? WHERE id=1',JSON.stringify({...before,seq:1,epoch:2,maintenance:false,head:tag,lastBody:body}));
     await mf.unsafeEvictDurableObject('control','ControlState',{name:'control'});
@@ -106,7 +106,7 @@ test('real Rotation facade configures and acknowledges via the v2 Scheduler', as
     const lateClaim=await call('CLAIM','claim',{jobId:lateJobId});assert.equal(lateClaim.status,200,JSON.stringify(lateClaim.body));assert.equal(lateClaim.body.value.issuerEpoch,2);
     const pause=await call('RESTORE','pause',{});assert.equal(pause.status,200);
     const paused=JSON.parse((await controlStorage.exec('SELECT state FROM v2_control WHERE id=1'))[0].state);
-    const resumedFields=['cygnus.v2-operations.control-event.v1','control-one',base.targetNamespace,paused.seq+1,paused.head,'test-resume',{},[paused.epoch,false,0,paused.totalAdmissions,null]], resumedDigest=await mac(resumedFields),resumedBody=JSON.stringify([...resumedFields,resumedDigest]);
+    const resumedFields=['cygnus.v2-operations.control-event.v2','control-one',base.targetNamespace,paused.seq+1,paused.head,'test-resume',{},[paused.epoch,false,0,paused.totalAdmissions,null,paused.admissionSet]], resumedDigest=await mac(resumedFields),resumedBody=JSON.stringify([...resumedFields,resumedDigest]);
     await(await mf.getR2Bucket('CONTROL_ARCHIVE','control')).put(`v2-control/control-one/${String(paused.seq+1).padStart(16,'0')}.json`,resumedBody);
     await controlStorage.exec('UPDATE v2_control SET state=? WHERE id=1',JSON.stringify({...paused,seq:paused.seq+1,maintenance:false,head:resumedDigest,lastBody:resumedBody}));
     await mf.unsafeEvictDurableObject('control','ControlState',{name:'control'});

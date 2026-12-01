@@ -25,7 +25,7 @@ function storage(){const db=new DatabaseSync(':memory:');return {db,async getAla
 function bucket(){const objects=new Map();return {objects,async get(k){const v=objects.get(k);return v===undefined?null:{size:Buffer.byteLength(v),text:async()=>v};},async head(k){return objects.has(k)?{}:null;},async put(k,v){if(objects.has(k))return null;objects.set(k,v);return {};},async list({prefix,limit}){const keys=[...objects.keys()].filter(k=>k.startsWith(prefix)).sort();return {objects:keys.slice(0,limit).map(key=>({key})),truncated:keys.length>limit};}};}
 async function activate(control,store,archive){
  const before=JSON.parse(store.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state);
- const fields=['cygnus.v2-operations.control-event.v1','control',namespace,1,before.head,'test-activation',{},[2,false,0,0,null]];
+ const fields=['cygnus.v2-operations.control-event.v2','control',namespace,1,before.head,'test-activation',{},[2,false,0,0,null,before.admissionSet]];
  const k=await crypto.subtle.importKey('raw',Buffer.from(controlKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
  const digest='hmac-sha256:v2:'+Buffer.from(await crypto.subtle.sign('HMAC',k,new TextEncoder().encode(JSON.stringify(fields)))).toString('hex');
  const body=JSON.stringify([...fields,digest]);archive.objects.set('v2-control/control/0000000000000001.json',body);
@@ -178,7 +178,7 @@ test('concurrent reservation attempts under real control cannot share one ledger
 async function resumeForTestOnly(store,archive){
  const before=JSON.parse(store.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state),seq=before.seq+1,epoch=before.epoch+1;
  assert.equal(before.maintenance,true);assert.equal(before.outstanding,0);assert.equal(before.lease,null);
- const fields=['cygnus.v2-operations.control-event.v1','control',namespace,seq,before.head,'test-activation',{},[epoch,false,0,before.totalAdmissions,null]];
+ const fields=['cygnus.v2-operations.control-event.v2','control',namespace,seq,before.head,'test-activation',{},[epoch,false,0,before.totalAdmissions,null,before.admissionSet]];
  const k=await crypto.subtle.importKey('raw',Buffer.from(controlKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
  const digest='hmac-sha256:v2:'+Buffer.from(await crypto.subtle.sign('HMAC',k,new TextEncoder().encode(JSON.stringify(fields)))).toString('hex'),body=JSON.stringify([...fields,digest]);
  archive.objects.set(`v2-control/control/${String(seq).padStart(16,'0')}.json`,body);

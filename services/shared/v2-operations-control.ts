@@ -1,13 +1,15 @@
 import type { AuthorityArchive, AuthorityStorage } from './v2-history-authority';
 
-const DOMAIN = 'cygnus.v2-operations.control-event.v1';
+const DOMAIN = 'cygnus.v2-operations.control-event.v2';
+const MAX_ADMISSION_ROWS = 4096, MAX_ADMISSION_BYTES = 1024 * 1024;
+type AdmissionRow = { id: string; epoch: number; kind: string; owner: string; verifier: string; completed: number };
 const encoder = new TextEncoder();
 const tag = /^hmac-sha256:v2:[0-9a-f]{64}$/;
 const tagged=(value:unknown):value is string=>typeof value==='string' && tag.test(value);
 export type SchedulerAdmission = { id: string; epoch: number; kind: string; capability: string };
 type Lease = { id: string; epoch: number; revision: number; digest: string; anchorId: string; kind?: 'migration'; contextDigest?: string; migrationVerifier?: string; evidenceDigest?: string };
 type Action = { kind: 'initialize' | 'begin' | 'finish' | 'cancel' | 'pause' | 'restore' | 'migration' | 'migration-evidence'; id?: string; admissionKind?: string; owner?: string; admissionEpoch?: number; verifier?: string; restoreId?: string; restoreEpoch?: number; revision?: number; digest?: string; anchorId?: string; contextDigest?: string; evidenceDigest?: string };
-type State = { seq: number; epoch: number; maintenance: boolean; outstanding: number; totalAdmissions: number; head: string; lastBody: string; pending: Action | null; lease: Lease | null };
+type State = { seq: number; epoch: number; maintenance: boolean; outstanding: number; totalAdmissions: number; admissionSet: string; head: string; lastBody: string; pending: Action | null; lease: Lease | null };
 interface History { current(): Promise<{ revision: number; digest: string; anchorId: string; restoreAuthorized: false }> }
 interface Config { controlId: string; targetNamespace: string; historyKey: string; admissionKey: string }
 function fail(message: string): never { throw new Error(`v2 operations control: ${message}`); }
@@ -71,7 +73,7 @@ export class V2OperationsControl {
     let state: State;
     try { state = JSON.parse(row.state) as State; } catch { return fail('invalid state'); }
     if (!state || !Number.isSafeInteger(state.seq) || state.seq < 0 || !Number.isSafeInteger(state.epoch) || state.epoch < 1 ||
-        typeof state.maintenance !== 'boolean' || !Number.isSafeInteger(state.outstanding) || state.outstanding < 0 || !Number.isSafeInteger(state.totalAdmissions) || state.totalAdmissions < state.outstanding || !tagged(state.head) || typeof state.lastBody !== 'string' || state.lastBody.length > 32768 ||
+        typeof state.maintenance !== 'boolean' || !Number.isSafeInteger(state.outstanding) || state.outstanding < 0 || !Number.isSafeInteger(state.totalAdmissions) || state.totalAdmissions < state.outstanding || !tagged(state.admissionSet) || !tagged(state.head) || typeof state.lastBody !== 'string' || state.lastBody.length > 32768 ||
         (state.pending !== null && (!state.pending || !['initialize', 'begin', 'finish', 'cancel', 'pause', 'restore', 'migration', 'migration-evidence'].includes(state.pending.kind))) ||
         (state.lease !== null && (!state.lease || !ident(state.lease.id) || !Number.isSafeInteger(state.lease.epoch) || state.lease.epoch !== state.epoch ||
           !Number.isSafeInteger(state.lease.revision) || state.lease.revision < 1 || !tagged(state.lease.digest) || !ident(state.lease.anchorId) || (state.lease.kind !== undefined && (state.lease.kind !== 'migration' || !tagged(state.lease.contextDigest ?? '') || !tagged(state.lease.migrationVerifier ?? '') || (state.lease.evidenceDigest !== undefined && !tagged(state.lease.evidenceDigest)))) || !state.maintenance || state.outstanding !== 0))) fail('invalid state');
@@ -83,7 +85,12 @@ export class V2OperationsControl {
     if (!object || !Number.isSafeInteger(object.size) || object.size < 1 || object.size > 32768) return false;
     const body = await object.text(); return encoder.encode(body).byteLength === object.size && body === expected;
   }
-  private async verifyCurrent(state: State): Promise<void> {
+  private sameRows(state:State, rows:string):void { this.same(state); if (JSON.stringify(this.admissionRows()) !== rows) fail('admission set changed'); }
+  private async verifyCurrent(state: State): Promise<string> {
+    const admissions = this.admissionRows();
+    const expectedSet = await this.admissionCommitment(admissions);
+    if (expectedSet !== state.admissionSet || JSON.stringify(this.admissionRows()) !== JSON.stringify(admissions)) fail('admission set differs');
+    this.same(state);
     let fields: unknown;
     try { fields = JSON.parse(state.lastBody); } catch { return fail('invalid current event'); }
     if (!Array.isArray(fields) || fields.length !== 9 || JSON.stringify(fields) !== state.lastBody || fields[0] !== DOMAIN || fields[1] !== this.config.controlId ||
@@ -91,12 +98,15 @@ export class V2OperationsControl {
         fields[8] !== state.head || await hmac(this.config.historyKey, fields.slice(0, 8)) !== state.head || this.outstanding() !== state.outstanding || this.totalAdmissions() !== state.totalAdmissions) fail('current event differs');
     if (!await this.readExact(this.key(state.seq), state.lastBody)) fail('journal rollback or missing event');
     this.same(state);
+    if (JSON.stringify(this.admissionRows()) !== JSON.stringify(admissions)) fail('admission set changed');
+    return JSON.stringify(admissions);
   }
-  private async stable(state: State): Promise<void> {
+  private async stable(state: State): Promise<string> {
     if (state.pending !== null) fail('pending control event');
-    await this.verifyCurrent(state);
+    const admissions = await this.verifyCurrent(state);
     if (await this.archive.head(this.key(state.seq + 1))) fail('journal rollback or missing event');
-    this.same(state);
+    this.sameRows(state, admissions);
+    return admissions;
   }
   private outstanding(): number {
     if (this.storage.sql.exec('SELECT id FROM v2_control_admissions WHERE completed NOT IN (0,1,2) OR typeof(completed) != \'integer\' OR typeof(epoch) != \'integer\' OR epoch < 1 OR owner NOT IN (?, ?, ?) OR typeof(verifier) != \'text\' LIMIT 1', OWNER, ISSUER_OWNER, VAULT_OWNER).toArray().length) fail('invalid admissions');
@@ -109,7 +119,25 @@ export class V2OperationsControl {
     if (rows.length !== 1 || !Number.isSafeInteger(rows[0].n) || rows[0].n < 0) fail('invalid admissions');
     return rows[0].n;
   }
-  private summary(state: State): unknown[] { return [state.epoch, state.maintenance, state.outstanding, state.totalAdmissions, state.lease]; }
+  private admissionRows(): AdmissionRow[] {
+    const rows = this.storage.sql.exec(`SELECT id,epoch,kind,owner,verifier,completed FROM v2_control_admissions ORDER BY id COLLATE BINARY LIMIT ${MAX_ADMISSION_ROWS + 1}`).toArray() as AdmissionRow[];
+    if (rows.length > MAX_ADMISSION_ROWS || rows.some(row => !ident(row.id) || !Number.isSafeInteger(row.epoch) || row.epoch < 1 || !ownerKindValid(row.owner, row.kind) || !tagged(row.verifier) || ![0,1,2].includes(row.completed))) fail('invalid or oversized admissions');
+    if (encoder.encode(JSON.stringify(rows)).byteLength > MAX_ADMISSION_BYTES) fail('admission set exceeds bound');
+    return rows;
+  }
+  private admitted(snapshot:string,id:string):AdmissionRow|undefined { return (JSON.parse(snapshot) as AdmissionRow[]).find(row=>row.id===id); }
+  private async admissionCommitment(rows: AdmissionRow[]): Promise<string> {
+    return hmac(this.config.historyKey, ['cygnus.v2-operations.admission-set.v1', this.config.controlId, this.config.targetNamespace, rows]);
+  }
+  private projectAdmissions(rows: AdmissionRow[], action: Action): AdmissionRow[] {
+    const next = rows.map(row => ({...row}));
+    if (action.kind === 'begin' || action.kind === 'cancel') next.push({id:action.id!,epoch:action.admissionEpoch!,kind:action.admissionKind!,owner:action.owner!,verifier:action.verifier!,completed:action.kind === 'begin' ? 0 : 2});
+    else if (action.kind === 'finish') {const row=next.find(item => item.id===action.id);if(!row || row.completed!==0) fail('admission unavailable');row.completed=1;}
+    next.sort((a,b)=>a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    if(next.length>MAX_ADMISSION_ROWS || encoder.encode(JSON.stringify(next)).byteLength>MAX_ADMISSION_BYTES) fail('admission set exceeds bound');
+    return next;
+  }
+  private summary(state: State): unknown[] { return [state.epoch, state.maintenance, state.outstanding, state.totalAdmissions, state.lease, state.admissionSet]; }
   private async verifier(owner: string, input: SchedulerAdmission): Promise<string> {
     return hmac(this.config.admissionKey, ['cygnus.v2-operations.admission-verifier.v1', this.config.controlId, owner, input.kind, input.id, input.epoch, input.capability]);
   }
@@ -145,6 +173,7 @@ export class V2OperationsControl {
     if (state && state.pending === null) { await this.stable(state); return; }
     if (state && (state.pending?.kind !== 'initialize' || state.seq !== 0 || !state.maintenance)) fail('control pending');
     if (state) {
+      if (state.admissionSet !== await this.admissionCommitment([])) fail('genesis admission set differs');
       let saved: unknown;
       try { saved = JSON.parse(state.lastBody); } catch { return fail('invalid genesis'); }
       if (!Array.isArray(saved) || saved.length !== 9 || JSON.stringify(saved) !== state.lastBody || saved[0] !== DOMAIN || saved[1] !== this.config.controlId ||
@@ -158,9 +187,10 @@ export class V2OperationsControl {
     }
     const listed = await this.archive.list({ prefix: this.prefix(), limit: 1 });
     if (!listed || !Array.isArray(listed.objects) || listed.objects.length !== 0 || listed.truncated !== false) fail('control journal already exists');
-    const fields = [DOMAIN, this.config.controlId, this.config.targetNamespace, 0, null, 'initialize', history, [1, true, 0, 0, null]];
+    const admissionSet = await this.admissionCommitment([]);
+    const fields = [DOMAIN, this.config.controlId, this.config.targetNamespace, 0, null, 'initialize', history, [1, true, 0, 0, null, admissionSet]];
     const digest = await hmac(this.config.historyKey, fields), body = JSON.stringify([...fields, digest]);
-    const initial: State = { seq: 0, epoch: 1, maintenance: true, outstanding: 0, totalAdmissions: 0, head: digest, lastBody: body, pending: { kind: 'initialize' }, lease: null };
+    const initial: State = { seq: 0, epoch: 1, maintenance: true, outstanding: 0, totalAdmissions: 0, admissionSet, head: digest, lastBody: body, pending: { kind: 'initialize' }, lease: null };
     this.storage.transactionSync(() => {
       if (this.read() || this.storage.sql.exec('SELECT id FROM v2_control_admissions LIMIT 1').toArray().length) fail('control already initialized');
       this.storage.sql.exec('INSERT INTO v2_control VALUES (1, ?)', JSON.stringify(initial));
@@ -201,17 +231,21 @@ export class V2OperationsControl {
     let state = this.read();
     if (!state) fail('not bootstrapped');
     if (state.pending === null) {
-      await this.stable(state);
+      const admissions=await this.stable(state);
       if (!Number.isSafeInteger(state.seq + 1)) fail('sequence exhausted');
       const before = state, pending = { ...state, pending: action };
-      this.storage.transactionSync(() => { this.same(before); this.validateAction(before, action); this.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1', JSON.stringify(pending)); });
+      this.storage.transactionSync(() => { this.sameRows(before, admissions); this.validateAction(before, action); this.projectAdmissions(JSON.parse(admissions) as AdmissionRow[],action); this.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1', JSON.stringify(pending)); });
       state = pending;
     } else if (JSON.stringify(state.pending) !== JSON.stringify(action)) fail('pending control event differs');
-    await this.verifyCurrent(state);
+    const verifiedRows = await this.verifyCurrent(state);
     if (await this.archive.head(this.key(state.seq + 2))) fail('control rollback detected');
-    this.same(state);
+    this.sameRows(state, verifiedRows);
     this.validateAction(state, action);
+    const rows = this.admissionRows(), nextRows = this.projectAdmissions(rows, action);
     const projected = this.project(state, action);
+    projected.admissionSet = await this.admissionCommitment(nextRows);
+    this.same(state);
+    if (JSON.stringify(this.admissionRows()) !== JSON.stringify(rows)) fail('admission set changed');
     const fields = [DOMAIN, this.config.controlId, this.config.targetNamespace, state.seq + 1, state.head, action.kind, action, this.summary(projected)];
     const digest = await hmac(this.config.historyKey, fields), body = JSON.stringify([...fields, digest]);
     await this.createExact(this.key(state.seq + 1), body);
@@ -220,7 +254,7 @@ export class V2OperationsControl {
     return this.storage.transactionSync(() => {
       this.same(before);
       this.validateAction(before, action);
-      const next: State = { ...this.project(before, action), seq: before.seq + 1, head: digest, lastBody: body, pending: null };
+      const next: State = { ...this.project(before, action), admissionSet: projected.admissionSet, seq: before.seq + 1, head: digest, lastBody: body, pending: null };
       if (action.kind === 'begin') {
         this.storage.sql.exec('INSERT INTO v2_control_admissions VALUES (?, ?, ?, ?, ?, 0)', action.id!, before.epoch, action.admissionKind!, action.owner!, action.verifier!);
       } else if (action.kind === 'finish') {
@@ -232,7 +266,7 @@ export class V2OperationsControl {
       } else {
         // Lease is part of the authenticated state projection.
       }
-      if (this.outstanding() !== next.outstanding || this.totalAdmissions() !== next.totalAdmissions) fail('admission count differs');
+      if (this.outstanding() !== next.outstanding || this.totalAdmissions() !== next.totalAdmissions || JSON.stringify(this.admissionRows()) !== JSON.stringify(nextRows)) fail('admission set differs');
       this.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1', JSON.stringify(next)); return next;
     });
   }
@@ -245,7 +279,9 @@ export class V2OperationsControl {
     const prior = this.read(); if (!prior) fail('admission unavailable');
     const existing = this.storage.sql.exec('SELECT epoch, kind, owner, verifier, completed FROM v2_control_admissions WHERE id=?', input.id).toArray()[0] as { epoch: number; kind: string; owner: string; verifier: string; completed: number } | undefined;
     if (existing) {
-      await this.stable(prior);
+      const admissions=await this.stable(prior);
+      const verifiedRow=this.admitted(admissions,input.id);
+      if (!verifiedRow || JSON.stringify({epoch:verifiedRow.epoch,kind:verifiedRow.kind,owner:verifiedRow.owner,verifier:verifiedRow.verifier,completed:verifiedRow.completed})!==JSON.stringify(existing)) fail('admission set changed');
       // A pause advances the epoch but must not strand a committed admission
       // whose begin acknowledgement was lost. Recovery is proof-only: no new
       // admission is made and assert remains fenced until the original drains.
@@ -253,7 +289,7 @@ export class V2OperationsControl {
       if (prior.lease || existing.completed !== 0 || !recoverableEpoch || existing.kind !== input.kind || existing.owner !== owner) fail('admission unavailable');
       const admission = { id: input.id, kind: input.kind, epoch: existing.epoch, capability: input.capability };
       if (!await this.validCapability(owner, admission, existing.verifier)) fail('admission unavailable');
-      this.same(prior); return admission;
+      this.sameRows(prior,admissions); return admission;
     }
     if (prior.maintenance || prior.lease) fail('admission unavailable');
     const admission = { id: input.id, kind: input.kind, epoch: prior.epoch, capability: input.capability };
@@ -276,10 +312,10 @@ export class V2OperationsControl {
           await this.advance(state.pending);
           continue;
         }
-        await this.stable(state);
-        const row = this.storage.sql.exec('SELECT epoch, kind, owner, verifier, completed FROM v2_control_admissions WHERE id=?', input.id).toArray()[0] as { epoch: number; kind: string; owner: string; verifier: string; completed: number } | undefined;
+        const admissions=await this.stable(state);
+        const row = this.admitted(admissions,input.id);
         if (!row || row.completed !== 0 || row.owner !== owner || row.kind !== input.kind || row.epoch !== state.epoch || row.epoch !== input.epoch || !await this.validCapability(owner, input, row.verifier)) fail('admission fenced');
-        this.same(state);
+        this.sameRows(state,admissions);
         return;
       } catch (error) {
         const after=this.read();
@@ -296,21 +332,21 @@ export class V2OperationsControl {
   private async assertReconcile(owner: string, input: SchedulerAdmission): Promise<void> {
     if (!this.validInput(owner,input)) fail('invalid admission');
     const state=this.read(); if (!state) fail('not bootstrapped');
-    await this.stable(state);
-    const row=this.storage.sql.exec('SELECT epoch,kind,owner,verifier,completed FROM v2_control_admissions WHERE id=?',input.id).toArray()[0] as {epoch:number;kind:string;owner:string;verifier:string;completed:number} | undefined;
+    const admissions=await this.stable(state);
+    const row=this.admitted(admissions,input.id);
     if (!state.maintenance || state.lease || !row || row.completed!==0 || row.owner!==owner || row.kind!==input.kind || row.epoch!==input.epoch || row.epoch+1!==state.epoch || !await this.validCapability(owner,input,row.verifier)) fail('reconciliation admission fenced');
-    this.same(state);
+    this.sameRows(state,admissions);
   }
   assertSchedulerReconcile(input: SchedulerAdmission) { if (!input || input.kind !== 'scheduler-v2-history-drain') fail('history reconciliation unavailable'); return this.assertReconcile(OWNER,input); }
   assertVaultReconcile(input: SchedulerAdmission) { return this.assertReconcile(VAULT_OWNER,input); }
   assertIssuerReconcile(input: SchedulerAdmission) { return this.assertReconcile(ISSUER_OWNER,input); }
   private async lookup(owner: string, input: { id: string; kind: string; capability: string }): Promise<{state: 'absent'} | {state: 'active' | 'completed' | 'cancelled'; epoch: number}> {
     if (!input || !ident(input.id) || !ownerKindValid(owner, input.kind) || typeof input.capability !== 'string' || !capabilityPattern.test(input.capability)) fail('invalid admission');
-    const state = this.read(); if (!state) fail('not bootstrapped'); await this.stable(state);
-    const row = this.storage.sql.exec('SELECT epoch, kind, owner, verifier, completed FROM v2_control_admissions WHERE id=?', input.id).toArray()[0] as { epoch: number; kind: string; owner: string; verifier: string; completed: number } | undefined;
-    if (!row) { this.same(state); return {state:'absent'}; }
+    const state = this.read(); if (!state) fail('not bootstrapped'); const admissions=await this.stable(state);
+    const row = this.admitted(admissions,input.id);
+    if (!row) { this.sameRows(state,admissions); return {state:'absent'}; }
     if (row.owner !== owner || row.kind !== input.kind || !await this.validCapability(owner, {...input, epoch:row.epoch}, row.verifier)) fail('admission unavailable');
-    this.same(state);
+    this.sameRows(state,admissions);
     if (row.completed === 0) return {state:'active', epoch:row.epoch};
     if (row.completed === 1) return {state:'completed', epoch:row.epoch};
     if (row.completed === 2) return {state:'cancelled', epoch:row.epoch};
@@ -325,9 +361,11 @@ export class V2OperationsControl {
     } else if (before.lease) fail('cancellation unavailable');
     const row = this.storage.sql.exec('SELECT epoch, kind, owner, verifier, completed FROM v2_control_admissions WHERE id=?', input.id).toArray()[0] as {epoch:number; kind:string; owner:string; verifier:string; completed:number} | undefined;
     if (row) {
-      await this.stable(before);
+      const admissions=await this.stable(before);
+      const verifiedRow=this.admitted(admissions,input.id);
+      if (!verifiedRow || JSON.stringify({epoch:verifiedRow.epoch,kind:verifiedRow.kind,owner:verifiedRow.owner,verifier:verifiedRow.verifier,completed:verifiedRow.completed})!==JSON.stringify(row)) fail('admission set changed');
       if (row.completed !== 2 || row.owner !== owner || row.kind !== input.kind || !await this.validCapability(owner, {...input,epoch:row.epoch}, row.verifier)) fail('cancellation unavailable');
-      this.same(before); return {state:'cancelled',epoch:row.epoch};
+      this.sameRows(before,admissions); return {state:'cancelled',epoch:row.epoch};
     }
     const admission = {...input,epoch:before.epoch};
     const verifier = await this.verifier(owner, admission);
@@ -387,10 +425,11 @@ export class V2OperationsControl {
   private async finish(owner: string, input: SchedulerAdmission): Promise<void> {
     if (!this.validInput(owner, input)) fail('invalid admission');
     const state = this.read(); if (!state) fail('not bootstrapped');
-    const row = this.storage.sql.exec('SELECT epoch, kind, owner, verifier, completed FROM v2_control_admissions WHERE id=?', input.id).toArray()[0] as { epoch: number; kind: string; owner: string; verifier: string; completed: number } | undefined;
+    const admissions=state.pending ? await this.verifyCurrent(state) : await this.stable(state);
+    const row = this.admitted(admissions,input.id);
     if (!row || row.owner !== owner || row.kind !== input.kind || row.epoch !== input.epoch || !await this.validCapability(owner, input, row.verifier)) fail('admission unavailable');
-    this.same(state);
-    if (row.completed === 1) { await this.stable(state); return; }
+    this.sameRows(state,admissions);
+    if (row.completed === 1) { if(state.pending) fail('admission unavailable'); return; }
     if (row.completed !== 0) fail('admission unavailable');
     await this.advance({ kind: 'finish', id: input.id, admissionKind: input.kind, owner, admissionEpoch: input.epoch, verifier: row.verifier });
   }
@@ -412,14 +451,14 @@ export class V2OperationsControl {
   }
   async assertMigration(input:{id:string;capability:string;contextDigest:string;epoch?:number}):Promise<{id:string;epoch:number}> {
     if(!input || !ident(input.id) || typeof input.capability !== 'string' || !capabilityPattern.test(input.capability) || typeof input.contextDigest !== 'string' || !tagged(input.contextDigest)) fail('invalid migration lease');
-    const state=this.read(); if(!state) fail('migration lease unavailable'); await this.stable(state);
+    const state=this.read(); if(!state) fail('migration lease unavailable'); const admissions=await this.stable(state);
     const lease=state.lease;
     if(!state.maintenance || state.outstanding!==0 || !lease || lease.kind!=='migration' || lease.id!==input.id || lease.contextDigest!==input.contextDigest || (input.epoch!==undefined && input.epoch!==lease.epoch)) fail('migration lease unavailable');
     const fields=['cygnus.v2-operations.migration-lease.v1',this.config.controlId,this.config.targetNamespace,input.id,lease.epoch,input.capability,input.contextDigest];
     if(!await verifyHmac(this.config.admissionKey,fields,lease.migrationVerifier!)) fail('migration lease unavailable');
     const history=await this.history.current();
     if(!history || history.restoreAuthorized!==false || history.revision!==lease.revision || history.digest!==lease.digest || history.anchorId!==lease.anchorId) fail('history changed');
-    this.same(state); return {id:lease.id,epoch:lease.epoch};
+    this.sameRows(state,admissions); return {id:lease.id,epoch:lease.epoch};
   }
   async bindMigrationEvidence(input:{id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}):Promise<void> {
     if(!input || typeof input.evidenceDigest !== 'string' || !tagged(input.evidenceDigest)) fail('invalid migration evidence');
@@ -430,9 +469,9 @@ export class V2OperationsControl {
       if(before.pending.kind!=='migration-evidence' || before.pending.id!==input.id || before.pending.evidenceDigest!==input.evidenceDigest || !before.maintenance || before.outstanding!==0 || before.lease.id!==input.id || before.lease.epoch!==input.epoch || before.lease.contextDigest!==input.contextDigest) fail('migration evidence unavailable');
       const fields=['cygnus.v2-operations.migration-lease.v1',this.config.controlId,this.config.targetNamespace,input.id,input.epoch,input.capability,input.contextDigest];
       if(!await verifyHmac(this.config.admissionKey,fields,before.lease.migrationVerifier!)) fail('migration lease unavailable');
-      await this.verifyCurrent(before); const history=await this.history.current();
+      const admissions=await this.verifyCurrent(before); const history=await this.history.current();
       if(!history || history.restoreAuthorized!==false || history.revision!==before.lease.revision || history.digest!==before.lease.digest || history.anchorId!==before.lease.anchorId) fail('history changed');
-      this.same(before); const after=await this.advance({kind:'migration-evidence',id:input.id,evidenceDigest:input.evidenceDigest});
+      this.sameRows(before,admissions); const after=await this.advance({kind:'migration-evidence',id:input.id,evidenceDigest:input.evidenceDigest});
       this.same(after); await this.assertMigration(input); return;
     }
     await this.assertMigration(input); before=this.read(); if(!before || !before.lease || before.lease.kind!=='migration') fail('migration lease unavailable');
@@ -466,15 +505,15 @@ export class V2OperationsControl {
     const state = await this.advance({ kind: 'restore', id: input.id, revision: history.revision, digest: history.digest, anchorId: history.anchorId });
     const after = await this.history.current();
     if (after.revision !== history.revision || after.digest !== history.digest || after.anchorId !== history.anchorId) fail('history changed');
-    this.same(state);
+    await this.stable(state);
     return state.lease!;
   }
   async assertRestore(input: { id: string; epoch: number }): Promise<Lease> {
     if (!input || !ident(input.id) || !Number.isSafeInteger(input.epoch) || input.epoch < 1) fail('invalid restore request');
-    const state = this.read(); if (!state) fail('not bootstrapped'); await this.stable(state);
+    const state = this.read(); if (!state) fail('not bootstrapped'); const admissions=await this.stable(state);
     if (!state.maintenance || !state.lease || state.lease.kind !== undefined || state.lease.id !== input.id || state.lease.epoch !== input.epoch || this.outstanding() !== 0) fail('restore lease unavailable');
     const history = await this.history.current();
     if (history.revision !== state.lease.revision || history.digest !== state.lease.digest || history.anchorId !== state.lease.anchorId || history.restoreAuthorized !== false) fail('history changed');
-    this.same(state); return state.lease;
+    this.sameRows(state,admissions); return state.lease;
   }
 }
