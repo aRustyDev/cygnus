@@ -4,12 +4,13 @@ import { bindings, defineConfig, exports } from 'cf/config';
 export default defineConfig({ worker: {
   name: 'cygnus-v2-issuer-dispatch', entrypoint: './src/index.ts', compatibilityDate: '2026-11-30',
   workersDev: false, previewUrls: false,
-  exports: { Dispatch: exports.durableObject({ storage: 'sqlite' }), V2IssuerDispatch: exports.worker(), V2IssuerDispatchRecovery: exports.worker() },
+  exports: { Dispatch: exports.durableObject({ storage: 'sqlite' }), V2IssuerDispatch: exports.worker(), V2IssuerDispatchRecovery: exports.worker(), V2IssuerLedgerIntents: exports.worker() },
   env: {
     DISPATCH_ENABLED: bindings.text('false'),
     DISPATCH: bindings.durableObject({ worker: 'cygnus-v2-issuer-dispatch', exportName: 'Dispatch' }),
     OPERATIONS_RESTORE: bindings.worker({ worker: 'cygnus-v2-control-unconfigured', exportName: 'V2OperationsRestore' }),
     ADMISSIONS: bindings.worker({ worker: 'cygnus-v2-control-unconfigured', exportName: 'V2IssuerAdmissions' }),
+    ISSUER_LEDGER: bindings.worker({ worker: 'cygnus-v2-ledger-unconfigured', exportName: 'V2IssuerLedgerRecovery' }),
     SCHEDULER_PROOF: bindings.worker({ worker: 'cygnus-v2-scheduler-unconfigured', exportName: 'SchedulerV2IssuerProof' }),
     GUARDED_ISSUER: bindings.worker({ worker: 'cygnus-issuer-gate-unconfigured', exportName: 'GuardedIssuerV2' }),
   },

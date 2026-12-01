@@ -1,0 +1,457 @@
+/** Isolated, independently journaled publication/issuer metadata. No secret values. */
+export type Admission = { id: string; kind: string; epoch: number; capability: string };
+type Publication = { operationId: string; path: string; version: number; itemId: string; digest: string };
+type Deletion = { operationId: string; path: string; version: number; deletedAt: string };
+type Attempt = { jobId: string; path: string; version: number; accountId: string; serviceTokenId: string };
+type WithAdmission<T> = T & { admission: Admission };
+type Head = { revision: number; digest: string; state_digest: string; dirty: number };
+type Action = {step:string;intentDigest:string};
+interface Storage { sql: SqlStorage; transactionSync<T>(f: () => T): T; list(options: {limit:number}): Promise<Map<string, unknown>>; getAlarm(): Promise<number | null> }
+interface Authority {
+  current(): Promise<{revision: number; digest: string; stateDigest: string}>;
+  bootstrap(input: {stateDigest: string; admission: Admission}): Promise<{revision: number; digest: string; stateDigest: string}>;
+  bootstrapReconcile(input: {stateDigest: string; admission: Admission; proof: string}): Promise<{revision: number; digest: string; stateDigest: string}>;
+  record(input: {revision: number; previousDigest: string; stateDigest: string; admission: Admission}): Promise<{revision: number; digest: string; stateDigest: string}>;
+  recordReconcile(input: {revision: number; previousDigest: string; stateDigest: string; admission: Admission; proof: string}): Promise<{revision: number; digest: string; stateDigest: string}>;
+}
+interface Gate { assertEpoch(admission: Admission): Promise<void>; assertReconcile(admission: Admission): Promise<void> }
+interface Archive {
+  put(key: string, body: string, options: {onlyIf: Headers}): Promise<unknown | null>;
+  get(key: string): Promise<{size: number; text(): Promise<string>} | null>;
+  head(key: string): Promise<unknown | null>;
+}
+const tag = /^hmac-sha256:v2:[0-9a-f]{64}$/;
+const enc = new TextEncoder();
+function fail(reason: string): never { throw new Error(`v2 ledger: ${reason}`); }
+function name(x: unknown): x is string { return typeof x === 'string' && x.length > 0 && x.length <= 512; }
+function version(x: unknown): x is number { return Number.isSafeInteger(x) && (x as number) > 0; }
+function validatePublication(x: Publication): void { if (!x || !name(x.operationId) || !name(x.path) || !version(x.version) || !name(x.itemId) || !tag.test(x.digest)) fail('invalid publication'); }
+function validateDeletion(x: Deletion): void { if (!x || !name(x.operationId) || !name(x.path) || !version(x.version) || !name(x.deletedAt) || !Number.isFinite(Date.parse(x.deletedAt))) fail('invalid deletion'); }
+
+/** This class is not an RPC entrypoint. Only expose narrow wrapper methods. */
+export class V2Ledger {
+  #busy = false;
+  constructor(private storage: Storage, private gate: Gate, private history: Authority, private archive: Archive, private namespace: string, private key: string, private proofPrivateKey: string) {
+    if (!/^[A-Za-z0-9+/]{43}=$/.test(key) || atob(key).length !== 32 || btoa(atob(key)) !== key) fail('invalid state key');
+    if (!/^sha256:[0-9a-f]{64}$/.test(namespace)) fail('invalid namespace');
+    try { if (typeof proofPrivateKey !== 'string' || proofPrivateKey.length > 4096 || !atob(proofPrivateKey) || btoa(atob(proofPrivateKey)) !== proofPrivateKey) fail('invalid private proof key'); } catch { fail('invalid private proof key'); }
+  }
+  #initPromise: Promise<void> | null = null;
+  #schema(): Array<[string,string,string]> {
+    return [
+      ['table','ledger_identity','CREATE TABLE ledger_identity (id INTEGER PRIMARY KEY CHECK(id=1), namespace TEXT NOT NULL)'],
+      ['table','ledger_head','CREATE TABLE ledger_head (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, digest TEXT NOT NULL, state_digest TEXT NOT NULL, dirty INTEGER NOT NULL)'],
+      ['table','ledger_dirty_admission','CREATE TABLE ledger_dirty_admission (id INTEGER PRIMARY KEY CHECK(id=1), admission_id TEXT NOT NULL, kind TEXT NOT NULL, epoch INTEGER NOT NULL, verifier TEXT NOT NULL, action_step TEXT, intent_digest TEXT)'],
+      ['table','ledger_genesis_intent','CREATE TABLE ledger_genesis_intent (id INTEGER PRIMARY KEY CHECK(id=1), admission_id TEXT NOT NULL, kind TEXT NOT NULL, epoch INTEGER NOT NULL, verifier TEXT NOT NULL, state_digest TEXT NOT NULL)'],
+      ['table','ledger_completed_receipts','CREATE TABLE ledger_completed_receipts (admission_id TEXT NOT NULL, kind TEXT NOT NULL, epoch INTEGER NOT NULL, verifier TEXT NOT NULL, revision INTEGER NOT NULL, digest TEXT NOT NULL, state_digest TEXT NOT NULL, phase TEXT NOT NULL, action_step TEXT, intent_digest TEXT, PRIMARY KEY(admission_id,revision))'],
+      ['table','ledger_operation_intents','CREATE TABLE ledger_operation_intents (admission_id TEXT NOT NULL, revision INTEGER NOT NULL, action_step TEXT NOT NULL, intent_digest TEXT NOT NULL, PRIMARY KEY(admission_id,revision))'],
+      ['table','ledger_publications','CREATE TABLE ledger_publications (operation_id TEXT PRIMARY KEY, path TEXT NOT NULL, version INTEGER NOT NULL, item_id TEXT NOT NULL, digest TEXT NOT NULL, completed INTEGER NOT NULL, UNIQUE(path,version))'],
+      ['index','ledger_one_pending_publication','CREATE UNIQUE INDEX ledger_one_pending_publication ON ledger_publications(path) WHERE completed=0'],
+      ['table','ledger_deletions','CREATE TABLE ledger_deletions (operation_id TEXT PRIMARY KEY, path TEXT NOT NULL, version INTEGER NOT NULL, deleted_at TEXT NOT NULL, completed INTEGER NOT NULL, UNIQUE(path,version))'],
+      ['table','ledger_attempts','CREATE TABLE ledger_attempts (job_id TEXT PRIMARY KEY, path TEXT NOT NULL, version INTEGER NOT NULL, account_id TEXT NOT NULL, token_id TEXT NOT NULL, admission_id TEXT NOT NULL, receipt TEXT, settled INTEGER NOT NULL)'],
+      ['index','ledger_one_unsettled_target','CREATE UNIQUE INDEX ledger_one_unsettled_target ON ledger_attempts(account_id,token_id) WHERE settled=0'],
+      ['table','ledger_quarantines','CREATE TABLE ledger_quarantines (path TEXT PRIMARY KEY, job_id TEXT NOT NULL UNIQUE, account_id TEXT NOT NULL, token_id TEXT NOT NULL, UNIQUE(account_id,token_id))'],
+      ['table','ledger_issuance_fences','CREATE TABLE ledger_issuance_fences (path TEXT NOT NULL, job_id TEXT NOT NULL UNIQUE, version INTEGER NOT NULL, PRIMARY KEY(path,version))'],
+      ['table','ledger_capacity_reservations','CREATE TABLE ledger_capacity_reservations (job_id TEXT PRIMARY KEY, path TEXT NOT NULL, version INTEGER NOT NULL, admission_id TEXT NOT NULL, remaining INTEGER NOT NULL, attempt_slot INTEGER NOT NULL, publication_slot INTEGER NOT NULL, receipt_slots INTEGER NOT NULL, UNIQUE(path,version))'],
+    ];
+  }
+  async #initialize(): Promise<void> {
+    const existing=()=>this.storage.sql.exec<{type:string;name:string;sql:string}>("SELECT type,name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").toArray();
+    // Validate the private key before creating any metadata in a new namespace.
+    await this.#proofKey();
+    if (await this.storage.getAlarm() !== null || (await this.storage.list({limit:1})).size !== 0) fail('namespace contains preexisting KV or alarm');
+    const prior=existing(), schema=this.#schema();
+    if (!prior.length) {
+      this.storage.transactionSync(()=>{
+        if (existing().length) fail('namespace changed');
+        for(const [, , sql] of schema) this.storage.sql.exec(sql);
+        this.storage.sql.exec('INSERT INTO ledger_identity VALUES (1,?)',this.namespace);
+      });
+    } else {
+      const expected=[...schema].sort((a,b)=>a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+      if (prior.length!==expected.length || prior.some((row,index)=>row.type!==expected[index][0] || row.name!==expected[index][1] || row.sql!==expected[index][2])) fail('partial or incompatible namespace');
+      const identity=this.storage.sql.exec<{namespace:string}>('SELECT namespace FROM ledger_identity WHERE id=1').toArray();
+      if (identity.length!==1 || identity[0].namespace!==this.namespace || this.storage.sql.exec('SELECT id FROM ledger_identity WHERE id!=1').toArray().length) fail('namespace identity differs');
+    }
+  }
+  async #ensureInitialized(): Promise<void> {
+    if (!this.#initPromise) this.#initPromise=this.#initialize();
+    await this.#initPromise;
+  }
+
+  #head(): Head | null {
+    const r = this.storage.sql.exec<Head>('SELECT revision,digest,state_digest,dirty FROM ledger_head WHERE id=1').toArray();
+    if (!r.length) return null;
+    const h = r[0]; if (r.length !== 1 || !Number.isSafeInteger(h.revision) || h.revision < 0 || !tag.test(h.digest) || !tag.test(h.state_digest) || ![0, 1].includes(h.dirty)) fail('invalid head');
+    return h;
+  }
+  #snapshot(): string {
+    const tables = [['ledger_publications','operation_id'],['ledger_deletions','operation_id'],['ledger_attempts','job_id'],['ledger_quarantines','path'],['ledger_issuance_fences','path,version'],['ledger_capacity_reservations','job_id'],['ledger_operation_intents','admission_id,revision']];
+    const data = tables.map(([table, order]) => { const rows = this.storage.sql.exec(`SELECT * FROM ${table} ORDER BY ${order} LIMIT 1001`).toArray(); if (rows.length > 1000) fail('inventory exceeds bound'); return [table, rows]; });
+    const body = JSON.stringify(['cygnus.v2-ledger-state.v1', data]);
+    if (enc.encode(body).byteLength > 2_000_000) fail('inventory exceeds bound');
+    return body;
+  }
+  #checkCapacity(extraReceipt: number): void {
+    const sql=this.storage.sql;
+    const budget=sql.exec<{bytes:number;attempts:number;publications:number;receipts:number}>('SELECT COALESCE(SUM(remaining),0) AS bytes, COALESCE(SUM(attempt_slot),0) AS attempts, COALESCE(SUM(publication_slot),0) AS publications, COALESCE(SUM(receipt_slots),0) AS receipts FROM ledger_capacity_reservations').one();
+    if (sql.exec('SELECT job_id FROM ledger_capacity_reservations WHERE remaining<0 OR attempt_slot NOT IN (0,1) OR publication_slot NOT IN (0,1) OR receipt_slots<0 LIMIT 1').toArray().length) fail('invalid capacity reservation');
+    const count=(table:string)=>sql.exec<{n:number}>(`SELECT COUNT(*) AS n FROM ${table}`).one().n;
+    if (enc.encode(this.#snapshot()).byteLength+budget.bytes>2_000_000 || count('ledger_attempts')+budget.attempts>1000 || count('ledger_publications')+budget.publications>1000 || count('ledger_operation_intents')+budget.receipts>1000 || count('ledger_completed_receipts')+budget.receipts+extraReceipt>1000) fail('reserved capacity unavailable');
+  }
+  async #intent(step: string, jobId: string, fields: unknown[], supplied: string): Promise<Action> {
+    const bytes=await crypto.subtle.digest('SHA-256',enc.encode(JSON.stringify(['cygnus.v2-issuer-ledger-intent.v1',step,jobId,...fields])));
+    const actual='sha256:'+Array.from(new Uint8Array(bytes),x=>x.toString(16).padStart(2,'0')).join('');
+    if (supplied!==actual) fail('issuer intent differs');
+    return {step,intentDigest:actual};
+  }
+  async #digest(): Promise<string> {
+    const body = this.#snapshot(), raw = Uint8Array.from(atob(this.key), c => c.charCodeAt(0));
+    const key = await crypto.subtle.importKey('raw', raw, {name:'HMAC',hash:'SHA-256'}, false, ['sign']);
+    const result = await crypto.subtle.sign('HMAC', key, enc.encode(body));
+    if (body !== this.#snapshot()) fail('inventory changed');
+    return 'hmac-sha256:v2:' + Array.from(new Uint8Array(result), x => x.toString(16).padStart(2,'0')).join('');
+  }
+  async #assert(admission: Admission): Promise<void> {
+    if (!admission || !['vault-v2-mutation','issuer-v2-dispatch'].includes(admission.kind)) fail('invalid admission');
+    await this.gate.assertEpoch(admission);
+  }
+  async #admissionVerifier(admission: Admission): Promise<string> {
+    const raw = Uint8Array.from(atob(this.key), c => c.charCodeAt(0));
+    const key = await crypto.subtle.importKey('raw',raw,{name:'HMAC',hash:'SHA-256'},false,['sign']);
+    const value = await crypto.subtle.sign('HMAC',key,enc.encode(JSON.stringify(['cygnus.v2-ledger-admission.v1',this.namespace,admission.id,admission.kind,admission.epoch,admission.capability])));
+    return 'hmac-sha256:v2:' + Array.from(new Uint8Array(value), x => x.toString(16).padStart(2,'0')).join('');
+  }
+  async #proofKey(): Promise<CryptoKey> {
+    return crypto.subtle.importKey('pkcs8',Uint8Array.from(atob(this.proofPrivateKey),c=>c.charCodeAt(0)),{name:'ECDSA',namedCurve:'P-256'},false,['sign']);
+  }
+  async #proof(fields: unknown[]): Promise<string> {
+    const result=await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},await this.#proofKey(),enc.encode(JSON.stringify(fields)));
+    return 'ecdsa-p256-sha256:' + Array.from(new Uint8Array(result),x=>x.toString(16).padStart(2,'0')).join('');
+  }
+  async #dirtyProof(revision: number, previousDigest: string, stateDigest: string, admission: Admission): Promise<string> {
+    return this.#proof(['cygnus.v2-ledger-dirty-proof.v1',this.namespace,revision,previousDigest,stateDigest,admission.id,admission.kind,admission.epoch,admission.capability]);
+  }
+  #archiveKey(revision: number): string { return `v2-ledger-snapshots/${this.namespace}/${String(revision).padStart(16,'0')}.json`; }
+  #archiveBody(revision: number, digest: string): string {
+    return JSON.stringify(['cygnus.v2-ledger-snapshot.v1',this.namespace,revision,digest,this.#snapshot()]);
+  }
+  async #exact(revision: number, body: string): Promise<boolean> {
+    const object=await this.archive.get(this.#archiveKey(revision));
+    return !!object && object.size===enc.encode(body).byteLength && object.size<=2_100_000 && await object.text()===body;
+  }
+  async #archive(revision: number, digest: string): Promise<void> {
+    const body=this.#archiveBody(revision,digest);
+    try { await this.archive.put(this.#archiveKey(revision),body,{onlyIf:new Headers({'If-None-Match':'*'})}); } catch { /* Verify exact write after an ambiguous acknowledgement. */ }
+    if (!await this.#exact(revision,body)) fail('snapshot archive unavailable or differs');
+  }
+  async #stable(admission: Admission): Promise<Head> {
+    await this.#assert(admission);
+    const h = this.#head(); if (!h || h.dirty || this.storage.sql.exec('SELECT id FROM ledger_dirty_admission LIMIT 1').toArray().length || this.storage.sql.exec('SELECT id FROM ledger_genesis_intent LIMIT 1').toArray().length) fail('history requires reconciliation');
+    const digest = await this.#digest(), remote = await this.history.current();
+    const body=this.#archiveBody(h.revision,digest);
+    if (!await this.#exact(h.revision,body) || await this.archive.head(this.#archiveKey(h.revision+1))) fail('snapshot archive diverged');
+    await this.#assert(admission);
+    if (JSON.stringify(h) !== JSON.stringify(this.#head()) || h.state_digest !== digest || remote.revision !== h.revision || remote.digest !== h.digest || remote.stateDigest !== digest || await this.#digest() !== digest) fail('history diverged');
+    return h;
+  }
+  async #run<T>(admission: Admission, write: boolean, f: () => T, expectedRevision?: number, chargeJob?: string, releaseJob = false, action?: Action): Promise<T> {
+    if (this.#busy) fail('operation in flight');
+    this.#busy = true;
+    try {
+      await this.#ensureInitialized();
+      const h = await this.#stable(admission);
+      if (!write) { const value = f(); await this.#stable(admission); return value; }
+      if (!Number.isSafeInteger(h.revision + 1)) fail('revision exhausted');
+      if (expectedRevision !== undefined && expectedRevision !== h.revision+1) fail('expected revision differs');
+      await this.#proofKey();
+      const verifier = await this.#admissionVerifier(admission);
+      await this.#assert(admission);
+      // Persist dirty and the mutation in one transaction; a failed validation
+      // aborts both. A failed external archive leaves this state fenced.
+      const result = this.storage.transactionSync(() => {
+        if (JSON.stringify(this.#head()) !== JSON.stringify(h)) fail('head changed');
+        const prior=this.#snapshot(), priorSize=enc.encode(prior).byteLength;
+        this.storage.sql.exec('INSERT INTO ledger_dirty_admission VALUES (1,?,?,?,?,?,?)',admission.id,admission.kind,admission.epoch,verifier,action?.step ?? null,action?.intentDigest ?? null);
+        this.storage.sql.exec('UPDATE ledger_head SET dirty=1 WHERE id=1');
+        const result = f();
+        let after=this.#snapshot();
+        if (after===prior) {
+          this.storage.sql.exec('UPDATE ledger_head SET dirty=0 WHERE id=1');
+          this.storage.sql.exec('DELETE FROM ledger_dirty_admission WHERE id=1');
+          return {value:result,changed:false};
+        }
+        if (action) {
+          this.storage.sql.exec('INSERT INTO ledger_operation_intents VALUES (?,?,?,?)',admission.id,h.revision+1,action.step,action.intentDigest);
+          after=this.#snapshot();
+        }
+        if (chargeJob) {
+          const reservation=this.storage.sql.exec<{remaining:number;receipt_slots:number}>('SELECT remaining,receipt_slots FROM ledger_capacity_reservations WHERE job_id=?',chargeJob).toArray()[0];
+          if (reservation) {
+            const delta=Math.max(0,enc.encode(after).byteLength-priorSize);
+            if (reservation.remaining<delta || reservation.receipt_slots<1) fail('issuer capacity exhausted');
+            this.storage.sql.exec('UPDATE ledger_capacity_reservations SET remaining=remaining-?,receipt_slots=receipt_slots-1 WHERE job_id=?',delta,chargeJob);
+          }
+        }
+        if (releaseJob && chargeJob) this.storage.sql.exec('DELETE FROM ledger_capacity_reservations WHERE job_id=?',chargeJob);
+        // Capacity failure rolls back the mutation, receipt slot and dirty marker.
+        this.#checkCapacity(1);
+        return {value:result,changed:true};
+      });
+      if (!result.changed) return result.value;
+      await this.#finishDirty(h,admission,verifier,false,action);
+      return result.value;
+    } finally { this.#busy = false; }
+  }
+  async #finishDirty(h: Head, admission: Admission, verifier: string, maintenance = false, action?: Action): Promise<void> {
+    const matches=()=>this.storage.sql.exec('SELECT id FROM ledger_dirty_admission WHERE id=1 AND admission_id=? AND kind=? AND epoch=? AND verifier=? AND action_step IS ? AND intent_digest IS ?',admission.id,admission.kind,admission.epoch,verifier,action?.step ?? null,action?.intentDigest ?? null).toArray().length===1;
+    if (!matches()) fail('dirty admission differs');
+    const digest = await this.#digest();
+    const proof=maintenance ? await this.#dirtyProof(h.revision+1,h.digest,digest,admission) : undefined;
+    await this.#archive(h.revision+1,digest);
+    const record={revision:h.revision+1,previousDigest:h.digest,stateDigest:digest,admission};
+    const next = maintenance ? await this.history.recordReconcile({...record,proof:proof!}) : await this.history.record(record);
+    if (maintenance) await this.gate.assertReconcile(admission); else await this.#assert(admission);
+    if (!next || next.revision!==h.revision+1 || next.stateDigest!==digest || !tag.test(next.digest) || await this.#digest()!==digest || !matches()) fail('journal acknowledgement differs');
+    this.storage.transactionSync(() => {
+      const current=this.#head();
+      if (!current || current.revision!==h.revision || current.digest!==h.digest || current.state_digest!==h.state_digest || current.dirty!==1 || !matches()) fail('head changed');
+      this.storage.sql.exec('UPDATE ledger_head SET revision=?,digest=?,state_digest=?,dirty=0 WHERE id=1',next.revision,next.digest,digest);
+      this.storage.sql.exec("INSERT INTO ledger_completed_receipts VALUES (?,?,?,?,?,?,?,'mutation',?,?)",admission.id,admission.kind,admission.epoch,verifier,next.revision,next.digest,digest,action?.step ?? null,action?.intentDigest ?? null);
+      this.storage.sql.exec('DELETE FROM ledger_dirty_admission WHERE id=1');
+    });
+  }
+  /** Finish the exact journal write; never repeat the original mutation or provider call. */
+  async reconcile(input: Admission | {admission:Admission;expectedRevision:number;step:string;intentDigest:string}, expectedRevision?: number): Promise<void> {
+    if (this.#busy) fail('operation in flight'); this.#busy=true;
+    try {
+      const admission='admission' in input ? input.admission : input;
+      const action='admission' in input ? {step:input.step,intentDigest:input.intentDigest} : undefined;
+      if ('admission' in input) expectedRevision=input.expectedRevision;
+      await this.#ensureInitialized();
+      await this.gate.assertReconcile(admission);
+      const h=this.#head(); if (!h) fail('no dirty operation');
+      const verifier=await this.#admissionVerifier(admission);
+      await this.gate.assertReconcile(admission);
+      if (!h.dirty) {
+        if (!Number.isSafeInteger(expectedRevision) || expectedRevision! < 1) fail('completed revision required');
+        await this.#verifyCompleted(admission,verifier,expectedRevision!,'mutation',action);
+        return;
+      }
+      if (expectedRevision !== undefined && expectedRevision !== h.revision+1) fail('dirty revision differs');
+      await this.#finishDirty(h,admission,verifier,true,action);
+    } finally { this.#busy=false; }
+  }
+  /** Only fresh empty namespace; nonempty migration needs separately verified source. */
+  async bootstrapEmpty(admission: Admission): Promise<void> {
+    if (this.#busy) fail('operation in flight'); this.#busy = true;
+    try {
+      await this.#ensureInitialized();
+      await this.#assert(admission); if (admission.kind !== 'vault-v2-mutation' || this.#head()) fail('bootstrap unavailable');
+      const data = JSON.parse(this.#snapshot()) as [string, Array<[string, unknown[]]>];
+      if (data[1].some(([,rows])=>rows.length)) fail('bootstrap requires empty ledger');
+      await this.#proofKey();
+      const digest = await this.#digest();
+      const verifier=await this.#admissionVerifier(admission);
+      await this.#assert(admission);
+      this.storage.transactionSync(()=>{
+        if (this.#head() || this.storage.sql.exec('SELECT id FROM ledger_genesis_intent LIMIT 1').toArray().length) fail('bootstrap already in progress');
+        this.storage.sql.exec('INSERT INTO ledger_genesis_intent VALUES (1,?,?,?,?,?)',admission.id,admission.kind,admission.epoch,verifier,digest);
+      });
+      await this.#finishGenesis(admission,verifier,digest,false);
+    } finally { this.#busy = false; }
+  }
+  async #finishGenesis(admission: Admission, verifier: string, digest: string, maintenance: boolean): Promise<void> {
+    const matches=()=>this.storage.sql.exec('SELECT id FROM ledger_genesis_intent WHERE id=1 AND admission_id=? AND kind=? AND epoch=? AND verifier=? AND state_digest=?',admission.id,admission.kind,admission.epoch,verifier,digest).toArray().length===1;
+    if (!matches() || this.#head() || digest!==await this.#digest()) fail('genesis intent differs');
+    const data=JSON.parse(this.#snapshot()) as [string, Array<[string, unknown[]]>];
+    if (data[1].some(([,rows])=>rows.length)) fail('genesis inventory changed');
+    const proof=maintenance ? await this.#proof(['cygnus.v2-ledger-genesis-proof.v1',this.namespace,digest,admission.id,admission.kind,admission.epoch,admission.capability]) : undefined;
+    await this.#archive(0,digest);
+    const genesis=maintenance ? await this.history.bootstrapReconcile({stateDigest:digest,admission,proof:proof!}) : await this.history.bootstrap({stateDigest:digest,admission});
+    if (maintenance) await this.gate.assertReconcile(admission); else await this.#assert(admission);
+    if (!genesis || genesis.revision!==0 || genesis.stateDigest!==digest || !tag.test(genesis.digest) || digest!==await this.#digest() || !matches()) fail('genesis differs');
+    this.storage.transactionSync(()=>{
+      if (this.#head() || !matches()) fail('genesis changed');
+      this.storage.sql.exec('INSERT INTO ledger_head VALUES (1,?,?,?,0)',0,genesis.digest,digest);
+      this.storage.sql.exec("INSERT INTO ledger_completed_receipts VALUES (?,?,?,?,?,?,?,'genesis',NULL,NULL)",admission.id,admission.kind,admission.epoch,verifier,0,genesis.digest,digest);
+      this.storage.sql.exec('DELETE FROM ledger_genesis_intent WHERE id=1');
+    });
+  }
+  /** Only completes the existing empty genesis while maintenance holds the admission. */
+  async reconcileGenesis(admission: Admission): Promise<void> {
+    if (this.#busy) fail('operation in flight');this.#busy=true;
+    try {
+      await this.#ensureInitialized();
+      await this.gate.assertReconcile(admission);
+      const verifier=await this.#admissionVerifier(admission);
+      const intent=this.storage.sql.exec<{state_digest:string}>('SELECT state_digest FROM ledger_genesis_intent WHERE id=1 AND admission_id=? AND kind=? AND epoch=? AND verifier=?',admission.id,admission.kind,admission.epoch,verifier).toArray()[0];
+      if (!intent) { await this.#verifyCompleted(admission,verifier,0,'genesis'); return; }
+      if (!tag.test(intent.state_digest)) fail('genesis intent differs');
+      await this.gate.assertReconcile(admission);
+      await this.#finishGenesis(admission,verifier,intent.state_digest,true);
+    } finally { this.#busy=false; }
+  }
+  /** Acknowledges only the exact previously committed head under its live paused admission. */
+  async #verifyCompleted(admission: Admission, verifier: string, revision: number, phase: 'genesis'|'mutation', action?: Action): Promise<void> {
+    const sql=this.storage.sql;
+    const get=()=>sql.exec<{digest:string;state_digest:string}>('SELECT digest,state_digest FROM ledger_completed_receipts WHERE admission_id=? AND kind=? AND epoch=? AND verifier=? AND revision=? AND phase=? AND action_step IS ? AND intent_digest IS ?',admission.id,admission.kind,admission.epoch,verifier,revision,phase,action?.step ?? null,action?.intentDigest ?? null).toArray()[0];
+    const receipt=get(), head=this.#head();
+    if (!receipt || !head || head.dirty || head.revision!==revision || head.digest!==receipt.digest || head.state_digest!==receipt.state_digest ||
+        sql.exec('SELECT id FROM ledger_dirty_admission LIMIT 1').toArray().length || sql.exec('SELECT id FROM ledger_genesis_intent LIMIT 1').toArray().length) fail('completed receipt differs');
+    if (action && !sql.exec('SELECT admission_id FROM ledger_operation_intents WHERE admission_id=? AND revision=? AND action_step=? AND intent_digest=?',admission.id,revision,action.step,action.intentDigest).toArray().length) fail('completed intent differs');
+    const digest=await this.#digest(), body=this.#archiveBody(revision,digest);
+    if (digest!==receipt.state_digest || !await this.#exact(revision,body) || await this.archive.head(this.#archiveKey(revision+1))) fail('completed archive differs');
+    const remote=await this.history.current();
+    await this.gate.assertReconcile(admission);
+    if (!remote || remote.revision!==revision || remote.digest!==receipt.digest || remote.stateDigest!==digest || JSON.stringify(head)!==JSON.stringify(this.#head()) || JSON.stringify(receipt)!==JSON.stringify(get()) || digest!==await this.#digest()) fail('completed authority differs');
+  }
+  /** Caller may persist this under the same exclusive admission before dispatch. */
+  nextRevision(input: {admission: Admission}): Promise<number> {
+    if (this.#busy) return Promise.reject(new Error('v2 ledger: operation in flight'));
+    this.#busy=true;
+    return (async()=>{
+      try {
+        await this.#ensureInitialized();
+        const head=await this.#stable(input.admission);
+        if (!Number.isSafeInteger(head.revision+1)) fail('revision exhausted');
+        return head.revision+1;
+      } finally { this.#busy=false; }
+    })();
+  }
+  /** Caller must hold this exclusive admission through the cancellation commit. */
+  assertNeverIssued(input: WithAdmission<{path:string;jobId:string;version:number}>): Promise<void> {
+    if (input?.admission?.kind!=='vault-v2-mutation' || !name(input.path) || !name(input.jobId) || !version(input.version)) fail('invalid never-issued proof');
+    return this.#run(input.admission,false,()=>{
+      const sql=this.storage.sql;
+      if (sql.exec('SELECT job_id FROM ledger_attempts WHERE job_id=? OR (path=? AND version=?) LIMIT 1',input.jobId,input.path,input.version).toArray().length ||
+          sql.exec('SELECT path FROM ledger_publications WHERE path=? AND version>=? LIMIT 1',input.path,input.version).toArray().length ||
+          sql.exec('SELECT path FROM ledger_quarantines WHERE path=? LIMIT 1',input.path).toArray().length) fail('issuer attempt, publication or quarantine exists');
+    });
+  }
+  /** Persist a permanent denial before acknowledging a never-issued cancellation. */
+  fenceNeverIssued(input: WithAdmission<{path:string;jobId:string;version:number;expectedRevision?:number}>): Promise<void> {
+    if (input?.admission?.kind!=='vault-v2-mutation' || !name(input.path) || !name(input.jobId) || !version(input.version)) fail('invalid never-issued fence');
+    return this.#run(input.admission,true,()=>{
+      const sql=this.storage.sql;
+      const existing=sql.exec<{path:string;job_id:string;version:number}>('SELECT path,job_id,version FROM ledger_issuance_fences WHERE job_id=? OR (path=? AND version=?)',input.jobId,input.path,input.version).toArray();
+      if (existing.length) {
+        if (existing.length!==1 || existing[0].path!==input.path || existing[0].job_id!==input.jobId || existing[0].version!==input.version) fail('issuance fence differs');
+        return;
+      }
+      if (sql.exec('SELECT job_id FROM ledger_attempts WHERE job_id=? OR (path=? AND version=?) LIMIT 1',input.jobId,input.path,input.version).toArray().length ||
+          sql.exec('SELECT path FROM ledger_publications WHERE path=? AND version>=? LIMIT 1',input.path,input.version).toArray().length ||
+          sql.exec('SELECT path FROM ledger_quarantines WHERE path=? LIMIT 1',input.path).toArray().length) fail('issuer attempt, publication or quarantine exists');
+      sql.exec('INSERT INTO ledger_issuance_fences VALUES (?,?,?)',input.path,input.jobId,input.version);
+    },input.expectedRevision);
+  }
+  publicationHighWater(input: WithAdmission<{path:string}>): Promise<number> {
+    if (!name(input?.path)) fail('invalid path');
+    return this.#run(input.admission,false,()=>this.storage.sql.exec<{version:number}>('SELECT COALESCE(MAX(version),0) AS version FROM ledger_publications WHERE path=?',input.path).one().version);
+  }
+  publicationRecord(input: WithAdmission<{operationId:string}>): Promise<{path:string;version:number}|null> {
+    if (!name(input?.operationId)) fail('invalid operation');
+    return this.#run(input.admission,false,()=>this.storage.sql.exec<{path:string;version:number}>('SELECT path,version FROM ledger_publications WHERE operation_id=?',input.operationId).toArray()[0] ?? null);
+  }
+  preparePublication(input: WithAdmission<Publication>): Promise<void> {
+    validatePublication(input); if (input.admission?.kind !== 'vault-v2-mutation') fail('invalid admission');
+    return this.#run(input.admission,true,()=>{
+      const sql=this.storage.sql;
+      const row=sql.exec<{path:string;version:number;item_id:string;digest:string}>('SELECT path,version,item_id,digest FROM ledger_publications WHERE operation_id=?',input.operationId).toArray()[0];
+      if (row) { if (row.path!==input.path || row.version!==input.version || row.item_id!==input.itemId || row.digest!==input.digest) fail('publication differs'); return; }
+      const reservation=sql.exec<{path:string;version:number;publication_slot:number}>('SELECT path,version,publication_slot FROM ledger_capacity_reservations WHERE job_id=?',input.operationId).toArray()[0];
+      const issuer=sql.exec<{path:string;version:number;settled:number}>('SELECT path,version,settled FROM ledger_attempts WHERE job_id=?',input.operationId).toArray()[0];
+      if (reservation && (!issuer || issuer.settled!==1 || reservation.path!==input.path || reservation.version!==input.version || reservation.publication_slot!==1)) fail('issuer publication reservation differs');
+      if (issuer && (!reservation || issuer.path!==input.path || issuer.version!==input.version || issuer.settled!==1)) fail('issuer publication capacity missing');
+      if (sql.exec('SELECT path FROM ledger_quarantines WHERE path=?',input.path).toArray().length || sql.exec('SELECT path FROM ledger_publications WHERE path=? AND completed=0',input.path).toArray().length) fail('publication fenced');
+      if (sql.exec('SELECT job_id FROM ledger_attempts WHERE path=? AND settled=0 AND (job_id!=? OR version!=?)',input.path,input.operationId,input.version).toArray().length) fail('issuer attempt unresolved');
+      const high=sql.exec<{version:number}>('SELECT COALESCE(MAX(version),0) AS version FROM ledger_publications WHERE path=?',input.path).one().version;
+      if (input.version<=high) fail('publication below high-water');
+      sql.exec('INSERT INTO ledger_publications VALUES (?,?,?,?,?,0)',input.operationId,input.path,input.version,input.itemId,input.digest);
+      if (reservation) sql.exec('UPDATE ledger_capacity_reservations SET publication_slot=0 WHERE job_id=?',input.operationId);
+    },undefined,input.operationId);
+  }
+  completePublication(input: WithAdmission<Publication>): Promise<void> {
+    validatePublication(input); if (input.admission?.kind !== 'vault-v2-mutation') fail('invalid admission');
+    return this.#run(input.admission,true,()=>{
+      const sql=this.storage.sql;
+      const reservation=sql.exec<{path:string;version:number;publication_slot:number}>('SELECT path,version,publication_slot FROM ledger_capacity_reservations WHERE job_id=?',input.operationId).toArray()[0];
+      if (reservation && (reservation.path!==input.path || reservation.version!==input.version || reservation.publication_slot!==0)) fail('issuer publication reservation differs');
+      const rows=sql.exec('UPDATE ledger_publications SET completed=1 WHERE operation_id=? AND path=? AND version=? AND item_id=? AND digest=? RETURNING operation_id',input.operationId,input.path,input.version,input.itemId,input.digest).toArray();
+      if (rows.length!==1) fail('publication differs');
+    },undefined,input.operationId,true);
+  }
+  deletionStatus(input: WithAdmission<{path:string;version:number}>): Promise<(Deletion & {completed:boolean})|null> {
+    if (!name(input?.path) || !version(input.version)) fail('invalid deletion lookup');
+    return this.#run(input.admission,false,()=>{
+      const r=this.storage.sql.exec<{operation_id:string;path:string;version:number;deleted_at:string;completed:number}>('SELECT * FROM ledger_deletions WHERE path=? AND version=?',input.path,input.version).toArray()[0];
+      return r ? {operationId:r.operation_id,path:r.path,version:r.version,deletedAt:r.deleted_at,completed:!!r.completed} : null;
+    });
+  }
+  deletionStatuses(input: WithAdmission<{path:string;versions:number[]}>): Promise<Array<Deletion & {completed:boolean}>> {
+    if (!name(input?.path) || !Array.isArray(input.versions) || input.versions.length>100 || input.versions.some(v=>!version(v))) fail('invalid deletion lookup');
+    return this.#run(input.admission,false,()=>{
+      const wanted=new Set(input.versions);
+      return this.storage.sql.exec<{operation_id:string;path:string;version:number;deleted_at:string;completed:number}>('SELECT * FROM ledger_deletions WHERE path=? ORDER BY version',input.path).toArray().filter(r=>wanted.has(r.version)).map(r=>({operationId:r.operation_id,path:r.path,version:r.version,deletedAt:r.deleted_at,completed:!!r.completed}));
+    });
+  }
+  prepareDeletion(input: WithAdmission<Deletion>): Promise<void> {
+    validateDeletion(input); if (input.admission?.kind !== 'vault-v2-mutation') fail('invalid admission');
+    return this.#run(input.admission,true,()=>{
+      const sql=this.storage.sql, old=sql.exec<{operation_id:string;deleted_at:string}>('SELECT operation_id,deleted_at FROM ledger_deletions WHERE path=? AND version=?',input.path,input.version).toArray()[0];
+      if (old) { if (old.operation_id!==input.operationId || old.deleted_at!==input.deletedAt) fail('deletion differs'); return; }
+      sql.exec('INSERT INTO ledger_deletions VALUES (?,?,?,?,0)',input.operationId,input.path,input.version,input.deletedAt);
+    });
+  }
+  completeDeletion(input: WithAdmission<Deletion>): Promise<void> {
+    validateDeletion(input); if (input.admission?.kind !== 'vault-v2-mutation') fail('invalid admission');
+    return this.#run(input.admission,true,()=>{ if (this.storage.sql.exec('UPDATE ledger_deletions SET completed=1 WHERE operation_id=? AND path=? AND version=? AND deleted_at=? RETURNING operation_id',input.operationId,input.path,input.version,input.deletedAt).toArray().length!==1) fail('deletion differs'); });
+  }
+  async reserveIssuerCapacity(input: WithAdmission<{jobId:string;path:string;version:number;expectedRevision:number;intentDigest:string}>): Promise<void> {
+    if (!input || input.admission?.kind!=='issuer-v2-dispatch' || !name(input.jobId) || !name(input.path) || !version(input.version) || !version(input.expectedRevision)) fail('invalid capacity reservation');
+    const action=await this.#intent('capacity',input.jobId,[input.path,input.version],input.intentDigest);
+    return this.#run(input.admission,true,()=>{
+      const sql=this.storage.sql;
+      const old=sql.exec<{path:string;version:number;admission_id:string}>('SELECT path,version,admission_id FROM ledger_capacity_reservations WHERE job_id=?',input.jobId).toArray()[0];
+      if (old) { if(old.path!==input.path || old.version!==input.version || old.admission_id!==input.admission.id) fail('capacity reservation differs');return; }
+      if (sql.exec('SELECT job_id FROM ledger_attempts WHERE job_id=? OR (path=? AND version=?) LIMIT 1',input.jobId,input.path,input.version).toArray().length ||
+          sql.exec('SELECT job_id FROM ledger_issuance_fences WHERE job_id=? OR (path=? AND version=?) LIMIT 1',input.jobId,input.path,input.version).toArray().length ||
+          sql.exec('SELECT path FROM ledger_quarantines WHERE path=? LIMIT 1',input.path).toArray().length ||
+          sql.exec('SELECT path FROM ledger_publications WHERE path=? AND version>=? LIMIT 1',input.path,input.version).toArray().length) fail('capacity target fenced');
+      sql.exec('INSERT INTO ledger_capacity_reservations VALUES (?,?,?,?,32768,1,1,5)',input.jobId,input.path,input.version,input.admission.id);
+    },input.expectedRevision,undefined,false,action);
+  }
+  async claimIssue(input: WithAdmission<Attempt & {expectedRevision:number;intentDigest:string}>): Promise<boolean> {
+    if (!input || input.admission?.kind !== 'issuer-v2-dispatch' || !name(input.jobId) || !name(input.path) || !version(input.version) || !version(input.expectedRevision) || !/^[0-9a-f]{32}$/i.test(input.accountId) || !/^[0-9a-f-]{36}$/i.test(input.serviceTokenId)) fail('invalid issue claim');
+    const action=await this.#intent('claim',input.jobId,[input.path,input.version,input.accountId.toLowerCase(),input.serviceTokenId.toLowerCase()],input.intentDigest);
+    return this.#run(input.admission,true,()=>{
+      const sql=this.storage.sql, account=input.accountId.toLowerCase(), token=input.serviceTokenId.toLowerCase();
+      if (sql.exec('SELECT job_id FROM ledger_attempts WHERE job_id=?',input.jobId).toArray().length) return false;
+      if (sql.exec('SELECT job_id FROM ledger_issuance_fences WHERE job_id=? OR (path=? AND version=?) LIMIT 1',input.jobId,input.path,input.version).toArray().length) fail('issuance was fenced');
+      const capacity=sql.exec<{path:string;version:number;admission_id:string;attempt_slot:number}>('SELECT path,version,admission_id,attempt_slot FROM ledger_capacity_reservations WHERE job_id=?',input.jobId).toArray()[0];
+      if (!capacity || capacity.path!==input.path || capacity.version!==input.version || capacity.admission_id!==input.admission.id || capacity.attempt_slot!==1) fail('issuer capacity reservation missing');
+      if (sql.exec('SELECT path FROM ledger_quarantines WHERE path=? OR (account_id=? AND token_id=?)',input.path,account,token).toArray().length || sql.exec('SELECT job_id FROM ledger_attempts WHERE settled=0 AND (path=? OR (account_id=? AND token_id=?))',input.path,account,token).toArray().length) fail('target fenced');
+      const high=sql.exec<{version:number}>('SELECT COALESCE(MAX(version),0) AS version FROM ledger_publications WHERE path=?',input.path).one().version;
+      if (input.version<=high) fail('issuer version below high-water');
+      sql.exec('INSERT INTO ledger_attempts VALUES (?,?,?,?,?,?,NULL,0)',input.jobId,input.path,input.version,account,token,input.admission.id);
+      sql.exec('UPDATE ledger_capacity_reservations SET attempt_slot=0 WHERE job_id=?',input.jobId);
+      return true;
+    },input.expectedRevision,input.jobId,false,action);
+  }
+  async recordReceipt(input: WithAdmission<{jobId:string;digest:string;expectedRevision:number;intentDigest:string}>): Promise<void> {
+    if (input?.admission?.kind!=='issuer-v2-dispatch' || !name(input.jobId) || !version(input.expectedRevision) || !tag.test(input.digest)) fail('invalid receipt');
+    const action=await this.#intent('receipt',input.jobId,[input.digest],input.intentDigest);
+    return this.#run(input.admission,true,()=>{
+      const sql=this.storage.sql, old=sql.exec<{receipt:string|null;settled:number}>('SELECT receipt,settled FROM ledger_attempts WHERE job_id=? AND admission_id=?',input.jobId,input.admission.id).toArray()[0];
+      if (!old || old.settled || (old.receipt!==null && old.receipt!==input.digest) || !sql.exec('SELECT job_id FROM ledger_capacity_reservations WHERE job_id=? AND admission_id=?',input.jobId,input.admission.id).toArray().length) fail('receipt differs');
+      sql.exec('UPDATE ledger_attempts SET receipt=? WHERE job_id=?',input.digest,input.jobId);
+    },input.expectedRevision,input.jobId,false,action);
+  }
+  async completeIssue(input: WithAdmission<{jobId:string;expectedRevision:number;intentDigest:string}>): Promise<void> {
+    if (input?.admission?.kind!=='issuer-v2-dispatch' || !name(input.jobId) || !version(input.expectedRevision)) fail('invalid issue completion');
+    const action=await this.#intent('complete',input.jobId,[],input.intentDigest);
+    return this.#run(input.admission,true,()=>{
+      if (!this.storage.sql.exec('SELECT job_id FROM ledger_capacity_reservations WHERE job_id=? AND admission_id=?',input.jobId,input.admission.id).toArray().length || this.storage.sql.exec('UPDATE ledger_attempts SET settled=1 WHERE job_id=? AND admission_id=? AND receipt IS NOT NULL RETURNING job_id',input.jobId,input.admission.id).toArray().length!==1) fail('issue differs');
+    },input.expectedRevision,input.jobId,false,action);
+  }
+}

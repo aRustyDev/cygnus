@@ -16,7 +16,7 @@ const integrityJs = ts.transpileModule(integritySource, { compilerOptions: { mod
 const integrityUrl = `data:text/javascript;base64,${Buffer.from(integrityJs).toString('base64')}`;
 const source = (await readFile(new URL('../services/kv/src/index.ts', import.meta.url), 'utf8')).replace("'../../shared/integrity'", JSON.stringify(integrityUrl));
 const js = ts.transpileModule(source.replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.TestDurableObject; const WorkerEntrypoint = globalThis.TestWorkerEntrypoint;'), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-const { Vault, default: KV, RotationKV, IssuerKV, AuditKV, VaultRecovery } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+const { Vault, default: KV, RotationKV, IssuerKV, AuditKV, VaultRecovery, VaultMigrationSource } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 const issuerSource = (await readFile(new URL('../services/issuer/src/index.ts', import.meta.url), 'utf8')).replace("'../../shared/integrity'", JSON.stringify(integrityUrl));
 const issuerJs = ts.transpileModule(issuerSource.replace("import { WorkerEntrypoint } from 'cloudflare:workers';", 'const WorkerEntrypoint = globalThis.TestWorkerEntrypoint;'), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
 const { default: Issuer } = await import(`data:text/javascript;base64,${Buffer.from(issuerJs).toString('base64')}`);
@@ -641,4 +641,50 @@ test('recovery path inventory retains a local quarantine even when its path was 
   f.db.prepare('INSERT INTO quarantined_paths (path, job_id) VALUES (?, ?)').run('orphan', 'job');
   assert.deepEqual(f.vault.recoveryPaths({ limit: 10 }).map(row => ({ ...row })), [{ path: 'orphan', current_version: null, managed: null }]);
   assert.equal(f.vault.recoveryQuarantine({ path: 'orphan' }), 'job');
+});
+
+test('fenced Vault migration captures every metadata table and checks committed and staged item integrity', async () => {
+  const f=fixture();
+  await f.worker.write({path:'migrate/key',data:{value:'one'},requestId:'migrated'});
+  f.vault.env.MIGRATION_OPERATIONS={async sourceState(){return {epoch:2,bookmark:'ops-bookmark',end:1,maintenance:true,outstanding:1};}};
+  const source=new VaultMigrationSource({}, {VAULT:{getByName:()=>f.vault},ADAPTER:f.adapter,INTEGRITY_KEY:f.INTEGRITY_KEY});
+  const request={id:'lease',epoch:2,operationsBookmark:'ops-bookmark'};
+  const inventory=await source.capture(request);
+  const tables=Object.fromEntries(JSON.parse(inventory.snapshot)[1]);
+  assert.equal(tables.paths.length,1);assert.equal(tables.versions.length,1);assert.ok(tables.audit_outbox.length);
+  f.items.set('migrated',{value:'changed'});
+  await assert.rejects(source.capture(request),/migration item mismatch/);
+  f.items.set('migrated',{value:'one'});
+  const pendingDigest=await signSecret(f.INTEGRITY_KEY,'pending',{value:'pending'},0,'pending-op');
+  await f.vault.reserve({path:'pending',operationId:'pending-op',digest:pendingDigest,kind:'write'});
+  f.items.set('pending-op',{value:'changed'});
+  await assert.rejects(source.capture(request),/staged item mismatch/);
+  f.items.set('pending-op',{value:'pending'});
+  assert.equal(Object.fromEntries(JSON.parse((await source.capture(request)).snapshot)[1]).pending.length,1);
+  f.vault.env.MIGRATION_OPERATIONS.sourceState=async()=>({epoch:3,bookmark:'changed',end:1,maintenance:true,outstanding:1});
+  await assert.rejects(source.capture(request),/bookmark changed/);
+});
+
+test('migration capture checks committed receipt against item and leaves absent staged receipts unresolved', async () => {
+  const f=fixture();
+  await f.worker.write({path:'rotated',data:{value:'credential'},requestId:'job'});
+  f.vault.env.MIGRATION_OPERATIONS={async sourceState(){return {epoch:2,bookmark:'ops-bookmark',end:1,maintenance:true,outstanding:1};}};
+  const source=new VaultMigrationSource({}, {VAULT:{getByName:()=>f.vault},ADAPTER:f.adapter,INTEGRITY_KEY:f.INTEGRITY_KEY});
+  const request={id:'lease',epoch:2,operationsBookmark:'ops-bookmark'};
+  const receipt=await signSecret(f.INTEGRITY_KEY,'rotated',{value:'credential'},1,'rotation-receipt:job');
+  f.db.prepare('INSERT INTO rotation_receipts VALUES (?,?,?,?)').run('job','rotated',1,receipt);
+  await source.capture(request);
+  const fake='hmac-sha256:v2:'+'a'.repeat(64);
+  f.db.prepare('UPDATE rotation_receipts SET digest=? WHERE operation_id=?').run(fake,'job');
+  await assert.rejects(source.capture(request),/rotation receipt mismatch/);
+  f.db.prepare('DELETE FROM rotation_receipts').run();
+  f.db.prepare("INSERT INTO paths VALUES ('pending-rotation',0,1)").run();
+  f.db.prepare("INSERT INTO pending VALUES ('pending-rotation',1,'pending-job',NULL,'rotation','2026-01-01')").run();
+  const future=await signSecret(f.INTEGRITY_KEY,'pending-rotation',{value:'credential'},1,'rotation-receipt:pending-job');
+  f.db.prepare('INSERT INTO rotation_receipts VALUES (?,?,?,?)').run('pending-job','pending-rotation',1,future);
+  await assert.rejects(source.capture(request),/receipt unresolved/);
+  f.items.set('pending-job',{value:'credential'});
+  await source.capture(request);
+  f.items.set('pending-job',{value:'changed'});
+  await assert.rejects(source.capture(request),/staged item mismatch/);
 });

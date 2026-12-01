@@ -31,6 +31,7 @@ function fixture(db = new DatabaseSync(':memory:')) {
     async put(key, value) { if (archived.has(key)) return null; archived.set(key, value); return {}; },
     async get(key) { const value = archived.get(key); return value === undefined ? null : { size: Buffer.byteLength(value), text: async () => value }; },
     async head(key) { return archived.has(key) ? {} : null; },
+    async list({prefix,limit}) { const keys=[...archived.keys()].filter(key=>key.startsWith(prefix)).sort(); return {objects:keys.slice(0,limit).map(key=>({key,size:Buffer.byteLength(archived.get(key))})),truncated:keys.length>limit}; },
   };
   return new OperationsState({ storage, blockConcurrencyWhile: (fn) => fn() }, { OPERATIONS_ARCHIVE });
 }
@@ -1252,4 +1253,20 @@ test('recovery inventory includes issuer, quarantine, and bootstrap-only paths a
   assert.deepEqual(state.recoveryPathState({ path: 'quarantine-only' }), { unresolvedIssuance: 0, quarantined: true, quarantineJobId: 'job', pendingBootstraps: 0 });
   assert.deepEqual(state.recoveryPathState({ path: 'bootstrap-only' }), { unresolvedIssuance: 0, quarantined: false, quarantineJobId: null, pendingBootstraps: 1 });
   await assert.rejects(state.recoveryVersions({ path: 'issue-only', limit: 9 }), /invalid/);
+});
+
+test('ledger migration inventory is bounded and requires an unchanged exclusive maintenance fence', async () => {
+  const state=fixture(); state.ctx.storage.getCurrentBookmark=async()=> 'ops-bookmark';
+  state.ctx.storage.sql.exec("INSERT INTO vault_publications VALUES ('op','path',1,'item','tag',1)");
+  state.pause(); const admission=state.beginSchedulerHistoryRecovery({id:'migration'});
+  const args={...admission,bookmark:'ops-bookmark'};
+  const result=JSON.parse(await state.vaultLedgerMigrationSnapshot(args));
+  const tables=Object.fromEntries(result[1]);
+  assert.equal(tables.vault_publications.length,1);assert.equal(tables.admissions[0].id,'migration');
+  await state.env.OPERATIONS_ARCHIVE.put('issuance/job/receipt.json',JSON.stringify({jobId:'job',digest:'tag'}));
+  const archive=JSON.parse(await state.vaultLedgerMigrationArchive(args));
+  assert.equal(archive[1].length,1);
+  await assert.rejects(state.vaultLedgerMigrationSnapshot({...args,bookmark:'wrong'}),/bookmark changed/);
+  state.beginSchedulerHistoryRecovery({id:'other'});
+  await assert.rejects(state.vaultLedgerMigrationSnapshot(args),/fence changed/);
 });

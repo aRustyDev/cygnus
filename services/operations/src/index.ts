@@ -719,6 +719,72 @@ export class OperationsState extends DurableObject<Env> {
     return { epoch: input.epoch, bookmark, end: before.end, maintenance: true, outstanding: 1 };
   }
 
+  /**
+   * Metadata-only source inventory. This observes a frozen v1 ledger; it is
+   * not an authorization to activate v2 or a proof of archive completeness.
+   * The target must also reconcile the independent archive and Vault items.
+   */
+  async vaultLedgerMigrationSnapshot(input: { id: string; epoch: number; bookmark: string }): Promise<string> {
+    if (!input || typeof input.bookmark !== 'string' || !input.bookmark || input.bookmark.length > 1024) throw new Error('invalid ledger migration bookmark');
+    const state = await this.schedulerMigrationState(input);
+    if (state.bookmark !== input.bookmark) throw new Error('conflict: ledger migration bookmark changed');
+    const tables = [
+      ['vault_publications', 'operation_id'], ['vault_deletions', 'operation_id'],
+      ['issuer_attempts', 'job_id'], ['quarantined_targets', 'path'],
+      ['bootstrap_sessions', 'id'], ['admissions', 'id'], ['retirement', 'id'],
+      ['retirement_admissions', 'id'], ['bridge_cutovers', 'id'],
+      ['restore_previews', 'id'], ['recovery_manifests', 'id'],
+    ];
+    const capture = () => {
+      const data = tables.map(([table, order]) => {
+        const rows = this.ctx.storage.sql.exec(`SELECT * FROM ${table} ORDER BY ${order} LIMIT 1001`).toArray();
+        if (rows.length > 1000) throw new Error('conflict: ledger migration inventory exceeds bound');
+        return [table, rows];
+      });
+      const snapshot = JSON.stringify(['cygnus.v1-ledger-inventory.v1', data]);
+      if (new TextEncoder().encode(snapshot).byteLength > 2_000_000) throw new Error('conflict: ledger migration inventory exceeds bound');
+      return snapshot;
+    };
+    const snapshot = capture();
+    const after = await this.schedulerMigrationState(input);
+    if (JSON.stringify(after) !== JSON.stringify(state) || capture() !== snapshot) throw new Error('conflict: ledger migration inventory changed');
+    return snapshot;
+  }
+
+  /** Complete bounded observations, not a statement that records reconcile. */
+  async vaultLedgerMigrationArchive(input: { id: string; epoch: number; bookmark: string }): Promise<string> {
+    if (!input || typeof input.bookmark !== 'string' || !input.bookmark) throw new Error('invalid ledger migration bookmark');
+    const state = await this.schedulerMigrationState(input);
+    if (state.bookmark !== input.bookmark) throw new Error('conflict: ledger migration bookmark changed');
+    const prefixes = ['publications/', 'deletions/', 'issuance/', 'quarantines/', 'bootstraps/', 'retirements/',
+      'bridge-cutovers/', 'restores/', 'recovery-manifests/', 'replacement-evidence/', 'retirement-readiness/'];
+    const capture = async () => {
+      const records: Array<[string, string]> = [];
+      let count = 0, totalBytes = 0;
+      for (const prefix of prefixes) {
+        const listed = await this.env.OPERATIONS_ARCHIVE.list({prefix, limit:1000});
+        if (listed.truncated || !Array.isArray(listed.objects)) throw new Error('conflict: ledger migration archive exceeds bound');
+        let last = '';
+        for (const object of listed.objects) {
+          totalBytes += object.size;
+          if (!object.key.startsWith(prefix) || object.key <= last || ++count > 1000 || !Number.isSafeInteger(object.size) || object.size < 1 || object.size > 100_000 || totalBytes > 2_000_000) throw new Error('conflict: ledger migration archive invalid');
+          last = object.key;
+          const read = await this.env.OPERATIONS_ARCHIVE.get(object.key);
+          if (!read || read.size !== object.size) throw new Error('conflict: ledger migration archive changed');
+          const body = await read.text();
+          if (new TextEncoder().encode(body).byteLength !== object.size) throw new Error('conflict: ledger migration archive changed');
+          records.push([object.key, body]);
+        }
+      }
+      const result = JSON.stringify(['cygnus.v1-ledger-archive.v1',records]);
+      if (new TextEncoder().encode(result).byteLength > 2_000_000) throw new Error('conflict: ledger migration archive exceeds bound');
+      return result;
+    };
+    const before = await capture(), after = await capture();
+    if (before !== after || JSON.stringify(await this.schedulerMigrationState(input)) !== JSON.stringify(state)) throw new Error('conflict: ledger migration archive changed');
+    return before;
+  }
+
   async schedulerMigrationPage(input: SchedulerMigrationPage): Promise<{ records: Array<{ revision: number; snapshot: string }>; nextAfter: number | null; end: number; bookmark: string; epoch: number }> {
     const maxRecordBytes = 4 * 1024 * 1024, maxPageBytes = 8 * 1024 * 1024;
     if (!input || typeof input.id !== 'string' || !input.id || input.id.length > 128 ||
@@ -1458,6 +1524,8 @@ export class OperationsMetrics extends WorkerEntrypoint<Env> {
 export class OperationsMigration extends WorkerEntrypoint<Env> {
   sourceState(input: { id: string; epoch: number }) { return this.env.OPERATIONS.getByName('control').schedulerMigrationState(input); }
   historyPage(input: SchedulerMigrationPage) { return this.env.OPERATIONS.getByName('control').schedulerMigrationPage(input); }
+  vaultLedgerSnapshot(input: { id: string; epoch: number; bookmark: string }) { return this.env.OPERATIONS.getByName('control').vaultLedgerMigrationSnapshot(input); }
+  vaultLedgerArchive(input: { id: string; epoch: number; bookmark: string }) { return this.env.OPERATIONS.getByName('control').vaultLedgerMigrationArchive(input); }
 }
 
 /** Only an authenticated administrative entrypoint should be bound to this service. */

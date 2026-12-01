@@ -11,6 +11,8 @@ type VaultEnv = { INTEGRITY_KEY: string; VAULT: DurableObjectNamespace<Vault>; A
   stageVersion(input: { operationId: string; path: string; version: number; data: SecretData }): Promise<{ itemId: string }>;
   findStagedVersion(input: { operationId: string }): Promise<{ itemId: string } | null>;
   readVersion(input: { itemId: string }): Promise<{ data: SecretData }>;
+}; MIGRATION_OPERATIONS?: {
+  sourceState(input: { id: string; epoch: number }): Promise<{epoch:number;bookmark:string;end:number;maintenance:true;outstanding:1}>;
 }; OPERATIONS: {
   begin(input: { id: string; kind: string }): Promise<{ id: string; epoch: number }>;
   status(): Promise<{ maintenance: boolean }>;
@@ -237,6 +239,30 @@ export class Vault extends DurableObject<VaultEnv> {
         (input.afterVersion !== undefined && (!Number.isSafeInteger(input.afterVersion) || input.afterVersion < 0))) fail('invalid recovery page');
     return this.ctx.storage.sql.exec<VersionRow>('SELECT * FROM versions WHERE path = ? AND version > ? ORDER BY version LIMIT ?',
       input.path, input.afterVersion ?? 0, input.limit).toArray();
+  }
+
+  /** Read only, bounded source inventory under an externally held v1 fence. */
+  async migrationSnapshot(input: { id: string; epoch: number; operationsBookmark: string }): Promise<{bookmark:string;snapshot:string}> {
+    const migration = this.env.MIGRATION_OPERATIONS;
+    if (!migration || !input || typeof input.operationsBookmark !== 'string' || !input.operationsBookmark) fail('conflict: migration authority unavailable');
+    const source = await migration.sourceState(input);
+    if (source.bookmark !== input.operationsBookmark) fail('conflict: operations migration bookmark changed');
+    const bookmark = await this.currentBookmark();
+    const capture = () => {
+      const tables = [['paths','path'],['versions','path,version'],['pending','path'],['audit_outbox','id'],['operations','operation_id'],['stage_attempts','operation_id'],['rotation_receipts','operation_id'],['publication_outbox','operation_id'],['deletion_outbox','operation_id'],['quarantined_paths','path']];
+      const data = tables.map(([table, order]) => {
+        const rows = this.ctx.storage.sql.exec(`SELECT * FROM ${table} ORDER BY ${order} LIMIT 1001`).toArray();
+        if (rows.length > 1000) fail('conflict: migration inventory exceeds bound');
+        return [table, rows];
+      });
+      const snapshot = JSON.stringify(['cygnus.v2-vault-state.v1', data]);
+      if (new TextEncoder().encode(snapshot).byteLength > 2_000_000) fail('conflict: migration inventory exceeds bound');
+      return snapshot;
+    };
+    const snapshot = capture();
+    const after = await migration.sourceState(input);
+    if (JSON.stringify(after) !== JSON.stringify(source) || await this.currentBookmark() !== bookmark || capture() !== snapshot) fail('conflict: vault migration inventory changed');
+    return {bookmark,snapshot};
   }
 
   bootstrapSnapshot(input: { path: string }): BootstrapSnapshot {
@@ -635,6 +661,48 @@ export class AuditKV extends WorkerEntrypoint<VaultEnv> {
   #vault() { return this.env.VAULT.getByName('default'); }
   async auditEvents() { return this.#vault().auditEvents(); }
   async ackAudit(input: { ids: string[] }) { return this.#vault().ackAudit(input); }
+}
+
+/** Bind only to the migration coordinator, never the public gateway. */
+export class VaultMigrationSource extends WorkerEntrypoint<VaultEnv> {
+  #vault() { return this.env.VAULT.getByName('default'); }
+  async capture(input: {id:string;epoch:number;operationsBookmark:string}): Promise<{bookmark:string;snapshot:string}> {
+    const before = await this.#vault().migrationSnapshot(input);
+    const parsed = JSON.parse(before.snapshot) as [string, Array<[string, Array<Record<string, unknown>>]>];
+    const table = (name: string) => parsed[1].find(([key]) => key === name)?.[1] ?? [];
+    const verifiedReceipts = new Set<string>();
+    for (const row of table('versions')) {
+      if (typeof row.path !== 'string' || typeof row.item_id !== 'string' || typeof row.digest !== 'string' || !Number.isSafeInteger(row.version)) fail('integrity: migration version invalid');
+      const item = await this.env.ADAPTER.readVersion({itemId:row.item_id});
+      if (!await verifySecret(this.env.INTEGRITY_KEY,row.path,item.data,row.digest,row.version as number,row.item_id)) fail('integrity: migration item mismatch');
+      const operation = table('operations').find(x => x.path === row.path && x.version === row.version);
+      const receipt = operation && table('rotation_receipts').find(x => x.operation_id === operation.operation_id && x.path === row.path && x.version === row.version);
+      if (receipt) {
+        if (typeof receipt.operation_id !== 'string' || typeof receipt.digest !== 'string' || !await verifySecret(this.env.INTEGRITY_KEY,row.path,item.data,receipt.digest,row.version as number,`rotation-receipt:${receipt.operation_id}`)) fail('integrity: migration rotation receipt mismatch');
+        verifiedReceipts.add(receipt.operation_id);
+      }
+    }
+    for (const row of table('pending')) {
+      if (typeof row.path !== 'string' || typeof row.operation_id !== 'string' || !Number.isSafeInteger(row.version) || !['write','rotation'].includes(String(row.kind))) fail('integrity: migration reservation invalid');
+      const staged = await this.env.ADAPTER.findStagedVersion({operationId:row.operation_id});
+      if (!staged) continue; // Absence is not proof of a failed issuer call.
+      const item = await this.env.ADAPTER.readVersion({itemId:staged.itemId});
+      const receipt = table('rotation_receipts').find(x => x.operation_id === row.operation_id && x.path === row.path && x.version === row.version);
+      const digest = row.kind === 'write' ? row.digest : receipt?.digest;
+      const binding = row.kind === 'write' ? row.operation_id : `rotation-receipt:${row.operation_id}`;
+      const version = row.kind === 'write' ? 0 : row.version as number;
+      if (typeof digest !== 'string' || !await verifySecret(this.env.INTEGRITY_KEY,row.path,item.data,digest,version,binding)) fail('integrity: migration staged item mismatch');
+      if (row.kind === 'rotation') verifiedReceipts.add(row.operation_id);
+    }
+    for (const receipt of table('rotation_receipts')) {
+      if (typeof receipt.operation_id !== 'string' || typeof receipt.path !== 'string' || !Number.isSafeInteger(receipt.version) ||
+          typeof receipt.digest !== 'string' || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(receipt.digest)) fail('integrity: migration rotation receipt invalid');
+      if (!verifiedReceipts.has(receipt.operation_id)) fail('conflict: migration rotation receipt unresolved');
+    }
+    const after = await this.#vault().migrationSnapshot(input);
+    if (JSON.stringify(before) !== JSON.stringify(after)) fail('conflict: migration inventory changed');
+    return before;
+  }
 }
 
 // Read-only recovery entrypoint. Restoration remains unavailable until all

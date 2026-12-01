@@ -11,19 +11,22 @@ const restoreId = '22222222-2222-4222-8222-222222222222';
 const input = { jobId, path: 'test', version: 1, accountId: 'account', serviceTokenId: 'token', probeUrl: 'https://example.com', previousExpiresAt: 1, refreshSeconds: 60 };
 const result = { itemId: 'item', digest: 'hmac-sha256:v2:' + 'a'.repeat(64) };
 function fixture() {
-  let state, held, tombstone, failBegin = false, providerCalls = 0, finishCalls = 0, schedulerCurrent = true, lostFinish = false, lostProvider = false, lostCancel = false;
+  let state, held, tombstone, failBegin = false, providerCalls = 0, finishCalls = 0, schedulerCurrent = true, lostFinish = false, lostProvider = false, lostCancel = false, loseLedger = false, maintenance = false, ledgerReconciles = 0;
   const storage = { async get() { return structuredClone(state); }, async put(_key, value) { state = structuredClone(value); } };
   const env = {
     DISPATCH_ENABLED: 'true',
+    OPERATIONS_RESTORE: { async pause() { maintenance = true; return { maintenance:true, epoch:2, outstanding:1 }; }, async status() { return { maintenance, epoch:2, outstanding:1, restoreLease:null }; } },
+    ISSUER_LEDGER: { async reconcile({admission,expectedRevision}) { assert.deepEqual(admission,held); assert.equal(expectedRevision,1); ledgerReconciles++; } },
     ADMISSIONS: { async begin(a) { if (tombstone) throw Error('cancelled'); if (failBegin) throw Error('begin response unknown'); if (held) throw Error('duplicate'); held = { ...a, epoch: 1 }; return held; },
+      async reconcile(a) { return this.lookup(a); },
       async lookup(a) { if (held) return { state: 'active', epoch: held.epoch }; if (tombstone) { if (tombstone.capability !== a.capability) throw Error('false capability'); return { state: 'cancelled', epoch: 2 }; } return { state: 'absent' }; },
       async cancelUnderRestore(a) { if (a.restoreId !== restoreId || a.restoreEpoch !== 2 || held) throw Error('lease unavailable'); if (tombstone && tombstone.capability !== a.capability) throw Error('false capability'); tombstone = a; if (lostCancel) throw Error('cancel response unknown'); return { state: 'cancelled', epoch: 2 }; },
       async assertEpoch(a) { if (!held || held.id !== a.id || held.kind !== a.kind || held.epoch !== a.epoch || held.capability !== a.capability) throw Error('false capability'); },
       async finish(a) { if (!held || held.id !== a.id || held.kind !== a.kind || held.epoch !== a.epoch || held.capability !== a.capability) throw Error('false capability'); finishCalls++; if (lostFinish) throw Error('finish response lost'); } },
     SCHEDULER_PROOF: { async assertIssuance({ admission: a, issuance }) { await env.ADMISSIONS.assertEpoch(a); if (JSON.stringify(issuance) !== JSON.stringify(input)) throw Error('job or reservation differs'); if (!schedulerCurrent) throw Error('scheduler authority diverged'); } },
-    GUARDED_ISSUER: { async issue(request) { assert.deepEqual(request.admission, held); assert.deepEqual(request.issuance, input); providerCalls++; if (lostProvider) throw Error('provider outcome unknown'); return result; } },
+    GUARDED_ISSUER: { async issue(request) { assert.deepEqual(request.admission, held); assert.deepEqual(request.issuance, input); providerCalls++; if (lostProvider) throw Error('provider outcome unknown'); const d = new Dispatch({ storage }, env); if (loseLedger) { await d.prepareLedgerIntent({ admission: held, step:'capacity', revision:1, intentDigest:'sha256:'+'f'.repeat(64) }); throw Error('ledger response unknown'); } for (const [step,revision] of [['capacity',1],['claim',2],['receipt',3],['complete',4]]) { await d.prepareLedgerIntent({ admission: held, step, revision, intentDigest:'sha256:'+'f'.repeat(64) }); await d.acknowledgeLedgerIntent({ admission: held, step, revision, intentDigest:'sha256:'+'f'.repeat(64) }); } return result; } },
   };
-  return { env, storage, newDispatch: () => new Dispatch({ storage }, env), state: () => state, calls: () => ({ providerCalls, finishCalls }), stale: () => { schedulerCurrent = false; }, loseFinish: () => { lostFinish = true; }, restoreFinish: () => { lostFinish = false; }, loseProvider: () => { lostProvider = true; }, failBegin: () => { failBegin = true; }, loseCancel: value => { lostCancel = value; }, clearHeld: () => { held = undefined; } };
+  return { env, storage, newDispatch: () => new Dispatch({ storage }, env), state: () => state, calls: () => ({ providerCalls, finishCalls }), stale: () => { schedulerCurrent = false; }, loseFinish: () => { lostFinish = true; }, restoreFinish: () => { lostFinish = false; }, loseProvider: () => { lostProvider = true; }, loseLedger: () => { loseLedger = true; }, ledgerReconciles: () => ledgerReconciles, failBegin: () => { failBegin = true; }, loseCancel: value => { lostCancel = value; }, clearHeld: () => { held = undefined; } };
 }
 test('queued issuance after out-of-band scheduler restore is fenced before provider', async () => {
   const f = fixture(), d = f.newDispatch(); f.stale();
@@ -90,4 +93,39 @@ test('every provider issuance field is sent to the independent job and reservati
     await assert.rejects(f.newDispatch().issue({ ...input, [field]: value }), /job or reservation differs/);
     assert.equal(f.calls().providerCalls, 0, field); assert.equal(f.calls().finishCalls, 0, field);
   }
+});
+
+test('maintenance reconciles only the exact durable pending ledger revision and never retries issuer', async () => {
+  const f = fixture(); f.loseLedger(); await assert.rejects(f.newDispatch().issue(input), /ledger response unknown/);
+  assert.deepEqual(f.state().ledgerIntent, { step:'capacity', revision:1, intentDigest:'sha256:'+'f'.repeat(64), state:'pending' });
+  assert.deepEqual(await f.newDispatch().reconcileLedger({jobId}), {reconciled:true, requiresRecovery:true});
+  assert.deepEqual(await f.newDispatch().reconcileLedger({jobId}), {reconciled:true, requiresRecovery:true});
+  assert.equal(f.state().phase, 'dispatching'); assert.equal(f.state().ledgerIntent.state, 'reconciled');
+  assert.equal(f.ledgerReconciles(), 2); assert.deepEqual(f.calls(), {providerCalls:1, finishCalls:0});
+  await assert.rejects(f.newDispatch().issue(input), /already recorded/);
+  await assert.rejects(f.newDispatch().reconcileUndispatched({jobId}), /requires recovery/);
+});
+test('ledger callbacks reject out-of-order steps and forged capabilities', async () => {
+  const f = fixture(); f.loseLedger(); await assert.rejects(f.newDispatch().issue(input), /ledger response unknown/);
+  const state = f.state(), good = { id:state.id, kind:'issuer-v2-dispatch', epoch:state.epoch, capability:state.capability };
+  await assert.rejects(f.newDispatch().prepareLedgerIntent({admission:{...good, capability:'cap:v1:'+'0'.repeat(64)},step:'receipt',revision:2,intentDigest:'sha256:'+'f'.repeat(64)}), /false capability/);
+  await assert.rejects(f.newDispatch().prepareLedgerIntent({admission:good,step:'receipt',revision:2,intentDigest:'sha256:'+'f'.repeat(64)}), /intent differs/);
+  await assert.rejects(f.newDispatch().acknowledgeLedgerIntent({admission:good,step:'capacity',revision:2,intentDigest:'sha256:'+'f'.repeat(64)}), /intent differs/);
+  await assert.rejects(f.newDispatch().acknowledgeLedgerIntent({admission:good,step:'capacity',revision:1,intentDigest:'sha256:'+'e'.repeat(64)}), /intent differs/);
+});
+
+test('failed exact ledger proof never releases or rewrites the pending intent', async () => {
+  const f = fixture(); f.loseLedger(); await assert.rejects(f.newDispatch().issue(input), /ledger response unknown/);
+  f.env.ISSUER_LEDGER.reconcile = async ({step,intentDigest}) => { assert.equal(step,'capacity'); assert.equal(intentDigest,'sha256:'+'f'.repeat(64)); throw Error('ledger proof differs'); };
+  await assert.rejects(f.newDispatch().reconcileLedger({jobId}), /ledger proof differs/);
+  assert.equal(f.state().ledgerIntent.state,'pending'); assert.equal(f.calls().finishCalls,0);
+});
+
+test('lost acknowledgement after intent commit remains independently reconcilable', async () => {
+  const f=fixture(); f.loseLedger(); await assert.rejects(f.newDispatch().issue(input), /ledger response unknown/);
+  const saved=f.state(), a={id:saved.id,kind:'issuer-v2-dispatch',epoch:saved.epoch,capability:saved.capability};
+  await f.newDispatch().acknowledgeLedgerIntent({admission:a,step:'capacity',revision:1,intentDigest:saved.ledgerIntent.intentDigest});
+  assert.equal(f.state().ledgerIntent.state,'acknowledged');
+  assert.deepEqual(await f.newDispatch().reconcileLedger({jobId}),{reconciled:true,requiresRecovery:true});
+  assert.equal(f.calls().finishCalls,0);
 });

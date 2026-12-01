@@ -1,20 +1,25 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { signSecret, verifySecret } from '../../shared/integrity';
+import { issuerLedgerIntentDigest } from '../../shared/v2-issuer-ledger-intent';
 
 interface Adapter {
   ensureReady(): Promise<void>;
   stageVersion(input: { operationId: string; path: string; version: number; data: Record<string, string> }): Promise<{ itemId: string }>;
   readVersion(input: { itemId: string }): Promise<{ data: Record<string, unknown> }>;
 }
+type LedgerStep = 'capacity' | 'claim' | 'receipt' | 'complete';
 type IssuerAdmission = { id: string; kind: 'issuer-v2-dispatch'; epoch: number; capability: string };
 interface Env {
   V2_ISSUER_PROOF: { assertEpoch(input: IssuerAdmission): Promise<void> };
   ISSUER_ENABLED: string;
+  LEDGER_INTENTS: { prepare(input: { jobId: string; admission: IssuerAdmission; step: LedgerStep; revision: number; intentDigest: string }): Promise<void>; acknowledge(input: { jobId: string; admission: IssuerAdmission; step: LedgerStep; revision: number; intentDigest: string }): Promise<void> };
   V2_LEDGER: {
+    nextRevision(input: { admission: IssuerAdmission }): Promise<number>;
+    reserveIssuerCapacity(input: { admission: IssuerAdmission; jobId: string; path: string; version: number; expectedRevision: number; intentDigest: string }): Promise<void>;
     publicationHighWater(input: { admission: IssuerAdmission; path: string }): Promise<number>;
-    claimIssue(input: { admission: IssuerAdmission; jobId: string; path: string; version: number; accountId: string; serviceTokenId: string }): Promise<boolean>;
-    recordReceipt(input: { admission: IssuerAdmission; jobId: string; digest: string }): Promise<void>;
-    completeIssue(input: { admission: IssuerAdmission; jobId: string }): Promise<void>;
+    claimIssue(input: { admission: IssuerAdmission; jobId: string; path: string; version: number; accountId: string; serviceTokenId: string; expectedRevision: number; intentDigest: string }): Promise<boolean>;
+    recordReceipt(input: { admission: IssuerAdmission; jobId: string; digest: string; expectedRevision: number; intentDigest: string }): Promise<void>;
+    completeIssue(input: { admission: IssuerAdmission; jobId: string; expectedRevision: number; intentDigest: string }): Promise<void>;
   };
   ADAPTER: Adapter;
   RECEIPTS: {
@@ -48,6 +53,17 @@ function probeAllowed(url: string, allowedHosts: string): boolean {
 
 export class V2Issuer extends WorkerEntrypoint<Env> {
   fetch(): Response { return new Response(null, { status: 404 }); }
+
+  async #ledgerMutation<T>(admission: IssuerAdmission, jobId: string, step: LedgerStep, fields: Array<string | number>, mutate: (expectedRevision: number, intentDigest: string) => Promise<T>): Promise<T> {
+    const revision = await this.env.V2_LEDGER.nextRevision({ admission });
+    if (!Number.isSafeInteger(revision) || revision < 1) throw new Error('conflict: issuer ledger revision unavailable');
+    const intentDigest = await issuerLedgerIntentDigest(step, jobId, fields);
+    const intent = { jobId, admission, step, revision, intentDigest };
+    await this.env.LEDGER_INTENTS.prepare(intent);
+    const result = await mutate(revision, intentDigest);
+    await this.env.LEDGER_INTENTS.acknowledge(intent);
+    return result;
+  }
 
   // Read only provider metadata; never return the management credential or secret.
   async inspectToken(input: { accountId: string; serviceTokenId: string }): Promise<{ createdAt: string; expiresAt: string | null }> {
@@ -114,12 +130,16 @@ export class V2Issuer extends WorkerEntrypoint<Env> {
     if (input.version <= await this.env.V2_LEDGER.publicationHighWater({ admission: issuerAdmission, path: input.path })) {
       throw new Error('conflict: issuer version is at or below the independent publication high-water mark');
     }
-    const claimed = await this.env.V2_LEDGER.claimIssue({ admission: issuerAdmission, jobId: input.jobId, path: input.path, version: input.version,
-      accountId: input.accountId, serviceTokenId: input.serviceTokenId });
+    await this.#ledgerMutation(issuerAdmission, input.jobId, 'capacity', [input.path, input.version], (expectedRevision, intentDigest) => this.env.V2_LEDGER.reserveIssuerCapacity({ admission: issuerAdmission, jobId: input.jobId, path: input.path, version: input.version, expectedRevision, intentDigest }));
+    const claimed = await this.#ledgerMutation(issuerAdmission, input.jobId, 'claim', [input.path, input.version, input.accountId.toLowerCase(), input.serviceTokenId.toLowerCase()], (expectedRevision, intentDigest) => this.env.V2_LEDGER.claimIssue({ admission: issuerAdmission, jobId: input.jobId, path: input.path, version: input.version,
+      accountId: input.accountId, serviceTokenId: input.serviceTokenId, expectedRevision, intentDigest }));
     if (!claimed) throw new Error('conflict: issuer operation already claimed');
     // A pause may have happened while the independent attempt was archived.
     // Keep both admissions if this check fails: the claim needs reconciliation.
     await this.env.V2_ISSUER_PROOF.assertEpoch(issuerAdmission);
+    // Capacity reservation and claim journaling can take longer than the
+    // remaining grace period. The claim stays fenced on this failure.
+    if (input.previousExpiresAt <= Date.now() + (input.refreshSeconds + 30) * 1000) throw new Error('issuer grace period does not cover consumer refresh interval');
     const response = await fetch(endpoint, {
       method: 'POST',
       headers: { Authorization: `Bearer ${this.env.CLOUDFLARE_API_TOKEN}`, 'Content-Type': 'application/json' },
@@ -138,9 +158,9 @@ export class V2Issuer extends WorkerEntrypoint<Env> {
     const digest = await signSecret(this.env.INTEGRITY_KEY, input.path, data, input.version, `rotation-receipt:${input.jobId}`);
     await this.env.V2_ISSUER_PROOF.assertEpoch(issuerAdmission);
     await this.env.RECEIPTS.recordIssuerReceipt({ admission: issuerAdmission, path: input.path, jobId: input.jobId, version: input.version, digest });
-    await this.env.V2_LEDGER.recordReceipt({ admission: issuerAdmission, jobId: input.jobId, digest });
+    await this.#ledgerMutation(issuerAdmission, input.jobId, 'receipt', [digest], (expectedRevision, intentDigest) => this.env.V2_LEDGER.recordReceipt({ admission: issuerAdmission, jobId: input.jobId, digest, expectedRevision, intentDigest }));
     const staged = await this.env.ADAPTER.stageVersion({ operationId: input.jobId, path: input.path, version: input.version, data });
-    await this.env.V2_LEDGER.completeIssue({ admission: issuerAdmission, jobId: input.jobId });
+    await this.#ledgerMutation(issuerAdmission, input.jobId, 'complete', [], (expectedRevision, intentDigest) => this.env.V2_LEDGER.completeIssue({ admission: issuerAdmission, jobId: input.jobId, expectedRevision, intentDigest }));
     return { itemId: staged.itemId, digest: await signSecret(this.env.INTEGRITY_KEY, input.path, data, input.version, staged.itemId) };
   }
 
