@@ -3,8 +3,9 @@ import { verifyMigrationEvidence, type VerifiedMigrationEvidence } from './sched
 
 // Experimental import/read-through building block. It is not a Scheduler, a
 // restore protocol, or an authorization to activate a migrated namespace.
-// Limits keep complete-chain lookup within a single bounded Worker invocation.
-const MAX_REVISIONS = 16;
+// Paged lookups verify one segment per invocation, with a bounded total range.
+const MAX_REVISIONS = 4096;
+const MAX_LEGACY_LOOKUP_REVISIONS = 16;
 const MAX_SNAPSHOT_BYTES = 512 * 1024;
 const MAX_JOBS = 2048;
 const MAX_BATCH = 50;
@@ -24,6 +25,8 @@ type State = { config: StoredConfig; phase: 'segments' | 'indexing' | 'indexed';
 type JobRow = { id: string; path: string; state: string; job: string };
 export type Snapshot = { schedules: unknown[]; pendingSchedules: unknown[]; jobs: JobRow[]; adoption: unknown[] };
 type IndexRow = { job_id: string; revision: number; ordinal: number; identity_tag: string; payload_tag: string; segment_commitment: string; previous_commitment: string | null };
+type Candidate = { row:JobRow; revision:number; ordinal:number; commitment:string; previous:string|null; identity:string; payload:string };
+type Lookup = { config:StoredConfig; id:string; jobId:string; revision:number; previous:string|null; candidate:Candidate|null; phase:'walking'|'complete' };
 
 function fail(message: string): never { throw new Error(`scheduler history target: ${message}`); }
 function byteLength(value: string): number { return encoder.encode(value).byteLength; }
@@ -90,6 +93,7 @@ export class SchedulerHistoryTarget {
   constructor(private storage: Storage, private archive: Archive, private config: TargetConfig) {
     storage.sql.exec('CREATE TABLE IF NOT EXISTS scheduler_target_import (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL)');
     storage.sql.exec('CREATE TABLE IF NOT EXISTS scheduler_target_jobs (job_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, ordinal INTEGER NOT NULL, identity_tag TEXT NOT NULL, payload_tag TEXT NOT NULL, segment_commitment TEXT NOT NULL, previous_commitment TEXT)');
+    storage.sql.exec('CREATE TABLE IF NOT EXISTS scheduler_target_lookup (id INTEGER PRIMARY KEY CHECK (id=1), state TEXT NOT NULL, mac TEXT NOT NULL)');
   }
   private state(): State | null {
     const row = this.storage.sql.exec('SELECT state FROM scheduler_target_import WHERE id = 1').toArray()[0] as { state: string } | undefined;
@@ -132,6 +136,12 @@ export class SchedulerHistoryTarget {
       if (JSON.stringify(this.state()) !== JSON.stringify(before)) fail('import cursor changed');
       this.storage.sql.exec('UPDATE scheduler_target_import SET state = ? WHERE id = 1', JSON.stringify(after));
     });
+  }
+  async preflightBegin():Promise<boolean> {
+    const config=await this.trusted(), existing=this.state();
+    if(existing) {this.current(config); return false;}
+    if(this.storage.sql.exec('SELECT job_id FROM scheduler_target_jobs LIMIT 1').toArray().length) fail('target index is not empty');
+    return true;
   }
   async begin(): Promise<void> {
     const config = await this.trusted();
@@ -178,10 +188,86 @@ export class SchedulerHistoryTarget {
     const state = this.current(await this.trusted());
     return { phase: state.phase, revision: state.revision, cursor: state.cursor, evidenceScope: 'historical', currentArchiveVerified: false, currentSourceVerified: false, activationAuthorized: false, restoreAuthorized: false };
   }
+  private lookupRow(): {state:string;mac:string} | null {
+    const row=this.storage.sql.exec('SELECT state,mac FROM scheduler_target_lookup WHERE id=1').toArray()[0] as {state:string;mac:string}|undefined;
+    return row ?? null;
+  }
+  private async lookupState(config:StoredConfig):Promise<Lookup> {
+    const row=this.lookupRow();
+    if(!row || typeof row.state!=='string' || row.state.length>32_768 || typeof row.mac!=='string' || !/^[0-9a-f]{64}$/.test(row.mac)) fail('lookup cursor unavailable');
+    let value:Lookup; try {value=JSON.parse(row.state) as Lookup;} catch {return fail('lookup cursor invalid');}
+    const key=await signingKey(this.config.key);
+    if(JSON.stringify(value)!==row.state || await digest(key,'cygnus.scheduler-target.lookup-cursor.v1',[value])!==row.mac ||
+       !value || JSON.stringify(value.config)!==JSON.stringify(config) || typeof value.id!=='string' || !uuid.test(value.id) || typeof value.jobId!=='string' || !uuid.test(value.jobId) ||
+       !Number.isSafeInteger(value.revision) || value.revision<1 || value.revision>config.end+1 ||
+       (value.revision===1 ? value.previous!==null : typeof value.previous!=='string' || !tag.test(value.previous)) ||
+       (value.phase==='walking' ? value.revision>config.end : value.phase==='complete' ? value.revision!==config.end+1 || value.previous!==config.finalCommitment : true) ||
+       (value.candidate!==null && (!value.candidate || !Number.isSafeInteger(value.candidate.revision) || value.candidate.revision<1 || value.candidate.revision>=value.revision))) fail('lookup cursor invalid');
+    return value;
+  }
+  private async putLookup(before:{state:string;mac:string}|null, value:Lookup):Promise<void> {
+    const encoded=JSON.stringify(value); if(byteLength(encoded)>32_768) fail('lookup cursor oversized');
+    const mac=await digest(await signingKey(this.config.key),'cygnus.scheduler-target.lookup-cursor.v1',[value]);
+    this.storage.transactionSync(()=>{
+      if(JSON.stringify(this.lookupRow())!==JSON.stringify(before)) fail('lookup cursor changed');
+      this.storage.sql.exec('INSERT INTO scheduler_target_lookup VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state,mac=excluded.mac',encoded,mac);
+    });
+  }
+  async preflightBeginLookup(input:{id:string;jobId:string}):Promise<boolean> {
+    const config=await this.trusted(), state=this.current(config);
+    if(state.phase!=='indexed' || !input || typeof input.id!=='string' || !uuid.test(input.id) || typeof input.jobId!=='string' || !uuid.test(input.jobId)) fail('historical lookup unavailable');
+    const before=this.lookupRow();
+    if(before) {
+      const old=await this.lookupState(config);
+      if(old.id===input.id) {if(old.jobId!==input.jobId) fail('lookup id differs'); return false;}
+      if(old.phase!=='complete') fail('lookup already in progress');
+    }
+    return true;
+  }
+  async beginLookup(input:{id:string;jobId:string}):Promise<void> {
+    if(!await this.preflightBeginLookup(input)) return;
+    const config=await this.trusted(), before=this.lookupRow();
+    await this.putLookup(before,{config,id:input.id,jobId:input.jobId,revision:1,previous:null,candidate:null,phase:'walking'});
+  }
+  async preflightLookupNext(input:{id:string;jobId:string;expectedRevision:number}):Promise<void> {
+    const config=await this.trusted(), state=this.current(config), lookup=await this.lookupState(config);
+    if(state.phase!=='indexed' || !input || typeof input.id!=='string' || typeof input.jobId!=='string' || !Number.isSafeInteger(input.expectedRevision) || input.id!==lookup.id || input.jobId!==lookup.jobId || lookup.phase!=='walking' || input.expectedRevision!==lookup.revision) fail('lookup cursor differs');
+  }
+  async lookupNext(input:{id:string;jobId:string;expectedRevision:number}):Promise<void> {
+    const config=await this.trusted(), state=this.current(config), before=this.lookupRow(), lookup=await this.lookupState(config);
+    if(state.phase!=='indexed' || !input || input.id!==lookup.id || input.jobId!==lookup.jobId || lookup.phase!=='walking' || input.expectedRevision!==lookup.revision) fail('lookup cursor differs');
+    const revision=lookup.revision, previous=lookup.previous;
+    const segment=await this.segment({...state,revision,previous});
+    const ordinal=segment.snapshot.jobs.findIndex(row=>row.id===lookup.jobId);
+    let candidate=lookup.candidate;
+    if(ordinal!==-1) {
+      const row=segment.snapshot.jobs[ordinal], tags=await jobTags(await signingKey(this.config.key),row);
+      if(candidate && candidate.identity!==tags.identity) fail('job identity conflict');
+      candidate={row,revision,ordinal,commitment:segment.commitment,previous,...tags};
+    }
+    const last=revision===config.end;
+    if(last && segment.commitment!==config.finalCommitment) fail('final commitment differs');
+    if(JSON.stringify(this.current(await this.trusted()))!==JSON.stringify(state)) fail('history chain changed');
+    await this.putLookup(before,{...lookup,revision:revision+1,previous:segment.commitment,candidate,phase:last?'complete':'walking'});
+  }
+  async lookupStatus(input:{id:string;jobId:string}):Promise<{id:string;jobId:string;phase:'walking'|'complete';nextRevision:number|null;job?:unknown|null;coverage:'anchored-revision-range';throughRevision:number;currentArchiveVerified:false;currentSourceVerified:false;absenceAuthoritative:false;activationAuthorized:false;restoreAuthorized:false}> {
+    const config=await this.trusted(), state=this.current(config), row=this.lookupRow(), lookup=await this.lookupState(config);
+    if(state.phase!=='indexed' || !input || input.id!==lookup.id || input.jobId!==lookup.jobId) fail('lookup cursor differs');
+    let job:unknown|null=null;
+    if(lookup.phase==='complete') {
+      const candidate=lookup.candidate;
+      const index=this.storage.sql.exec('SELECT job_id,revision,ordinal,identity_tag,payload_tag,segment_commitment,previous_commitment FROM scheduler_target_jobs WHERE job_id=?',lookup.jobId).toArray()[0] as IndexRow|undefined;
+      if((!candidate && index) || (candidate && (!index || index.revision!==candidate.revision || index.ordinal!==candidate.ordinal || index.identity_tag!==candidate.identity || index.payload_tag!==candidate.payload || index.segment_commitment!==candidate.commitment || index.previous_commitment!==candidate.previous))) fail('historical index differs');
+      job=candidate ? JSON.parse(candidate.row.job) : null;
+    }
+    if(JSON.stringify(this.lookupRow())!==JSON.stringify(row) || JSON.stringify(this.current(await this.trusted()))!==JSON.stringify(state)) fail('lookup cursor changed');
+    return {id:lookup.id,jobId:lookup.jobId,phase:lookup.phase,nextRevision:lookup.phase==='walking'?lookup.revision:null,...(lookup.phase==='complete'?{job}:{}),coverage:'anchored-revision-range',throughRevision:lookup.phase==='complete'?config.end:lookup.revision-1,currentArchiveVerified:false,currentSourceVerified:false,absenceAuthoritative:false,activationAuthorized:false,restoreAuthorized:false};
+  }
+
   /** Recheck the entire bounded chain on every lookup; absence is never inferred from the local index alone. */
   async readJob(jobId: string): Promise<{ job: unknown | null; coverage: 'anchored-revision-range'; throughRevision: number; currentSourceVerified: false; absenceAuthoritative: false; activationAuthorized: false; restoreAuthorized: false }> {
     const state = this.current(await this.trusted());
-    if (state.phase !== 'indexed' || typeof jobId !== 'string' || !uuid.test(jobId)) fail('historical lookup unavailable');
+    if (state.phase !== 'indexed' || typeof jobId !== 'string' || !uuid.test(jobId) || state.config.end > MAX_LEGACY_LOOKUP_REVISIONS) fail('historical lookup unavailable; use paged lookup');
     let previous: string | null = null;
     let candidate: { row: JobRow; revision: number; ordinal: number; commitment: string; previous: string | null; identity: string; payload: string } | null = null;
     const signing = await signingKey(this.config.key);

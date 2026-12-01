@@ -4,6 +4,7 @@ import type { Issuance } from '../../issuer/src/index';
 import { verifyMigrationEvidence, type ExpectedMigrationEvidence, type VerifiedMigrationEvidence } from '../../shared/scheduler-history-receipt';
 import { verifySchedulerHistorySegment } from '../../shared/scheduler-history-v2';
 import { parseSnapshot, SchedulerHistoryTarget } from '../../shared/scheduler-history-target';
+import type { MigrationFence } from '../../shared/scheduler-history-migration';
 
 // This is a separate DO class, never bind it to a v1 Scheduler namespace.
 // Activation and the signed checkpoint importer are intentionally absent.
@@ -28,6 +29,7 @@ type V2Env = BaseEnv & {
     current(): Promise<{ revision: number; digest: string; anchorId: string; restoreAuthorized: false }>;
   };
   MIGRATION_ARCHIVE: R2Bucket;
+  MIGRATION_SOURCE_EVIDENCE: { observe():Promise<MigrationFence> };
   MIGRATION_SOURCE: string; MIGRATION_TARGET: string; MIGRATION_ID: string; MIGRATION_EPOCH: string; MIGRATION_KEY_ID: string;
   MIGRATION_ANCHOR_ID: string; MIGRATION_ANCHOR_KEY_ID: string; MIGRATION_ANCHOR_PUBLIC_KEY: string;
   MIGRATION_RECEIPT_KEY_ID: string; MIGRATION_RECEIPT_PUBLIC_KEY: string; MIGRATION_HISTORY_KEY: string;
@@ -45,9 +47,9 @@ const MAX_DELTA_BYTES = 512 * 1024;
 const DIGEST = /^hmac-sha256:v2:[0-9a-f]{64}$/;
 const AUTHORITY_DOMAIN = 'cygnus.scheduler-history.authority-event.v1';
 const RESTORE_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-const MAX_BOOTSTRAP_REVISIONS = 16;
+const MAX_BOOTSTRAP_REVISIONS = 4096;
 const MAX_BOOTSTRAP_SNAPSHOT = 512 * 1024;
-type Bootstrap = { anchor: string; receipt: string; evidence: VerifiedMigrationEvidence; authorityDigest: string; phase: 'verifying' | 'importing' | 'imported'; revision: number; previous: string | null; snapshot: string | null; cursor: number };
+type Bootstrap = { anchor: string; receipt: string; evidence: VerifiedMigrationEvidence; authorityDigest: string; phase: 'verifying' | 'importing' | 'imported'; revision: number; previous: string | null; snapshot: string | null; cursor: number; historyGuard?: {id:string;operation:string} };
 
 function createAdmissionCapability(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
@@ -217,6 +219,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
   #requireReady(): void {
     const state = this.ctx.storage.sql.exec<{ ready: number }>('SELECT ready FROM v2_scheduler_control WHERE id = 1').toArray();
     if (state.length !== 1 || state[0].ready !== 1) throw new Error('conflict: v2 scheduler is not bootstrapped');
+    if (this.#bootstrapState()?.historyGuard) throw new Error('conflict: v2 history page requires reconciliation');
   }
 
   #evidenceConfig(): ExpectedMigrationEvidence {
@@ -234,7 +237,15 @@ export class RotationSchedulerV2 extends RotationScheduler {
     try { return JSON.parse(row.state) as Bootstrap; } catch { throw new Error('conflict: v2 bootstrap state invalid'); }
   }
 
-  async #checkBootstrap(state: Bootstrap): Promise<void> {
+  async #assertSourceFence(evidence:VerifiedMigrationEvidence):Promise<void> {
+    const source=await (this.env as V2Env).MIGRATION_SOURCE_EVIDENCE.observe();
+    if(!source || source.sourceNamespace!==evidence.sourceNamespace || source.targetNamespace!==evidence.targetNamespace || source.admissionId!==evidence.admissionId || source.epoch!==evidence.epoch || source.operationsBookmark!==evidence.operationsBookmark || source.schedulerBookmark!==evidence.schedulerBookmark || source.end!==evidence.end || source.maintenance!==true || source.outstanding!==1 || source.schedulerPending!==0 || source.schedulerAuditPending!==0 || source.schedulerRebased!==false || source.schedulerMatchesLedger!==true) throw new Error('conflict: v2 migration source fence changed');
+  }
+
+  async #checkBootstrap(state: Bootstrap, permittedGuard?:string): Promise<void> {
+    if (state.historyGuard && (typeof state.historyGuard.id!=='string' || typeof state.historyGuard.operation!=='string' || state.historyGuard.id!==permittedGuard)) throw new Error('conflict: v2 history page requires reconciliation');
+    const ready=this.ctx.storage.sql.exec<{ready:number}>('SELECT ready FROM v2_scheduler_control WHERE id=1').toArray()[0];
+    if (!ready || ready.ready!==0) throw new Error('conflict: v2 migration target is not closed');
     const verified = await verifyMigrationEvidence(state.anchor, state.receipt, this.#evidenceConfig());
     if (JSON.stringify(verified) !== JSON.stringify(state.evidence) || verified.end > MAX_BOOTSTRAP_REVISIONS ||
         !DIGEST.test(state.authorityDigest) || !Number.isSafeInteger(state.revision) || state.revision < 1 || state.revision > verified.end ||
@@ -246,9 +257,11 @@ export class RotationSchedulerV2 extends RotationScheduler {
       const length = bootstrapRows(state.snapshot).length;
       if (state.cursor > length || (state.phase === 'imported' && state.cursor !== length)) throw new Error('conflict: v2 bootstrap cursor invalid');
     }
+    await this.#assertSourceFence(verified);
     const current = await (this.env as V2Env).DELTA_AUTHORITY.current();
     if (!current || current.anchorId !== verified.anchorId || current.revision !== verified.end || current.digest !== state.authorityDigest || current.restoreAuthorized !== false) throw new Error('conflict: v2 bootstrap authority changed');
     if (!await verifyAuthorityDigest((this.env as V2Env).MIGRATION_HISTORY_KEY, state.authorityDigest, genesisFields(verified, state.anchor, state.receipt))) throw new Error('conflict: v2 bootstrap genesis invalid');
+    await this.#assertSourceFence(verified);
     if (JSON.stringify(this.#bootstrapState()) !== JSON.stringify(state)) throw new Error('conflict: v2 bootstrap cursor changed');
   }
 
@@ -257,9 +270,11 @@ export class RotationSchedulerV2 extends RotationScheduler {
     if (!input || typeof input.anchor !== 'string' || typeof input.receipt !== 'string') throw new Error('invalid v2 bootstrap');
     const evidence = await verifyMigrationEvidence(input.anchor, input.receipt, this.#evidenceConfig());
     if (evidence.end > MAX_BOOTSTRAP_REVISIONS) throw new Error('conflict: v2 bootstrap history exceeds bound');
+    await this.#assertSourceFence(evidence);
     const current = await (this.env as V2Env).DELTA_AUTHORITY.current();
     if (!current || current.anchorId !== evidence.anchorId || current.revision !== evidence.end || !DIGEST.test(current.digest) || current.restoreAuthorized !== false) throw new Error('conflict: v2 bootstrap authority unavailable');
     if (!await verifyAuthorityDigest((this.env as V2Env).MIGRATION_HISTORY_KEY, current.digest, genesisFields(evidence, input.anchor, input.receipt))) throw new Error('conflict: v2 bootstrap genesis invalid');
+    await this.#assertSourceFence(evidence);
     const state: Bootstrap = { anchor: input.anchor, receipt: input.receipt, evidence, authorityDigest: current.digest, phase: 'verifying', revision: 1, previous: null, snapshot: null, cursor: 0 };
     this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
@@ -345,25 +360,52 @@ export class RotationSchedulerV2 extends RotationScheduler {
     });
   }
 
-  /** Index the anchored legacy job history without opening the Scheduler. */
-  async bootstrapHistoryBegin(): Promise<void> {
-    const state = this.#bootstrapState();
-    if (!state || state.phase !== 'imported') throw new Error('conflict: v2 snapshot import incomplete');
+  #historyPageInFlight=false;
+
+  // A durable guard is written before any index/lookup mutation. If the
+  // invocation fails or loses its post-check, no caller can use the advanced
+  // cursor and no automatic retry can silently accept it. No clearing API is
+  // provided: an interrupted page needs an independently reviewed recovery.
+  async #guardHistoryPage(state:Bootstrap, operation:string, run:()=>Promise<void>):Promise<void> {
     await this.#checkBootstrap(state);
-    await this.#historicalTarget(state).begin();
-    await this.#checkBootstrap(state);
+    const guard={id:crypto.randomUUID(),operation}, guarded:Bootstrap={...state,historyGuard:guard};
+    this.ctx.storage.transactionSync(()=>{
+      if(JSON.stringify(this.#bootstrapState())!==JSON.stringify(state)) throw new Error('conflict: v2 bootstrap cursor changed');
+      this.ctx.storage.sql.exec('UPDATE v2_scheduler_bootstrap SET state=? WHERE id=1',JSON.stringify(guarded));
+    });
+    await run();
+    await this.#checkBootstrap(guarded,guard.id);
+    this.ctx.storage.transactionSync(()=>{
+      if(JSON.stringify(this.#bootstrapState())!==JSON.stringify(guarded)) throw new Error('conflict: v2 bootstrap cursor changed');
+      this.ctx.storage.sql.exec('UPDATE v2_scheduler_bootstrap SET state=? WHERE id=1',JSON.stringify(state));
+    });
   }
 
-  async bootstrapHistoryNext(): Promise<void> {
-    const state = this.#bootstrapState();
-    if (!state || state.phase !== 'imported') throw new Error('conflict: v2 snapshot import incomplete');
-    await this.#checkBootstrap(state);
-    const target = this.#historicalTarget(state);
-    const status = await target.status();
-    if (status.phase === 'segments') await target.importRevision(status.revision);
-    else if (status.phase === 'indexing') await target.indexBatch(status.revision);
-    else if (status.phase !== 'indexed') throw new Error('conflict: v2 historical index unavailable');
-    await this.#checkBootstrap(state);
+  async #prepareHistoryPage(operation:string, prepare:(target:SchedulerHistoryTarget)=>Promise<(() => Promise<void>)|null>):Promise<void> {
+    if(this.#historyPageInFlight) throw new Error('conflict: v2 history page in flight');
+    this.#historyPageInFlight=true;
+    try {
+      const state=this.#bootstrapState(); if(!state || state.phase!=='imported') throw new Error('conflict: v2 snapshot import incomplete');
+      await this.#checkBootstrap(state);
+      const target=this.#historicalTarget(state), run=await prepare(target);
+      if(!run) { await this.#checkBootstrap(state); return; }
+      await this.#guardHistoryPage(state,operation,run);
+    } finally {this.#historyPageInFlight=false;}
+  }
+
+  /** Index the anchored legacy job history without opening the Scheduler. */
+  async bootstrapHistoryBegin():Promise<void> {
+    await this.#prepareHistoryPage('history-begin',async target=>(await target.preflightBegin()) ? ()=>target.begin() : null);
+  }
+
+  async bootstrapHistoryNext():Promise<void> {
+    await this.#prepareHistoryPage('history-next',async target=>{
+      const status=await target.status();
+      if(status.phase==='indexed') return null;
+      if(status.phase==='segments') return ()=>target.importRevision(status.revision);
+      if(status.phase==='indexing') return ()=>target.indexBatch(status.revision);
+      throw new Error('conflict: v2 historical index unavailable');
+    });
   }
 
   async bootstrapHistoryStatus() {
@@ -383,6 +425,17 @@ export class RotationSchedulerV2 extends RotationScheduler {
     const result = await this.#historicalTarget(state).readJob(input.jobId);
     await this.#checkBootstrap(state);
     return result;
+  }
+
+  async bootstrapHistoricalLookupBegin(input:{id:string;jobId:string}):Promise<void> {
+    await this.#prepareHistoryPage('lookup-begin',async target=>(await target.preflightBeginLookup(input)) ? ()=>target.beginLookup(input) : null);
+  }
+  async bootstrapHistoricalLookupNext(input:{id:string;jobId:string;expectedRevision:number}):Promise<void> {
+    await this.#prepareHistoryPage('lookup-next',async target=>{await target.preflightLookupNext(input);return ()=>target.lookupNext(input);});
+  }
+  async bootstrapHistoricalLookupStatus(input:{id:string;jobId:string}) {
+    const state=this.#bootstrapState(); if(!state || state.phase!=='imported') throw new Error('conflict: v2 snapshot import incomplete');
+    await this.#checkBootstrap(state); const result=await this.#historicalTarget(state).lookupStatus(input); await this.#checkBootstrap(state); return result;
   }
 
   #admissionInFlight = false;
@@ -833,6 +886,9 @@ export class SchedulerV2Bootstrap extends WorkerEntrypoint<V2Env> {
   historyNext() { return this.#scheduler().bootstrapHistoryNext(); }
   historyStatus() { return this.#scheduler().bootstrapHistoryStatus(); }
   historicalJob(input: { jobId: string }) { return this.#scheduler().bootstrapHistoricalJob(input); }
+  historicalLookupBegin(input:{id:string;jobId:string}) { return this.#scheduler().bootstrapHistoricalLookupBegin(input); }
+  historicalLookupNext(input:{id:string;jobId:string;expectedRevision:number}) { return this.#scheduler().bootstrapHistoricalLookupNext(input); }
+  historicalLookupStatus(input:{id:string;jobId:string}) { return this.#scheduler().bootstrapHistoricalLookupStatus(input); }
 }
 
 export default { fetch(): Response { return new Response('Not Found', { status: 404 }); } };

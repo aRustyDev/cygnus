@@ -20,6 +20,7 @@ export default defineConfig({ worker: {
     DELTA_AUTHORITY: bindings.worker({ worker: 'cygnus-v2-history-authority', exportName: 'V2HistoryRecorder' }),
     AUDIT: bindings.worker({ worker: 'cygnus-v2-audit-unconfigured' }),
     MIGRATION_ARCHIVE: bindings.r2({ name: 'cygnus-v2-bootstrap-unconfigured' }),
+    MIGRATION_SOURCE_EVIDENCE: bindings.worker({ worker: 'cygnus-migration-source-unconfigured', exportName: 'MigrationSourceEvidence' }),
     MIGRATION_SOURCE: bindings.text(''), MIGRATION_TARGET: bindings.text(''), MIGRATION_ID: bindings.text(''), MIGRATION_EPOCH: bindings.text(''),
     MIGRATION_KEY_ID: bindings.text(''), MIGRATION_ANCHOR_ID: bindings.text(''), MIGRATION_ANCHOR_KEY_ID: bindings.text(''),
     MIGRATION_ANCHOR_PUBLIC_KEY: bindings.text(''), MIGRATION_RECEIPT_KEY_ID: bindings.text(''), MIGRATION_RECEIPT_PUBLIC_KEY: bindings.text(''),

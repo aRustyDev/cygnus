@@ -363,7 +363,7 @@ test('lost undo acknowledgement still aborts and restore verification rejects a 
   f.db.close();
 });
 
-async function bootstrapFixture() {
+async function bootstrapFixture(extraRevisions=0) {
   const f = await sqlFixture();
   const schedules = Array.from({ length: 20 }, (_, i) => {
     const item = { ...config, path: `access/item-${String(i).padStart(2, '0')}`, serviceTokenId: i.toString(16).padStart(36, '0') };
@@ -372,6 +372,7 @@ async function bootstrapFixture() {
   const historical = { id: 'job-old', path: 'access/old', state: 'complete', job: JSON.stringify({ ...config, path: 'access/old', jobId: 'job-old', state: 'complete', createdAt: 1, previousExpiresAt: 1 }) };
   const snapshots = [JSON.stringify({ schedules: [], pendingSchedules: [], jobs: [historical], adoption: [] }),
     JSON.stringify({ schedules, pendingSchedules: [{ path: schedules[0].path, config: schedules[0].config }], jobs: [], adoption: [] })];
+  for(let i=0;i<extraRevisions;i++) snapshots.push(snapshots[1]);
   const objects = new Map(); let previous = null;
   for (let i = 0; i < snapshots.length; i++) {
     const value = await createSchedulerHistorySegment({ ...baseId, firstRevision: i + 1, previousCommitment: previous }, [{ revision: i + 1, snapshot: snapshots[i] }], key);
@@ -383,6 +384,7 @@ async function bootstrapFixture() {
     MIGRATION_EPOCH: '3', MIGRATION_KEY_ID: baseId.keyId, MIGRATION_ANCHOR_ID: 'anchor-one', MIGRATION_ANCHOR_KEY_ID: 'anchor-key',
     MIGRATION_ANCHOR_PUBLIC_KEY: evidence.anchorPublic, MIGRATION_RECEIPT_KEY_ID: 'receipt-key', MIGRATION_RECEIPT_PUBLIC_KEY: evidence.receiptPublic,
     MIGRATION_HISTORY_KEY: key, MIGRATION_ARCHIVE: { async get(name) { const value = objects.get(name); return value === undefined ? null : { size: Buffer.byteLength(value), text: async () => value }; } } });
+  f.env.MIGRATION_SOURCE_EVIDENCE = { async observe() { return {sourceNamespace:baseId.sourceNamespace,targetNamespace:baseId.targetNamespace,admissionId:'admission',epoch:baseId.epoch,operationsBookmark:'ops-bookmark',schedulerBookmark:'scheduler-bookmark',end:snapshots.length,maintenance:true,outstanding:1,schedulerPending:0,schedulerAuditPending:0,schedulerRebased:false,schedulerMatchesLedger:true}; } };
   f.env.DELTA_AUTHORITY.current = async () => ({ revision: snapshots.length, digest: evidence.genesis, anchorId: 'anchor-one', restoreAuthorized: false });
   return { ...f, evidence, objects, snapshots };
 }
@@ -473,4 +475,130 @@ test('replacement observer binding is pinned to its configured job and exposes n
  const entry=new SchedulerV2ReplacementEvidence({}, {REPLACEMENT_EVIDENCE_JOB_ID:id,SCHEDULER_V2:{getByName(){return {replacementEvidence(input){calls++;return input;}}}}});
  assert.throws(()=>entry.observe({jobId:'22222222-2222-4222-8222-222222222222'}),/job differs/);
  assert.deepEqual(await entry.observe({jobId:id}),{jobId:id});assert.equal(calls,1);assert.equal(entry.applyRestore,undefined);
+});
+
+test('bootstrap refuses a stale or changed source fence without advancing its durable cursor',async()=>{
+  const f=await bootstrapFixture();
+  await f.scheduler.bootstrapBegin(f.evidence);
+  const original=f.env.MIGRATION_SOURCE_EVIDENCE.observe;
+  f.env.MIGRATION_SOURCE_EVIDENCE.observe=async()=>({...await original(),operationsBookmark:'stale-bookmark'});
+  await assert.rejects(f.scheduler.bootstrapVerifyNext(),/source fence changed/);
+  assert.equal(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state.includes('"revision":1'),true);
+  f.env.MIGRATION_SOURCE_EVIDENCE.observe=async()=>({...await original(),maintenance:false});
+  await assert.rejects(f.scheduler.bootstrapVerifyNext(),/source fence changed/);
+  f.env.MIGRATION_SOURCE_EVIDENCE.observe=original;
+  await f.scheduler.bootstrapVerifyNext();
+  f.db.close();
+});
+
+test('private bootstrap indexes and paginates historical lookup across 19 fenced revisions',async()=>{
+  const f=await bootstrapFixture(17);
+  await f.scheduler.bootstrapBegin(f.evidence);
+  for(let revision=1;revision<=19;revision++) await f.scheduler.bootstrapVerifyNext();
+  while((await f.scheduler.bootstrapStatus()).phase==='importing') await f.scheduler.bootstrapImportBatch();
+  await f.scheduler.bootstrapHistoryBegin();
+  for(let pages=0;pages<50 && (await f.scheduler.bootstrapHistoryStatus()).phase!=='indexed';pages++) await f.scheduler.bootstrapHistoryNext();
+  assert.equal((await f.scheduler.bootstrapHistoryStatus()).phase,'indexed');
+  await assert.rejects(f.scheduler.bootstrapHistoricalJob({jobId:'job-old'}),/use paged lookup/);
+  const input={id:'history-one',jobId:'job-old'};
+  await f.scheduler.bootstrapHistoricalLookupBegin(input);
+  const originalObserve=f.env.MIGRATION_SOURCE_EVIDENCE.observe;
+  f.env.MIGRATION_SOURCE_EVIDENCE.observe=async()=>({...await originalObserve(),schedulerBookmark:'stale'});
+  await assert.rejects(f.scheduler.bootstrapHistoricalLookupNext({...input,expectedRevision:1}),/source fence changed/);
+  f.env.MIGRATION_SOURCE_EVIDENCE.observe=originalObserve;
+  assert.equal((await f.scheduler.bootstrapHistoricalLookupStatus(input)).nextRevision,1);
+  for(let revision=1;revision<=19;revision++) await f.scheduler.bootstrapHistoricalLookupNext({...input,expectedRevision:revision});
+  const result=await f.scheduler.bootstrapHistoricalLookupStatus(input);
+  assert.equal(result.phase,'complete'); assert.equal(result.job.jobId,'job-old'); assert.equal(result.throughRevision,19);
+  assert.equal(result.currentSourceVerified,false); assert.equal(result.activationAuthorized,false);
+  f.env.MIGRATION_SOURCE_EVIDENCE.observe=async()=>({maintenance:false});
+  await assert.rejects(f.scheduler.bootstrapHistoricalLookupStatus(input),/source fence changed/);
+  f.db.close();
+});
+
+async function importedWithHistory() {
+  const f=await bootstrapFixture();
+  await f.scheduler.bootstrapBegin(f.evidence);
+  await f.scheduler.bootstrapVerifyNext(); await f.scheduler.bootstrapVerifyNext();
+  while((await f.scheduler.bootstrapStatus()).phase==='importing') await f.scheduler.bootstrapImportBatch();
+  await f.scheduler.bootstrapHistoryBegin();
+  return f;
+}
+
+test('source drift during index archive read durably fences any advanced cursor',async()=>{
+  const f=await importedWithHistory(), observe=f.env.MIGRATION_SOURCE_EVIDENCE.observe, get=f.env.MIGRATION_ARCHIVE.get;
+  f.env.MIGRATION_ARCHIVE.get=async name=>{const value=await get(name); f.env.MIGRATION_SOURCE_EVIDENCE.observe=async()=>({...await observe(),operationsBookmark:'changed'}); return value;};
+  await assert.rejects(f.scheduler.bootstrapHistoryNext(),/source fence changed/);
+  assert.equal(JSON.parse(f.db.prepare('SELECT state FROM scheduler_target_import').get().state).phase,'indexing');
+  assert.equal(JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state).historyGuard.operation,'history-next');
+  f.env.MIGRATION_SOURCE_EVIDENCE.observe=observe;
+  await assert.rejects(f.scheduler.bootstrapHistoryStatus(),/history page requires reconciliation/);
+  await assert.rejects(f.scheduler.bootstrapHistoryNext(),/history page requires reconciliation/);
+  let init; f.scheduler=new RotationSchedulerV2({storage:f.storage,blockConcurrencyWhile(fn){init=fn();}},f.env); await init;
+  await assert.rejects(f.scheduler.bootstrapStatus(),/history page requires reconciliation/);
+  f.db.close();
+});
+
+test('source drift during lookup archive read fences both status and replay after restart',async()=>{
+  const f=await importedWithHistory();
+  for(let n=0;n<10 && (await f.scheduler.bootstrapHistoryStatus()).phase!=='indexed';n++) await f.scheduler.bootstrapHistoryNext();
+  const input={id:'lookup-race',jobId:'job-old'}; await f.scheduler.bootstrapHistoricalLookupBegin(input);
+  const observe=f.env.MIGRATION_SOURCE_EVIDENCE.observe,get=f.env.MIGRATION_ARCHIVE.get;
+  f.env.MIGRATION_ARCHIVE.get=async name=>{const value=await get(name);f.env.MIGRATION_SOURCE_EVIDENCE.observe=async()=>({...await observe(),schedulerBookmark:'changed'});return value;};
+  await assert.rejects(f.scheduler.bootstrapHistoricalLookupNext({...input,expectedRevision:1}),/source fence changed/);
+  assert.equal(JSON.parse(f.db.prepare('SELECT state FROM scheduler_target_lookup').get().state).revision,2);
+  assert.equal(JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state).historyGuard.operation,'lookup-next');
+  f.env.MIGRATION_SOURCE_EVIDENCE.observe=observe;
+  await assert.rejects(f.scheduler.bootstrapHistoricalLookupStatus(input),/history page requires reconciliation/);
+  await assert.rejects(f.scheduler.bootstrapHistoricalLookupNext({...input,expectedRevision:1}),/history page requires reconciliation/);
+  let init; f.scheduler=new RotationSchedulerV2({storage:f.storage,blockConcurrencyWhile(fn){init=fn();}},f.env);await init;
+  await assert.rejects(f.scheduler.bootstrapHistoricalLookupStatus(input),/history page requires reconciliation/);
+  f.db.close();
+});
+
+test('malformed, stale and duplicate lookup requests never write a migration guard',async()=>{
+  const f=await importedWithHistory();
+  for(let n=0;n<10 && (await f.scheduler.bootstrapHistoryStatus()).phase!=='indexed';n++) await f.scheduler.bootstrapHistoryNext();
+  const bootstrap=()=>f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state;
+  const lookup=()=>f.db.prepare('SELECT state,mac FROM scheduler_target_lookup').get();
+  const before=bootstrap();
+  for(const input of [undefined,null,{}, {id:'',jobId:'job-old'}, {id:'bad space',jobId:'job-old'}, {id:'one',jobId:{}}, {id:{toString(){return 'one';}},jobId:'job-old'}]) {
+    await assert.rejects(f.scheduler.bootstrapHistoricalLookupBegin(input),/historical lookup unavailable/);
+    assert.equal(bootstrap(),before);assert.equal(lookup(),undefined);
+  }
+  await f.scheduler.bootstrapHistoryBegin(); // exact existing import is a no-op
+  await f.scheduler.bootstrapHistoryNext(); // indexed is a no-op
+  assert.equal(bootstrap(),before);
+  const input={id:'lookup-one',jobId:'job-old'};
+  await f.scheduler.bootstrapHistoricalLookupBegin(input);
+  const cursor=lookup(); const afterBegin=bootstrap();
+  await f.scheduler.bootstrapHistoricalLookupBegin(input); // exact duplicate is a no-op
+  assert.deepEqual(lookup(),cursor);assert.equal(bootstrap(),afterBegin);
+  for(const wrong of [undefined,null,{}, {...input,id:'stale'}, {...input,jobId:'other'}, {...input,expectedRevision:2}, {...input,expectedRevision:'1'}]) {
+    await assert.rejects(f.scheduler.bootstrapHistoricalLookupNext(wrong),/lookup cursor differs/);
+    assert.equal(bootstrap(),afterBegin); assert.deepEqual(lookup(),cursor);
+  }
+  await assert.rejects(f.scheduler.bootstrapHistoricalLookupBegin({...input,jobId:'other'}),/lookup id differs/);
+  await assert.rejects(f.scheduler.bootstrapHistoricalLookupBegin({id:'second',jobId:'other'}),/already in progress/);
+  assert.equal(bootstrap(),afterBegin); assert.deepEqual(lookup(),cursor);
+  await f.scheduler.bootstrapHistoricalLookupNext({...input,expectedRevision:1});
+  assert.equal((await f.scheduler.bootstrapHistoricalLookupStatus(input)).nextRevision,2);
+  f.db.close();
+});
+
+test('concurrent duplicate page attempts fail before altering the live guard',async()=>{
+  const f=await importedWithHistory();
+  for(let n=0;n<10 && (await f.scheduler.bootstrapHistoryStatus()).phase!=='indexed';n++) await f.scheduler.bootstrapHistoryNext();
+  const input={id:'concurrent-lookup',jobId:'job-old'}; await f.scheduler.bootstrapHistoricalLookupBegin(input);
+  const get=f.env.MIGRATION_ARCHIVE.get;
+  let entered,release;const started=new Promise(resolve=>{entered=resolve;}), barrier=new Promise(resolve=>{release=resolve;});
+  f.env.MIGRATION_ARCHIVE.get=async name=>{entered();await barrier;return get(name);};
+  const first=f.scheduler.bootstrapHistoricalLookupNext({...input,expectedRevision:1});await started;
+  const guard=f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state;
+  await assert.rejects(f.scheduler.bootstrapHistoricalLookupNext({...input,expectedRevision:1}),/history page in flight/);
+  assert.equal(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state,guard);
+  release(); await first;
+  assert.equal((await f.scheduler.bootstrapHistoricalLookupStatus(input)).nextRevision,2);
+  assert.equal(JSON.parse(f.db.prepare('SELECT state FROM v2_scheduler_bootstrap').get().state).historyGuard,undefined);
+  f.db.close();
 });
