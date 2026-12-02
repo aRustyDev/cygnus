@@ -70,3 +70,30 @@ test('a previously signed stop is historical evidence and cannot detect an indep
  // the signature still verifies and seal succeeds, so restore isolation is mandatory.
  assert.equal((await f.make().sealGuarded({...f.control,vaultStop:stop})).generation,1);
 });
+
+test('retirement observation requires a positive matching v3 seal and never infers running from its absence',async()=>{
+ const f=await fixture({v3:true}),request={authorityId:authority,sourceRoot,generation:1,vaultObjectId:f.target.vaultObjectId,controlId:f.control.controlId,targetNamespace:ns};
+ await assert.rejects(f.make().observeVaultRetirement(request),/unavailable/);
+ let release,pending;try{
+  const put=f.a.put.bind(f.a);let entered;const ready=new Promise(r=>entered=r),hold=new Promise(r=>release=r);
+  f.a.put=async(k,v,o)=>{if(v.includes('"kind":"seal"')){entered();await hold;}return put(k,v,o)};
+  pending=f.make().sealGuarded({...f.control,vaultStop:await signedVaultStop(f)});await ready;
+  await assert.rejects(f.make().observeVaultRetirement(request),/unavailable/);
+  release();await pending;
+  const observed=await f.make().observeVaultRetirement(request);
+  assert.equal(observed.retired,true);assert.equal(observed.activationAuthorized,false);assert.equal(observed.controlEpoch,7);
+  for(const change of [{authorityId:'other'},{sourceRoot:'sha256:'+'e'.repeat(64)},{generation:2},{vaultObjectId:'9'.repeat(64)},{controlId:'other'},{targetNamespace:'sha256:'+'f'.repeat(64)}])await assert.rejects(f.make().observeVaultRetirement({...request,...change}),/unavailable/);
+  const prior=await transpile('./fixtures/v2-generation-before-vault-stop.ts');assert.equal(typeof (new prior.GenerationAuthority(f.a,f.v,authority,sourceRoot,key,f.sealKey)).observeVaultRetirement,'undefined');
+  f.a.objects.delete(`v2-generation/${sourceRoot}/${authority}/00000001.json`);
+  // After deletion the ordinary status sees an active prefix. The recovery
+  // observer requires a positive seal and refuses to authorize startup.
+  assert.equal((await f.make().status()).sealed,false);await assert.rejects(f.make().observeVaultRetirement(request),/unavailable/);
+ }finally{release?.();await pending?.catch(()=>{});}
+});
+
+test('retirement observation remains positive after a distinct successor starts',async()=>{
+ const f=await fixture({v3:true}),request={authorityId:authority,sourceRoot,generation:1,vaultObjectId:f.target.vaultObjectId,controlId:f.control.controlId,targetNamespace:ns};
+ await f.make().sealGuarded({...f.control,vaultStop:await signedVaultStop(f)});const old=await f.make().observeVaultRetirement(request),stage2=await keys(),bridge2=await keys(),stop2=await keys(),next={...f.target,generation:2,bridgeObjectId:'4'.repeat(64),vaultObjectId:'5'.repeat(64),vaultId:'b'.repeat(26),targetNamespace:'sha256:'+'d'.repeat(64),controlEpoch:8,stagePublicKey:await pub(stage2),bridgeReceiptPublicKey:await pub(bridge2),vaultStopPublicKey:await pub(stop2)};
+ await f.make().activate({target:next,evidence,pauseEvidence:evidence,quarantinedOperationIds:[],quarantinedPaths:[]});assert.deepEqual(await f.make().observeVaultRetirement(request),old);
+ await assert.rejects(f.make().observeVaultRetirement({...request,generation:2,vaultObjectId:next.vaultObjectId,targetNamespace:next.targetNamespace}),/unavailable/);
+});

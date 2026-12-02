@@ -50,7 +50,7 @@ async function fixture(legacyState = false, realHistory = false, options = {}) {
   const storage = {
     sql: { exec(query, ...params) { const s = db.prepare(query); if (s.columns().length) return { toArray: () => s.all(...params) }; s.run(...params); return { toArray: () => [] }; } },
     transactionSync(cb) { db.exec('BEGIN'); try { const x = cb(); db.exec('COMMIT'); return x; } catch (e) { db.exec('ROLLBACK'); throw e; } },
-    async list() { return new Map(options.kv ? [['key','value']] : []); }, async getAlarm() { return alarm; }, async setAlarm(x) { alarm = x; },
+    async list() { return new Map(options.kv ? [['key','value']] : []); }, async getAlarm() { return alarm; }, async setAlarm(x) { alarm = x; }, async sync() {},
   };
   const equal = (a, b) => a && b && a.id === b.id && a.capability === b.capability && a.kind === b.kind && a.epoch === b.epoch;
   const gate = {
@@ -1412,4 +1412,66 @@ test('Vault stop refuses altered schema during signing and on retry',async()=>{
 });
 test('Vault stop checks its signing key before installing irreversible triggers',async()=>{
  for(const key of ['invalid-key',recoveryPrivate]){const f=await fixture();f.context.id={toString:()=> 'c'.repeat(64)};Object.assign(f.env,{V2_VAULT_STOP_ENABLED:'true',V2_VAULT_STOP_CONTROL_ID:'control-one',V2_VAULT_STOP_TARGET_NAMESPACE:'sha256:'+'f'.repeat(64),V2_VAULT_STOP_PRIVATE_KEY:key,V2_VAULT_RECEIPT_SIGNING_KEY:recoveryPrivate});await assert.rejects(f.vault.stopLocalPublications({epoch:1}),/signing key unavailable/);assert.equal(f.db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='v2_vault_local_stop'").get().n,0);}
+});
+
+async function retiredStartupFixture(){
+ const f=await fixture(),journalSource=await readFile(new URL('../services/v2-generation-authority/src/journal.ts',import.meta.url),'utf8'),{GenerationAuthority}=await import(toUrl(journalSource)),objects=new Map();
+ const archive={async get(k){const v=objects.get(k);return v===undefined?null:{size:Buffer.byteLength(v),async text(){return v}}},async put(k,v){if(objects.has(k))return null;objects.set(k,v);return {}},async list({prefix,limit}){const keys=[...objects.keys()].filter(k=>k.startsWith(prefix)).sort();return {objects:keys.slice(0,limit).map(key=>({key})),truncated:keys.length>limit}}};
+ const pair=()=>crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']),[stop,stage,bridge,seal]=await Promise.all([pair(),pair(),pair(),pair()]),exportKey=async(k,fmt)=>Buffer.from(await crypto.subtle.exportKey(fmt,fmt==='spki'?k.publicKey:k.privateKey)).toString('base64');
+ const objectId='c'.repeat(64),root='sha256:'+'a'.repeat(64),targetNamespace='sha256:'+'b'.repeat(64),authorityId='generation-root',controlId='control-one',epoch=2,env=f.env;
+ f.context.id={toString:()=>objectId};Object.assign(env,{V2_VAULT_STOP_ENABLED:'true',V2_VAULT_STOP_CONTROL_ID:controlId,V2_VAULT_STOP_TARGET_NAMESPACE:targetNamespace,V2_VAULT_STOP_PRIVATE_KEY:await exportKey(stop,'pkcs8'),V2_VAULT_RETIREMENT_REPAIR_ENABLED:'true',V2_GENERATION_AUTHORITY_ID:authorityId,V2_GENERATION_SOURCE_ROOT:root,V2_GENERATION:'1'});
+ const verifier={async assertTarget(x){return {...x,verified:true,sourceCurrentVerified:true,topologyVerified:true,vaultIsolationVerified:true,quarantineVerified:true,unknownPathsVerifiedAbsent:true}}};
+ const authority=new GenerationAuthority(archive,verifier,authorityId,root,Buffer.alloc(32,19).toString('base64'),await exportKey(seal,'pkcs8'));
+ const target={generation:1,bridgeObjectId:'d'.repeat(64),vaultObjectId:objectId,vaultId:'a'.repeat(26),stagePublicKey:await exportKey(stage,'spki'),bridgeReceiptPublicKey:await exportKey(bridge,'spki'),vaultStopPublicKey:await exportKey(stop,'spki'),controlId,targetNamespace,controlEpoch:epoch};
+ await authority.activate({target,evidence:'hmac-sha256:v2:'+'e'.repeat(64),pauseEvidence:null,quarantinedOperationIds:[],quarantinedPaths:[]});env.V2_VAULT_RETIREMENT_OBSERVER={observe:x=>authority.observeVaultRetirement(x)};
+ const sealNow=async()=>{const stopProof=await f.vault.stopLocalPublications({epoch});await authority.sealGuarded({controlId,targetNamespace,controlEpoch:epoch,vaultStop:stopProof});};
+ const resetStop=()=>{for(const {name} of f.db.prepare("SELECT name FROM sqlite_schema WHERE type='trigger' AND name LIKE 'v2_stop_%'").all())f.db.exec(`DROP TRIGGER "${name.replaceAll('"','""')}"`);f.db.exec('DROP TABLE IF EXISTS v2_vault_local_stop');};
+ const restart=async()=>{const index=f.startups.length,instance=new VaultFixture(f.context,env);await Promise.all(f.startups.slice(index));return instance;};
+ return {...f,objects,authority,env,sealNow,resetStop,restart,root,authorityId};
+}
+
+test('retirement-only startup re-installs the stop after a simulated restored Vault loses it',async()=>{
+ const f=await retiredStartupFixture();try{await f.sealNow();f.resetStop();await assert.rejects(f.restart(),/retired Vault remains quarantined/);assert.equal(f.db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='trigger' AND name LIKE 'v2_stop_%'").get().n,66);assert.throws(()=>f.db.prepare("INSERT INTO paths(path) VALUES('late')").run(),/vault local stop held/);}finally{f.db.close()}
+});
+
+test('retirement startup fails closed on active prefix, deleted seal and mismatched actual object',async()=>{
+ const f=await retiredStartupFixture();try{
+  const tables=()=>f.db.prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name").all().map(x=>x.name);
+  const before=tables();await assert.rejects(f.restart(),/generation authority unavailable/);assert.deepEqual(tables(),before);
+  await f.sealNow();f.resetStop();f.context.id={toString:()=> 'd'.repeat(64)};await assert.rejects(f.restart(),/generation authority unavailable/);f.context.id={toString:()=> 'c'.repeat(64)};f.objects.delete(`v2-generation/${f.root}/${f.authorityId}/00000001.json`);await assert.rejects(f.restart(),/generation authority unavailable/);assert.equal(f.db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name='v2_vault_local_stop'").get().n,0);
+  // A configured but misspelled mode must not silently fall back to normal startup.
+  f.env.V2_VAULT_RETIREMENT_REPAIR_ENABLED='TRUE';await assert.rejects(f.restart(),/retirement startup mode invalid/);
+ }finally{f.db.close()}
+});
+
+test('retirement startup handles restore-to-before-initialization only after positive seal',async()=>{
+ const f=await retiredStartupFixture();try{await f.sealNow();f.resetStop();for(const {name} of f.db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'").all())f.db.exec(`DROP TABLE "${name.replaceAll('"','""')}"`);await assert.rejects(f.restart(),/retired Vault remains quarantined/);assert.equal(f.db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='trigger' AND name LIKE 'v2_stop_%'").get().n,66);assert.throws(()=>f.db.prepare("INSERT INTO paths(path) VALUES('late')").run(),/vault local stop held/);}finally{f.db.close()}
+});
+
+test('retirement startup fails closed for wrong stop key and a restore-to-empty without a seal',async()=>{
+ const f=await retiredStartupFixture();try{
+  await f.sealNow();f.resetStop();const replacement=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);f.env.V2_VAULT_STOP_PRIVATE_KEY=Buffer.from(await crypto.subtle.exportKey('pkcs8',replacement.privateKey)).toString('base64');await assert.rejects(f.restart(),/retirement stop key differs/);assert.equal(f.db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name='v2_vault_local_stop'").get().n,1);
+  f.resetStop();for(const {name} of f.db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'").all())f.db.exec(`DROP TABLE "${name.replaceAll('"','""')}"`);f.objects.delete(`v2-generation/${f.root}/${f.authorityId}/00000001.json`);await assert.rejects(f.restart(),/generation authority unavailable/);assert.equal(f.db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'").get().n,0);
+ }finally{f.db.close()}
+});
+
+test('exact prior Vault binary ignores retirement-only startup configuration',async()=>{
+ const f=await retiredStartupFixture();try{
+  await f.vault.bootstrapEmpty();await f.sealNow();f.resetStop();
+  const oldBase=toUrl((await readFile(new URL('./fixtures/kv-before-retirement-startup.ts',import.meta.url),'utf8')).replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';",'const DurableObject=globalThis.TestDurableObject; const WorkerEntrypoint=globalThis.TestWorkerEntrypoint;').replace("'../../shared/integrity'",JSON.stringify(integrity)).replace("'../../shared/v2-source-manifest'",JSON.stringify(new URL('../services/shared/v2-source-manifest.ts',import.meta.url).href)).replace("'../../shared/migration-inventory-schema'",JSON.stringify(new URL('../services/shared/migration-inventory-schema.ts',import.meta.url).href)));
+  const oldSource=(await readFile(new URL('./fixtures/kv-v2-before-retirement-startup.ts',import.meta.url),'utf8')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.TestWorkerEntrypoint;').replace("'../../kv/src/index'",JSON.stringify(oldBase)).replace("'../../shared/integrity'",JSON.stringify(integrity)),{VaultV2:Old}=await import(toUrl(oldSource));
+  const count=f.startups.length,old=new Old(f.context,f.env);await Promise.all(f.startups.slice(count));
+  const items=new Map();f.env.ADAPTER={async stageVersion({operationId,data}){items.set(operationId,data);return {itemId:operationId}},async readVersion({itemId}){return {data:items.get(itemId)}}};
+  // The test gate remains synthetically running. The previous binary ignores
+  // the new deployment flag and can write after a simulated restored marker.
+  assert.equal((await old.writeValue({path:'old-writer',requestId:'old-operation',cas:0,data:{v:'synthetic'}})).version,1);assert.equal(f.db.prepare("SELECT current_version FROM paths WHERE path='old-writer'").get().current_version,1);
+ }finally{f.db.close()}
+});
+
+test('retirement startup does not silently fall back when configuration changes during observation',async()=>{
+ const f=await retiredStartupFixture();try{await f.sealNow();f.resetStop();const observed=f.env.V2_VAULT_RETIREMENT_OBSERVER.observe;f.env.V2_VAULT_RETIREMENT_OBSERVER.observe=async input=>{const value=await observed(input);f.env.V2_VAULT_RETIREMENT_REPAIR_ENABLED='';return value;};await assert.rejects(f.restart(),/retirement startup unavailable/);assert.equal(f.db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name='v2_vault_local_stop'").get().n,0);}finally{f.db.close()}
+});
+
+test('a deleted seal after positive observation cannot turn the repaired Vault writable',async()=>{
+ const f=await retiredStartupFixture();try{await f.sealNow();f.resetStop();const observed=f.env.V2_VAULT_RETIREMENT_OBSERVER.observe;f.env.V2_VAULT_RETIREMENT_OBSERVER.observe=async input=>{const value=await observed(input);f.objects.delete(`v2-generation/${f.root}/${f.authorityId}/00000001.json`);return value;};await assert.rejects(f.restart(),/retired Vault remains quarantined/);assert.throws(()=>f.db.prepare("INSERT INTO paths(path) VALUES('late')").run(),/vault local stop held/);f.resetStop();await assert.rejects(f.restart(),/generation authority unavailable/);}finally{f.db.close()}
 });

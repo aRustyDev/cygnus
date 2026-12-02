@@ -43,3 +43,12 @@ test('the example Vault uses the v13 running-only admission capability', async (
   assert.match(control, /V2VaultRunningAdmissions:\s*exports\.worker\(\)/);
   assert.match(control, /VAULT_RUNNING_FINISH_UPGRADE_ENABLED:\s*bindings\.text\('false'\)/);
 });
+
+test('retired Vault startup uses the narrow generation retirement observer', async () => {
+  const read = (path) => readFile(new URL(`../services/${path}`, import.meta.url), 'utf8');
+  const [vault, authority] = await Promise.all([read('kv-v2/cloudflare.config.ts'), read('v2-generation-authority/cloudflare.config.ts')]);
+  const name = authority.match(/name:'([^']+)'/)?.[1];
+  assert.ok(name);assert.match(authority,/GenerationVaultRetirement:exports\.worker\(\)/);
+  assert.ok(vault.includes(`V2_VAULT_RETIREMENT_OBSERVER:bindings.worker({worker:'${name}',exportName:'GenerationVaultRetirement'})`));
+  assert.ok(vault.includes("V2_VAULT_RETIREMENT_REPAIR_ENABLED:bindings.text('')"));
+});
