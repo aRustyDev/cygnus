@@ -4,7 +4,7 @@ export default defineConfig({ worker: {
   workersDev: false, previewUrls: false, observability: { enabled: true, redactQueryString: true, traces: { enabled: true } },
   exports: {
     ControlState: exports.durableObject({ storage: 'sqlite' }),
-    V2SchedulerAdmissions: exports.worker(), V2SchedulerRunningAdmissions: exports.worker(), V2SchedulerFinishUpgrade: exports.worker(), V2SchedulerStopUpgrade: exports.worker(), V2SchedulerProof: exports.worker(),
+    V2GenerationSealUpgrade: exports.worker(), V2SchedulerAdmissions: exports.worker(), V2SchedulerRunningAdmissions: exports.worker(), V2SchedulerFinishUpgrade: exports.worker(), V2SchedulerStopUpgrade: exports.worker(), V2SchedulerProof: exports.worker(),
     V2IssuerAdmissions: exports.worker(), V2IssuerProof: exports.worker(),
     V2VaultAdmissions: exports.worker(), V2VaultProof: exports.worker(), V2IdentityAdmissions: exports.worker(), V2IdentityProof: exports.worker(),
     V2OperationsRestore: exports.worker(), V2RestoreObservation: exports.worker(),
@@ -12,6 +12,7 @@ export default defineConfig({ worker: {
   },
   env: {
     RUNNING_FINISH_UPGRADE_ENABLED:bindings.text('false'),
+    GENERATION_SEAL_UPGRADE_ENABLED:bindings.text('false'),GENERATION_SEAL_PUBLIC_KEY:bindings.text(''),GENERATION_AUTHORITY_ID:bindings.text(''),GENERATION_SOURCE_ROOT:bindings.text(''),GENERATION:bindings.text(''),GENERATION_SEAL:bindings.worker({worker:'cygnus-v2-generation-unconfigured',exportName:'GenerationSeal'}),
     SCHEDULER_STOP_UPGRADE_ENABLED:bindings.text('false'),SCHEDULER_STOP_PUBLIC_KEY:bindings.text(''),SCHEDULER_STOP_OBJECT_ID:bindings.text(''),
     SCHEDULER_LOCAL_FENCE:bindings.worker({worker:'cygnus-rotation-v2',exportName:'SchedulerV2LocalFence'}),
     CONTROL: bindings.durableObject({ worker: 'cygnus-v2-control', exportName: 'ControlState' }), CONTROL_ARCHIVE: bindings.r2({ name: 'cygnus-v2-control-journal-placeholder' }),

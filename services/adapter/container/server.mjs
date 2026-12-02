@@ -1,11 +1,22 @@
 import { createServer } from "node:http";
+import { timingSafeEqual } from "node:crypto";
 import sdk from "@1password/sdk";
 import { readJsonBody } from "./body.mjs";
 import { createStageQueue } from "./stage-queue.mjs";
 import { readStagedMetadata } from "./item-metadata.mjs";
+import { stageInBoundVault } from "./bound-stage.mjs";
 
 const vaultId = process.env.OP_VAULT_ID;
 const token = process.env.OP_SERVICE_ACCOUNT_TOKEN;
+const generationProtected = process.env.OP_GENERATION_PROTECTED === "true";
+const containerKey = process.env.OP_GENERATION_CONTAINER_KEY;
+function canonicalKey(value) {
+  return typeof value === "string" && /^[A-Za-z0-9+/]{43}=$/.test(value) && Buffer.from(value, "base64").length === 32 && Buffer.from(value, "base64").toString("base64") === value;
+}
+if (generationProtected && !canonicalKey(containerKey)) throw new Error("generation container key unavailable");
+function authorizedContainerKey(candidate) {
+  return canonicalKey(candidate) && timingSafeEqual(Buffer.from(candidate, "base64"), Buffer.from(containerKey, "base64"));
+}
 if (!vaultId || !token) throw new Error("1Password adapter is not configured");
 
 const client = await sdk.createClient({
@@ -88,7 +99,13 @@ createServer(async (request, response) => {
     return;
   }
   response.setHeader("Content-Type", "application/json");
-  if (request.method !== "POST" || !["/stage", "/find", "/find-after-local-stage", "/read", "/read-staged"].includes(request.url)) {
+  if (request.method !== "POST" || !["/stage", "/stage-bound", "/find", "/find-after-local-stage", "/read", "/read-staged"].includes(request.url)) {
+    response.writeHead(404).end(JSON.stringify({ error: "not found" }));
+    return;
+  }
+  // Even a direct container request must not use the legacy stage route when
+  // this container was started with the successor credential.
+  if ((request.url === "/stage" && generationProtected) || (request.url === "/stage-bound" && !generationProtected) || (generationProtected && !authorizedContainerKey(request.headers["x-cygnus-container-key"]))) {
     response.writeHead(404).end(JSON.stringify({ error: "not found" }));
     return;
   }
@@ -96,6 +113,12 @@ createServer(async (request, response) => {
     const input = await readJsonBody(request);
     let result;
     if (request.url === "/stage") result = await serializedStage(input);
+    // The caller must already have obtained a generation claim. The runtime
+    // vault comparison ensures a surviving old container cannot write a
+    // different target after the Worker configuration changes.
+    if (request.url === "/stage-bound") {
+      result = await stageInBoundVault(vaultId, input, serializedStage);
+    }
     if (request.url === "/find") result = await find(input.operationId);
     if (request.url === "/find-after-local-stage") result = await findAfterLocalStage(input);
     if (request.url === "/read") result = await read(input.itemId);

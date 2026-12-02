@@ -1221,3 +1221,57 @@ test('v10 stop upgrade recovers an exact retained event after lost acknowledgeme
   const result=await f.instance.enableSchedulerStop();assert.deepEqual(result,{enabled:true,quiescenceVerified:false,activationAuthorized:false});assert.equal((await f.instance.status()).maintenance,true);
  }finally{f.storage.db.close();}
 });
+
+async function v11Fixture(generation=7) {
+ const f=controlFixture(),stopPair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']),sealPair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+ Object.assign(f.config,{schedulerStopPublicKey:Buffer.from(await crypto.subtle.exportKey('spki',stopPair.publicKey)).toString('base64'),schedulerStopObjectId:'a'.repeat(64),generationSealPublicKey:Buffer.from(await crypto.subtle.exportKey('spki',sealPair.publicKey)).toString('base64'),generationAuthorityId:'authority-one',generationSourceRoot:'sha256:'+'b'.repeat(64),generation});
+ await f.instance.bootstrap();await f.instance.enableSchedulerRunningFinish();await f.instance.enableSchedulerStop();
+ const before=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+ await f.instance.enableGenerationSeal();const after=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+ const s=JSON.parse(after),fields=['cygnus.v2-operations.control-event.v11-generation-seal',f.config.controlId,f.config.targetNamespace,s.seq+1,s.head,'test-activation',{},[2,false,0,s.totalAdmissions,null,s.admissionSet,1,s.schedulerStopProtocol,s.generationSealProtocol]],k=await crypto.subtle.importKey('raw',Buffer.from(historyKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+ const digest='hmac-sha256:v2:'+hex(await crypto.subtle.sign('HMAC',k,enc.encode(JSON.stringify(fields)))),body=JSON.stringify([...fields,digest]);f.archive.objects.set(`v2-control/control-one/${String(s.seq+1).padStart(16,'0')}.json`,body);f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',JSON.stringify({...s,seq:s.seq+1,epoch:2,maintenance:false,head:digest,lastBody:body}));
+ const signed=async(pair,fields)=>'ecdsa-p256-sha256:'+hex(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},pair.privateKey,enc.encode(JSON.stringify(fields))));
+ const stop={controlId:f.config.controlId,targetNamespace:f.config.targetNamespace,schedulerObjectId:f.config.schedulerStopObjectId,epoch:2};stop.signature=await signed(stopPair,['cygnus.v2-scheduler.local-stop.v1',stop.controlId,stop.targetNamespace,stop.schedulerObjectId,stop.epoch]);
+ const seal={authorityId:f.config.generationAuthorityId,sourceRoot:f.config.generationSourceRoot,controlId:f.config.controlId,targetNamespace:f.config.targetNamespace,controlEpoch:2,generation,sealSequence:5,sealHead:'hmac-sha256:v2:'+'c'.repeat(64)};seal.signature=await signed(sealPair,['cygnus.generation.seal-proof.v1',seal.authorityId,seal.sourceRoot,seal.controlId,seal.targetNamespace,seal.controlEpoch,seal.generation,seal.sealSequence,seal.sealHead]);
+ return {f,before,after,stop,seal,sealPair};
+}
+
+test('v11 pause requires both independently pinned proofs and denies v10 raw transition',async()=>{
+ const {f,stop,seal}=await v11Fixture();try{
+  await assert.rejects(f.instance.pause(),/stop proof required/);await assert.rejects(f.instance.pauseAfterSchedulerStop(stop),/proof unavailable/);
+  for(const [field,value] of [['authorityId','other'],['sourceRoot','sha256:'+'0'.repeat(64)],['controlId','other'],['targetNamespace','sha256:'+'0'.repeat(64)],['controlEpoch',1],['generation',8],['sealSequence',6],['sealHead','hmac-sha256:v2:'+'0'.repeat(64)],['signature','ecdsa-p256-sha256:'+'0'.repeat(128)]])await assert.rejects(f.instance.pauseAfterGenerationSeal(stop,{...seal,[field]:value}),/proof unavailable/);
+  await assert.rejects(f.instance.pauseAfterGenerationSeal({...stop,epoch:1},seal),/proof unavailable/);
+  const result=await f.instance.pauseAfterGenerationSeal(stop,seal);assert.equal(result.maintenance,true);assert.equal(result.epoch,3);assert.equal((await f.instance.status()).quiescenceVerified,false);
+  await assert.rejects(f.instance.acquireRestore({id:'restore-one',expectedRevision:12,expectedDigest:'hmac-sha256:v2:'+'e'.repeat(64)}),/restore lease unavailable/);
+ }finally{f.storage.db.close();}
+});
+
+test('v11 marker rejects exact previous control binary and restored predecessor',async()=>{
+ const {f,before,after}=await v11Fixture();try{
+  const oldSource=await readFile(new URL('./fixtures/v2-operations-control-before-generation-seal.ts',import.meta.url),'utf8'),js=ts.transpileModule(oldSource,options).outputText,{V2OperationsControl:Old}=await import('data:text/javascript;base64,'+Buffer.from(js).toString('base64')),old=new Old(f.storage,f.archive,f.history,f.config);
+  f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',after);await assert.rejects(old.status(),/current event differs/);
+  f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',before);await assert.rejects(old.status(),/rollback|missing event/);await assert.rejects(f.instance.status(),/rollback|missing event/);
+ }finally{f.storage.db.close();}
+});
+
+test('v11 refuses reuse of Scheduler signing key for generation authority',async()=>{
+ const f=controlFixture();try{const p=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']),key=Buffer.from(await crypto.subtle.exportKey('spki',p.publicKey)).toString('base64');Object.assign(f.config,{schedulerStopPublicKey:key,schedulerStopObjectId:'a'.repeat(64),generationSealPublicKey:key,generationAuthorityId:'authority-one',generationSourceRoot:'sha256:'+'b'.repeat(64),generation:7});await f.instance.bootstrap();await f.instance.enableSchedulerRunningFinish();await f.instance.enableSchedulerStop();await assert.rejects(f.instance.enableGenerationSeal(),/generation signing key invalid/);}finally{f.storage.db.close();}
+});
+
+test('v11 pause composes with real generation claim and seal journal race',async()=>{
+ const source=await readFile(new URL('../services/v2-generation-authority/src/journal.ts',import.meta.url),'utf8'),js=ts.transpileModule(source,options).outputText,{GenerationAuthority}=await import('data:text/javascript;base64,'+Buffer.from(js).toString('base64'));
+ for(const winner of ['seal','claim']){
+  const {f,stop,sealPair}=await v11Fixture(1),archive=fixtureArchive(),stagePair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']),key=Buffer.alloc(32,72).toString('base64'),secret=Buffer.from(await crypto.subtle.exportKey('pkcs8',sealPair.privateKey)).toString('base64'),pub=Buffer.from(await crypto.subtle.exportKey('spki',stagePair.publicKey)).toString('base64');let release,pending;
+  try{
+   // Synthetic verifier: this does not establish source currentness or real isolation.
+   const verify={async assertTarget(x){return {...x,verified:true,sourceCurrentVerified:true,topologyVerified:true,vaultIsolationVerified:true,quarantineVerified:true,unknownPathsVerifiedAbsent:true};}},authority=new GenerationAuthority(archive,verify,f.config.generationAuthorityId,f.config.generationSourceRoot,key,secret),target={generation:1,bridgeObjectId:'d'.repeat(64),vaultObjectId:'e'.repeat(64),vaultId:'a'.repeat(26),stagePublicKey:pub,controlId:f.config.controlId,targetNamespace:f.config.targetNamespace,controlEpoch:2};
+   await authority.activate({target,evidence:'hmac-sha256:v2:'+'f'.repeat(64),pauseEvidence:null,quarantinedOperationIds:[],quarantinedPaths:[]});
+   const proof={authorityId:f.config.generationAuthorityId,generation:1,bridgeObjectId:target.bridgeObjectId,vaultObjectId:target.vaultObjectId,vaultId:target.vaultId,operationId:'operation-one',path:'access/key',version:1,commitment:'hmac-sha256:v2:'+'d'.repeat(64),admission:{id:'admission-one',kind:'vault-v2-mutation',epoch:2}},fields=['cygnus.generation.stage-proof.v1',proof.authorityId,proof.generation,proof.bridgeObjectId,proof.vaultObjectId,proof.vaultId,proof.operationId,proof.path,proof.version,proof.commitment,proof.admission.id,proof.admission.kind,proof.admission.epoch];proof.signature='ecdsa-p256-sha256:'+hex(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},stagePair.privateKey,enc.encode(JSON.stringify(fields))));
+   const put=archive.put;let entered;const started=new Promise(r=>entered=r),blocked=new Promise(r=>release=r);archive.put=async(k,b,o)=>{const action=JSON.parse(b)[5];if(action.kind===(winner==='seal'?'claim':'seal')){entered();await blocked;}return put(k,b,o);};
+   const request={controlId:f.config.controlId,targetNamespace:f.config.targetNamespace,controlEpoch:2};pending=winner==='seal'?authority.claim(proof):authority.seal(request);await started;
+   let seal;if(winner==='seal'){seal=await authority.seal(request);await f.instance.pauseAfterGenerationSeal(stop,seal);release();await assert.rejects(pending,/unavailable/);}
+   else {const grant=await authority.claim(proof);assert.equal(grant.dispatchAuthorized,true);let deliver;const providerGate=new Promise(r=>deliver=r),effects=[];const dispatched=(async()=>{await providerGate;effects.push('old-vault-write');})();release();await assert.rejects(pending,/unavailable/);archive.put=put;seal=await authority.seal(request);await f.instance.pauseAfterGenerationSeal(stop,seal);assert.deepEqual(effects,[]);deliver();await dispatched;assert.deepEqual(effects,['old-vault-write']);}
+   archive.put=put;await assert.rejects(authority.claim(proof),/unavailable/);assert.equal((await f.instance.status()).maintenance,true);assert.equal((await authority.status()).quiescenceVerified,false);
+  }finally{release?.();if(pending)await pending.catch(()=>{});f.storage.db.close();}
+ }
+});

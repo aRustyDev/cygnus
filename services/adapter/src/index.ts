@@ -16,6 +16,12 @@ interface Env {
   // An explicitly provisioned retired/quarantined bridge may observe items,
   // but must never forward another write. Any nonempty value enables it.
   OP_BRIDGE_READ_ONLY?: string;
+  GENERATION_STAGE_ENABLED?: string;
+  GENERATION_AUTHORITY_ID?: string;
+  GENERATION?: string;
+  GENERATION_PAYLOAD_KEY?: string;
+  GENERATION_CONTAINER_KEY?: string;
+  GENERATION_AUTHORITY?: { claim(proof: GenerationStageProof): Promise<{ claimed: boolean; dispatchAuthorized: boolean }> };
 }
 type BridgeStartupOptions = { enableInternet: true; env: Record<string, string>; image?: string; instance?: "lite" };
 
@@ -25,11 +31,17 @@ function capacityUnavailable(cause: unknown): boolean {
 
 // Kept at module scope: startup options contain the service-account secret and
 // must never be exposed as a Durable Object RPC method.
-function containerOptions(container: Container, env: Env, durable: boolean): BridgeStartupOptions {
+function containerOptions(container: Container, env: Env, durable: boolean, generationProtected = false): BridgeStartupOptions {
   const options: BridgeStartupOptions = {
     enableInternet: true,
     env: { OP_SERVICE_ACCOUNT_TOKEN: env.OP_SERVICE_ACCOUNT_TOKEN, OP_VAULT_ID: env.OP_VAULT_ID },
   };
+  if (generationProtected) {
+    const key = env.GENERATION_CONTAINER_KEY;
+    if (!key || !/^[A-Za-z0-9+/]{43}=$/.test(key) || btoa(atob(key)) !== key || atob(key).length !== 32 || key === env.GENERATION_PAYLOAD_KEY) throw new Error("generation container key unavailable");
+    options.env.OP_GENERATION_PROTECTED = "true";
+    options.env.OP_GENERATION_CONTAINER_KEY = key;
+  }
   if (durable) {
     const image = container.images.base;
     if (!image) throw new Error("1Password container image is unavailable");
@@ -43,10 +55,12 @@ function containerOptions(container: Container, env: Env, durable: boolean): Bri
 export class PasswordBridge extends DurableObject<Env> {
   private starting?: Promise<void>;
   #durable: boolean;
+  #generationProtected: boolean;
 
-  constructor(ctx: DurableObjectState, env: Env, durable = false) {
+  constructor(ctx: DurableObjectState, env: Env, durable = false, generationProtected = false) {
     super(ctx, env);
     this.#durable = durable;
+    this.#generationProtected = generationProtected;
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -79,7 +93,7 @@ export class PasswordBridge extends DurableObject<Env> {
       if (!this.env.OP_SERVICE_ACCOUNT_TOKEN || !this.env.OP_VAULT_ID) {
         throw new Error("1Password adapter is not configured");
       }
-      container.start(containerOptions(container, this.env, this.#durable));
+      container.start(containerOptions(container, this.env, this.#durable, this.#generationProtected));
     }
     await container.setInactivityTimeout(120_000);
     const port = container.getTcpPort(8080);
@@ -97,6 +111,73 @@ export class PasswordBridge extends DurableObject<Env> {
       await scheduler.wait(200);
     }
     throw new Error("1Password container did not become ready");
+  }
+}
+
+// A new namespace and a dedicated provider vault are required for this class.
+// The authority pins the actual DO ID and runtime vault ID. Neither this class
+// nor a successful claim proves older provider requests have drained.
+type GenerationStageProof = {
+  authorityId: string; generation: number; bridgeObjectId: string; vaultObjectId: string; vaultId: string;
+  operationId: string; path: string; version: number; commitment: string;
+  admission: { id: string; kind: string; epoch: number }; signature: string;
+};
+const generationEncoder = new TextEncoder();
+const unavailable = () => new Response("bridge stage unavailable", { status: 503, headers: { "Cache-Control": "no-store" } });
+async function readBoundedJson(request: Request): Promise<unknown> {
+  if (!request.body) throw new Error("body unavailable");
+  const reader = request.body.getReader(), chunks: Uint8Array[] = []; let length = 0;
+  try { for (;;) { const { done, value } = await reader.read(); if (done) break; length += value.byteLength; if (length > 1_048_576) throw new Error("body too large"); chunks.push(value); } }
+  finally { reader.releaseLock(); }
+  const bytes = new Uint8Array(length); let offset = 0; for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+}
+function exactKeys(value: unknown, keys: string[]): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).sort().join(",") === [...keys].sort().join(",");
+}
+async function payloadMatches(keyText: string, proof: GenerationStageProof, data: Record<string, unknown>): Promise<boolean> {
+  try {
+    if (!/^[A-Za-z0-9+/]{43}=$/.test(keyText) || btoa(atob(keyText)) !== keyText || atob(keyText).length !== 32 || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(proof.commitment)) return false;
+    const key = await crypto.subtle.importKey("raw", Uint8Array.from(atob(keyText), c => c.charCodeAt(0)), {name:"HMAC",hash:"SHA-256"}, false, ["verify"]);
+    const tag = Uint8Array.from(proof.commitment.slice(15).match(/../g)!, x => parseInt(x, 16));
+    const payload = JSON.stringify(["cygnus.generation.payload.v1", proof.authorityId, proof.generation, proof.bridgeObjectId, proof.vaultObjectId, proof.vaultId, proof.operationId, proof.path, proof.version, JSON.stringify(data)]);
+    return crypto.subtle.verify("HMAC", key, tag, generationEncoder.encode(payload));
+  } catch { return false; }
+}
+/** Protected raw Durable Object boundary. Disabled until bound to a real authority. */
+export class GenerationPasswordBridge extends PasswordBridge {
+  constructor(ctx: DurableObjectState, env: Env) { super(ctx, env, false, true); }
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    // Read routes need an action-bound authorization protocol before exposure
+    // to holders of this raw namespace. Only health is currently observable.
+    const observe = url.search === "" && request.method === "GET" && url.pathname === "/health";
+    if (observe) return super.fetch(request);
+    if (request.method !== "POST" || url.pathname !== "/stage-generation" || url.search !== "" || this.env.OP_BRIDGE_READ_ONLY || this.env.GENERATION_STAGE_ENABLED !== "true") return unavailable();
+    try {
+      const parsed = await readBoundedJson(request);
+      if (!exactKeys(parsed, ["proof", "data"]) || !exactKeys(parsed.proof, ["authorityId", "generation", "bridgeObjectId", "vaultObjectId", "vaultId", "operationId", "path", "version", "commitment", "admission", "signature"]) || !exactKeys(parsed.proof.admission, ["id", "kind", "epoch"]) || !parsed.data || typeof parsed.data !== "object" || Array.isArray(parsed.data)) return unavailable();
+      const proof = parsed.proof as unknown as GenerationStageProof, data = parsed.data as Record<string, unknown>;
+      const generation = Number(this.env.GENERATION);
+      if (!this.env.GENERATION_AUTHORITY || !this.env.GENERATION_PAYLOAD_KEY || !this.env.GENERATION_CONTAINER_KEY || !/^[A-Za-z0-9+/]{43}=$/.test(this.env.GENERATION_CONTAINER_KEY) || btoa(atob(this.env.GENERATION_CONTAINER_KEY)) !== this.env.GENERATION_CONTAINER_KEY || this.env.GENERATION_CONTAINER_KEY === this.env.GENERATION_PAYLOAD_KEY || proof.authorityId !== this.env.GENERATION_AUTHORITY_ID ||
+          !Number.isSafeInteger(generation) || generation < 1 || String(generation) !== this.env.GENERATION || proof.generation !== generation ||
+          proof.bridgeObjectId !== this.ctx.id.toString() || !/^[0-9a-f]{64}$/.test(proof.vaultObjectId) || proof.vaultId !== this.env.OP_VAULT_ID || !/^[a-z0-9]{26}$/.test(proof.vaultId) ||
+          !/^[A-Za-z0-9-]{1,128}$/.test(proof.operationId) || typeof proof.path !== "string" || !proof.path || proof.path.length > 512 ||
+          !Number.isSafeInteger(proof.version) || proof.version < 1 || typeof proof.admission.id !== "string" || !proof.admission.id || proof.admission.id.length > 512 ||
+          proof.admission.kind !== "vault-v2-mutation" || !Number.isSafeInteger(proof.admission.epoch) || proof.admission.epoch < 1 ||
+          !/^ecdsa-p256-sha256:[0-9a-f]{128}$/.test(proof.signature) || !await payloadMatches(this.env.GENERATION_PAYLOAD_KEY, proof, data)) return unavailable();
+      // Known pre-dispatch capacity failures must not consume the one-shot claim.
+      const health = await super.fetch(new Request("http://container/health"));
+      await health.body?.cancel(); if (!health.ok) return unavailable();
+      // A lost claim acknowledgement is uncertain. Never read back and dispatch
+      // again; the authority retains and quarantines this one-shot outcome.
+      const grant = await this.env.GENERATION_AUTHORITY.claim(proof);
+      if (!grant || grant.claimed !== true || grant.dispatchAuthorized !== true) return unavailable();
+      // The container compares expectedVaultId with its own startup environment
+      // before any SDK access, including when a stale container remains alive.
+      return await super.fetch(new Request("http://container/stage-bound", { method: "POST", headers: {"content-type":"application/json", "x-cygnus-container-key":this.env.GENERATION_CONTAINER_KEY},
+        body: JSON.stringify({ expectedVaultId: proof.vaultId, operationId: proof.operationId, path: proof.path, version: proof.version, data }) }));
+    } catch { return unavailable(); }
   }
 }
 

@@ -1,9 +1,11 @@
 import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
-import { V2OperationsControl, type LocalStopProof, type SchedulerAdmission, type QuarantineInput, type RetiredExportStart } from '../../shared/v2-operations-control';
+import { V2OperationsControl, type LocalStopProof, type GenerationSealProof, type SchedulerAdmission, type QuarantineInput, type RetiredExportStart } from '../../shared/v2-operations-control';
 import type { SignedMigrationBundle } from '../../ledger-v2/src/migration-signer';
 type LegacyInput={lease:{id:string;epoch:number;capability:string};bundle:SignedMigrationBundle;retirementId:string;offset:number};
 
 interface Env {
+  GENERATION_SEAL:{seal(input:{controlId:string;targetNamespace:string;controlEpoch:number}):Promise<GenerationSealProof>};
+  GENERATION_SEAL_UPGRADE_ENABLED:string; GENERATION_SEAL_PUBLIC_KEY:string; GENERATION_AUTHORITY_ID:string; GENERATION_SOURCE_ROOT:string; GENERATION:string;
   SCHEDULER_LOCAL_FENCE:{stop(input:{epoch:number}):Promise<LocalStopProof>};
   SCHEDULER_STOP_PUBLIC_KEY:string; SCHEDULER_STOP_OBJECT_ID:string; SCHEDULER_STOP_UPGRADE_ENABLED:string;
   RUNNING_FINISH_UPGRADE_ENABLED:string;
@@ -19,7 +21,7 @@ export class ControlState extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.#control = new V2OperationsControl(ctx.storage, env.CONTROL_ARCHIVE, env.HISTORY,
-      { schedulerStopPublicKey:env.SCHEDULER_STOP_PUBLIC_KEY,schedulerStopObjectId:env.SCHEDULER_STOP_OBJECT_ID,controlId: env.CONTROL_ID, targetNamespace: env.TARGET_NAMESPACE, historyKey: env.HISTORY_KEY, admissionKey: env.ADMISSION_KEY, indexKey: env.ADMISSION_INDEX_KEY,...(env.QUARANTINE_SEED_ENABLED==='true'?{quarantineSeed:{sourceNamespace:env.QUARANTINE_SOURCE_NAMESPACE,retirementId:env.QUARANTINE_SEED_RETIREMENT_ID}}:{}) },
+      { generationSealPublicKey:env.GENERATION_SEAL_PUBLIC_KEY,generationAuthorityId:env.GENERATION_AUTHORITY_ID,generationSourceRoot:env.GENERATION_SOURCE_ROOT,generation:Number(env.GENERATION),schedulerStopPublicKey:env.SCHEDULER_STOP_PUBLIC_KEY,schedulerStopObjectId:env.SCHEDULER_STOP_OBJECT_ID,controlId: env.CONTROL_ID, targetNamespace: env.TARGET_NAMESPACE, historyKey: env.HISTORY_KEY, admissionKey: env.ADMISSION_KEY, indexKey: env.ADMISSION_INDEX_KEY,...(env.QUARANTINE_SEED_ENABLED==='true'?{quarantineSeed:{sourceNamespace:env.QUARANTINE_SOURCE_NAMESPACE,retirementId:env.QUARANTINE_SEED_RETIREMENT_ID}}:{}) },
       {assertRetiredBound:input=>env.RETIRED_PROOF.assertRetiredBound(input),observe:input=>env.RETIREMENT_WITNESS.observe(input)},
       {sourceNamespace:env.QUARANTINE_SOURCE_NAMESPACE,read:input=>env.QUARANTINE_WITNESS.read(input)},
       {schedulerObjectId:()=>env.RETIRED_CHECKPOINT_SCHEDULER_ID,readStart:input=>env.RETIRED_CHECKPOINT_EXPORT.readStart(input),publicKey:()=>env.RETIRED_CHECKPOINT_PUBLIC_KEY,observe:input=>env.RETIRED_CHECKPOINT_SEAL.observe(input)});
@@ -70,6 +72,8 @@ export class ControlState extends DurableObject<Env> {
   reconcileVault(input: {id:string;kind:string;capability:string;restoreId?:string;restoreEpoch?:number}) { return this.#control.reconcileVault(input); }
   status() { return this.#control.status(); }
   schedulerStopStatus() { return this.#control.schedulerStopStatus(); }
+  enableGenerationSeal() { if(this.env.GENERATION_SEAL_UPGRADE_ENABLED!=='true')throw new Error('generation seal upgrade disabled');if(!/^[1-9][0-9]*$/.test(this.env.GENERATION)||!Number.isSafeInteger(Number(this.env.GENERATION)))throw new Error('generation unavailable');return this.#control.enableGenerationSeal(); }
+  pauseAfterGenerationSeal(stop:LocalStopProof,seal:GenerationSealProof) { return this.#control.pauseAfterGenerationSeal(stop,seal); }
   enableSchedulerStop() { if(this.env.SCHEDULER_STOP_UPGRADE_ENABLED!=='true')throw new Error('Scheduler stop upgrade disabled');return this.#control.enableSchedulerStop(); }
   pauseAfterSchedulerStop(input:LocalStopProof) { return this.#control.pauseAfterSchedulerStop(input); }
   pause() { return this.#control.pause(); }
@@ -219,13 +223,16 @@ export class V2LegacyAdmissionImport extends WorkerEntrypoint<Env> {
 export class V2SchedulerStopUpgrade extends WorkerEntrypoint<Env> {
   enable(){if(this.env.SCHEDULER_STOP_UPGRADE_ENABLED!=='true')throw new Error('Scheduler stop upgrade disabled');return this.env.CONTROL.getByName('control').enableSchedulerStop();}
 }
+export class V2GenerationSealUpgrade extends WorkerEntrypoint<Env> {
+  enable(){if(this.env.GENERATION_SEAL_UPGRADE_ENABLED!=='true')throw new Error('generation seal upgrade disabled');return this.env.CONTROL.getByName('control').enableGenerationSeal();}
+}
 /** Isolated restore fence; no method can activate or release the lease. */
 export class V2OperationsRestore extends WorkerEntrypoint<Env> {
   #state() { return this.env.CONTROL.getByName('control'); }
   status() { return this.#state().status(); }
   async pause() {
     const state=this.#state(),status=await state.schedulerStopStatus();
-    if(status.enabled && !status.maintenance){const proof=await this.env.SCHEDULER_LOCAL_FENCE.stop({epoch:status.epoch});return state.pauseAfterSchedulerStop(proof);}
+    if(status.enabled && !status.maintenance){const stop=await this.env.SCHEDULER_LOCAL_FENCE.stop({epoch:status.epoch});if(status.generationEnabled){const seal=await this.env.GENERATION_SEAL.seal({controlId:this.env.CONTROL_ID,targetNamespace:this.env.TARGET_NAMESPACE,controlEpoch:status.epoch});return state.pauseAfterGenerationSeal(stop,seal);}return state.pauseAfterSchedulerStop(stop);}
     return state.pause();
   }
   acquireRestore(input: { id: string; expectedRevision: number; expectedDigest: string }) { return this.#state().acquireRestore(input); }
