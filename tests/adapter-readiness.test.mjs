@@ -109,3 +109,42 @@ test('unavailable capacity never dispatches a secret-bearing stage request', asy
     assert.equal(health, 7); assert.equal(stages, 0);
   } finally { globalThis.scheduler = previous; }
 });
+
+test('read-only bridge rejects direct mutating routes before container startup', async () => {
+  let starts = 0, forwards = 0;
+  const container = { running: false, start() { starts++; }, async setInactivityTimeout() {}, getTcpPort() {
+    return { async fetch() { forwards++; return new Response(null, { status: 200 }); } };
+  } };
+  // A stale caller can possess a raw DO stub; no Worker entrypoint is involved.
+  const bridge = new PasswordBridge({ container }, { OP_BRIDGE_READ_ONLY: 'true', OP_SERVICE_ACCOUNT_TOKEN: 'synthetic', OP_VAULT_ID: 'synthetic' });
+  for (const path of ['/stage', '/stage-bound', '/unknown', '/stage?ignored=true']) {
+    const response = await bridge.fetch(new Request('http://container' + path, {method:'POST', body:'{}'}));
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+  }
+  assert.equal(starts, 0);
+  assert.equal(forwards, 0);
+  assert.equal((await bridge.fetch(new Request('http://container/read-staged', {method:'POST', body:'{}'}))).status, 200);
+  assert.equal(starts, 1);
+  assert.equal(forwards, 2); // readiness and the allowed read
+});
+
+test('read-only mode cannot cancel a provider request already forwarded', async () => {
+  let release, accepted = 0, completed = 0;
+  const pending = new Promise(resolve => { release = resolve; });
+  const container = { running: true, async setInactivityTimeout() {}, getTcpPort() {
+    return { async fetch(request) {
+      if (typeof request === 'string') return new Response(null, {status:200});
+      accepted++; await pending; completed++; return new Response(null, {status:200});
+    } };
+  } };
+  const env = {};
+  const bridge = new PasswordBridge({container}, env);
+  const forwarded = bridge.fetch(new Request('http://container/stage', {method:'POST', body:'{}'}));
+  while (accepted === 0) await new Promise(resolve => setImmediate(resolve));
+  env.OP_BRIDGE_READ_ONLY = 'true';
+  assert.equal((await bridge.fetch(new Request('http://container/stage', {method:'POST', body:'{}'}))).status, 503);
+  release();
+  assert.equal((await forwarded).status, 200);
+  assert.equal(completed, 1);
+});

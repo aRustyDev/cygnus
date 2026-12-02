@@ -13,6 +13,9 @@ interface Env {
   BRIDGE: DurableObjectNamespace<PasswordBridge>;
   OP_SERVICE_ACCOUNT_TOKEN: string;
   OP_VAULT_ID: string;
+  // An explicitly provisioned retired/quarantined bridge may observe items,
+  // but must never forward another write. Any nonempty value enables it.
+  OP_BRIDGE_READ_ONLY?: string;
 }
 type BridgeStartupOptions = { enableInternet: true; env: Record<string, string>; image?: string; instance?: "lite" };
 
@@ -47,6 +50,16 @@ export class PasswordBridge extends DurableObject<Env> {
   }
 
   async fetch(request: Request): Promise<Response> {
+    if (this.env.OP_BRIDGE_READ_ONLY) {
+      const url = new URL(request.url);
+      const readOnly = url.search === "" && (
+        (request.method === "GET" && url.pathname === "/health") ||
+        (request.method === "POST" && ["/find", "/find-after-local-stage", "/read", "/read-staged"].includes(url.pathname))
+      );
+      // Deny before starting the container or forwarding a request. In
+      // particular, callers holding the raw DO binding cannot stage directly.
+      if (!readOnly) return new Response("bridge writes unavailable", { status: 503, headers: { "Cache-Control": "no-store" } });
+    }
     this.starting ??= this.start().finally(() => { this.starting = undefined; });
     await this.starting;
     const container = this.ctx.container;
