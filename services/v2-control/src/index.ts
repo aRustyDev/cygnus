@@ -243,6 +243,10 @@ export class V2MigrationGate extends WorkerEntrypoint<Env> {
   assertRetirementEvidence(input: {id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}) { return this.#state().assertRetirementEvidence(input); }
   reconcileEvidence(input: {id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string}) { return this.#state().reconcileMigrationEvidence(input); }
 }
+/** Proof-only migration lease capability; it cannot acquire or modify a lease. */
+export class V2MigrationLeaseProof extends WorkerEntrypoint<Env> {
+ assert(input:{id:string;epoch:number;capability:string;contextDigest:string}) {return this.env.CONTROL.getByName('control').assertMigration(input);}
+}
 /** Private claim-only capability; bind solely to the migration link. */
 export class V2SchedulerIndexGate extends WorkerEntrypoint<Env>{claimSchedulerIndex(input:{id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string;indexClaimId:string;indexGuardTag:string;priorIndexClaimId?:string;priorIndexPostDigest?:string}){return this.env.CONTROL.getByName('control').claimSchedulerIndex(input);}completeSchedulerIndex(input:{id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string;indexClaimId:string;indexGuardTag:string;indexPostDigest:string}){return this.env.CONTROL.getByName('control').completeSchedulerIndex(input);}}
 /** Bounded metadata staging only. No activation, release, or resolution. */

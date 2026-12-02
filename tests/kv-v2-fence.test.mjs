@@ -238,7 +238,7 @@ test('Vault history terminal fences a late real KV write and its retained public
     archive.put=async(k,v,o)=>{if(v.includes('cygnus.v2-vault-history.v1')){start();await wait;}return put(k,v,o);};
     write=api.write({path:'key',data:{value:'secret'},cas:0,requestId:'one'});await entered;
     const terminal=new VaultHistoryTerminal(archive,{namespace:f.env.V2_VAULT_NAMESPACE,revision:head.revision,digest:head.digest,stateDigest:head.stateDigest,fenceId:'retire-one',historyKey:Buffer.alloc(32,8).toString('base64'),terminalKey:Buffer.alloc(32,9).toString('base64')});
-    assert.equal((await terminal.fence()).activationAuthorized,false);release();await assert.rejects(write,/unavailable|differs/);
+    assert.equal((await terminal.fence({id:'migration-one',epoch:1,capability:'cap:v1:'+'d'.repeat(64),contextDigest:'hmac-sha256:v2:'+'e'.repeat(64)})).activationAuthorized,false);release();await assert.rejects(write,/unavailable|differs/);
     assert.equal(f.db.prepare('SELECT dirty FROM v2_vault_head').get().dirty,1);
     await assert.rejects(api.read({path:'key'}),/admission|reconciliation|history/);
     await assert.rejects(f.env.V2_VAULT_HISTORY.current(),/pending|rollback/);

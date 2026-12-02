@@ -8,7 +8,7 @@ export default defineConfig({ worker: {
     V2IssuerAdmissions: exports.worker(), V2IssuerProof: exports.worker(),
     V2VaultAdmissions: exports.worker(), V2VaultProof: exports.worker(), V2IdentityAdmissions: exports.worker(), V2IdentityProof: exports.worker(),
     V2OperationsRestore: exports.worker(), V2RestoreObservation: exports.worker(),
-    V2OperationsBootstrap: exports.worker(), V2MigrationGate: exports.worker(), V2SchedulerIndexGate: exports.worker(), V2LegacyAdmissionImport: exports.worker(), V2QuarantineImport: exports.worker(), V2AdmissionCompactor: exports.worker(), V2RetiredCheckpointContext: exports.worker(), V2RetiredCheckpointPrepared: exports.worker(), V2RetiredCheckpointFinal: exports.worker(), V2RetiredCheckpointAdmin: exports.worker(),
+    V2OperationsBootstrap: exports.worker(), V2MigrationGate: exports.worker(), V2MigrationLeaseProof: exports.worker(), V2SchedulerIndexGate: exports.worker(), V2LegacyAdmissionImport: exports.worker(), V2QuarantineImport: exports.worker(), V2AdmissionCompactor: exports.worker(), V2RetiredCheckpointContext: exports.worker(), V2RetiredCheckpointPrepared: exports.worker(), V2RetiredCheckpointFinal: exports.worker(), V2RetiredCheckpointAdmin: exports.worker(),
   },
   env: {
     RUNNING_FINISH_UPGRADE_ENABLED:bindings.text('false'),
