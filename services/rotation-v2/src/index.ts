@@ -1,3 +1,20 @@
+type LocalStopProof = {controlId:string; targetNamespace:string; schedulerObjectId:string; epoch:number; signature:string};
+const id = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
+const objectId = /^[0-9a-f]{64}$/;
+const namespace = /^sha256:[0-9a-f]{64}$/;
+const sig = /^ecdsa-p256-sha256:[0-9a-f]{128}$/;
+const stopEncoder=new TextEncoder();
+const stopDomain='cygnus.v2-scheduler.local-stop.v1';
+const fields = (p: Omit<LocalStopProof,'signature'>) => [stopDomain,p.controlId,p.targetNamespace,p.schedulerObjectId,p.epoch];
+function valid(p: Omit<LocalStopProof,'signature'>): boolean {return !!p && id.test(p.controlId) && namespace.test(p.targetNamespace) && objectId.test(p.schedulerObjectId) && Number.isSafeInteger(p.epoch) && p.epoch>0;}
+function decode(s:string):Uint8Array<ArrayBuffer> {if(typeof s!=='string'||s.length>2048||!s)throw new Error('invalid Scheduler stop key');const v=atob(s);if(btoa(v)!==s)throw new Error('invalid Scheduler stop key');return Uint8Array.from(v,c=>c.charCodeAt(0));}
+async function signLocalStop(p:Omit<LocalStopProof,'signature'>,privateKey:string):Promise<LocalStopProof> {
+ if(!valid(p))throw new Error('invalid Scheduler stop identity');
+ const key=await crypto.subtle.importKey('pkcs8',decode(privateKey),{name:'ECDSA',namedCurve:'P-256'},false,['sign']);
+ const bytes=await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},key,stopEncoder.encode(JSON.stringify(fields(p))));
+ return {...p,signature:'ecdsa-p256-sha256:'+Array.from(new Uint8Array(bytes),x=>x.toString(16).padStart(2,'0')).join('')};
+}
+
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { RotationScheduler, isSchedulerRejection } from '../../rotation/src/index';
 import type { Issuance } from '../../issuer/src/index';
@@ -19,6 +36,7 @@ function readOnlyArchive(reader:ArchiveReader) {
     list(input:{prefix:string;limit:number}) {return reader.list(input);} };
 }
 type V2Env = BaseEnv & {
+  SCHEDULER_STOP_PRIVATE_KEY:string; SCHEDULER_STOP_CONTROL_ID:string; SCHEDULER_STOP_TARGET_NAMESPACE:string;
   INDEX_APPLY_ENABLED:string; INDEX_COMPLETION_ENABLED:string; INDEX_CLOSURE_ENABLED:string; INDEX_POST_PUBLIC_KEY:string;
   RETIRED_CHECKPOINT_ENABLED:string; RETIRED_CHECKPOINT_PUBLIC_KEY:string; RETIRED_CHECKPOINT_PREPARED:{assert(input:{lease:Lease;proof:string}):Promise<{prepared:true;seq:number;head:string;proof:string;activationAuthorized:false;restoreAuthorized:false}>};
   RETIRED_IMPORT_ENABLED:string; RETIRED_IMPORT_KEY:string; RETIRED_TARGET_OBJECT_ID:string; RETIRED_SOURCE_NAMESPACE:string; RETIRED_CONTROL_TARGET:string; RETIRED_IMPORT_JOURNAL:R2Bucket; RETIRED_EXPORT:Source; RETIRED_GATE:Gate;
@@ -289,6 +307,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
   retiredHistoricalJob(input:{lease:Lease;jobId:string}) {return this.#retiredImport().historicalJob(input);}
 
   #requireReady(): void {
+    if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
     const state = this.ctx.storage.sql.exec<{ ready: number }>('SELECT ready FROM v2_scheduler_control WHERE id = 1').toArray();
     if (state.length !== 1 || state[0].ready !== 1) throw new Error('conflict: v2 scheduler is not bootstrapped');
     const bootstrap=this.#bootstrapState();
@@ -371,6 +390,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
     await this.#assertSourceFence(evidence);
     const state: Bootstrap = { anchor: input.anchor, receipt: input.receipt, evidence, authorityDigest: current.digest, phase: 'verifying', revision: 1, previous: null, snapshot: null, cursor: 0 };
     this.ctx.storage.transactionSync(() => {
+      if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
       const sql = this.ctx.storage.sql;
       const old = this.#bootstrapState();
       if (old) { if (old.anchor !== input.anchor || old.receipt !== input.receipt || old.authorityDigest !== current.digest) throw new Error('conflict: v2 bootstrap differs'); return; }
@@ -401,6 +421,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
     }
     await this.#checkBootstrap(state);
     this.ctx.storage.transactionSync(() => {
+      if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
       if (JSON.stringify(this.#bootstrapState()) !== JSON.stringify(state)) throw new Error('conflict: v2 bootstrap cursor changed');
       const after: Bootstrap = { ...state, phase: last ? 'importing' : 'verifying', revision: last ? state.revision : state.revision + 1,
         previous: segment.commitment, snapshot: last ? segment.records[0].snapshot : null, cursor: 0 };
@@ -417,6 +438,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
     if (state.cursor > rows.length) throw new Error('conflict: v2 bootstrap cursor invalid');
     const end = Math.min(state.cursor + 16, rows.length);
     this.ctx.storage.transactionSync(() => {
+      if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
       const sql = this.ctx.storage.sql;
       if (JSON.stringify(this.#bootstrapState()) !== JSON.stringify(state)) throw new Error('conflict: v2 bootstrap cursor changed');
       const control = sql.exec<{ ready: number; acknowledged_revision: number }>('SELECT ready, acknowledged_revision FROM v2_scheduler_control WHERE id = 1').toArray()[0];
@@ -484,15 +506,17 @@ export class RotationSchedulerV2 extends RotationScheduler {
     const guardedObservation=this.#indexProjection(guarded,objectId,id,operation==='history-begin');
     if(new TextEncoder().encode(guardedObservation).byteLength>MAX_INDEX_OBSERVATION-INDEX_POST_GROWTH_RESERVE) throw new Error('conflict: index observation lacks mutation headroom');
     this.ctx.storage.transactionSync(()=>{
+      if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
       if(JSON.stringify(this.#bootstrapState())!==JSON.stringify(state) || this.#indexProjection(state,objectId,id,operation==='history-begin')!==before || this.ctx.id.toString()!==objectId) throw new Error('conflict: v2 index pre-state changed');
       this.ctx.storage.sql.exec('UPDATE v2_scheduler_bootstrap SET state=? WHERE id=1',guardedJson);
     });
     if(!execute){await this.#checkBootstrap(guarded,guard.id);return id;}
-    await run(()=>{if(JSON.stringify(this.#bootstrapState())!==JSON.stringify(guarded)) throw new Error('conflict: v2 index guard changed');this.#indexProjection(guarded,objectId,id,operation==='history-begin');});
+    await run(()=>{if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');if(JSON.stringify(this.#bootstrapState())!==JSON.stringify(guarded)) throw new Error('conflict: v2 index guard changed');this.#indexProjection(guarded,objectId,id,operation==='history-begin');});
     await this.#checkBootstrap(guarded,guard.id);
     // A post-state outside observation limits stays fenced; do not silently clear it.
     this.#indexProjection(guarded,objectId,id,operation==='history-begin');
     this.ctx.storage.transactionSync(()=>{
+      if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
       if(JSON.stringify(this.#bootstrapState())!==JSON.stringify(guarded)) throw new Error('conflict: v2 bootstrap cursor changed');
       this.ctx.storage.sql.exec('UPDATE v2_scheduler_bootstrap SET state=? WHERE id=1',JSON.stringify(state));
     });
@@ -579,6 +603,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
       if(!state||!guard||guard.id!==input.id)throw new Error('conflict: index guard unavailable');
       await this.#checkBootstrap(state,guard.id);
       const checkBefore=()=>{
+        if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
         if(JSON.stringify(this.#bootstrapState())!==JSON.stringify(state))throw new Error('conflict: index guard changed');
         const projection=JSON.parse(this.#indexProjection(state,objectId,guard.id,guard.operation==='history-begin'));
         delete projection[3].historyGuard;
@@ -587,7 +612,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
       checkBefore();
       const claim=await env.INDEX_SUCCESSOR_CLAIM.claim({id:guard.id,objectId,operation:guard.operation,action:guard.action,preCommitment:guard.preCommitment,guardTag:guard.tag,anchor:state.anchor,receipt:state.receipt,bundle:input.bundle,lease:input.lease,...(state.indexPredecessor?{priorIndexClaimId:state.indexPredecessor.id,priorIndexPostDigest:state.indexPredecessor.postDigest}:{})});
       if(!claim||claim.claimed!==true||claim.activationAuthorized!==false)throw new Error('conflict: index claim unavailable');
-      const target=this.#historicalTarget(state),after=()=>{if(JSON.stringify(this.#bootstrapState())!==JSON.stringify(state))throw new Error('conflict: index guard changed');},a=guard.action;
+      const target=this.#historicalTarget(state),after=()=>{if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');if(JSON.stringify(this.#bootstrapState())!==JSON.stringify(state))throw new Error('conflict: index guard changed');},a=guard.action;
       if(a.kind==='history-begin')await target.beginWithSchema(checkBefore,after);
       else if(a.kind==='segment')await target.importRevision(a.revision,after,checkBefore);
       else if(a.kind==='index')await target.indexBatch(a.revision,a.limit,{rows:MAX_RESTORE_HISTORICAL_ROWS,bytes:MAX_BOOTSTRAP_SNAPSHOT},after,checkBefore);
@@ -617,6 +642,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
       const actual=this.#indexProjection(state,objectId,guard.id,guard.operation==='history-begin');
       if(!await verifyAuthorityDigest(this.#indexObservationKeys(),proof.postCommitment,['cygnus.scheduler.index-observation.commitment.v1',actual]))throw new Error('conflict: index poststate changed');
       this.ctx.storage.transactionSync(()=>{
+      if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
         if(JSON.stringify(this.#bootstrapState())!==JSON.stringify(state)||this.#indexProjection(state,objectId,guard.id,guard.operation==='history-begin')!==actual)throw new Error('conflict: index poststate changed');
         const after={...state,indexPredecessor:{id:guard.id,postDigest:result.postDigest}};delete after.historyGuard;
         this.ctx.storage.sql.exec('UPDATE v2_scheduler_bootstrap SET state=? WHERE id=1',JSON.stringify(after));
@@ -632,6 +658,36 @@ export class RotationSchedulerV2 extends RotationScheduler {
 
   #admissionInFlight = false;
   #mutationAdmission: SchedulerAdmission | null = null;
+  // This executes in the same SQLite transaction as each inherited mutation.
+  protected override assertMutationCommit = (): void => {
+    this.#requireReady();
+    const a=this.#mutationAdmission;
+    const row=this.ctx.storage.sql.exec<{id:string;kind:string;capability:string;epoch:number;phase:string}>('SELECT id,kind,capability,epoch,phase FROM v2_scheduler_admission WHERE singleton=1').toArray();
+    if(!a || row.length!==1 || row[0].id!==a.id || row[0].kind!==a.kind || row[0].capability!==a.capability || row[0].epoch!==a.epoch || row[0].phase!=='active') throw new Error('conflict: v2 Scheduler commit admission fenced');
+  };
+
+  // Separate marker preserves capture triggers when a stale binary writes.
+  async stopLocalWrites(input:{epoch:number}):Promise<LocalStopProof> {
+    if(!input||!Number.isSafeInteger(input.epoch)||input.epoch<1)throw new Error('invalid Scheduler stop epoch');
+    this.ctx.storage.transactionSync(()=>{
+      const sql=this.ctx.storage.sql;
+      sql.exec('CREATE TABLE IF NOT EXISTS v2_scheduler_local_stop (id INTEGER PRIMARY KEY CHECK(id=1))');
+      sql.exec('INSERT OR IGNORE INTO v2_scheduler_local_stop VALUES(1)');
+    });
+    const env=this.env as V2Env;
+    const proof=await signLocalStop({controlId:env.SCHEDULER_STOP_CONTROL_ID,targetNamespace:env.SCHEDULER_STOP_TARGET_NAMESPACE,schedulerObjectId:this.ctx.id.toString(),epoch:input.epoch},env.SCHEDULER_STOP_PRIVATE_KEY);
+    if(!this.#localStopped())throw new Error('conflict: Scheduler local stop changed');
+    return proof;
+  }
+  #localStopped():boolean {
+    const sql=this.ctx.storage.sql;
+    // Even an empty or malformed marker is fenced; only a never-created
+    // marker permits execution. PITR/external removal still requires fencing.
+    return sql.exec("SELECT name FROM sqlite_master WHERE name='v2_scheduler_local_stop'").toArray().length!==0;
+  }
+  // Audit delivery is disabled in v2, so it must not schedule an alarm that can
+  // land after the local stop. Audit events remain in SQLite for recovery.
+  protected override scheduleAudit = async (_delay:number):Promise<void> => {};
   protected override issuerClaimEpoch = (): number => {
     const admission=this.#mutationAdmission;
     if(!admission || admission.kind!=='scheduler-claimIssuer' || !Number.isSafeInteger(admission.epoch) || admission.epoch<1) throw new Error('conflict: v2 issuer claim admission unavailable');
@@ -644,6 +700,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
     if(!observed||!Number.isSafeInteger(observed.epoch)||observed.epoch<1) throw new Error('conflict: v2 running epoch unavailable');
     const expectedEpoch=observed.epoch;
     this.ctx.storage.transactionSync(() => {
+      if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
       if (sql.exec('SELECT singleton FROM v2_scheduler_admission').toArray().length) throw new Error('conflict: v2 scheduler admission requires reconciliation');
       sql.exec("INSERT INTO v2_scheduler_admission VALUES (1, ?, ?, ?, ?, 'beginning')", id, kind, capability, expectedEpoch);
     });
@@ -658,6 +715,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
     if (!admission || admission.id !== id || admission.kind !== kind || admission.capability !== capability ||
         !Number.isSafeInteger(admission.epoch) || admission.epoch !== expectedEpoch) throw new Error('conflict: v2 scheduler admission differs');
     this.ctx.storage.transactionSync(() => {
+      if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
       const rows=sql.exec<{id:string;kind:string;capability:string;epoch:number|null;phase:string}>('SELECT id,kind,capability,epoch,phase FROM v2_scheduler_admission WHERE singleton=1').toArray();
       if(rows.length!==1 || rows[0].id!==id || rows[0].kind!==kind || rows[0].capability!==capability || rows[0].epoch!==expectedEpoch || rows[0].phase!=='beginning') throw new Error('conflict: v2 scheduler beginning intent changed');
       sql.exec("UPDATE v2_scheduler_admission SET epoch = ?, phase = 'active' WHERE singleton = 1", admission.epoch);
@@ -672,12 +730,14 @@ export class RotationSchedulerV2 extends RotationScheduler {
       if (rows.length !== 1 || rows[0].id !== admission.id || rows[0].kind !== admission.kind || rows[0].capability !== admission.capability || rows[0].epoch !== admission.epoch || rows[0].phase !== phase) throw new Error('conflict: v2 scheduler admission differs');
     };
     this.ctx.storage.transactionSync(() => {
+      if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
       const phase=sql.exec<{phase:string}>('SELECT phase FROM v2_scheduler_admission WHERE singleton=1').toArray()[0]?.phase;
       if(phase!=='active' && phase!=='finishing') throw new Error('conflict: v2 scheduler admission differs');
       exact(phase);sql.exec("UPDATE v2_scheduler_admission SET phase = 'finishing' WHERE singleton = 1");
     });
     await (this.env as V2Env).V2_OPERATIONS.finish(admission);
-    this.ctx.storage.transactionSync(() => { exact('finishing');sql.exec('DELETE FROM v2_scheduler_admission WHERE singleton = 1'); });
+    this.ctx.storage.transactionSync(() => {
+      if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held'); exact('finishing');sql.exec('DELETE FROM v2_scheduler_admission WHERE singleton = 1'); });
   }
 
   // Called only after a failed invocation. No operation is replayed. A history
@@ -700,6 +760,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
       if (!/^cap:v1:[0-9a-f]{64}$/.test(row.capability) || typeof row.id !== 'string' || typeof row.kind !== 'string' || !['beginning','active','finishing'].includes(row.phase)) throw new Error('conflict: v2 scheduler admission invalid');
       const identity = { id: row.id, kind: row.kind, capability: row.capability };
       const clearBeginning=()=>this.ctx.storage.transactionSync(()=>{
+      if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
         const actual=sql.exec<{id:string;kind:string;capability:string;epoch:number|null;phase:string}>('SELECT id,kind,capability,epoch,phase FROM v2_scheduler_admission WHERE singleton=1').toArray();
         if(actual.length!==1 || JSON.stringify(actual[0])!==JSON.stringify(row) || row.phase!=='beginning') throw new Error('conflict: v2 scheduler beginning intent changed');
         sql.exec('DELETE FROM v2_scheduler_admission WHERE singleton=1');
@@ -1031,6 +1092,8 @@ export class RotationSchedulerV2 extends RotationScheduler {
         const intentCommitment = await dispatchCommitment((this.env as V2Env).MIGRATION_HISTORY_KEY, intentFields);
         await (this.env as V2Env).V2_OPERATIONS.assertEpoch(admission);
         this.ctx.storage.transactionSync(() => {
+      if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
+          this.#requireReady();
           const sql = this.ctx.storage.sql;
           if (sql.exec('SELECT singleton FROM v2_scheduler_dispatch').toArray().length) throw new Error('conflict: v2 history dispatch requires reconciliation');
           const current = sql.exec<{ acknowledged_revision: number; acknowledged_digest: string | null }>('SELECT acknowledged_revision, acknowledged_digest FROM v2_scheduler_control WHERE id = 1').toArray()[0];
@@ -1043,6 +1106,8 @@ export class RotationSchedulerV2 extends RotationScheduler {
         if (!receipt || receipt.revision !== row.revision || !await verifyAuthorityDigest((this.env as V2Env).MIGRATION_HISTORY_KEY, receipt.digest, fields)) throw new Error('conflict: v2 scheduler receipt invalid');
         await (this.env as V2Env).V2_OPERATIONS.assertEpoch(admission);
         this.ctx.storage.transactionSync(() => {
+      if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
+          this.#requireReady();
           const sql = this.ctx.storage.sql;
           const current = sql.exec<{ acknowledged_revision: number; acknowledged_digest: string | null }>('SELECT acknowledged_revision, acknowledged_digest FROM v2_scheduler_control WHERE id = 1').toArray()[0];
           const queued = sql.exec<{ delta: string }>('SELECT delta FROM v2_scheduler_outbox WHERE revision = ?', row.revision).toArray()[0];
@@ -1112,6 +1177,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
       const fields=[AUTHORITY_DOMAIN,evidence.sourceNamespace,evidence.targetNamespace,evidence.migrationId,evidence.anchorId,evidence.end,evidence.finalCommitment,intent.revision,intent.previous_digest,intent.delta];
       if (!receipt || receipt.revision!==intent.revision || !await verifyAuthorityDigest(env.MIGRATION_HISTORY_KEY,receipt.digest,fields)) throw new Error('conflict: v2 scheduler receipt invalid');
       this.ctx.storage.transactionSync(() => {
+      if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
         const now=sql.exec<{admission_id:string;epoch:number;revision:number;previous_digest:string;delta:string;commitment:string}>('SELECT admission_id,epoch,revision,previous_digest,delta,commitment FROM v2_scheduler_dispatch WHERE singleton=1').toArray()[0];
         const active=sql.exec<{id:string;kind:string;epoch:number;capability:string;phase:string}>('SELECT id,kind,epoch,capability,phase FROM v2_scheduler_admission WHERE singleton=1').toArray()[0];
         const current=sql.exec<{acknowledged_revision:number;acknowledged_digest:string}>('SELECT acknowledged_revision,acknowledged_digest FROM v2_scheduler_control WHERE id=1').toArray()[0];
@@ -1156,21 +1222,24 @@ export class RotationSchedulerV2 extends RotationScheduler {
   /** Prepare marker and baseline in a request separate from PITR scheduling. */
   async prepareFencedRestore(input:{id:string}):Promise<{prepared:true;activationAuthorized:false}> {
     input=structuredClone(input);if(!input||!RESTORE_ID.test(input.id))throw new Error('invalid v2 restore id');
+    if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
     const schedulerObjectId=this.ctx.id.toString(),control=(this.env as V2Env).RESTORE_CONTROL,permit=await control.consumeRestore({id:input.id,schedulerObjectId});
     if(this.ctx.id.toString()!==schedulerObjectId)throw new Error('conflict: restore scheduler identity changed');
-    this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS cygnus_v2_restore_markers (id TEXT PRIMARY KEY)');
-    this.ctx.storage.sql.exec('INSERT INTO cygnus_v2_restore_markers (id) VALUES (?)',input.id);await this.ctx.storage.sync();
+    this.ctx.storage.transactionSync(()=>{if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS cygnus_v2_restore_markers (id TEXT PRIMARY KEY)');this.ctx.storage.sql.exec('INSERT INTO cygnus_v2_restore_markers (id) VALUES (?)',input.id);});await this.ctx.storage.sync();
     const baseline=await this.ctx.storage.getCurrentBookmark();
     if(!permit||typeof permit.bookmark!=='string'||!permit.bookmark||permit.bookmark>=baseline||!this.ctx.storage.sql.exec('SELECT id FROM cygnus_v2_restore_markers WHERE id=?',input.id).toArray().length)throw new Error('conflict: invalid v2 restore bookmark');
+    if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
     await control.recordRestoreBaseline({id:input.id,bookmark:baseline});
     return {prepared:true,activationAuthorized:false};
   }
   /** Consume the independent scheduling permit once, then always abort after a PITR attempt. */
   async scheduleFencedRestore(input:{id:string}):Promise<void> {
     input=structuredClone(input);if(!input||!RESTORE_ID.test(input.id))throw new Error('invalid v2 restore id');
+    if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
     const schedulerObjectId=this.ctx.id.toString(),control=(this.env as V2Env).RESTORE_CONTROL,permit=await control.consumeScheduling({id:input.id,schedulerObjectId});
     const marker=()=>this.ctx.storage.sql.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='cygnus_v2_restore_markers'").toArray().length && this.ctx.storage.sql.exec('SELECT id FROM cygnus_v2_restore_markers WHERE id=?',input.id).toArray().length;
     if(!permit||typeof permit.bookmark!=='string'||!permit.bookmark||typeof permit.baseline!=='string'||!permit.baseline||permit.bookmark>=permit.baseline||this.ctx.id.toString()!==schedulerObjectId||!marker()||await this.ctx.storage.getCurrentBookmark()!==permit.baseline||this.ctx.id.toString()!==schedulerObjectId||!marker())throw new Error('conflict: restore scheduling prestate changed');
+    if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
     try {const undo=await this.ctx.storage.onNextSessionRestoreBookmark(permit.bookmark);await control.recordScheduledUndo({id:input.id,bookmark:undo});}
     finally {this.ctx.abort('V2 Scheduler restore scheduled or uncertain; independent fence remains held');}
   }
@@ -1350,6 +1419,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
       await env.RESTORE_REPLAY_CONTROL.assert({id:input.id,capture:receipt.capture});
       const next=receipt.next,changes=(JSON.parse(next.delta) as {changes:Change[]}).changes;
       this.ctx.storage.transactionSync(()=>{
+      if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
         if(this.#admissionInFlight || this.#historyPageInFlight || JSON.stringify(this.#readRestoreLocal(true))!==JSON.stringify(before)) throw new Error('conflict: restore replay state changed');
         const sql=this.ctx.storage.sql;
         sql.exec('UPDATE v2_scheduler_control SET ready=0 WHERE id=1');
@@ -1472,6 +1542,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
       if(old&&JSON.stringify(old)!==JSON.stringify(closure))throw new Error('conflict: index closure changed');
       await this.#checkBootstrap(state,undefined,old?.id);
       this.ctx.storage.transactionSync(()=>{
+      if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
         if(this.#admissionInFlight||this.#restoreReplayInFlight||JSON.stringify(this.#bootstrapState())!==JSON.stringify(state)||this.ctx.id.toString()!==objectId||snapshot()!==body)throw new Error('conflict: index closure changed');
         if(!old)this.ctx.storage.sql.exec('UPDATE v2_scheduler_bootstrap SET state=? WHERE id=1',JSON.stringify({...state,indexClosure:closure}));
       });
@@ -1592,6 +1663,11 @@ export class SchedulerV2Issue extends WorkerEntrypoint<V2Env> {
     const issuance:Issuance={jobId:job.jobId,path:job.path,version:input.version,accountId:job.accountId,serviceTokenId:job.serviceTokenId,probeUrl:job.probeUrl,previousExpiresAt:job.previousExpiresAt,refreshSeconds:job.refreshSeconds};
     return this.env.V2_ISSUER_DISPATCH.issue(issuance);
   }
+}
+
+/** Narrow one-way local fence, used by Operations before v9 pause. */
+export class SchedulerV2LocalFence extends WorkerEntrypoint<V2Env> {
+  stop(input:{epoch:number}) { return this.env.SCHEDULER_V2.getByName('rotation-scheduler').stopLocalWrites(input); }
 }
 
 /** Private recovery binding; it cannot resume the gate or authorize issuance. */

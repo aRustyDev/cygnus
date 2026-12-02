@@ -1,9 +1,11 @@
 import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
-import { V2OperationsControl, type SchedulerAdmission, type QuarantineInput, type RetiredExportStart } from '../../shared/v2-operations-control';
+import { V2OperationsControl, type LocalStopProof, type SchedulerAdmission, type QuarantineInput, type RetiredExportStart } from '../../shared/v2-operations-control';
 import type { SignedMigrationBundle } from '../../ledger-v2/src/migration-signer';
 type LegacyInput={lease:{id:string;epoch:number;capability:string};bundle:SignedMigrationBundle;retirementId:string;offset:number};
 
 interface Env {
+  SCHEDULER_LOCAL_FENCE:{stop(input:{epoch:number}):Promise<LocalStopProof>};
+  SCHEDULER_STOP_PUBLIC_KEY:string; SCHEDULER_STOP_OBJECT_ID:string; SCHEDULER_STOP_UPGRADE_ENABLED:string;
   RUNNING_FINISH_UPGRADE_ENABLED:string;
   CONTROL: DurableObjectNamespace<ControlState>; CONTROL_ARCHIVE: R2Bucket; CONTROL_ID: string; TARGET_NAMESPACE: string; HISTORY_KEY: string; ADMISSION_KEY: string; ADMISSION_INDEX_KEY:string; ADMISSION_COMPACTION_ENABLED:string;
   QUARANTINE_IMPORT_ENABLED:string; QUARANTINE_SOURCE_NAMESPACE:string; QUARANTINE_SEED_ENABLED:string; QUARANTINE_SEED_RETIREMENT_ID:string; QUARANTINE_WITNESS:{read(input:{retirementId:string}):Promise<{retained:true;provisional:true;sourceNamespace:string;retirementId:string;commitment:string;unresolvedAdmissions:Array<{id:string;epoch:number;kind:string}>;quiescenceVerified:false;externalWriterFenceVerified:false;credentialFenceVerified:false;currentSourceVerified:false;restoreAuthorized:false;importAuthorized:false;activationAuthorized:false}>};
@@ -17,7 +19,7 @@ export class ControlState extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.#control = new V2OperationsControl(ctx.storage, env.CONTROL_ARCHIVE, env.HISTORY,
-      { controlId: env.CONTROL_ID, targetNamespace: env.TARGET_NAMESPACE, historyKey: env.HISTORY_KEY, admissionKey: env.ADMISSION_KEY, indexKey: env.ADMISSION_INDEX_KEY,...(env.QUARANTINE_SEED_ENABLED==='true'?{quarantineSeed:{sourceNamespace:env.QUARANTINE_SOURCE_NAMESPACE,retirementId:env.QUARANTINE_SEED_RETIREMENT_ID}}:{}) },
+      { schedulerStopPublicKey:env.SCHEDULER_STOP_PUBLIC_KEY,schedulerStopObjectId:env.SCHEDULER_STOP_OBJECT_ID,controlId: env.CONTROL_ID, targetNamespace: env.TARGET_NAMESPACE, historyKey: env.HISTORY_KEY, admissionKey: env.ADMISSION_KEY, indexKey: env.ADMISSION_INDEX_KEY,...(env.QUARANTINE_SEED_ENABLED==='true'?{quarantineSeed:{sourceNamespace:env.QUARANTINE_SOURCE_NAMESPACE,retirementId:env.QUARANTINE_SEED_RETIREMENT_ID}}:{}) },
       {assertRetiredBound:input=>env.RETIRED_PROOF.assertRetiredBound(input),observe:input=>env.RETIREMENT_WITNESS.observe(input)},
       {sourceNamespace:env.QUARANTINE_SOURCE_NAMESPACE,read:input=>env.QUARANTINE_WITNESS.read(input)},
       {schedulerObjectId:()=>env.RETIRED_CHECKPOINT_SCHEDULER_ID,readStart:input=>env.RETIRED_CHECKPOINT_EXPORT.readStart(input),publicKey:()=>env.RETIRED_CHECKPOINT_PUBLIC_KEY,observe:input=>env.RETIRED_CHECKPOINT_SEAL.observe(input)});
@@ -67,6 +69,9 @@ export class ControlState extends DurableObject<Env> {
   reconcileIssuer(input: {id:string;kind:string;capability:string;restoreId?:string;restoreEpoch?:number}) { return this.#control.reconcileIssuer(input); }
   reconcileVault(input: {id:string;kind:string;capability:string;restoreId?:string;restoreEpoch?:number}) { return this.#control.reconcileVault(input); }
   status() { return this.#control.status(); }
+  schedulerStopStatus() { return this.#control.schedulerStopStatus(); }
+  enableSchedulerStop() { if(this.env.SCHEDULER_STOP_UPGRADE_ENABLED!=='true')throw new Error('Scheduler stop upgrade disabled');return this.#control.enableSchedulerStop(); }
+  pauseAfterSchedulerStop(input:LocalStopProof) { return this.#control.pauseAfterSchedulerStop(input); }
   pause() { return this.#control.pause(); }
   acquireMigration(input: {id:string;capability:string;contextDigest:string}) { return this.#control.acquireMigration(input); }
   assertMigration(input: {id:string;capability:string;contextDigest:string;epoch?:number}) { return this.#control.assertMigration(input); }
@@ -210,11 +215,19 @@ export class V2SchedulerIndexGate extends WorkerEntrypoint<Env>{claimSchedulerIn
 export class V2LegacyAdmissionImport extends WorkerEntrypoint<Env> {
   stage(input:LegacyInput) { return this.env.CONTROL.getByName('control').importLegacyAdmissions(input); }
 }
+/** Disabled upgrade only; does not authorize activation or establish drain. */
+export class V2SchedulerStopUpgrade extends WorkerEntrypoint<Env> {
+  enable(){if(this.env.SCHEDULER_STOP_UPGRADE_ENABLED!=='true')throw new Error('Scheduler stop upgrade disabled');return this.env.CONTROL.getByName('control').enableSchedulerStop();}
+}
 /** Isolated restore fence; no method can activate or release the lease. */
 export class V2OperationsRestore extends WorkerEntrypoint<Env> {
   #state() { return this.env.CONTROL.getByName('control'); }
   status() { return this.#state().status(); }
-  pause() { return this.#state().pause(); }
+  async pause() {
+    const state=this.#state(),status=await state.schedulerStopStatus();
+    if(status.enabled && !status.maintenance){const proof=await this.env.SCHEDULER_LOCAL_FENCE.stop({epoch:status.epoch});return state.pauseAfterSchedulerStop(proof);}
+    return state.pause();
+  }
   acquireRestore(input: { id: string; expectedRevision: number; expectedDigest: string }) { return this.#state().acquireRestore(input); }
   assertRestore(input: { id: string; epoch: number }) { return this.#state().assertRestore(input); }
 }

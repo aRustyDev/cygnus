@@ -1194,3 +1194,30 @@ test('v9 setup does not certify a previously released legacy effect as drained',
   release();assert.equal(await delayed,'late effect');
  }finally{release?.();f.storage.db.close();}
 });
+
+test('v10 stop marker rejects exact previous control binary and rollback',async()=>{
+ const f=controlFixture();try{
+  const pair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+  f.config.schedulerStopPublicKey=Buffer.from(await crypto.subtle.exportKey('spki',pair.publicKey)).toString('base64');f.config.schedulerStopObjectId='a'.repeat(64);
+  await f.instance.bootstrap();await f.instance.enableSchedulerRunningFinish();
+  const before=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+  const upgrade=await f.instance.enableSchedulerStop();assert.equal(upgrade.quiescenceVerified,false);assert.equal(upgrade.activationAuthorized,false);
+  const after=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+  const oldSource=await readFile(new URL('./fixtures/v2-operations-control-before-local-stop.ts',import.meta.url),'utf8'),js=ts.transpileModule(oldSource,options).outputText,{V2OperationsControl:Old}=await import('data:text/javascript;base64,'+Buffer.from(js).toString('base64'));
+  const old=new Old(f.storage,f.archive,f.history,f.config);await assert.rejects(old.status(),/current event differs/);
+  f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',before);await assert.rejects(old.status(),/rollback|missing event/);await assert.rejects(f.instance.status(),/rollback|missing event/);
+  f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',after);assert.equal((await f.instance.enableSchedulerStop()).enabled,true);
+  await assert.rejects(f.instance.acquireRestore({id:'restore-one',expectedRevision:1,expectedDigest:'hmac-sha256:v2:'+'a'.repeat(64)}),/restore lease unavailable/);
+ }finally{f.storage.db.close();}
+});
+
+test('v10 stop upgrade recovers an exact retained event after lost acknowledgement',async()=>{
+ const f=controlFixture();try{
+  const pair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);f.config.schedulerStopPublicKey=Buffer.from(await crypto.subtle.exportKey('spki',pair.publicKey)).toString('base64');f.config.schedulerStopObjectId='a'.repeat(64);
+  await f.instance.bootstrap();await f.instance.enableSchedulerRunningFinish();const put=f.archive.put,get=f.archive.get;let unreadable=false;
+  f.archive.put=async(key,body,opts)=>{const value=await put(key,body,opts);if(JSON.parse(body)[5]==='scheduler-stop-enable'){unreadable=true;throw Error('lost acknowledgement');}return value;};
+  f.archive.get=async key=>{if(unreadable)throw Error('journal read unavailable');return get(key);};
+  await assert.rejects(f.instance.enableSchedulerStop(),/journal read unavailable/);unreadable=false;f.archive.put=put;
+  const result=await f.instance.enableSchedulerStop();assert.deepEqual(result,{enabled:true,quiescenceVerified:false,activationAuthorized:false});assert.equal((await f.instance.status()).maintenance,true);
+ }finally{f.storage.db.close();}
+});
