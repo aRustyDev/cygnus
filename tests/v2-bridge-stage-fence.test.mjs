@@ -168,3 +168,28 @@ test('prepared stage evidence cannot satisfy legacy Vault promotion proof',async
  await bridge.stagePrepared(req);assert.equal(f.storage.sql.exec('SELECT phase FROM v2_bridge_stage_intents').one().phase,'observed');
  await assert.rejects(bridge.assertIssuerReceipt({admission,operationId:req.operationId,path:req.path,version:req.version,itemId:'immutable-item-id',data:req.data}),/reconciliation/);
 });
+
+test('fresh Operations and bridge namespaces can re-admit a stale Vault capability unless the provider target is isolated',async()=>{
+ const source=await readFile(new URL('../services/shared/v2-operations-control.ts',import.meta.url),'utf8');
+ const js=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;
+ const {V2OperationsControl}=await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+ const ops1=fixture(),ops2=fixture(),stage1=fixture(),stage2=fixture(),historyKey=Buffer.alloc(32,31).toString('base64');
+ async function activeControl(f,controlId,namespace,admissionKey){
+  f.archive.head=async key=>f.objects.has(key)?{}:null;
+  f.archive.list=async({prefix,limit})=>{const keys=[...f.objects.keys()].filter(key=>key.startsWith(prefix)).sort();return {objects:keys.slice(0,limit).map(key=>({key})),truncated:keys.length>limit};};
+  const c=new V2OperationsControl(f.storage,f.archive,{async current(){return {revision:1,digest:'hmac-sha256:v2:'+'e'.repeat(64),anchorId:'anchor',restoreAuthorized:false};}},{controlId,targetNamespace:namespace,historyKey,admissionKey});
+  await c.bootstrap();const before=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state),fields=['cygnus.v2-operations.control-event.v2',controlId,namespace,1,before.head,'test-activation',{},[2,false,0,0,null,before.admissionSet]],key=await crypto.subtle.importKey('raw',Buffer.from(historyKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']),digest='hmac-sha256:v2:'+Buffer.from(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(JSON.stringify(fields)))).toString('hex');
+  f.objects.set(`v2-control/${controlId}/0000000000000001.json`,JSON.stringify([...fields,digest]));f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',JSON.stringify({...before,seq:1,epoch:2,maintenance:false,head:digest,lastBody:JSON.stringify([...fields,digest])}));return c;
+ }
+ try{
+  const old=await activeControl(ops1,'old-control','sha256:'+'1'.repeat(64),Buffer.alloc(32,32).toString('base64')),fresh=await activeControl(ops2,'new-control','sha256:'+'2'.repeat(64),Buffer.alloc(32,33).toString('base64')),request={id:'stale-vault',kind:'vault-v2-mutation',capability:'cap:v1:'+'b'.repeat(64),expectedEpoch:2},oldAdmission=await old.beginVault(request),oldInput={...input,admission:oldAdmission};
+  const gate=c=>({assertEpoch:a=>c.assertVault(a),async assertStage(scope){await c.assertVault(scope.admission);if(scope.operationId!==input.operationId||scope.path!==input.path||scope.version!==input.version)throw Error('reservation differs');}});
+  const first=new StageFence(stage1.storage,stage1.archive,gate(old),stage1.provider,'sha256:'+'3'.repeat(64),Buffer.alloc(32,21).toString('base64'));
+  await first.stage(oldInput);await old.pause();await assert.rejects(old.assertVault(oldAdmission));
+  const freshAdmission=await fresh.beginVault(request);assert.deepEqual(freshAdmission,oldAdmission);
+  // Two isolated journals and Operations identities are not enough if both
+  // bridge deployments can still write to the same external provider target.
+  const second=new StageFence(stage2.storage,stage2.archive,gate(fresh),stage1.provider,'sha256:'+'4'.repeat(64),Buffer.alloc(32,22).toString('base64'));
+  assert.deepEqual(await second.stage(oldInput),{itemId:'immutable-item-id'});assert.equal(stage1.calls,2);
+ }finally{for(const f of [ops1,ops2,stage1,stage2])f.db.close();}
+});

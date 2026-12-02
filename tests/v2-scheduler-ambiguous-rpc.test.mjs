@@ -77,12 +77,12 @@ test('ambiguous authority response remains fenced against real Operations and hi
     assert.equal((await sql.exec('SELECT COUNT(*) AS n FROM v2_scheduler_outbox'))[0].n,1);
     const beforePause=await call('RECOVERY','reconcileHistoryDispatch',{}); assert.equal(beforePause.status,409);
     assert.equal((await call('RESTORE','pause',{})).status,200);
-    const lostRecovery=await call('RECOVERY','reconcileHistoryDispatch',{}); assert.equal(lostRecovery.status,409); assert.match(lostRecovery.body.error,/lost recovery acknowledgement/);
+    const lostRecovery=await call('RECOVERY','reconcileHistoryDispatch',{}); assert.equal(lostRecovery.status,409); assert.match(lostRecovery.body.error,/independent quiescence/);
     assert.equal((await sql.exec('SELECT COUNT(*) AS n FROM v2_scheduler_dispatch'))[0].n,1);
-    const recovered=await call('RECOVERY','reconcileHistoryDispatch',{}); assert.equal(recovered.status,200,JSON.stringify(recovered.body));
-    assert.equal((await sql.exec('SELECT COUNT(*) AS n FROM v2_scheduler_outbox'))[0].n,0);
-    assert.equal((await sql.exec('SELECT COUNT(*) AS n FROM v2_scheduler_dispatch'))[0].n,0);
-    assert.equal((await sql.exec('SELECT COUNT(*) AS n FROM v2_scheduler_admission'))[0].n,0);
+    const recovered=await call('RECOVERY','reconcileHistoryDispatch',{}); assert.equal(recovered.status,409,JSON.stringify(recovered.body)); assert.match(recovered.body.error,/independent quiescence/);
+    assert.equal((await sql.exec('SELECT COUNT(*) AS n FROM v2_scheduler_outbox'))[0].n,1);
+    assert.equal((await sql.exec('SELECT COUNT(*) AS n FROM v2_scheduler_dispatch'))[0].n,1);
+    assert.equal((await sql.exec('SELECT COUNT(*) AS n FROM v2_scheduler_admission'))[0].n,1); assert.equal((await call('RESTORE','status',{})).body.value.outstanding,1);
     assert.equal((await (await (await mf.getWorker('proxy')).fetch('http://localhost/')).json()).calls,1);
   } finally { await mf.dispose(); }
 });

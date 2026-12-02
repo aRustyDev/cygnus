@@ -1111,3 +1111,86 @@ test('unknown successor and lost acknowledgement allow only exact marker observa
  const result=await f.instance.sealRetiredHead(retiredLease,head);assert.deepEqual(await f.instance.observeRetiredHead(retiredLease),result);
  await assert.rejects(f.instance.observeRetiredHead({...retiredLease,capability:'cap:v1:'+'f'.repeat(64)}),/differs/);f.storage.db.close();
 });
+
+test('an exact cancellation tombstone and a delayed Scheduler begin compete at the same retained slot', async () => {
+  for(const winner of ['cancel','begin']) {
+    const f=controlFixture();let release,begin;
+    try {
+      await f.instance.bootstrap();await simulateVerifiedActivation(f);
+      const before=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+      const request={id:'late-begin',kind:'scheduler-configure',capability:'cap:v1:'+'a'.repeat(64),expectedEpoch:2};
+      const put=f.archive.put;let entered;const started=new Promise(resolve=>entered=resolve),held=new Promise(resolve=>release=resolve);
+      f.archive.put=async(key,body,options)=>{if(key.endsWith('0000000000000002.json')&&JSON.parse(body)[5]==='begin'){assert.equal(options.onlyIf.get('If-None-Match'),'*');entered();await held;}return put(key,body,options);};
+      begin=f.instance.beginScheduler(request);await started;
+      // Simulate Operations restoring to its prior committed local snapshot;
+      // no real PITR behavior is asserted by this fixture.
+      f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',before);
+      const identity={id:request.id,kind:request.kind,capability:request.capability};
+      if(winner==='cancel') {
+        const cancelled=await f.instance.cancelScheduler(identity);assert.equal(cancelled.state,'cancelled');
+        release();await assert.rejects(begin);assert.equal((await f.instance.lookupScheduler(identity)).state,'cancelled');
+      } else {
+        release();await assert.rejects(begin);await assert.rejects(f.instance.cancelScheduler(identity),/rollback|missing event|unavailable/);
+        assert.equal(JSON.parse(f.archive.objects.get('v2-control/control-one/0000000000000002.json'))[5],'begin');
+      }
+    } finally {release?.();if(begin)await begin.catch(()=>{});f.storage.db.close();}
+  }
+});
+
+async function simulateV9Activation(f) {
+  const s=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state);
+  const fields=['cygnus.v2-operations.control-event.v9-running-finish',f.config.controlId,f.config.targetNamespace,s.seq+1,s.head,'test-activation',{},[2,false,0,s.totalAdmissions,null,s.admissionSet,1]];
+  const key=await crypto.subtle.importKey('raw',Buffer.from(historyKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+  const digest='hmac-sha256:v2:'+hex(await crypto.subtle.sign('HMAC',key,enc.encode(JSON.stringify(fields)))),body=JSON.stringify([...fields,digest]);
+  f.archive.objects.set(`v2-control/control-one/${String(s.seq+1).padStart(16,'0')}.json`,body);
+  f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',JSON.stringify({...s,seq:s.seq+1,epoch:2,maintenance:false,head:digest,lastBody:body}));
+}
+
+test('v9 running finish upgrade fences legacy control and restored predecessor', async()=>{
+  const f=controlFixture();try{
+    await f.instance.bootstrap();const before=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+    await assert.rejects(f.instance.runningSchedulerEpoch(),/protocol unavailable/);
+    await assert.rejects(f.instance.beginSchedulerRunning({id:'pre-upgrade',kind:'scheduler-configure',capability:'cap:v1:'+'a'.repeat(64),expectedEpoch:1}));
+    assert.deepEqual(await f.instance.enableSchedulerRunningFinish(),{enabled:true,quiescenceVerified:false,activationAuthorized:false});
+    const after=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+    const oldSource=await readFile(new URL('./fixtures/v2-operations-control-before-running-finish.ts',import.meta.url),'utf8'),js=ts.transpileModule(oldSource,options).outputText,{V2OperationsControl:Old}=await import('data:text/javascript;base64,'+Buffer.from(js).toString('base64'));
+    const old=new Old(f.storage,f.archive,f.history,f.config);await assert.rejects(old.status(),/current event differs/);
+    f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',before);await assert.rejects(old.status(),/rollback|missing event/);await assert.rejects(f.instance.status(),/rollback|missing event/);await assert.rejects(f.instance.runningSchedulerEpoch());
+    f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',after);assert.deepEqual(await f.instance.enableSchedulerRunningFinish(),{enabled:true,quiescenceVerified:false,activationAuthorized:false});
+  }finally{f.storage.db.close();}
+});
+
+test('v9 running finish and pause race for one immutable event slot',async()=>{
+ for(const winner of ['pause','finish']){
+  const f=controlFixture();let release,pending;
+  try{
+   await f.instance.bootstrap();await f.instance.enableSchedulerRunningFinish();await simulateV9Activation(f);
+   const request={id:'held',kind:'scheduler-configure',capability:'cap:v1:'+'a'.repeat(64),expectedEpoch:2},held=await f.instance.beginSchedulerRunning(request);
+   assert.throws(()=>f.instance.finishScheduler(held),/legacy scheduler finish unavailable/);
+   const before=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state,seq=JSON.parse(before).seq+1,slot=String(seq).padStart(16,'0')+'.json';
+   const put=f.archive.put;let entered;const started=new Promise(r=>entered=r),wait=new Promise(r=>release=r);
+   f.archive.put=async(key,body,opts)=>{const action=JSON.parse(body)[5];if(key.endsWith(slot)&&action===(winner==='pause'?'finish':'pause')){assert.equal(opts.onlyIf.get('If-None-Match'),'*');entered();await wait;}return put(key,body,opts);};
+   pending=winner==='pause'?f.instance.finishSchedulerRunning(held):f.instance.pause();await started;
+   // Simulate local control rollback while the competing write is in flight.
+   f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',before);
+   if(winner==='pause'){
+    const paused=await f.instance.pause();assert.equal(paused.outstanding,1);release();await assert.rejects(pending);
+    const state=await f.instance.status();assert.equal(state.maintenance,true);assert.equal(state.outstanding,1);await assert.rejects(f.instance.finishSchedulerRunning(held),/fenced/);
+   } else {
+    await f.instance.finishSchedulerRunning(held);release();await assert.rejects(pending);const state=await f.instance.status();assert.equal(state.maintenance,false);assert.equal(state.outstanding,0);
+   }
+  }finally{release?.();if(pending)await pending.catch(()=>{});f.storage.db.close();}
+ }
+});
+
+test('v9 setup does not certify a previously released legacy effect as drained',async()=>{
+ const f=controlFixture();let release;try{
+  await f.instance.bootstrap();await simulateVerifiedActivation(f);
+  const held=await f.instance.beginScheduler({id:'legacy-in-flight',kind:'scheduler-configure',capability:'cap:v1:'+'b'.repeat(64),expectedEpoch:2});
+  const delayed=new Promise(resolve=>{release=()=>resolve('late effect');});await f.instance.finishScheduler(held);await f.instance.pause();
+  const upgraded=await f.instance.enableSchedulerRunningFinish();assert.equal(upgraded.quiescenceVerified,false);assert.equal(upgraded.activationAuthorized,false);assert.equal((await f.instance.status()).quiescenceVerified,false);
+  await assert.rejects(f.instance.acquireRestore({id:'restore-one',expectedRevision:1,expectedDigest:'hmac-sha256:v2:'+'a'.repeat(64)}),/restore lease unavailable/);
+  await assert.rejects(f.instance.acquireMigration({id:'migration-one',capability:'cap:v1:'+'a'.repeat(64),contextDigest:'hmac-sha256:v2:'+'a'.repeat(64)}),/migration lease unavailable/);
+  release();assert.equal(await delayed,'late effect');
+ }finally{release?.();f.storage.db.close();}
+});

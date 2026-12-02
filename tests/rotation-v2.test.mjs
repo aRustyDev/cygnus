@@ -360,7 +360,7 @@ test('a changed admission response fails closed without finishing the unknown cl
   f.db.close();
 });
 
-test('uncertain admission begin and finish retain the same capability for reconciliation', async () => {
+test('uncertain admissions preserve their intent unless absence is independently fenced', async () => {
   for (const stage of ['begin-before', 'begin', 'finish']) {
     const f = await readyFixture(); let pending, first, lost = false, operations = 0, done = false, recoveryReady = false;
     f.env.V2_OPERATIONS.runningEpoch=async()=>({epoch:7});
@@ -386,14 +386,78 @@ test('uncertain admission begin and finish retain the same capability for reconc
     assert.equal(intent.phase, stage.startsWith('begin') ? 'beginning' : 'finishing');
     operations = f.db.prepare('SELECT COUNT(*) AS n FROM schedules WHERE path = ?').get(config.path).n;
     let init; f.scheduler = new RotationSchedulerV2({ storage: f.storage, id:{toString(){return 'c'.repeat(64);}}, blockConcurrencyWhile(fn) { init = fn(); } }, f.env); await init; recoveryReady = true;
-    await f.scheduler.reconcileAdmission();
-    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_scheduler_admission').get().n, 0);
+    if(stage==='begin-before') {
+      await f.scheduler.reconcileAdmission();
+      assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_scheduler_admission').get().n, 0);
+    } else {
+      await assert.rejects(f.scheduler.reconcileAdmission(), /independent quiescence/);
+      assert.equal(f.db.prepare('SELECT phase FROM v2_scheduler_admission').get().phase, intent.phase);
+    }
     assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM schedules WHERE path = ?').get(config.path).n, operations);
     assert.equal(operations, stage.startsWith('begin') ? 0 : 1);
     const events = JSON.stringify(f.db.prepare('SELECT * FROM v2_scheduler_outbox').all());
     assert.ok(!events.includes(first.capability));
     f.db.close();
   }
+});
+
+
+test('active and completed admissions never clear from a restored local phase', async () => {
+ for(const phase of ['beginning','active','finishing']) for(const status of ['active','completed','cancelled']) {
+  const f=await readyFixture(); const id='held',capability='cap:v1:'+'a'.repeat(64);
+  try {
+   f.storage.sql.exec('INSERT INTO v2_scheduler_admission VALUES (1,?,?,?,?,?)',id,'scheduler-configure',capability,1,phase);
+   let finishes=0;f.env.V2_OPERATIONS.reconcile=async()=>({state:status,epoch:1});f.env.V2_OPERATIONS.finish=async()=>{finishes++;};
+   if(status==='cancelled' && phase==='beginning') {await f.scheduler.reconcileAdmission();assert.equal(f.db.prepare('SELECT count(*) AS n FROM v2_scheduler_admission').get().n,0);}
+   else {await assert.rejects(f.scheduler.reconcileAdmission(),/independent quiescence/);assert.equal(f.db.prepare('SELECT phase FROM v2_scheduler_admission').get().phase,phase);}
+   assert.equal(finishes,0);
+  } finally {f.db.close();}
+ }
+});
+
+test('an older Scheduler binary can still release an active admission and must be externally fenced', async () => {
+ const source=(await load('./fixtures/rotation-v2-before-active-fence.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';", 'const WorkerEntrypoint = globalThis.V2TestBase;')
+  .replace("'../../rotation/src/index'",`'${baseUrl}'`).replace("'../../shared/scheduler-history-receipt'",`'${receiptUrl}'`)
+  .replace("'../../shared/scheduler-history-v2'",`'${codecUrl}'`).replace("'../../shared/scheduler-history-target'",`'${targetUrl}'`).replace("'../../shared/scheduler-index-proof'",`'${indexProofUrl}'`).replace("'../../shared/v2-replay-receipt'",`'${replayReceiptUrl}'`);
+ const {RotationSchedulerV2:Old}=await import(url(source));const f=await readyFixture();
+ try {
+  const id='legacy-active',capability='cap:v1:'+'a'.repeat(64);f.storage.sql.exec('INSERT INTO v2_scheduler_admission VALUES(1,?,?,?,?,?)',id,'scheduler-configure',capability,1,'active');
+  let finished=0;f.env.V2_OPERATIONS.reconcile=async()=>({state:'active',epoch:1});f.env.V2_OPERATIONS.finish=async()=>{finished++;};
+  let init;const old=new Old({storage:f.storage,id:{toString(){return 'c'.repeat(64);}},blockConcurrencyWhile(fn){init=fn();}},f.env);await init;
+  await old.reconcileAdmission();assert.equal(finished,1);assert.equal(f.db.prepare('SELECT count(*) AS n FROM v2_scheduler_admission').get().n,0);
+ } finally {f.db.close();}
+});
+
+test('late begin acknowledgement cannot continue after local intent changed', async () => {
+ const f=await readyFixture();let release,entered,request;
+ const started=new Promise(resolve=>entered=resolve),gate=new Promise(resolve=>release=resolve);
+ try {
+  f.env.V2_OPERATIONS.begin=async input=>{request=input;entered();await gate;return {...input,epoch:input.expectedEpoch};};
+  const running=f.scheduler.configure(config,'late-begin');await started;
+  f.storage.sql.exec('DELETE FROM v2_scheduler_admission WHERE singleton=1');
+  release();await assert.rejects(running,/beginning intent changed/);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM schedules WHERE path = ?').get(config.path).n,0);
+  assert.equal(f.calls.filter(call=>call[0]==='finish').length,0);assert.ok(request);
+ } finally {release?.();f.db.close();}
+});
+test('an admission finish acknowledgement cannot erase a changed local intent', async () => {
+ const f=await readyFixture();
+ try {
+  f.env.V2_OPERATIONS.finish=async()=>{f.storage.sql.exec("UPDATE v2_scheduler_admission SET phase='active' WHERE singleton=1");};
+  await assert.rejects(f.scheduler.configure(config,'finish-changed'),/admission differs/);
+  assert.equal(f.db.prepare('SELECT phase FROM v2_scheduler_admission').get().phase,'active');
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM schedules WHERE path=?').get(config.path).n,1);
+ } finally {f.db.close();}
+});
+
+test('a cancelled reply cannot clear a changed beginning intent', async () => {
+ const f=await readyFixture();
+ try {
+  f.storage.sql.exec("INSERT INTO v2_scheduler_admission VALUES(1,?,?,?,?,?)",'cancelled','scheduler-configure','cap:v1:'+'a'.repeat(64),1,'beginning');
+  f.env.V2_OPERATIONS.reconcile=async()=>{f.storage.sql.exec("UPDATE v2_scheduler_admission SET phase='active' WHERE singleton=1");return {state:'cancelled',epoch:1};};
+  await assert.rejects(f.scheduler.reconcileAdmission(),/beginning intent changed/);
+  assert.equal(f.db.prepare('SELECT phase FROM v2_scheduler_admission').get().phase,'active');
+ } finally {f.db.close();}
 });
 
 test('an interrupted history recorder remains fenced without a quiescence proof', async () => {

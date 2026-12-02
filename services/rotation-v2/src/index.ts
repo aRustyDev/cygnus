@@ -657,17 +657,27 @@ export class RotationSchedulerV2 extends RotationScheduler {
     }
     if (!admission || admission.id !== id || admission.kind !== kind || admission.capability !== capability ||
         !Number.isSafeInteger(admission.epoch) || admission.epoch !== expectedEpoch) throw new Error('conflict: v2 scheduler admission differs');
-    sql.exec("UPDATE v2_scheduler_admission SET epoch = ?, phase = 'active' WHERE singleton = 1 AND id = ? AND capability = ? AND phase = 'beginning'", admission.epoch, id, capability);
+    this.ctx.storage.transactionSync(() => {
+      const rows=sql.exec<{id:string;kind:string;capability:string;epoch:number|null;phase:string}>('SELECT id,kind,capability,epoch,phase FROM v2_scheduler_admission WHERE singleton=1').toArray();
+      if(rows.length!==1 || rows[0].id!==id || rows[0].kind!==kind || rows[0].capability!==capability || rows[0].epoch!==expectedEpoch || rows[0].phase!=='beginning') throw new Error('conflict: v2 scheduler beginning intent changed');
+      sql.exec("UPDATE v2_scheduler_admission SET epoch = ?, phase = 'active' WHERE singleton = 1", admission.epoch);
+    });
     return admission;
   }
 
   async #finishAdmission(admission: SchedulerAdmission): Promise<void> {
     const sql = this.ctx.storage.sql;
-    const rows = sql.exec<{ id: string; kind: string; capability: string; epoch: number; phase: string }>('SELECT id,kind,capability,epoch,phase FROM v2_scheduler_admission WHERE singleton = 1').toArray();
-    if (rows.length !== 1 || rows[0].id !== admission.id || rows[0].kind !== admission.kind || rows[0].capability !== admission.capability || rows[0].epoch !== admission.epoch || !['active','finishing'].includes(rows[0].phase)) throw new Error('conflict: v2 scheduler admission differs');
-    sql.exec("UPDATE v2_scheduler_admission SET phase = 'finishing' WHERE singleton = 1");
+    const exact = (phase: string) => {
+      const rows = sql.exec<{ id: string; kind: string; capability: string; epoch: number; phase: string }>('SELECT id,kind,capability,epoch,phase FROM v2_scheduler_admission WHERE singleton = 1').toArray();
+      if (rows.length !== 1 || rows[0].id !== admission.id || rows[0].kind !== admission.kind || rows[0].capability !== admission.capability || rows[0].epoch !== admission.epoch || rows[0].phase !== phase) throw new Error('conflict: v2 scheduler admission differs');
+    };
+    this.ctx.storage.transactionSync(() => {
+      const phase=sql.exec<{phase:string}>('SELECT phase FROM v2_scheduler_admission WHERE singleton=1').toArray()[0]?.phase;
+      if(phase!=='active' && phase!=='finishing') throw new Error('conflict: v2 scheduler admission differs');
+      exact(phase);sql.exec("UPDATE v2_scheduler_admission SET phase = 'finishing' WHERE singleton = 1");
+    });
     await (this.env as V2Env).V2_OPERATIONS.finish(admission);
-    sql.exec('DELETE FROM v2_scheduler_admission WHERE singleton = 1 AND id = ? AND capability = ?', admission.id, admission.capability);
+    this.ctx.storage.transactionSync(() => { exact('finishing');sql.exec('DELETE FROM v2_scheduler_admission WHERE singleton = 1'); });
   }
 
   // Called only after a failed invocation. No operation is replayed. A history
@@ -689,31 +699,39 @@ export class RotationSchedulerV2 extends RotationScheduler {
       const row = rows[0];
       if (!/^cap:v1:[0-9a-f]{64}$/.test(row.capability) || typeof row.id !== 'string' || typeof row.kind !== 'string' || !['beginning','active','finishing'].includes(row.phase)) throw new Error('conflict: v2 scheduler admission invalid');
       const identity = { id: row.id, kind: row.kind, capability: row.capability };
+      const clearBeginning=()=>this.ctx.storage.transactionSync(()=>{
+        const actual=sql.exec<{id:string;kind:string;capability:string;epoch:number|null;phase:string}>('SELECT id,kind,capability,epoch,phase FROM v2_scheduler_admission WHERE singleton=1').toArray();
+        if(actual.length!==1 || JSON.stringify(actual[0])!==JSON.stringify(row) || row.phase!=='beginning') throw new Error('conflict: v2 scheduler beginning intent changed');
+        sql.exec('DELETE FROM v2_scheduler_admission WHERE singleton=1');
+      });
       const status = await operations.reconcile({ ...identity, ...(restore ?? {}) });
       if (!status || !['absent','active','completed','cancelled'].includes(status.state)) throw new Error('conflict: v2 scheduler admission status invalid');
       if (status.state === 'absent') {
         if (row.phase !== 'beginning') throw new Error('conflict: v2 scheduler admission disappeared');
         if(Number.isSafeInteger(row.epoch) && row.epoch! > 0) {
-          try {const proof=await operations.fencedAbsent({...identity,expectedEpoch:row.epoch!});if(proof.state!=='fenced_absent'||proof.epoch<=row.epoch!) throw new Error('invalid epoch proof');sql.exec('DELETE FROM v2_scheduler_admission WHERE singleton = 1 AND id = ? AND capability = ?',row.id,row.capability);return;} catch { /* a running or unresolved epoch cannot prove absence */ }
+          let fenced=false;
+          try {const proof=await operations.fencedAbsent({...identity,expectedEpoch:row.epoch!});fenced=proof.state==='fenced_absent' && proof.epoch>row.epoch!;} catch { /* a running or unresolved epoch cannot prove absence */ }
+          if(fenced){clearBeginning();return;}
         }
         // A lookup of absence does not fence a delayed begin. Cancellation is
         // is safe only when Operations commits an immutable tombstone.
         const cancelled = restore ? await operations.cancelUnderRestore({ ...identity, ...restore }) : await operations.cancel(identity);
         if (!cancelled || cancelled.state !== 'cancelled' || !Number.isSafeInteger(cancelled.epoch) || cancelled.epoch < 1) throw new Error('conflict: v2 scheduler cancellation invalid');
-        sql.exec('DELETE FROM v2_scheduler_admission WHERE singleton = 1 AND id = ? AND capability = ?', row.id, row.capability);
+        clearBeginning();
         return;
       }
       if (!Number.isSafeInteger(status.epoch) || status.epoch < 1 || (row.epoch !== null && row.epoch !== status.epoch)) throw new Error('conflict: v2 scheduler admission epoch differs');
-      if (status.state === 'completed' || status.state === 'cancelled') {
-        sql.exec('DELETE FROM v2_scheduler_admission WHERE singleton = 1 AND id = ? AND capability = ?', row.id, row.capability);
+      // An authenticated cancellation can clear only an exact beginning
+      // intent: its tombstone prevented an admission from being created.
+      // A local active or finishing phase contradicts that observation.
+      if (status.state === 'cancelled' && row.phase === 'beginning') {
+        clearBeginning();
         return;
       }
-      if (row.phase === 'active' && row.kind === 'scheduler-v2-history-drain') throw new Error('conflict: v2 history drain requires independent quiescence');
-      if (row.phase === 'active' && row.kind === 'scheduler-v2-audit-drain') throw new Error('conflict: v2 audit delivery requires independent quiescence');
-      // No mutation or provider call is replayed. Persist the epoch recovered
-      // from Operations before retrying the idempotent completion.
-      sql.exec("UPDATE v2_scheduler_admission SET epoch = ?, phase = 'finishing' WHERE singleton = 1", status.epoch);
-      await this.#finishAdmission({ ...identity, epoch: status.epoch });
+      // Neither a restorable local phase nor a remote active/completed row
+      // proves that an older invocation or its downstream effects stopped.
+      // Keep the intent fenced until independent terminal evidence exists.
+      throw new Error('conflict: v2 scheduler admission requires independent quiescence');
   }
 
   // Every live mutation must observe the independent high-water under the
@@ -1067,9 +1085,14 @@ export class RotationSchedulerV2 extends RotationScheduler {
     return {state:'ambiguous',dispatchRecorded:true,revision:intent.revision,commitment:intent.commitment,recoveryAuthorized:false};
   }
 
+  #independentHistoryReleaseAvailable(): boolean { return false; }
+
   /** Maintenance-only exact recovery. The authority must positively verify an
    * already-existing exact immutable event; this never reissues an R2 write. */
   async reconcileHistoryDispatch(): Promise<void> {
+    // A valid event receipt does not prove a previously dispatched writer has
+    // stopped. Keep this maintenance release closed pending independent proof.
+    if (!this.#independentHistoryReleaseAvailable()) throw new Error('conflict: v2 history release requires independent quiescence');
     if (this.#admissionInFlight) throw new Error('conflict: v2 scheduler admission in flight');
     this.#admissionInFlight = true;
     try {

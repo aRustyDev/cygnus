@@ -29,7 +29,7 @@ export default defineConfig({ worker: {
     ISSUER_RESERVATION_PROOF: bindings.worker({ worker: 'cygnus-v2-vault-fence-unconfigured', exportName: 'IssuerReservationProof' }),
     V2_ISSUER_PROOF: bindings.worker({ worker: 'cygnus-v2-control-unconfigured', exportName: 'V2IssuerProof' }),
     SUCCESSOR_HISTORY: bindings.worker({worker:'cygnus-v2-successor-history-unconfigured',exportName:'SuccessorHistoryProof'}),
-    V2_OPERATIONS: bindings.worker({ worker: 'cygnus-v2-control', exportName: 'V2SchedulerAdmissions' }),
+    V2_OPERATIONS: bindings.worker({ worker: 'cygnus-v2-control', exportName: 'V2SchedulerRunningAdmissions' }),
     OPERATIONS: bindings.worker({ worker: 'cygnus-v2-operations-unconfigured' }),
     RECOVERY_OPERATIONS: bindings.worker({ worker: 'cygnus-v2-operations-unconfigured', exportName: 'OperationsRecovery' }),
     RESTORE_CONTROL: bindings.worker({ worker: 'cygnus-v2-restore-unconfigured', exportName: 'SchedulerRestoreControl' }),

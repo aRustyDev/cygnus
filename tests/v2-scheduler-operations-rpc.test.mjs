@@ -15,14 +15,21 @@ test('real Scheduler calls scoped Operations over Workers RPC', async () => {
     .replace("'../../shared/scheduler-history-v2'", "'../../shared/scheduler-history-v2.js'").replace("\'../../shared/v2-replay-receipt\'","\'../../shared/v2-replay-receipt.js\'")
     .replace("'../../shared/scheduler-history-target'", "'../../shared/scheduler-history-target.js'")
     .replace("'../../shared/scheduler-index-proof'", "'../../shared/scheduler-index-proof.js'");
-  scheduler = scheduler.replace("export default { fetch() { return new Response('Not Found', { status: 404 }); } };", `export default {async fetch(req,env) { try { const body=await req.json(); const stub=env.SCHEDULER_V2.getByName('scheduler'); const result=body.action==='reconcile' ? await stub.reconcileAdmission(body.restore) : body.action==='read' ? await stub.getSchedule(body.path) : await stub.configure(body, 'rpc-configure'); return Response.json({result:result??null}); } catch(e) { return Response.json({error:String(e)},{status:409}); } } };`);
+  scheduler = scheduler.replace("export default { fetch() { return new Response('Not Found', { status: 404 }); } };", `export default {async fetch(req,env) { try { const body=await req.json(); const stub=env.SCHEDULER_V2.getByName('scheduler'); const result=body.action==='reconcile' ? await stub.reconcileAdmission(body.restore) : body.action==='read' ? await stub.getSchedule(body.path) : await stub.configure(body.action==='configure'?body.config:body, 'rpc-configure'); return Response.json({result:result??null}); } catch(e) { return Response.json({error:String(e)},{status:409}); } } };`);
   const target = (await load('../services/shared/scheduler-history-target.ts')).replace("'./scheduler-history-v2'", "'./scheduler-history-v2.js'").replace("'./scheduler-history-receipt'", "'./scheduler-history-receipt.js'");
   const historyKey = Buffer.alloc(32, 11).toString('base64'), admissionKey = Buffer.alloc(32, 12).toString('base64');
   const targetNamespace = 'sha256:' + 'b'.repeat(64);
   const fakeHistory = `import {WorkerEntrypoint} from 'cloudflare:workers'; export class History extends WorkerEntrypoint { current(){return {revision:12,digest:'hmac-sha256:v2:'+ 'e'.repeat(64),anchorId:'anchor-one',restoreAuthorized:false};}} export default {fetch(){return new Response('test')}};`;
+  // A separate service models a previously forwarded operation that can
+  // finish after the Scheduler's local state has been reconstructed.
+  const effect = `import {WorkerEntrypoint} from 'cloudflare:workers';let released=false,started=false,done=false;export class Effect extends WorkerEntrypoint{async hold(){started=true;for(let n=0;!released&&n<100;n++)await new Promise(r=>setTimeout(r,25));if(!released)throw Error('timed out');done=true;return {done};}status(){return {started,done};}release(){if(!started)throw Error('not started');released=true;return {released:true};}}export default {fetch(){return new Response(null,{status:404})}};`;
+  // The shim only delays the reply after the real control has committed begin.
+  const shim = `import {WorkerEntrypoint} from 'cloudflare:workers';let armed=false,started=false,released=false;export class Shim extends WorkerEntrypoint{arm(){armed=true;started=false;released=false;}status(){return {started};}release(){released=true;}async begin(x){const v=await this.env.REAL.begin(x);if(armed){armed=false;started=true;for(let n=0;!released&&n<100;n++)await new Promise(r=>setTimeout(r,25));if(!released)throw Error('timed out');}return v;}runningEpoch(){return this.env.REAL.runningEpoch();}fencedAbsent(x){return this.env.REAL.fencedAbsent(x);}lookup(x){return this.env.REAL.lookup(x);}reconcile(x){return this.env.REAL.reconcile(x);}cancel(x){return this.env.REAL.cancel(x);}cancelUnderRestore(x){return this.env.REAL.cancelUnderRestore(x);}finish(x){return this.env.REAL.finish(x);}assertEpoch(x){return this.env.REAL.assertEpoch(x);}}export default {fetch(){return new Response(null,{status:404})}};`;
   const client = `export default {async fetch(req,env){const {binding,method,input}=await req.json(); try{return Response.json({value:(await env[binding][method](input))??null});}catch(e){return Response.json({error:String(e)},{status:409});}}}`;
   const mf = new Miniflare(convertV4MiniflareOptions({ unsafeInspectDurableObjects:true, workers:[
     {name:'history',modules:true,script:fakeHistory,compatibilityDate:'2026-11-30'},
+    {name:'effect',modules:true,script:effect,compatibilityDate:'2026-11-30'},
+    {name:'shim',modules:true,script:shim,compatibilityDate:'2026-11-30',serviceBindings:{REAL:{name:'control',entrypoint:'V2SchedulerAdmissions'}}},
     {name:'control',compatibilityDate:'2026-11-30',modules:[{type:'ESModule',path:'services/v2-control/src/index.js',contents:main},{type:'ESModule',path:'services/shared/v2-operations-control.js',contents:await load('../services/shared/v2-operations-control.ts')}], durableObjects:{CONTROL:{className:'ControlState',useSQLite:true}},r2Buckets:{CONTROL_ARCHIVE:'archive'},bindings:{CONTROL_ID:'control-one',TARGET_NAMESPACE:targetNamespace,HISTORY_KEY:historyKey,ADMISSION_KEY:admissionKey},serviceBindings:{HISTORY:{name:'history',entrypoint:'History'}}},
     {name:'scheduler', compatibilityDate:'2026-11-30', modules:[
       {type:'ESModule',path:'services/rotation-v2/src/index.js',contents:scheduler},{type:'ESModule',path:'services/shared/scheduler-index-proof.js',contents:await load('../services/shared/scheduler-index-proof.ts')},
@@ -31,8 +38,8 @@ test('real Scheduler calls scoped Operations over Workers RPC', async () => {
       {type:'ESModule',path:'services/shared/scheduler-history-receipt.js',contents:await load('../services/shared/scheduler-history-receipt.ts')},
       {type:'ESModule',path:'services/shared/scheduler-history-target.js',contents:target},
     ], durableObjects:{ SCHEDULER_V2:{className:'RotationSchedulerV2',useSQLite:true} },
-      serviceBindings:{ V2_OPERATIONS:{name:'control',entrypoint:'V2SchedulerAdmissions'}, DELTA_AUTHORITY:{name:'history',entrypoint:'History'} }},
-    {name:'client',modules:true,script:client,compatibilityDate:'2026-11-30',serviceBindings:{ADMIN:{name:'control',entrypoint:'V2OperationsBootstrap'},ADMISSIONS:{name:'control',entrypoint:'V2SchedulerAdmissions'},ISSUER:{name:'control',entrypoint:'V2IssuerAdmissions'},PROOF:{name:'control',entrypoint:'V2SchedulerProof'},RESTORE:{name:'control',entrypoint:'V2OperationsRestore'}}}
+      serviceBindings:{ V2_OPERATIONS:{name:'shim',entrypoint:'Shim'}, DELTA_AUTHORITY:{name:'history',entrypoint:'History'} }},
+    {name:'client',modules:true,script:client,compatibilityDate:'2026-11-30',serviceBindings:{EFFECT:{name:'effect',entrypoint:'Effect'},SHIM:{name:'shim',entrypoint:'Shim'},ADMIN:{name:'control',entrypoint:'V2OperationsBootstrap'},ADMISSIONS:{name:'control',entrypoint:'V2SchedulerAdmissions'},ISSUER:{name:'control',entrypoint:'V2IssuerAdmissions'},PROOF:{name:'control',entrypoint:'V2SchedulerProof'},RESTORE:{name:'control',entrypoint:'V2OperationsRestore'}}}
   ]}));
   const call = async (binding,method,input) => {const worker=await mf.getWorker('client'); const res=await worker.fetch('http://localhost/',{method:'POST',body:JSON.stringify({binding,method,input:method==='begin' && ['ADMISSIONS','ISSUER','VAULT','IA','VA'].includes(binding) ? {...input,expectedEpoch:input?.expectedEpoch??2} : input})}); return {status:res.status,body:await res.json()};};
   try {
@@ -78,15 +85,31 @@ test('real Scheduler calls scoped Operations over Workers RPC', async () => {
     const control = JSON.parse([...(await storage.exec('SELECT state FROM v2_control WHERE id=1'))][0].state);
     assert.equal(control.outstanding,0);
     assert.equal(control.totalAdmissions,4);
+    // Real control commits begin while its reply is held. Simulate a restore
+    // that removes the Scheduler's local intent before that reply arrives.
+    assert.equal((await call('SHIM','arm',{})).status,200);
+    const pendingMutation=worker.fetch('http://localhost/',{method:'POST',body:JSON.stringify({action:'configure',config})});
+    let shimState;for(let tries=0;tries<100;tries++){shimState=await call('SHIM','status',{});if(shimState.body.value.started)break;}
+    assert.equal(shimState.body.value.started,true);
+    const pendingRow=(await schedulerStorage.exec('SELECT id,kind,capability,epoch,phase FROM v2_scheduler_admission'))[0];assert.equal(pendingRow.phase,'beginning');
+    await schedulerStorage.exec('DELETE FROM v2_scheduler_admission WHERE singleton=1');
+    assert.equal((await call('SHIM','release',{})).status,200);
+    const lateResponse=await pendingMutation;assert.equal(lateResponse.status,409);assert.match((await lateResponse.json()).error,/beginning intent changed/);
+    assert.equal((await schedulerStorage.exec('SELECT count(*) AS n FROM schedules'))[0].n,0);
+    assert.equal((await call('RESTORE','status',{})).body.value.outstanding,1);
+    // Test-only resolution: no downstream mutation was dispatched in this fixture.
+    assert.equal((await call('ADMISSIONS','finish',{id:pendingRow.id,kind:pendingRow.kind,capability:pendingRow.capability,epoch:pendingRow.epoch})).status,200);
     // A restored local beginning intent can point at an already-completed
-    // independent admission; authenticated lookup clears it without a begin.
+    // admission, but completion alone cannot prove an old invocation stopped.
     const completed = {id:'restored-completed',kind:'scheduler-configure',capability:'cap:v1:'+'c'.repeat(64)};
     const acquired = await call('ADMISSIONS','begin',completed); assert.equal(acquired.status,200);
     assert.equal((await call('ADMISSIONS','finish',acquired.body.value)).status,200);
     await schedulerStorage.exec("INSERT INTO v2_scheduler_admission VALUES (1,?,?,?,NULL,'beginning')",completed.id,completed.kind,completed.capability);
     let reconciled = await worker.fetch('http://localhost/',{method:'POST',body:JSON.stringify({action:'reconcile'})});
-    assert.equal(reconciled.status,200,JSON.stringify(await reconciled.json()));
-    assert.equal((await schedulerStorage.exec('SELECT * FROM v2_scheduler_admission')).length,0);
+    assert.equal(reconciled.status,409);assert.match((await reconciled.json()).error,/independent quiescence/);
+    assert.equal((await schedulerStorage.exec('SELECT * FROM v2_scheduler_admission')).length,1);
+    // Test-only cleanup of the completed fixture; no runtime release is offered.
+    await schedulerStorage.exec('DELETE FROM v2_scheduler_admission WHERE singleton=1');
     // Absence alone is never treated as a completion: cancellation creates
     // an immutable tombstone before the local beginning intent is removed.
     const absent = {id:'restored-absent',kind:'scheduler-configure',capability:'cap:v1:'+'d'.repeat(64)};
@@ -95,6 +118,30 @@ test('real Scheduler calls scoped Operations over Workers RPC', async () => {
     assert.equal(reconciled.status,200,JSON.stringify(await reconciled.json()));
     assert.equal((await call('ADMISSIONS','lookup',absent)).body.value.state,'cancelled');
     assert.equal((await call('ADMISSIONS','begin',absent)).status,409);
+    // Restore a local beginning marker after a real begin has already
+    // committed. A separate forwarded effect is held until after recovery and
+    // pause attempts; no status observation proves it has stopped.
+    const live={id:'held-ordinary',kind:'scheduler-configure',capability:'cap:v1:'+'8'.repeat(64)};
+    const held=await call('ADMISSIONS','begin',live);assert.equal(held.status,200,JSON.stringify(held.body));
+    await schedulerStorage.exec("INSERT INTO v2_scheduler_admission VALUES (1,?,?,?,?,'beginning')",live.id,live.kind,live.capability,held.body.value.epoch);
+    const delayed=call('EFFECT','hold',{});let effectState;
+    for(let tries=0;tries<100;tries++){effectState=await call('EFFECT','status',{});if(effectState.body.value.started)break;}
+    assert.equal(effectState.body.value.started,true);assert.equal(effectState.body.value.done,false);
+    // Local row insertion models a restored phase; no platform PITR occurs.
+    for(const phase of ['beginning','active','finishing']){
+      await schedulerStorage.exec('UPDATE v2_scheduler_admission SET phase=? WHERE singleton=1',phase);
+      const denied=await worker.fetch('http://localhost/',{method:'POST',body:JSON.stringify({action:'reconcile'})});assert.equal(denied.status,409);assert.match((await denied.json()).error,/independent quiescence/);
+      assert.equal((await call('RESTORE','status',{})).body.value.outstanding,1);
+    }
+    assert.equal((await call('RESTORE','pause',{})).status,200);
+    assert.equal((await call('RESTORE','acquireRestore',{id:'blocked',expectedRevision:12,expectedDigest:'hmac-sha256:v2:'+'e'.repeat(64)})).status,409);
+    assert.equal((await call('EFFECT','release',{})).status,200);const effectFinished=await delayed;assert.equal(effectFinished.status,200,JSON.stringify(effectFinished.body));assert.equal(effectFinished.body.value.done,true);
+    // Test-only cleanup after the synthetic downstream operation is known to
+    // finish. Production has no such unauthenticated completion shortcut.
+    assert.equal((await call('ADMISSIONS','finish',held.body.value)).status,200);
+    const after=await worker.fetch('http://localhost/',{method:'POST',body:JSON.stringify({action:'reconcile'})});assert.equal(after.status,409);assert.match((await after.json()).error,/independent quiescence/);
+    assert.equal((await schedulerStorage.exec('SELECT phase FROM v2_scheduler_admission'))[0].phase,'finishing');
+    await schedulerStorage.exec('DELETE FROM v2_scheduler_admission WHERE singleton=1');
     assert.equal((await call('RESTORE','pause',{})).status,200);
     const lease = await call('RESTORE','acquireRestore',{id:'restore-one',expectedRevision:12,expectedDigest:'hmac-sha256:v2:'+'e'.repeat(64)});
     assert.equal(lease.status,200,JSON.stringify(lease.body));

@@ -4,6 +4,7 @@ import type { SignedMigrationBundle } from '../../ledger-v2/src/migration-signer
 type LegacyInput={lease:{id:string;epoch:number;capability:string};bundle:SignedMigrationBundle;retirementId:string;offset:number};
 
 interface Env {
+  RUNNING_FINISH_UPGRADE_ENABLED:string;
   CONTROL: DurableObjectNamespace<ControlState>; CONTROL_ARCHIVE: R2Bucket; CONTROL_ID: string; TARGET_NAMESPACE: string; HISTORY_KEY: string; ADMISSION_KEY: string; ADMISSION_INDEX_KEY:string; ADMISSION_COMPACTION_ENABLED:string;
   QUARANTINE_IMPORT_ENABLED:string; QUARANTINE_SOURCE_NAMESPACE:string; QUARANTINE_SEED_ENABLED:string; QUARANTINE_SEED_RETIREMENT_ID:string; QUARANTINE_WITNESS:{read(input:{retirementId:string}):Promise<{retained:true;provisional:true;sourceNamespace:string;retirementId:string;commitment:string;unresolvedAdmissions:Array<{id:string;epoch:number;kind:string}>;quiescenceVerified:false;externalWriterFenceVerified:false;credentialFenceVerified:false;currentSourceVerified:false;restoreAuthorized:false;importAuthorized:false;activationAuthorized:false}>};
   HISTORY: { current(): Promise<{ revision:number;digest:string;anchorId:string;restoreAuthorized:false } | {format:'cygnus.v2-control.quarantine-seed.v1';digest:string;anchorId:string;identity:{sourceNamespace:string;targetNamespace:string;retirementId:string;commitment:string;count:number;inventory:string};activationAuthorized:false}> };
@@ -29,7 +30,12 @@ export class ControlState extends DurableObject<Env> {
   fencedAbsentVault(input:{id:string;kind:string;capability:string;expectedEpoch:number}) { return this.#control.fencedAbsentVault(input); }
   fencedAbsentIssuer(input:{id:string;kind:string;capability:string;expectedEpoch:number}) { return this.#control.fencedAbsentIssuer(input); }
   beginScheduler(input: { id: string; kind: string; capability: string; expectedEpoch:number }) { return this.#control.beginScheduler(input); }
+  runningSchedulerEpoch() { return this.#control.runningSchedulerEpoch(); }
+  beginSchedulerRunning(input: {id:string;kind:string;capability:string;expectedEpoch:number}) { return this.#control.beginSchedulerRunning(input); }
+  assertSchedulerRunning(input: SchedulerAdmission) { return this.#control.assertSchedulerRunning(input); }
   finishScheduler(input: SchedulerAdmission) { return this.#control.finishScheduler(input); }
+  finishSchedulerRunning(input: SchedulerAdmission) { return this.#control.finishSchedulerRunning(input); }
+  enableSchedulerRunningFinish() { return this.#control.enableSchedulerRunningFinish(); }
   assertScheduler(input: SchedulerAdmission) { return this.#control.assertScheduler(input); }
   assertHistory(input: SchedulerAdmission) { return this.#control.assertHistory(input); }
   assertAuditRead(input: SchedulerAdmission) { return this.#control.assertAuditRead(input); }
@@ -117,6 +123,19 @@ export class V2SchedulerAdmissions extends WorkerEntrypoint<Env> {
   cancelUnderRestore(input: {id:string;kind:string;capability:string;restoreId:string;restoreEpoch:number}) { return this.#state().cancelSchedulerUnderRestore(input); }
   finish(input: SchedulerAdmission) { return this.#state().finishScheduler(input); }
   assertEpoch(input: SchedulerAdmission) { return this.#state().assertScheduler(input); }
+}
+/** Versioned Scheduler capability; no paused or legacy completion method. */
+export class V2SchedulerRunningAdmissions extends WorkerEntrypoint<Env> {
+  #state() { return this.env.CONTROL.getByName('control'); }
+  runningEpoch() { return this.#state().runningSchedulerEpoch(); }
+  begin(input:{id:string;kind:string;capability:string;expectedEpoch:number}) { return this.#state().beginSchedulerRunning(input); }
+  finish(input:SchedulerAdmission) { return this.#state().finishSchedulerRunning(input); }
+  assertEpoch(input:SchedulerAdmission) { return this.#state().assertSchedulerRunning(input); }
+  // No legacy recovery or cancellation shortcut is exposed here.
+}
+/** Private setup only. Its result does not authorize activation or prove drain. */
+export class V2SchedulerFinishUpgrade extends WorkerEntrypoint<Env> {
+  enable() { if(this.env.RUNNING_FINISH_UPGRADE_ENABLED!=='true') throw new Error('running finish upgrade disabled');return this.env.CONTROL.getByName('control').enableSchedulerRunningFinish(); }
 }
 /** Narrow Scheduler admission checks for history and audit observations. */
 export class V2SchedulerProof extends WorkerEntrypoint<Env> {
