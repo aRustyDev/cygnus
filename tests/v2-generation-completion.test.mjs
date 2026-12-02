@@ -97,3 +97,24 @@ test('retirement observation remains positive after a distinct successor starts'
  await f.make().activate({target:next,evidence,pauseEvidence:evidence,quarantinedOperationIds:[],quarantinedPaths:[]});assert.deepEqual(await f.make().observeVaultRetirement(request),old);
  await assert.rejects(f.make().observeVaultRetirement({...request,generation:2,vaultObjectId:next.vaultObjectId,targetNamespace:next.targetNamespace}),/unavailable/);
 });
+
+// Simulate the documented S3 bucket-lock error; this does not exercise a live
+// locked bucket or establish the Workers binding's exact error representation.
+// https://developers.cloudflare.com/r2/api/s3/conditional-operations/
+test('locked existing journal slot fences a delayed claim even when R2 throws instead of returning a failed condition',async()=>{
+ const f=await fixture({v3:true}),p=await proof(f),put=f.a.put;let release,entered,conflicts=0;const hold=new Promise(r=>release=r),ready=new Promise(r=>entered=r);
+ f.a.put=async(k,v,o)=>{if(v.includes('"kind":"claim"')){entered();await hold;}if(f.a.objects.has(k)){conflicts++;throw Error('ObjectLockedByBucketPolicy');}return put(k,v,o);};
+ const pending=f.make().claim(p);try{await ready;await f.make().sealGuarded({...f.control,vaultStop:await signedVaultStop(f)});release();await assert.rejects(pending,/unavailable/);assert.equal(conflicts,1);await assert.rejects(f.make().claim(p),/unavailable/);const status=await f.make().status();assert.equal(status.sealed,true);assert.equal(status.claims,0);}finally{release();await pending.catch(()=>{});}
+});
+
+test('locked completion race rejects the loser and reconciles only the exact observation',async()=>{
+ const f=await fixture({v3:true}),p=await proof(f),put=f.a.put;await f.make().claim(p);const observation=await observed(f,p);
+ let release,entered,heldOnce=false,conflicts=0;const hold=new Promise(r=>release=r),ready=new Promise(r=>entered=r);
+ f.a.put=async(k,v,o)=>{if(v.includes('"kind":"complete"')&&!heldOnce){heldOnce=true;entered();await hold;}if(f.a.objects.has(k)){conflicts++;throw Error('ObjectLockedByBucketPolicy');}return put(k,v,o);};
+ const delayed=f.make().complete(observation);try{
+  await ready;const winner=await f.make().complete(observation);release();await assert.rejects(delayed,/unavailable/);assert.equal(conflicts,1);
+  await assert.rejects(f.make().complete(await observed(f,p,'different-item')),/unavailable/);
+  const completed=await f.make().complete(observation);assert.equal(completed.publicationAuthorized,false);assert.equal(completed.itemId,'item-id');assert.equal(completed.head,winner.head);
+  await assert.rejects(f.make().claim(p),/unavailable/);
+ }finally{release();await delayed.catch(()=>{});}
+});
