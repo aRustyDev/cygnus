@@ -87,7 +87,8 @@ const ledgerAuthoritySource=(await loadText('../services/ledger-v2/src/history-a
 const {V2LedgerAuthority}=await import(url(compile(ledgerAuthoritySource)));
 const vaultAuthoritySource=(await loadText('../services/shared/v2-vault-authority.ts')).replace("'./v2-migration-target'",`'${targetUrl}'`);
 const {V2VaultAuthority}=await import(url(compile(vaultAuthoritySource)));
-const kvV2Source=(await loadText('../services/kv-v2/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.MigrationDOBase;').replace("'../../kv/src/index'",`'${url(kvJs)}'`).replace("'../../shared/integrity'",`'${integrityUrl}'`).replace("'../../shared/v2-migration-target'",`'${targetUrl}'`).replace("'../../shared/migration-inventory-schema'",`'${schemaUrl}'`).replace("'../../ledger-v2/src/reconcile-source'",`'${reconcileUrl}'`).replace("'../../shared/v2-migration-observation'",`'${observationUrl}'`);
+const retiredCaptureUrl=url(compile(await loadText('../services/shared/v2-retired-vault-capture.ts')));
+const kvV2Source=(await loadText('../services/kv-v2/src/index.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.MigrationDOBase;').replace("'../../kv/src/index'",`'${url(kvJs)}'`).replace("'../../shared/v2-retired-vault-capture'",`'${retiredCaptureUrl}'`).replace("'../../shared/integrity'",`'${integrityUrl}'`).replace("'../../shared/v2-migration-target'",`'${targetUrl}'`).replace("'../../shared/migration-inventory-schema'",`'${schemaUrl}'`).replace("'../../ledger-v2/src/reconcile-source'",`'${reconcileUrl}'`).replace("'../../shared/v2-migration-observation'",`'${observationUrl}'`);
 const {VaultV2}=await import(url(compile(kvV2Source)));
 const targetPrivateKeys=await Promise.all(targetPairs.map(async pair=>Buffer.from(await crypto.subtle.exportKey('pkcs8',pair.privateKey)).toString('base64')));
 

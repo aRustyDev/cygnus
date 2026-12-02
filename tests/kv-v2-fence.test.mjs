@@ -1489,3 +1489,75 @@ test('counterexample: thaw after remote finish lets exact prior Vault commit',as
  f.db.exec('DROP TABLE v2_vault_local_stop');release();await assert.rejects(pending);
  assert.equal(f.db.prepare("SELECT current_version FROM paths WHERE path='legacy'").get().current_version,1);assert.equal((await control.status()).outstanding,0);
 });
+
+async function retiredCaptureFixture(){
+ const f=await retiredStartupFixture(),objects=new Map(),archive={async get(k){const v=objects.get(k);return v===undefined?null:{size:Buffer.byteLength(v),text:async()=>v}},async put(k,v){if(objects.has(k))return null;objects.set(k,v);return {} }};
+ Object.assign(f.env,{V2_RETIRED_CAPTURE_ENABLED:'true',V2_RETIRED_CAPTURE_ID:'capture-one',V2_RETIRED_CAPTURE_TARGET_CLAIM:'e'.repeat(64),V2_RETIRED_CAPTURE_COMMIT_KEY:Buffer.alloc(32,51).toString('base64'),V2_RETIRED_CAPTURE_ENCRYPTION_KEY:Buffer.alloc(32,52).toString('base64'),V2_RETIRED_CAPTURE_ARCHIVE:archive});
+ const mod=await import(toUrl(await readFile(new URL('../services/shared/v2-retired-vault-capture.ts',import.meta.url),'utf8')));
+ const scope=async()=>{const o=await f.authority.observeVaultRetirement({authorityId:f.authorityId,sourceRoot:f.root,generation:1,vaultObjectId:'c'.repeat(64),controlId:'control-one',targetNamespace:'sha256:'+'b'.repeat(64)});return {sourceNamespace:f.env.V2_VAULT_NAMESPACE,sourceObjectId:'c'.repeat(64),authorityId:f.authorityId,sourceRoot:f.root,generation:1,sealHead:o.sealHead,sealSequence:o.sealSequence,targetClaim:'e'.repeat(64),captureId:'capture-one'};};
+ return {...f,captureObjects:objects,captureArchive:archive,decode:mod.decodeRetiredVaultInventory,scope};
+}
+
+test('retired capture retains full encrypted metadata and quarantines unknown admission without exporting capability',async()=>{
+ const f=await retiredCaptureFixture();try{
+  await f.vault.bootstrapEmpty();await f.vault.fixtureReserve({path:'literal/%雪',operationId:'pending-op',kind:'write',digest:'hmac-sha256:v2:'+'a'.repeat(64)});
+  const cap='cap:v1:'+'9'.repeat(64);f.db.prepare("INSERT INTO v2_vault_admission VALUES(1,'unresolved','vault-v2-mutation',?,2,'active')").run(cap);
+  await f.sealNow();f.resetStop();await assert.rejects(f.restart(),/retired Vault remains quarantined/);
+  const result=await f.decode(await f.scope(),f.captureArchive,{commit:f.env.V2_RETIRED_CAPTURE_COMMIT_KEY,encryption:f.env.V2_RETIRED_CAPTURE_ENCRYPTION_KEY});
+  assert.equal(result.provisional,true);assert.equal(result.sourceCurrentVerified,false);assert.equal(result.importAuthorized,false);assert.equal(result.activationAuthorized,false);
+  assert.deepEqual(result.inventory.quarantine,{knownPaths:['literal/%雪'],unknownLocal:true,vaultWide:true,operationsInventoryVerified:false});
+  const tables=new Map(result.inventory.tables),admission=tables.get('v2_vault_admission');assert.equal(admission.length,1);assert.match(admission[0].capability,/^hmac-sha256:v2:[0-9a-f]{64}$/);assert.notEqual(admission[0].capability,cap);
+  assert.equal(tables.size,22);assert.ok(!JSON.stringify([...f.captureObjects.values()]).includes(cap));assert.ok(!JSON.stringify([...f.captureObjects.values()]).includes('literal/%雪'));
+ }finally{f.db.close()}
+});
+
+test('retired capture exact retry reconciles lost payload response without repeating dispatch',async()=>{
+ const f=await retiredCaptureFixture();try{
+  await f.vault.bootstrapEmpty();await f.sealNow();f.resetStop();let payloadPuts=0,lost=true;const put=f.captureArchive.put;
+  f.captureArchive.put=async(k,v,o)=>{if(k.endsWith('/payload.json')){payloadPuts++;const x=await put(k,v,o);if(lost){lost=false;throw Error('lost payload acknowledgement');}return x;}return put(k,v,o);};
+  await assert.rejects(f.restart(),/retired Vault capture unavailable/);await assert.rejects(f.restart(),/retired Vault remains quarantined/);assert.equal(payloadPuts,1);
+  const result=await f.decode(await f.scope(),f.captureArchive,{commit:f.env.V2_RETIRED_CAPTURE_COMMIT_KEY,encryption:f.env.V2_RETIRED_CAPTURE_ENCRYPTION_KEY});assert.equal(result.provisional,true);
+ }finally{f.db.close()}
+});
+
+test('retired capture never retries a missing ambiguous payload after dispatch',async()=>{
+ const f=await retiredCaptureFixture();try{
+  await f.vault.bootstrapEmpty();await f.sealNow();f.resetStop();let payloadPuts=0;const put=f.captureArchive.put;
+  f.captureArchive.put=async(k,v,o)=>{if(k.endsWith('/payload.json')){payloadPuts++;throw Error('unknown write');}return put(k,v,o);};
+  await assert.rejects(f.restart(),/retired Vault capture unavailable/);await assert.rejects(f.restart(),/retired Vault capture unavailable/);assert.equal(payloadPuts,1);
+ }finally{f.db.close()}
+});
+
+test('retired capture rejects dirty history, invalid UTF-8 and a removed seal',async()=>{
+ for(const kind of ['dirty','utf8','seal']){const f=await retiredCaptureFixture();try{
+  await f.vault.bootstrapEmpty();if(kind==='dirty')f.db.prepare('UPDATE v2_vault_head SET dirty=1').run();if(kind==='utf8')f.db.exec("INSERT INTO paths(path) VALUES(CAST(X'80' AS TEXT))");
+  await f.sealNow();f.resetStop();if(kind==='seal'){const observe=f.env.V2_VAULT_RETIREMENT_OBSERVER.observe;let calls=0;f.env.V2_VAULT_RETIREMENT_OBSERVER.observe=async x=>{const result=await observe(x);if(++calls===1)f.objects.delete(`v2-generation/${f.root}/${f.authorityId}/00000001.json`);return result;};}
+  await assert.rejects(f.restart());assert.equal(f.captureObjects.size,0,kind);
+ }finally{f.db.close()}}
+});
+
+test('retired capture rejects a local change during its asynchronous seal recheck',async()=>{
+ const f=await retiredCaptureFixture();try{
+  await f.vault.bootstrapEmpty();await f.sealNow();f.resetStop();const observe=f.env.V2_VAULT_RETIREMENT_OBSERVER.observe;let calls=0;
+  f.env.V2_VAULT_RETIREMENT_OBSERVER.observe=async x=>{const value=await observe(x);if(++calls===2){for(const row of f.db.prepare("SELECT name FROM sqlite_schema WHERE type='trigger' AND name LIKE 'v2_stop_%'").all())f.db.exec('DROP TRIGGER '+row.name);f.db.exec("INSERT INTO paths(path) VALUES('late')");}return value;};
+  await assert.rejects(f.restart(),/vault stop schema differs/);assert.equal(f.captureObjects.size,0);
+ }finally{f.db.close()}
+});
+
+test('retired capture reader rejects archive replacement during decryption',async()=>{
+ const f=await retiredCaptureFixture();try{
+  await f.vault.bootstrapEmpty();await f.sealNow();f.resetStop();await assert.rejects(f.restart(),/retired Vault remains quarantined/);
+  const get=f.captureArchive.get;let reads=0;f.captureArchive.get=async k=>{if(k.endsWith('/intent.json')&&++reads===2)f.captureObjects.set(k,'changed');return get(k);};
+  await assert.rejects(f.decode(await f.scope(),f.captureArchive,{commit:f.env.V2_RETIRED_CAPTURE_COMMIT_KEY,encryption:f.env.V2_RETIRED_CAPTURE_ENCRYPTION_KEY}),/retired Vault capture unavailable/);
+ }finally{f.db.close()}
+});
+
+test('retired capture rejects use of the stage commitment key and changes during observation',async()=>{
+ for(const mode of ['commit','encryption','changed']){const f=await retiredCaptureFixture();try{
+  await f.vault.bootstrapEmpty();await f.sealNow();f.resetStop();
+  if(mode==='commit')f.env.V2_STAGE_COMMIT_KEY=f.env.V2_RETIRED_CAPTURE_COMMIT_KEY;
+  if(mode==='encryption')f.env.V2_STAGE_COMMIT_KEY=f.env.V2_RETIRED_CAPTURE_ENCRYPTION_KEY;
+  if(mode==='changed'){f.env.V2_STAGE_COMMIT_KEY=Buffer.alloc(32,55).toString('base64');const observe=f.env.V2_VAULT_RETIREMENT_OBSERVER.observe;let calls=0;f.env.V2_VAULT_RETIREMENT_OBSERVER.observe=async x=>{const result=await observe(x);if(++calls===2)f.env.V2_STAGE_COMMIT_KEY=f.env.V2_RETIRED_CAPTURE_COMMIT_KEY;return result;};}
+  await assert.rejects(f.restart(),/retired capture/);assert.equal(f.captureObjects.size,0);
+ }finally{f.db.close()}}
+});
