@@ -1,12 +1,12 @@
 import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
-import { V2OperationsControl, type LocalStopProof, type VaultStopProof, type GenerationSealProof, type SchedulerAdmission, type QuarantineInput, type RetiredExportStart } from '../../shared/v2-operations-control';
+import { V2OperationsControl, type LocalStopProof, type VaultStopProof, type GenerationSealProof, type GuardedGenerationSealProof, type SchedulerAdmission, type QuarantineInput, type RetiredExportStart } from '../../shared/v2-operations-control';
 import type { SignedMigrationBundle } from '../../ledger-v2/src/migration-signer';
 type LegacyInput={lease:{id:string;epoch:number;capability:string};bundle:SignedMigrationBundle;retirementId:string;offset:number};
 
 interface Env {
   VAULT_LOCAL_FENCE:{stop(input:{epoch:number}):Promise<VaultStopProof>};
-  VAULT_RUNNING_FINISH_UPGRADE_ENABLED:string; VAULT_STOP_UPGRADE_ENABLED:string; VAULT_STOP_PUBLIC_KEY:string; VAULT_STOP_OBJECT_ID:string;
-  GENERATION_SEAL:{seal(input:{controlId:string;targetNamespace:string;controlEpoch:number}):Promise<GenerationSealProof>};
+  GUARDED_SEAL_UPGRADE_ENABLED:string; VAULT_RUNNING_FINISH_UPGRADE_ENABLED:string; VAULT_STOP_UPGRADE_ENABLED:string; VAULT_STOP_PUBLIC_KEY:string; VAULT_STOP_OBJECT_ID:string;
+  GENERATION_SEAL:{seal(input:{controlId:string;targetNamespace:string;controlEpoch:number}):Promise<GenerationSealProof>;sealGuarded(input:{controlId:string;targetNamespace:string;controlEpoch:number;vaultStop:VaultStopProof}):Promise<GuardedGenerationSealProof>};
   GENERATION_SEAL_UPGRADE_ENABLED:string; GENERATION_SEAL_PUBLIC_KEY:string; GENERATION_AUTHORITY_ID:string; GENERATION_SOURCE_ROOT:string; GENERATION:string;
   SCHEDULER_LOCAL_FENCE:{stop(input:{epoch:number}):Promise<LocalStopProof>};
   SCHEDULER_STOP_PUBLIC_KEY:string; SCHEDULER_STOP_OBJECT_ID:string; SCHEDULER_STOP_UPGRADE_ENABLED:string;
@@ -62,6 +62,7 @@ export class ControlState extends DurableObject<Env> {
   beginVaultRunning(input:{id:string;kind:string;capability:string;expectedEpoch:number}) { return this.#control.beginVaultRunning(input); }
   assertVaultRunning(input:SchedulerAdmission) { return this.#control.assertVaultRunning(input); }
   finishVaultRunning(input:SchedulerAdmission) { return this.#control.finishVaultRunning(input); }
+  enableGuardedGenerationSeal() { if(this.env.GUARDED_SEAL_UPGRADE_ENABLED!=='true')throw Error('guarded seal upgrade disabled');return this.#control.enableGuardedGenerationSeal(); }
   enableVaultRunningFinish() { if(this.env.VAULT_RUNNING_FINISH_UPGRADE_ENABLED!=='true')throw Error('vault running finish upgrade disabled');return this.#control.enableVaultRunningFinish(); }
 
   beginIdentity(input: {id:string;kind:string;capability:string;expectedEpoch:number}) {return this.#control.beginIdentity(input);}
@@ -81,6 +82,7 @@ export class ControlState extends DurableObject<Env> {
   status() { return this.#control.status(); }
   schedulerStopStatus() { return this.#control.schedulerStopStatus(); }
   enableVaultStop() { if(this.env.VAULT_STOP_UPGRADE_ENABLED!=='true')throw new Error('vault stop upgrade disabled');return this.#control.enableVaultStop(); }
+  pauseAfterVaultAndGuardedGeneration(vault:VaultStopProof,stop:LocalStopProof,seal:GuardedGenerationSealProof) { return this.#control.pauseAfterVaultAndGuardedGeneration(vault,stop,seal); }
   pauseAfterVaultAndGeneration(vault:VaultStopProof,stop:LocalStopProof,seal:GenerationSealProof) { return this.#control.pauseAfterVaultAndGeneration(vault,stop,seal); }
   enableGenerationSeal() { if(this.env.GENERATION_SEAL_UPGRADE_ENABLED!=='true')throw new Error('generation seal upgrade disabled');if(!/^[1-9][0-9]*$/.test(this.env.GENERATION)||!Number.isSafeInteger(Number(this.env.GENERATION)))throw new Error('generation unavailable');return this.#control.enableGenerationSeal(); }
   pauseAfterGenerationSeal(stop:LocalStopProof,seal:GenerationSealProof) { return this.#control.pauseAfterGenerationSeal(stop,seal); }
@@ -254,6 +256,10 @@ export class V2SchedulerStopUpgrade extends WorkerEntrypoint<Env> {
 export class V2GenerationSealUpgrade extends WorkerEntrypoint<Env> {
   enable(){if(this.env.GENERATION_SEAL_UPGRADE_ENABLED!=='true')throw new Error('generation seal upgrade disabled');return this.env.CONTROL.getByName('control').enableGenerationSeal();}
 }
+/** Disabled v14 upgrade; grants neither activation nor quiescence. */
+export class V2GuardedSealUpgrade extends WorkerEntrypoint<Env> {
+  enable(){if(this.env.GUARDED_SEAL_UPGRADE_ENABLED!=='true')throw new Error('guarded seal upgrade disabled');return this.env.CONTROL.getByName('control').enableGuardedGenerationSeal();}
+}
 /** Disabled v12 upgrade; grants neither release nor quiescence. */
 export class V2VaultStopUpgrade extends WorkerEntrypoint<Env> {
   enable(){if(this.env.VAULT_STOP_UPGRADE_ENABLED!=='true')throw new Error('vault stop upgrade disabled');return this.env.CONTROL.getByName('control').enableVaultStop();}
@@ -264,7 +270,7 @@ export class V2OperationsRestore extends WorkerEntrypoint<Env> {
   status() { return this.#state().status(); }
   async pause() {
     const state=this.#state(),status=await state.schedulerStopStatus();
-    if(status.enabled && !status.maintenance){const vault=status.vaultStopEnabled?await this.env.VAULT_LOCAL_FENCE.stop({epoch:status.epoch}):null;const stop=await this.env.SCHEDULER_LOCAL_FENCE.stop({epoch:status.epoch});if(status.generationEnabled){const seal=await this.env.GENERATION_SEAL.seal({controlId:this.env.CONTROL_ID,targetNamespace:this.env.TARGET_NAMESPACE,controlEpoch:status.epoch});return vault?state.pauseAfterVaultAndGeneration(vault,stop,seal):state.pauseAfterGenerationSeal(stop,seal);}return state.pauseAfterSchedulerStop(stop);}
+    if(status.enabled && !status.maintenance){const vault=status.vaultStopEnabled?await this.env.VAULT_LOCAL_FENCE.stop({epoch:status.epoch}):null;const stop=await this.env.SCHEDULER_LOCAL_FENCE.stop({epoch:status.epoch});if(status.generationEnabled){if(status.guardedSealEnabled){if(!vault)throw Error('Vault stop required');const seal=await this.env.GENERATION_SEAL.sealGuarded({controlId:this.env.CONTROL_ID,targetNamespace:this.env.TARGET_NAMESPACE,controlEpoch:status.epoch,vaultStop:vault});return state.pauseAfterVaultAndGuardedGeneration(vault,stop,seal);}const seal=await this.env.GENERATION_SEAL.seal({controlId:this.env.CONTROL_ID,targetNamespace:this.env.TARGET_NAMESPACE,controlEpoch:status.epoch});return vault?state.pauseAfterVaultAndGeneration(vault,stop,seal):state.pauseAfterGenerationSeal(stop,seal);}return state.pauseAfterSchedulerStop(stop);}
     return state.pause();
   }
   acquireRestore(input: { id: string; expectedRevision: number; expectedDigest: string }) { return this.#state().acquireRestore(input); }

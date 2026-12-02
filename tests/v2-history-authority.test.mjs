@@ -1446,17 +1446,19 @@ test('v13 denies raw active and completed Vault admission lookup before and afte
  }finally{f.storage.db.close();}
 });
 
-async function actualV12V13Closure(version){
- const x=version===12?await v12Fixture():await v13VaultFixture(1),{f}=x;
+async function actualV12V13Closure(version,opts={}){
+ const x=version===12?await v12Fixture():version===14?await v14Fixture(1):await v13VaultFixture(1),{f}=x;
  if(version===13){await f.instance.enableVaultRunningFinish();await simulateV13Activation(f);}
- const proofs=version===12?{vaultProof:x.v,schedulerProof:x.sc,sealPair:x.sealPair,epoch:x.v.epoch}:{...(await v13PauseProofs(x)),sealPair:x.seal,epoch:2};
+ const proofs=version===12?{vaultProof:x.v,schedulerProof:x.sc,sealPair:x.sealPair,epoch:x.v.epoch}:{...(await (version===14?v14PauseProofs(x):v13PauseProofs(x))),sealPair:x.seal,epoch:2};
  const ga=fixtureArchive(),source=await readFile(new URL('../services/v2-generation-authority/src/journal.ts',import.meta.url),'utf8'),js=ts.transpileModule(source,options).outputText,{GenerationAuthority}=await import('data:text/javascript;base64,'+Buffer.from(js).toString('base64'));
- const stage=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']),next=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']),key=Buffer.alloc(32,72).toString('base64'),privateKey=Buffer.from(await crypto.subtle.exportKey('pkcs8',proofs.sealPair.privateKey)).toString('base64'),pub=async p=>Buffer.from(await crypto.subtle.exportKey('spki',p.publicKey)).toString('base64');
+ const stage=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']),bridge=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']),otherStop=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']),nextBridge=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']),nextStop=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']),next=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']),key=Buffer.alloc(32,72).toString('base64'),privateKey=Buffer.from(await crypto.subtle.exportKey('pkcs8',proofs.sealPair.privateKey)).toString('base64'),pub=async p=>Buffer.from(await crypto.subtle.exportKey('spki',p.publicKey)).toString('base64');
  const verifier={async assertTarget(q){return {...q,verified:true,sourceCurrentVerified:true,topologyVerified:true,vaultIsolationVerified:true,quarantineVerified:true,unknownPathsVerifiedAbsent:true}}};
- const authority=new GenerationAuthority(ga,verifier,f.config.generationAuthorityId,f.config.generationSourceRoot,key,privateKey),priorTarget={generation:1,bridgeObjectId:'e'.repeat(64),vaultObjectId:f.config.vaultStopObjectId,vaultId:'a'.repeat(26),stagePublicKey:await pub(stage),controlId:f.config.controlId,targetNamespace:f.config.targetNamespace,controlEpoch:proofs.epoch},evidence='hmac-sha256:v2:'+'c'.repeat(64);
- // The source activation and external verifier are synthetic, not a live handoff.
- await authority.activate({target:priorTarget,evidence,pauseEvidence:null,quarantinedOperationIds:[],quarantinedPaths:[]});const seal=await authority.seal({controlId:priorTarget.controlId,targetNamespace:priorTarget.targetNamespace,controlEpoch:proofs.epoch});await f.instance.pauseAfterVaultAndGeneration(proofs.vaultProof,proofs.schedulerProof,seal);
- const s=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state),candidate={authorityId:seal.authorityId,sourceRoot:seal.sourceRoot,priorHead:seal.sealHead,priorSequence:seal.sealSequence,priorTarget,target:{...priorTarget,generation:2,bridgeObjectId:'1'.repeat(64),vaultObjectId:'2'.repeat(64),vaultId:'b'.repeat(26),targetNamespace:'sha256:'+'3'.repeat(64),stagePublicKey:await pub(next)},evidence,pauseEvidence:s.head,quarantinedOperationIds:['unresolved'],quarantinedPaths:['sensitive/path']};
+ const authority=new GenerationAuthority(ga,verifier,f.config.generationAuthorityId,f.config.generationSourceRoot,key,privateKey),priorTarget={generation:1,bridgeObjectId:'e'.repeat(64),vaultObjectId:f.config.vaultStopObjectId,vaultId:'a'.repeat(26),stagePublicKey:await pub(stage),...((opts.v2||opts.v3)?{bridgeReceiptPublicKey:await pub(bridge)}:{}),...(opts.v3?{vaultStopPublicKey:opts.wrongStop?await pub(otherStop):f.config.vaultStopPublicKey}:{}),controlId:f.config.controlId,targetNamespace:f.config.targetNamespace,controlEpoch:proofs.epoch},evidence='hmac-sha256:v2:'+'c'.repeat(64);
+ // Source activation and external verifier are synthetic. For v3, a test-only
+ // legacy-domain seal signature permits exercising the v12/v13 closure; real
+ // v3 seals require the separate v14 control and cannot pause v12/v13.
+ await authority.activate({target:priorTarget,evidence,pauseEvidence:null,quarantinedOperationIds:[],quarantinedPaths:[]});const c={controlId:priorTarget.controlId,targetNamespace:priorTarget.targetNamespace,controlEpoch:proofs.epoch};let vp=proofs.vaultProof;if(opts.v3&&opts.wrongStop){const fields=['cygnus.v2-vault.local-stop.v1',c.controlId,c.targetNamespace,priorTarget.vaultObjectId,c.controlEpoch],signature='ecdsa-p256-sha256:'+hex(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},otherStop.privateKey,enc.encode(JSON.stringify(fields))));vp={controlId:c.controlId,targetNamespace:c.targetNamespace,vaultObjectId:priorTarget.vaultObjectId,epoch:c.controlEpoch,signature};}const seal=opts.v3?await authority.sealGuarded({...c,vaultStop:vp}):await authority.seal(c);let controlSeal=seal;if(opts.v3&&version!==14){const fields=['cygnus.generation.seal-proof.v1',seal.authorityId,seal.sourceRoot,seal.controlId,seal.targetNamespace,seal.controlEpoch,seal.generation,seal.sealSequence,seal.sealHead],signature='ecdsa-p256-sha256:'+hex(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},proofs.sealPair.privateKey,enc.encode(JSON.stringify(fields))));controlSeal={authorityId:seal.authorityId,sourceRoot:seal.sourceRoot,controlId:seal.controlId,targetNamespace:seal.targetNamespace,controlEpoch:seal.controlEpoch,generation:seal.generation,sealSequence:seal.sealSequence,sealHead:seal.sealHead,signature};}if(version===14)await f.instance.pauseAfterVaultAndGuardedGeneration(proofs.vaultProof,proofs.schedulerProof,controlSeal);else await f.instance.pauseAfterVaultAndGeneration(proofs.vaultProof,proofs.schedulerProof,controlSeal);
+ const s=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state),candidate={authorityId:seal.authorityId,sourceRoot:seal.sourceRoot,priorHead:seal.sealHead,priorSequence:seal.sealSequence,priorTarget,target:{...priorTarget,generation:2,bridgeObjectId:'1'.repeat(64),vaultObjectId:'2'.repeat(64),vaultId:'b'.repeat(26),targetNamespace:'sha256:'+'3'.repeat(64),stagePublicKey:await pub(next),...((opts.v2||opts.v3)?{bridgeReceiptPublicKey:await pub(nextBridge)}:{}),...(opts.v3?{vaultStopPublicKey:await pub(nextStop)}:{})},evidence,pauseEvidence:s.head,quarantinedOperationIds:['unresolved'],quarantinedPaths:['sensitive/path']};
  const {RetainedPauseClosure}=await loadGenerationClosure(),config={controlId:f.config.controlId,targetNamespace:f.config.targetNamespace,pauseSequence:s.seq,pauseHead:s.head,controlKey:historyKey,fenceKey:Buffer.alloc(32,81).toString('base64'),generationKey:key,authorityId:seal.authorityId,sourceRoot:seal.sourceRoot};
  return {f,s,ga,candidate,config,closure:new RetainedPauseClosure(f.archive,ga,config),RetainedPauseClosure};
 }
@@ -1521,3 +1523,114 @@ for(const version of [11,12,13]) for(const bad of ['missing-running-marker','mis
   } finally { f.storage.db.close(); }
  });
 }
+
+for(const version of [12,13]) test(`v${version} source closure binds guarded seal to the actual Vault stop key`,async()=>{
+ const good=await actualV12V13Closure(version,{v3:true});try{assert.equal((await good.closure.close(good.candidate)).closed,true);}finally{good.f.storage.db.close();}
+ const bad=await actualV12V13Closure(version,{v3:true,wrongStop:true});try{await assert.rejects(bad.closure.close(bad.candidate),/unavailable/);}finally{bad.f.storage.db.close();}
+});
+
+test('guarded source closure refuses reused next-generation receipt and stop keys before occupying the slot',async()=>{
+ const q=await actualV12V13Closure(13,{v3:true}),{f,candidate,closure}=q;try{
+  for(const target of [
+   {...candidate.target,bridgeReceiptPublicKey:candidate.priorTarget.bridgeReceiptPublicKey},
+   {...candidate.target,vaultStopPublicKey:candidate.priorTarget.vaultStopPublicKey},
+   {...candidate.target,vaultStopPublicKey:candidate.target.stagePublicKey},
+  ])await assert.rejects(closure.close({...candidate,target}),/unavailable/);
+  assert.equal((await f.instance.status()).maintenance,true);
+ }finally{f.storage.db.close();}
+});
+
+for(const version of [11,12,13]) test(`v${version} source closure refuses target signing keys reused from control pins`,async()=>{
+ const q=version===11?await actualV11Closure():await actualV12V13Closure(version),{f,candidate,closure}=q;try{
+  await assert.rejects(closure.close({...candidate,target:{...candidate.target,stagePublicKey:f.config.schedulerStopPublicKey}}),/unavailable/);
+  if(version!==11)await assert.rejects(closure.close({...candidate,target:{...candidate.target,stagePublicKey:f.config.vaultStopPublicKey}}),/unavailable/);
+  assert.equal((await f.instance.status()).maintenance,true);
+ }finally{f.storage.db.close();}
+});
+for(const protocol of ['v2','v3']) test(`source closure refuses ${protocol} generation downgrade before occupying the source slot`,async()=>{
+ const q=await actualV12V13Closure(13,{[protocol]:true}),{f,candidate,closure}=q;try{const target={...candidate.target};if(protocol==='v2')delete target.bridgeReceiptPublicKey;else delete target.vaultStopPublicKey;await assert.rejects(closure.close({...candidate,target}),/unavailable/);assert.equal((await f.instance.status()).maintenance,true);}finally{f.storage.db.close();}
+});
+
+async function simulateV14Activation(f){
+ const s=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state),fields=['cygnus.v2-operations.control-event.v14-guarded-seal',f.config.controlId,f.config.targetNamespace,s.seq+1,s.head,'test-activation',{},[2,false,0,s.totalAdmissions,null,s.admissionSet,1,s.schedulerStopProtocol,s.generationSealProtocol,s.vaultStopProtocol,1,1]],key=await crypto.subtle.importKey('raw',Buffer.from(historyKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+ const digest='hmac-sha256:v2:'+hex(await crypto.subtle.sign('HMAC',key,enc.encode(JSON.stringify(fields)))),body=JSON.stringify([...fields,digest]);f.archive.objects.set(`v2-control/control-one/${String(s.seq+1).padStart(16,'0')}.json`,body);f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',JSON.stringify({...s,seq:s.seq+1,epoch:2,maintenance:false,head:digest,lastBody:body}));
+}
+async function v14PauseProofs(x){
+ const p=await v13PauseProofs(x),q=p.sealProof;delete q.signature;
+ q.vaultObjectId=x.f.config.vaultStopObjectId;q.vaultStopKeyId='sha256:'+hex(await crypto.subtle.digest('SHA-256',await crypto.subtle.exportKey('spki',x.vault.publicKey)));
+ q.signature='ecdsa-p256-sha256:'+hex(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},x.seal.privateKey,enc.encode(JSON.stringify(['cygnus.generation.seal-proof.v3-vault-stop',q.authorityId,q.sourceRoot,q.controlId,q.targetNamespace,q.controlEpoch,q.generation,q.sealSequence,q.sealHead,q.vaultObjectId,q.vaultStopKeyId]))));return p;
+}
+async function v14Fixture(generation=7){const x=await v13VaultFixture(generation);await x.f.instance.enableVaultRunningFinish();await x.f.instance.enableGuardedGenerationSeal();await simulateV14Activation(x.f);return x;}
+
+test('v14 upgrade fences previous control and restored predecessor',async()=>{
+ const {f}=await v13VaultFixture();try{
+  await assert.rejects(f.instance.enableGuardedGenerationSeal(),/unavailable/);await f.instance.enableVaultRunningFinish();
+  const before=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+  assert.deepEqual(await f.instance.enableGuardedGenerationSeal(),{enabled:true,quiescenceVerified:false,activationAuthorized:false});
+  const after=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+  const source=await readFile(new URL('./fixtures/v2-operations-control-before-guarded-seal.ts',import.meta.url),'utf8'),js=ts.transpileModule(source,options).outputText,{V2OperationsControl:Old}=await import('data:text/javascript;base64,'+Buffer.from(js).toString('base64')),old=new Old(f.storage,f.archive,f.history,f.config);
+  await assert.rejects(old.status(),/current event differs/);f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',before);await assert.rejects(old.status(),/rollback|missing event/);await assert.rejects(f.instance.status(),/rollback|missing event/);f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',after);
+  assert.deepEqual(await f.instance.enableGuardedGenerationSeal(),{enabled:true,quiescenceVerified:false,activationAuthorized:false});
+ }finally{f.storage.db.close();}
+});
+
+test('v14 raw pause requires exact Vault identity and stop-key bound v3 signature',async()=>{
+ const x=await v14Fixture(),{f}=x;try{
+  const p=await v14PauseProofs(x),legacy=await v13PauseProofs(x);
+  await assert.rejects(f.instance.pause(),/stop proof required/);await assert.rejects(f.instance.pauseAfterVaultAndGeneration(p.vaultProof,p.schedulerProof,legacy.sealProof),/unavailable/);
+  await assert.rejects(f.instance.pauseAfterVaultAndGuardedGeneration(p.vaultProof,p.schedulerProof,legacy.sealProof),/unavailable/);
+  for(const field of ['vaultObjectId','vaultStopKeyId','controlEpoch','sealHead','signature']) {const bad=structuredClone(p.sealProof);bad[field]=field==='controlEpoch'?3:field==='sealHead'?'hmac-sha256:v2:'+'f'.repeat(64):field==='signature'?'ecdsa-p256-sha256:'+'0'.repeat(128):field==='vaultObjectId'?'f'.repeat(64):'sha256:'+'f'.repeat(64);await assert.rejects(f.instance.pauseAfterVaultAndGuardedGeneration(p.vaultProof,p.schedulerProof,bad),/unavailable/,field);}
+  const wrong=structuredClone(p.sealProof);wrong.vaultStopKeyId='sha256:'+'f'.repeat(64);wrong.signature='ecdsa-p256-sha256:'+hex(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},x.seal.privateKey,enc.encode(JSON.stringify(['cygnus.generation.seal-proof.v3-vault-stop',wrong.authorityId,wrong.sourceRoot,wrong.controlId,wrong.targetNamespace,wrong.controlEpoch,wrong.generation,wrong.sealSequence,wrong.sealHead,wrong.vaultObjectId,wrong.vaultStopKeyId]))));
+  await assert.rejects(f.instance.pauseAfterVaultAndGuardedGeneration(p.vaultProof,p.schedulerProof,wrong),/unavailable/);
+  assert.equal((await f.instance.pauseAfterVaultAndGuardedGeneration(p.vaultProof,p.schedulerProof,p.sealProof)).maintenance,true);const state=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state);assert.deepEqual(JSON.parse(state.lastBody)[6].guardedSealProof,p.sealProof);await assert.rejects(f.instance.acquireRestore({id:'restore',expectedRevision:12,expectedDigest:'hmac-sha256:v2:'+'e'.repeat(64)}),/unavailable/);
+ }finally{f.storage.db.close();}
+});
+
+test('v14 guarded pause and running finish contend on one retained slot',async()=>{
+ for(const winner of ['pause','finish']){
+  const x=await v14Fixture(),{f}=x;let release,pending;try{
+   const p=await v14PauseProofs(x),input={id:'held',kind:'vault-v2-mutation',capability:'cap:v1:'+'a'.repeat(64),expectedEpoch:2},held=await f.instance.beginVaultRunning(input),before=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state,slot=String(JSON.parse(before).seq+1).padStart(16,'0')+'.json',put=f.archive.put;let entered;const started=new Promise(r=>entered=r),hold=new Promise(r=>release=r);
+   f.archive.put=async(k,b,o)=>{if(k.endsWith(slot)&&JSON.parse(b)[5]===(winner==='pause'?'finish':'pause')){entered();await hold;}return put(k,b,o);};
+   const pause=()=>f.instance.pauseAfterVaultAndGuardedGeneration(p.vaultProof,p.schedulerProof,p.sealProof);pending=winner==='pause'?f.instance.finishVaultRunning(held):pause();await started;f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',before);
+   if(winner==='pause'){assert.equal((await pause()).outstanding,1);release();await assert.rejects(pending);await assert.rejects(f.instance.finishVaultRunning(held),/fenced/);}else{await f.instance.finishVaultRunning(held);release();await assert.rejects(pending);assert.equal((await f.instance.status()).maintenance,false);}
+  }finally{release?.();if(pending)await pending.catch(()=>{});f.storage.db.close();}
+ }
+});
+
+test('v14 lost pause acknowledgement reuses the exact signed pending proofs',async()=>{
+ const x=await v14Fixture(),{f}=x;try{
+  const p=await v14PauseProofs(x),put=f.archive.put,get=f.archive.get;let unreadable=false;
+  f.archive.put=async(k,b,o)=>{const v=await put(k,b,o);if(JSON.parse(b)[5]==='pause'){unreadable=true;throw Error('lost acknowledgement');}return v;};f.archive.get=async k=>{if(unreadable)throw Error('journal read unavailable');return get(k);};
+  await assert.rejects(f.instance.pauseAfterVaultAndGuardedGeneration(p.vaultProof,p.schedulerProof,p.sealProof),/journal read unavailable/);unreadable=false;f.archive.put=put;
+  const fresh=await v14PauseProofs(x),raw=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+  for(const [name,change] of [
+    ['Vault signature',v=>{v.pending.vaultStopProof.signature='ecdsa-p256-sha256:'+'0'.repeat(128);} ],
+    ['seal signature',v=>{v.pending.guardedSealProof.signature='ecdsa-p256-sha256:'+'0'.repeat(128);} ],
+    ['seal head',v=>{v.pending.guardedSealProof.sealHead='hmac-sha256:v2:'+'f'.repeat(64);} ],
+    ['stop key identity',v=>{v.pending.guardedSealProof.vaultStopKeyId='sha256:'+'f'.repeat(64);} ],
+  ]){const corrupt=JSON.parse(raw);change(corrupt);f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',JSON.stringify(corrupt));await assert.rejects(f.instance.pauseAfterVaultAndGuardedGeneration(fresh.vaultProof,fresh.schedulerProof,fresh.sealProof),/pending guarded seal differs/,name);const after=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state);assert.equal(after.seq,corrupt.seq,name);assert.equal(after.maintenance,false,name);f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',raw);}
+  assert.equal((await f.instance.pauseAfterVaultAndGuardedGeneration(fresh.vaultProof,fresh.schedulerProof,fresh.sealProof)).maintenance,true);
+  const state=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state),action=JSON.parse(state.lastBody)[6];assert.deepEqual(action.vaultStopProof,p.vaultProof);assert.deepEqual(action.guardedSealProof,p.sealProof);
+ }finally{f.storage.db.close();}
+});
+
+
+test('v14 fingerprints the canonical SPKI for an accepted compressed EC-key alias',async()=>{
+ const f=controlFixture(),scheduler=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']),seal=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']),vault=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+ const pub=async x=>Buffer.from(await crypto.subtle.exportKey('spki',x.publicKey)).toString('base64'),j=await crypto.subtle.exportKey('jwk',vault.publicKey),xx=Buffer.from(j.x,'base64url'),yy=Buffer.from(j.y,'base64url'),alias=Buffer.concat([Buffer.from('3039301306072a8648ce3d020106082a8648ce3d030107032200','hex'),Buffer.from([2+(yy[31]&1)]),xx]).toString('base64');
+ try{
+  Object.assign(f.config,{schedulerStopPublicKey:await pub(scheduler),schedulerStopObjectId:'a'.repeat(64),generationSealPublicKey:await pub(seal),generationAuthorityId:'authority-one',generationSourceRoot:'sha256:'+'b'.repeat(64),generation:7,vaultStopPublicKey:alias,vaultStopObjectId:'c'.repeat(64)});
+  await f.instance.bootstrap();await f.instance.enableSchedulerRunningFinish();await f.instance.enableSchedulerStop();await f.instance.enableGenerationSeal();await f.instance.enableVaultStop();await f.instance.enableVaultRunningFinish();await f.instance.enableGuardedGenerationSeal();await simulateV14Activation(f);
+  const proofs=await v14PauseProofs({f,scheduler,seal,vault});assert.notEqual(alias,await pub(vault));assert.equal((await f.instance.pauseAfterVaultAndGuardedGeneration(proofs.vaultProof,proofs.schedulerProof,proofs.sealProof)).maintenance,true);
+ }finally{f.storage.db.close();}
+});
+
+test('v14 closure authenticates guarded seal and refuses activation',async()=>{
+ const q=await actualV12V13Closure(14,{v3:true});try{assert.equal((await q.closure.close(q.candidate)).activationAuthorized,false);assert.equal((await q.closure.observe(q.candidate)).quiescenceVerified,false);await assert.rejects(q.closure.assertTarget(q.candidate),/unavailable/);}finally{q.f.storage.db.close();}
+});
+for(const field of ['vaultObjectId','vaultStopKeyId','sealHead','signature']) test(`v14 source closure rejects authenticated but altered guarded ${field}`,async()=>{
+ const q=await actualV12V13Closure(14,{v3:true}),{f,s,ga,candidate,config,RetainedPauseClosure}=q;try{
+  const path=`v2-control/control-one/${String(s.seq).padStart(16,'0')}.json`,event=JSON.parse(f.archive.objects.get(path)),p=event[6].guardedSealProof;p[field]=field==='vaultObjectId'?'f'.repeat(64):field==='vaultStopKeyId'?'sha256:'+'f'.repeat(64):field==='sealHead'?'hmac-sha256:v2:'+'f'.repeat(64):'ecdsa-p256-sha256:'+'0'.repeat(128);
+  const key=await crypto.subtle.importKey('raw',Buffer.from(historyKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);event[8]='hmac-sha256:v2:'+hex(await crypto.subtle.sign('HMAC',key,enc.encode(JSON.stringify(event.slice(0,8)))));f.archive.objects.set(path,JSON.stringify(event));const changed={...candidate,pauseEvidence:event[8]},closure=new RetainedPauseClosure(f.archive,ga,{...config,pauseHead:event[8]});await assert.rejects(closure.close(changed),/unavailable/);
+ }finally{f.storage.db.close();}
+});

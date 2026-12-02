@@ -17,11 +17,14 @@ interface Env {
   // but must never forward another write. Any nonempty value enables it.
   OP_BRIDGE_READ_ONLY?: string;
   GENERATION_STAGE_ENABLED?: string;
+  GENERATION_COMPLETION_ENABLED?: string;
+  GENERATION_BRIDGE_RECEIPT_PRIVATE_KEY?: string;
+  GENERATION_COMPLETION?: { complete(input: { proof:GenerationStageProof;itemId:string;signature:string }):Promise<GenerationCompletionReceipt> };
   GENERATION_AUTHORITY_ID?: string;
   GENERATION?: string;
   GENERATION_PAYLOAD_KEY?: string;
   GENERATION_CONTAINER_KEY?: string;
-  GENERATION_AUTHORITY?: { claim(proof: GenerationStageProof): Promise<{ claimed: boolean; dispatchAuthorized: boolean }> };
+  GENERATION_AUTHORITY?: { claim(proof: GenerationStageProof): Promise<{ claimed: boolean; dispatchAuthorized: boolean; bridgeReceiptPublicKey?:string }> };
 }
 type BridgeStartupOptions = { enableInternet: true; env: Record<string, string>; image?: string; instance?: "lite" };
 
@@ -122,6 +125,13 @@ type GenerationStageProof = {
   operationId: string; path: string; version: number; commitment: string;
   admission: { id: string; kind: string; epoch: number }; signature: string;
 };
+type GenerationCompletionReceipt = {authorityId:string;sourceRoot:string;generation:number;bridgeObjectId:string;vaultObjectId:string;vaultId:string;operationId:string;path:string;version:number;itemId:string;commitment:string;admission:{id:string;kind:'vault-v2-mutation';epoch:number};sequence:number;head:string;signature:string;publicationAuthorized:false};
+const observationFields=(p:GenerationStageProof,itemId:string)=>['cygnus.generation.stage-observation.v1',p.authorityId,p.generation,p.bridgeObjectId,p.vaultObjectId,p.vaultId,p.operationId,p.path,p.version,p.commitment,p.admission.id,p.admission.kind,p.admission.epoch,p.signature,itemId];
+async function bridgeReceiptKey(privateText:string, publicText:string):Promise<CryptoKey> {
+  const decode=(x:string)=>{if(typeof x!=='string'||!x||x.length>2048)throw Error('invalid bridge key');const b=atob(x);if(btoa(b)!==x)throw Error('invalid bridge key');return Uint8Array.from(b,c=>c.charCodeAt(0));};
+  const priv=await crypto.subtle.importKey('pkcs8',decode(privateText),{name:'ECDSA',namedCurve:'P-256'},true,['sign']),pub=await crypto.subtle.importKey('spki',decode(publicText),{name:'ECDSA',namedCurve:'P-256'},true,['verify']);
+  const [a,b]=await Promise.all([crypto.subtle.exportKey('jwk',priv),crypto.subtle.exportKey('jwk',pub)]);if(!a.x||!a.y||a.x!==b.x||a.y!==b.y)throw Error('bridge key differs');return priv;
+}
 const generationEncoder = new TextEncoder();
 const unavailable = () => new Response("bridge stage unavailable", { status: 503, headers: { "Cache-Control": "no-store" } });
 async function readBoundedJson(request: Request | Response, limit = 1_048_576): Promise<unknown> {
@@ -153,7 +163,8 @@ export class GenerationPasswordBridge extends PasswordBridge {
     // to holders of this raw namespace. Only health is currently observable.
     const observe = url.search === "" && request.method === "GET" && url.pathname === "/health";
     if (observe) return super.fetch(request);
-    if (request.method !== "POST" || url.pathname !== "/stage-generation" || url.search !== "" || this.env.OP_BRIDGE_READ_ONLY || this.env.GENERATION_STAGE_ENABLED !== "true") return unavailable();
+    const completing=url.pathname === "/stage-generation-completed";
+    if (request.method !== "POST" || (!completing && url.pathname !== "/stage-generation") || url.search !== "" || this.env.OP_BRIDGE_READ_ONLY || this.env.GENERATION_STAGE_ENABLED !== "true" || (completing !== (this.env.GENERATION_COMPLETION_ENABLED === "true"))) return unavailable();
     try {
       const parsed = await readBoundedJson(request);
       if (!exactKeys(parsed, ["proof", "data"]) || !exactKeys(parsed.proof, ["authorityId", "generation", "bridgeObjectId", "vaultObjectId", "vaultId", "operationId", "path", "version", "commitment", "admission", "signature"]) || !exactKeys(parsed.proof.admission, ["id", "kind", "epoch"]) || !parsed.data || typeof parsed.data !== "object" || Array.isArray(parsed.data)) return unavailable();
@@ -173,6 +184,9 @@ export class GenerationPasswordBridge extends PasswordBridge {
       // again; the authority retains and quarantines this one-shot outcome.
       const grant = await this.env.GENERATION_AUTHORITY.claim(proof);
       if (!grant || grant.claimed !== true || grant.dispatchAuthorized !== true) return unavailable();
+      let completionKey:CryptoKey|undefined;
+      if(completing) {if(!grant.bridgeReceiptPublicKey||!this.env.GENERATION_BRIDGE_RECEIPT_PRIVATE_KEY||!this.env.GENERATION_COMPLETION)return unavailable();completionKey=await bridgeReceiptKey(this.env.GENERATION_BRIDGE_RECEIPT_PRIVATE_KEY,grant.bridgeReceiptPublicKey);}
+      else if(grant.bridgeReceiptPublicKey)return unavailable();
       // The container compares expectedVaultId with its own startup environment
       // before any SDK access, including when a stale container remains alive.
       const headers={"content-type":"application/json", "x-cygnus-container-key":this.env.GENERATION_CONTAINER_KEY};
@@ -189,6 +203,14 @@ export class GenerationPasswordBridge extends PasswordBridge {
       const found=await readBoundedJson(readback);
       if(!exactKeys(found,["operationId","path","version","data"]) || found.operationId!==proof.operationId || found.path!==proof.path || found.version!==proof.version ||
          !found.data || typeof found.data!=="object" || Array.isArray(found.data) || JSON.stringify(found.data)!==JSON.stringify(data) || !await payloadMatches(this.env.GENERATION_PAYLOAD_KEY,proof,found.data as Record<string,unknown>)) return unavailable();
+      if(completing) {
+        if(!completionKey || !this.env.GENERATION_COMPLETION)return unavailable();
+        const sig=await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},completionKey,generationEncoder.encode(JSON.stringify(observationFields(proof,receipt.itemId))));
+        const signature='ecdsa-p256-sha256:'+Array.from(new Uint8Array(sig),v=>v.toString(16).padStart(2,'0')).join('');
+        const completion=await this.env.GENERATION_COMPLETION.complete({proof,itemId:receipt.itemId,signature});
+        if(!completion || completion.publicationAuthorized!==false || completion.authorityId!==proof.authorityId || completion.generation!==proof.generation || completion.bridgeObjectId!==proof.bridgeObjectId || completion.vaultObjectId!==proof.vaultObjectId || completion.vaultId!==proof.vaultId || !completion.admission || completion.admission.id!==proof.admission.id || completion.admission.kind!==proof.admission.kind || completion.admission.epoch!==proof.admission.epoch || completion.operationId!==proof.operationId || completion.path!==proof.path || completion.version!==proof.version || completion.commitment!==proof.commitment || completion.itemId!==receipt.itemId || !Number.isSafeInteger(completion.sequence) || completion.sequence<1 || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(completion.head) || !/^sha256:[0-9a-f]{64}$/.test(completion.sourceRoot) || !/^ecdsa-p256-sha256:[0-9a-f]{128}$/.test(completion.signature))return unavailable();
+        return Response.json({itemId:receipt.itemId,completion},{headers:{"Cache-Control":"no-store"}});
+      }
       return Response.json({itemId:receipt.itemId},{headers:{"Cache-Control":"no-store"}});
     } catch { return unavailable(); }
   }
