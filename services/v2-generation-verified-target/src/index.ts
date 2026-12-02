@@ -4,6 +4,8 @@ interface Env{GENERATION_VERIFIER_ENABLED:string;SOURCE_CLOSURE_ENABLED:string;C
 function closure(e:Env){if(e.GENERATION_VERIFIER_ENABLED!=='true'||!/^[1-9][0-9]*$/.test(e.PAUSE_SEQUENCE))throw Error('retained generation verification disabled');return new RetainedPauseClosure(e.CONTROL_JOURNAL,e.GENERATION_JOURNAL,{generationKey:e.GENERATION_KEY,controlId:e.CONTROL_ID,targetNamespace:e.TARGET_NAMESPACE,pauseSequence:Number(e.PAUSE_SEQUENCE),pauseHead:e.PAUSE_HEAD,controlKey:e.CONTROL_KEY,fenceKey:e.CLOSURE_KEY,authorityId:e.AUTHORITY_ID,sourceRoot:e.SOURCE_ROOT});}
 /** Only the retirement operator may bind this irreversible operation. */
 export class GenerationSourceClosure extends WorkerEntrypoint<Env>{close(x:Candidate){if(this.env.SOURCE_CLOSURE_ENABLED!=='true')throw Error('source closure disabled');return closure(this.env).close(x);}observe(x:Candidate){return closure(this.env).observe(x);}}
+/** Read-only historical closure proof; it cannot occupy the source slot. */
+export class GenerationSourceClosureReader extends WorkerEntrypoint<Env>{observe(x:Candidate){return closure(this.env).observe(x);}}
 /** Activation remains closed; the source witness is only historical evidence. */
 export class VerifiedTarget extends WorkerEntrypoint<Env>{assertTarget(x:Candidate){return closure(this.env).assertTarget(x);}}
 export default {fetch(){return new Response(null,{status:404});}};

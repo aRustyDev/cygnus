@@ -1,9 +1,12 @@
 import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
-import { V2OperationsControl, type LocalStopProof, type VaultStopProof, type GenerationSealProof, type GuardedGenerationSealProof, type SchedulerAdmission, type QuarantineInput, type RetiredExportStart } from '../../shared/v2-operations-control';
+import { V2OperationsControl, type LocalStopProof, type VaultStopProof, type GenerationSealProof, type GuardedGenerationSealProof, type SchedulerAdmission, type QuarantineInput, type RetiredExportStart, type SeedIdentity, type MultiQuarantineObservation } from '../../shared/v2-operations-control';
 import type { SignedMigrationBundle } from '../../ledger-v2/src/migration-signer';
+import type { Candidate } from '../../v2-generation-verified-target/src/closure';
 type LegacyInput={lease:{id:string;epoch:number;capability:string};bundle:SignedMigrationBundle;retirementId:string;offset:number};
 
 interface Env {
+  SOURCE_ADMISSION_INVENTORY_ENABLED:string;
+  SOURCE_ADMISSION_CLOSURE:{observe(input:Candidate):Promise<{retained:true;sourceCurrentVerified:false;quiescenceVerified:false;activationAuthorized:false}>};
   VAULT_LOCAL_FENCE:{stop(input:{epoch:number}):Promise<VaultStopProof>};
   GUARDED_SEAL_UPGRADE_ENABLED:string; VAULT_RUNNING_FINISH_UPGRADE_ENABLED:string; VAULT_STOP_UPGRADE_ENABLED:string; VAULT_STOP_PUBLIC_KEY:string; VAULT_STOP_OBJECT_ID:string;
   GENERATION_SEAL:{seal(input:{controlId:string;targetNamespace:string;controlEpoch:number}):Promise<GenerationSealProof>;sealGuarded(input:{controlId:string;targetNamespace:string;controlEpoch:number;vaultStop:VaultStopProof}):Promise<GuardedGenerationSealProof>};
@@ -13,7 +16,8 @@ interface Env {
   RUNNING_FINISH_UPGRADE_ENABLED:string;
   CONTROL: DurableObjectNamespace<ControlState>; CONTROL_ARCHIVE: R2Bucket; CONTROL_ID: string; TARGET_NAMESPACE: string; HISTORY_KEY: string; ADMISSION_KEY: string; ADMISSION_INDEX_KEY:string; ADMISSION_COMPACTION_ENABLED:string;
   QUARANTINE_IMPORT_ENABLED:string; QUARANTINE_SOURCE_NAMESPACE:string; QUARANTINE_SEED_ENABLED:string; QUARANTINE_SEED_RETIREMENT_ID:string; QUARANTINE_WITNESS:{read(input:{retirementId:string}):Promise<{retained:true;provisional:true;sourceNamespace:string;retirementId:string;commitment:string;unresolvedAdmissions:Array<{id:string;epoch:number;kind:string}>;quiescenceVerified:false;externalWriterFenceVerified:false;credentialFenceVerified:false;currentSourceVerified:false;restoreAuthorized:false;importAuthorized:false;activationAuthorized:false}>};
-  HISTORY: { current(): Promise<{ revision:number;digest:string;anchorId:string;restoreAuthorized:false } | {format:'cygnus.v2-control.quarantine-seed.v1';digest:string;anchorId:string;identity:{sourceNamespace:string;targetNamespace:string;retirementId:string;commitment:string;count:number;inventory:string};activationAuthorized:false}> };
+  MULTI_SEED_ENABLED:string;MULTI_IMPORT_ENABLED:string;MULTI_ROWS_KEY:string;MULTI_SOURCE_CONTROL_ID:string;MULTI_SOURCE_NAMESPACE:string;MULTI_SOURCE_OBJECT_ID:string;MULTI_PAUSE_SEQUENCE:string;MULTI_PAUSE_HEAD:string;MULTI_INVENTORY:{readV2():Promise<MultiQuarantineObservation>};
+  HISTORY: { current(): Promise<{ revision:number;digest:string;anchorId:string;restoreAuthorized:false } | {format:'cygnus.v2-control.quarantine-seed.v1'|'cygnus.v2-control.multi-quarantine-seed.v1';digest:string;anchorId:string;identity:SeedIdentity;activationAuthorized:false}> };
   RETIRED_CHECKPOINT_ENABLED:string; RETIRED_CHECKPOINT_SCHEDULER_ID:string; RETIRED_CHECKPOINT_PUBLIC_KEY:string; RETIRED_CHECKPOINT_EXPORT:{readStart(input:{exportId:string}):Promise<RetiredExportStart>}; RETIRED_CHECKPOINT_SEAL:{observe(input:{exportId:string}):Promise<{proof:string;objectId:string;exportId:string;projection:string;importHead:string;preparedSeq:number;preparedHead:string;activationAuthorized:false;restoreAuthorized:false}>};
   RETIRED_PROOF:{assertRetiredBound(input:{lease:LegacyInput['lease'];bundle:SignedMigrationBundle}):Promise<void>};
   RETIREMENT_WITNESS:{observe(input:{retirementId:string;bundle:SignedMigrationBundle}):Promise<{observed:true;unresolvedAdmissions:number;topologyVerified:false;quiescenceVerified:false;externalWriterFenceVerified:false;credentialFenceVerified:false;currentSourceVerified:false;restoreAuthorized:false;importAuthorized:false;activationAuthorized:false}>};
@@ -23,10 +27,11 @@ export class ControlState extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.#control = new V2OperationsControl(ctx.storage, env.CONTROL_ARCHIVE, env.HISTORY,
-      { vaultStopPublicKey:env.VAULT_STOP_PUBLIC_KEY,vaultStopObjectId:env.VAULT_STOP_OBJECT_ID,generationSealPublicKey:env.GENERATION_SEAL_PUBLIC_KEY,generationAuthorityId:env.GENERATION_AUTHORITY_ID,generationSourceRoot:env.GENERATION_SOURCE_ROOT,generation:Number(env.GENERATION),schedulerStopPublicKey:env.SCHEDULER_STOP_PUBLIC_KEY,schedulerStopObjectId:env.SCHEDULER_STOP_OBJECT_ID,controlId: env.CONTROL_ID, targetNamespace: env.TARGET_NAMESPACE, historyKey: env.HISTORY_KEY, admissionKey: env.ADMISSION_KEY, indexKey: env.ADMISSION_INDEX_KEY,...(env.QUARANTINE_SEED_ENABLED==='true'?{quarantineSeed:{sourceNamespace:env.QUARANTINE_SOURCE_NAMESPACE,retirementId:env.QUARANTINE_SEED_RETIREMENT_ID}}:{}) },
+      { vaultStopPublicKey:env.VAULT_STOP_PUBLIC_KEY,vaultStopObjectId:env.VAULT_STOP_OBJECT_ID,generationSealPublicKey:env.GENERATION_SEAL_PUBLIC_KEY,generationAuthorityId:env.GENERATION_AUTHORITY_ID,generationSourceRoot:env.GENERATION_SOURCE_ROOT,generation:Number(env.GENERATION),schedulerStopPublicKey:env.SCHEDULER_STOP_PUBLIC_KEY,schedulerStopObjectId:env.SCHEDULER_STOP_OBJECT_ID,controlId: env.CONTROL_ID, targetNamespace: env.TARGET_NAMESPACE, historyKey: env.HISTORY_KEY, admissionKey: env.ADMISSION_KEY, indexKey: env.ADMISSION_INDEX_KEY,...(env.QUARANTINE_SEED_ENABLED==='true'?{quarantineSeed:{sourceNamespace:env.QUARANTINE_SOURCE_NAMESPACE,retirementId:env.QUARANTINE_SEED_RETIREMENT_ID,...(env.MULTI_SEED_ENABLED==='true'?{v2:{controlId:env.MULTI_SOURCE_CONTROL_ID,targetNamespace:env.MULTI_SOURCE_NAMESPACE,objectId:env.MULTI_SOURCE_OBJECT_ID,pauseSequence:Number(env.MULTI_PAUSE_SEQUENCE),pauseHead:env.MULTI_PAUSE_HEAD}}:{})},...(env.MULTI_SEED_ENABLED==='true'?{multiRowsKey:env.MULTI_ROWS_KEY}:{})}:{}) },
       {assertRetiredBound:input=>env.RETIRED_PROOF.assertRetiredBound(input),observe:input=>env.RETIREMENT_WITNESS.observe(input)},
       {sourceNamespace:env.QUARANTINE_SOURCE_NAMESPACE,read:input=>env.QUARANTINE_WITNESS.read(input)},
-      {schedulerObjectId:()=>env.RETIRED_CHECKPOINT_SCHEDULER_ID,readStart:input=>env.RETIRED_CHECKPOINT_EXPORT.readStart(input),publicKey:()=>env.RETIRED_CHECKPOINT_PUBLIC_KEY,observe:input=>env.RETIRED_CHECKPOINT_SEAL.observe(input)});
+      {schedulerObjectId:()=>env.RETIRED_CHECKPOINT_SCHEDULER_ID,readStart:input=>env.RETIRED_CHECKPOINT_EXPORT.readStart(input),publicKey:()=>env.RETIRED_CHECKPOINT_PUBLIC_KEY,observe:input=>env.RETIRED_CHECKPOINT_SEAL.observe(input)},
+      {readV2:()=>env.MULTI_INVENTORY.readV2()});
   }
   bootstrap() { return this.#control.bootstrap(); }
   enableAdmissionIndex(){if(this.env.ADMISSION_COMPACTION_ENABLED!=='true')throw Error('admission compaction disabled');return this.#control.enableAdmissionIndex();}
@@ -80,6 +85,10 @@ export class ControlState extends DurableObject<Env> {
   reconcileIssuer(input: {id:string;kind:string;capability:string;restoreId?:string;restoreEpoch?:number}) { return this.#control.reconcileIssuer(input); }
   reconcileVault(input: {id:string;kind:string;capability:string;restoreId?:string;restoreEpoch?:number}) { return this.#control.reconcileVault(input); }
   status() { return this.#control.status(); }
+  async historicalAdmissionInventory(input:{pauseSequence:number;pauseHead:string}) {
+    if(this.env.SOURCE_ADMISSION_INVENTORY_ENABLED!=='true')throw Error('historical admission inventory disabled');
+    return {...await this.#control.historicalAdmissionInventory(input),objectId:this.ctx.id.toString()};
+  }
   schedulerStopStatus() { return this.#control.schedulerStopStatus(); }
   enableVaultStop() { if(this.env.VAULT_STOP_UPGRADE_ENABLED!=='true')throw new Error('vault stop upgrade disabled');return this.#control.enableVaultStop(); }
   pauseAfterVaultAndGuardedGeneration(vault:VaultStopProof,stop:LocalStopProof,seal:GuardedGenerationSealProof) { return this.#control.pauseAfterVaultAndGuardedGeneration(vault,stop,seal); }
@@ -99,6 +108,8 @@ export class ControlState extends DurableObject<Env> {
   importLegacyAdmissions(input:LegacyInput) { return this.#control.importLegacyAdmissions(input); }
   importQuarantinedAdmissions(input:QuarantineInput){if(this.env.QUARANTINE_IMPORT_ENABLED!=='true')throw Error('quarantine import disabled');return this.#control.importQuarantinedAdmissions(input);}
   assertQuarantineImported(input:Parameters<V2OperationsControl['assertQuarantineImported']>[0]){if(this.env.QUARANTINE_IMPORT_ENABLED!=='true')throw Error('quarantine import disabled');return this.#control.assertQuarantineImported(input);}
+  importMultiSourceAdmissions(input:Parameters<V2OperationsControl['importMultiSourceAdmissions']>[0]){if(this.env.MULTI_IMPORT_ENABLED!=='true')throw Error('multi-source import disabled');return this.#control.importMultiSourceAdmissions(input);}
+  assertSourceV2Imported(input:Parameters<V2OperationsControl['assertSourceV2Imported']>[0]){if(this.env.MULTI_IMPORT_ENABLED!=='true')throw Error('multi-source import disabled');return this.#control.assertSourceV2Imported(input);}
   captureRetiredCheckpointContext(input:Parameters<V2OperationsControl['captureRetiredCheckpointContext']>[0]){if(this.env.RETIRED_CHECKPOINT_ENABLED!=='true')throw Error('retired checkpoint disabled');return this.#control.captureRetiredCheckpointContext(input);}
   prepareRetiredCheckpoint(input:Parameters<V2OperationsControl['prepareRetiredCheckpoint']>[0]){if(this.env.RETIRED_CHECKPOINT_ENABLED!=='true')throw Error('retired checkpoint disabled');return this.#control.prepareRetiredCheckpoint(input);}
   assertRetiredPrepared(input:Parameters<V2OperationsControl['assertRetiredPrepared']>[0]){if(this.env.RETIRED_CHECKPOINT_ENABLED!=='true')throw Error('retired checkpoint disabled');return this.#control.assertRetiredPrepared(input);}
@@ -108,10 +119,31 @@ export class ControlState extends DurableObject<Env> {
   acquireRestore(input: { id: string; expectedRevision: number; expectedDigest: string }) { return this.#control.acquireRestore(input); }
   assertRestore(input: { id: string; epoch: number }) { return this.#control.assertRestore(input); }
 }
+/** Historical, bounded evidence only; it cannot admit or resolve work. */
+export class V2SourceAdmissionInventory extends WorkerEntrypoint<Env> {
+  async observe(source:{pauseSequence:number;pauseHead:string;objectId:string;candidate:Candidate}) {
+    if(this.env.SOURCE_ADMISSION_INVENTORY_ENABLED!=='true')throw Error('historical admission inventory disabled');
+    const input=structuredClone(source),c=input?.candidate,p=c?.priorTarget;
+    if(!input || Object.keys(input).sort().join(',')!=='candidate,objectId,pauseHead,pauseSequence' || !Number.isSafeInteger(input.pauseSequence) || input.pauseSequence<1 || typeof input.pauseHead!=='string' || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(input.pauseHead) || typeof input.objectId!=='string' || !/^[0-9a-f]{64}$/.test(input.objectId) || !c || c.pauseEvidence!==input.pauseHead || c.authorityId!==this.env.GENERATION_AUTHORITY_ID || c.sourceRoot!==this.env.GENERATION_SOURCE_ROOT || !p || p.controlId!==this.env.CONTROL_ID || p.targetNamespace!==this.env.TARGET_NAMESPACE || p.vaultObjectId!==this.env.VAULT_STOP_OBJECT_ID || p.generation!==Number(this.env.GENERATION))throw Error('historical admission inventory unavailable');
+    const closure=async()=>{let r:{retained:true;sourceCurrentVerified:false;quiescenceVerified:false;activationAuthorized:false};try{r=await this.env.SOURCE_ADMISSION_CLOSURE.observe(structuredClone(c));}catch{throw Error('historical admission closure unavailable');}if(!r || Object.keys(r).sort().join(',')!=='activationAuthorized,quiescenceVerified,retained,sourceCurrentVerified' || r.retained!==true || r.sourceCurrentVerified!==false || r.quiescenceVerified!==false || r.activationAuthorized!==false)throw Error('historical admission closure unavailable');};
+    const stub=this.env.CONTROL.getByName('control');if(stub.id.toString()!==input.objectId)throw Error('historical admission identity differs');
+    await closure();const request={pauseSequence:input.pauseSequence,pauseHead:input.pauseHead},first=await stub.historicalAdmissionInventory(request);
+    if(first.objectId!==input.objectId || first.controlId!==this.env.CONTROL_ID || first.targetNamespace!==this.env.TARGET_NAMESPACE || first.epoch!==p.controlEpoch+1)throw Error('historical admission inventory differs');
+    await closure();const second=await stub.historicalAdmissionInventory(request);
+    if(stub.id.toString()!==input.objectId || JSON.stringify(first)!==JSON.stringify(second))throw Error('historical admission inventory changed');
+    return first;
+  }
+}
+
 /** Quarantine-only maintenance capability; it cannot release or resume. */
 export class V2QuarantineImport extends WorkerEntrypoint<Env>{
   import(input:QuarantineInput){return this.env.CONTROL.getByName('control').importQuarantinedAdmissions(input);}
   assertImported(input:Parameters<V2OperationsControl['assertQuarantineImported']>[0]){return this.env.CONTROL.getByName('control').assertQuarantineImported(input);}
+}
+/** Private maintenance-only v2 source import; no admission or activation. */
+export class V2MultiQuarantineImport extends WorkerEntrypoint<Env>{
+ import(input:Parameters<V2OperationsControl['importMultiSourceAdmissions']>[0]){return this.env.CONTROL.getByName('control').importMultiSourceAdmissions(input);}
+ assertV2Imported(input:Parameters<V2OperationsControl['assertSourceV2Imported']>[0]){return this.env.CONTROL.getByName('control').assertSourceV2Imported(input);}
 }
 /** Private verifier-only context; it never releases the migration lease. */
 export class V2RetiredCheckpointContext extends WorkerEntrypoint<Env>{
