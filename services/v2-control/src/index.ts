@@ -116,6 +116,7 @@ export class ControlState extends DurableObject<Env> {
   assertSourceV2Imported(input:Parameters<V2OperationsControl['assertSourceV2Imported']>[0]){if(this.env.MULTI_IMPORT_ENABLED!=='true')throw Error('multi-source import disabled');return this.#control.assertSourceV2Imported(input);}
   assertMultiQuarantineImported(input:Parameters<V2OperationsControl['assertMultiQuarantineImported']>[0]){if(this.env.MULTI_IMPORT_ENABLED!=='true'||this.env.QUARANTINE_IMPORT_ENABLED!=='true')throw Error('multi-source import disabled');return this.#control.assertMultiQuarantineImported(input);}
   captureRetiredCheckpointContext(input:Parameters<V2OperationsControl['captureRetiredCheckpointContext']>[0]){if(this.env.RETIRED_CHECKPOINT_ENABLED!=='true')throw Error('retired checkpoint disabled');return this.#control.captureRetiredCheckpointContext(input);}
+  captureRetiredMultiCheckpointContext(input:Parameters<V2OperationsControl['captureRetiredMultiCheckpointContext']>[0]){if(this.env.RETIRED_CHECKPOINT_ENABLED!=='true'||this.env.MULTI_IMPORT_ENABLED!=='true'||this.env.QUARANTINE_IMPORT_ENABLED!=='true')throw Error('multi-source checkpoint disabled');return this.#control.captureRetiredMultiCheckpointContext(input);}
   prepareRetiredCheckpoint(input:Parameters<V2OperationsControl['prepareRetiredCheckpoint']>[0]){if(this.env.RETIRED_CHECKPOINT_ENABLED!=='true')throw Error('retired checkpoint disabled');return this.#control.prepareRetiredCheckpoint(input);}
   assertRetiredPrepared(input:Parameters<V2OperationsControl['assertRetiredPrepared']>[0]){if(this.env.RETIRED_CHECKPOINT_ENABLED!=='true')throw Error('retired checkpoint disabled');return this.#control.assertRetiredPrepared(input);}
   completeRetiredCheckpoint(input:Parameters<V2OperationsControl['completeRetiredCheckpoint']>[0]){if(this.env.RETIRED_CHECKPOINT_ENABLED!=='true')throw Error('retired checkpoint disabled');return this.#control.completeRetiredCheckpoint(input);}
@@ -154,6 +155,9 @@ export class V2MultiQuarantineImport extends WorkerEntrypoint<Env>{
 /** Private verifier-only context; it never releases the migration lease. */
 export class V2RetiredCheckpointContext extends WorkerEntrypoint<Env>{
   context(input:Parameters<V2OperationsControl['captureRetiredCheckpointContext']>[0]){return this.env.CONTROL.getByName('control').captureRetiredCheckpointContext(input);}
+}
+export class V2RetiredMultiCheckpointContext extends WorkerEntrypoint<Env>{
+  context(input:Parameters<V2OperationsControl['captureRetiredMultiCheckpointContext']>[0]){return this.env.CONTROL.getByName('control').captureRetiredMultiCheckpointContext(input);}
 }
 export class V2RetiredCheckpointPrepared extends WorkerEntrypoint<Env>{
   assert(input:Parameters<V2OperationsControl['assertRetiredPrepared']>[0]){return this.env.CONTROL.getByName('control').assertRetiredPrepared(input);}

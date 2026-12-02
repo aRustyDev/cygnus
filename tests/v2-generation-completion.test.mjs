@@ -19,17 +19,22 @@ test('seal wins the next event slot and fences a delayed completion',async()=>{c
 test('completion winning the slot still cannot authorize publication or clear path quarantine',async()=>{const f=await fixture(),p=await proof(f);await f.make().claim(p);const x=await observed(f,p);let release,pending;try{const put=f.a.put;let entered;const ready=new Promise(r=>entered=r),hold=new Promise(r=>release=r);f.a.put=async(k,v,o)=>{if(v.includes('"kind":"seal"')){entered();await hold;}return put(k,v,o)};pending=f.make().seal(f.control);await ready;const r=await f.make().complete(x);assert.equal(r.publicationAuthorized,false);release();await assert.rejects(pending,/unavailable/);await f.make().seal(f.control);await assert.rejects(f.make().complete(x),/unavailable/);assert.equal((await f.make().status()).claims,1);}finally{release?.();await pending?.catch(()=>{});}});
 test('lost completion acknowledgement retries only the exact signed observation while running',async()=>{const f=await fixture(),p=await proof(f);await f.make().claim(p);const x=await observed(f,p),put=f.a.put;f.a.put=async(k,v,o)=>{const out=await put(k,v,o);if(v.includes('"kind":"complete"'))throw Error('lost');return out};await assert.rejects(f.make().complete(x),/unavailable/);f.a.put=put;await assert.rejects(f.make().complete(await observed(f,p,'different')),/unavailable/);assert.equal((await f.make().complete(x)).publicationAuthorized,false);});
 test('v2 marker rejects the exact previous binary and reserves the last event for sealing',async()=>{const f=await fixture({max:4}),old=new Old(f.a,f.v,authority,sourceRoot,key,f.sealKey,4),p=await proof(f);await assert.rejects(old.status(),/unavailable/);await f.make().claim(p);await f.make().complete(await observed(f,p));await f.make().seal(f.control);assert.equal((await f.make().status()).sealed,true);});
-test('capacity reserves each unresolved completion and a strict seal against claims and cancellations',async()=>{
- const f=await fixture({v3:true,max:4}),first=await proof(f),second=await newProof(f,'job-two','secret/other');
+test('capacity reserves completions, current seal, successor activation and successor seal',async()=>{
+ const f=await fixture({v3:true,max:6}),first=await proof(f),second=await newProof(f,'job-two','secret/other');
  await f.make().claim(first);
  await assert.rejects(f.make().claim(second),/unavailable/);
  await assert.rejects(f.make().cancel(await abort(f,second)),/unavailable/);
  await f.make().complete(await observed(f,first));
  await f.make().sealGuardedCompletedClaims({...f.control,vaultStop:await signedVaultStop(f)});
  assert.equal((await f.make().observeSealed()).completedClaimsSealVerified,true);
+ const stage=await keys(),bridge=await keys(),stop=await keys(),target={...f.target,generation:2,bridgeObjectId:'4'.repeat(64),vaultObjectId:'5'.repeat(64),vaultId:'b'.repeat(26),targetNamespace:'sha256:'+'d'.repeat(64),controlEpoch:8,stagePublicKey:await pub(stage),bridgeReceiptPublicKey:await pub(bridge),vaultStopPublicKey:await pub(stop)};
+ await f.make().activate({target,evidence,pauseEvidence:evidence,quarantinedOperationIds:[],quarantinedPaths:[]});
+ const successorStop={controlId:target.controlId,targetNamespace:target.targetNamespace,vaultObjectId:target.vaultObjectId,epoch:target.controlEpoch};successorStop.signature=await sign(stop,['cygnus.v2-vault.local-stop.v1',successorStop.controlId,successorStop.targetNamespace,successorStop.vaultObjectId,successorStop.epoch]);
+ await f.make().sealGuardedCompletedClaims({controlId:target.controlId,targetNamespace:target.targetNamespace,controlEpoch:target.controlEpoch,vaultStop:successorStop});
+ assert.equal((await f.make().observeSealed()).target.generation,2);
 });
 test('concurrent claims cannot both consume completion capacity',async()=>{
- const f=await fixture({v3:true,max:4}),first=await proof(f),second=await newProof(f,'job-two','secret/other'),put=f.a.put.bind(f.a);
+ const f=await fixture({v3:true,max:6}),first=await proof(f),second=await newProof(f,'job-two','secret/other'),put=f.a.put.bind(f.a);
  let release,entered,held=false;const ready=new Promise(r=>entered=r),hold=new Promise(r=>release=r);
  f.a.put=async(k,v,o)=>{if(v.includes('"kind":"claim"')&&!held){held=true;entered();await hold;}return put(k,v,o);};
  const delayed=f.make().claim(first);

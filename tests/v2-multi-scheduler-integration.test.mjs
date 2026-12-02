@@ -91,6 +91,83 @@ test('real multi-source proof gates real Scheduler history import and keeps chec
  }finally{f.close();}
 });
 
+test('multi-source checkpoint binds both quarantines through prepare, Scheduler seal, and Operations completion',async()=>{
+ const f=await integrated();let verifierStore,genesisStore;try{
+  const pair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+  const publicKey=Buffer.from(await crypto.subtle.exportKey('spki',pair.publicKey)).toString('base64');
+  f.s.env.RETIRED_CHECKPOINT_PUBLIC_KEY=publicKey;
+  const bridge={schedulerObjectId:()=>sourceId,publicKey:()=>publicKey,readStart:x=>f.s.env.RETIRED_EXPORT.readStart(x),observe:x=>f.s.scheduler.retiredMultiSealObservation(x)};
+  f.c.control=new V2OperationsControl(f.c.db,f.c.journal,{current:()=>f.c.seed.current()},f.c.config,undefined,f.c.targetWitness,bridge,f.c.multi);
+  f.s.env.RETIRED_CHECKPOINT_PREPARED={assert:x=>f.c.control.assertRetiredPrepared(x)};
+  const {control,lease}=f.c;await importBoth(f);
+  await f.s.scheduler.retiredBegin({exportId:f.exportId,lease});await f.s.scheduler.retiredNext({lease});await f.s.scheduler.retiredCommit({lease});
+  const projection=await f.s.scheduler.retiredMultiProjection({lease});
+  const context=await control.captureRetiredMultiCheckpointContext({lease,exportId:f.exportId});
+  assert.equal(projection.state.multiSeedDigest,context.multiSeedDigest);assert.equal(context.totalAdmissions,2);assert.equal(context.indexEnforced,false);
+  const fields=['cygnus.retired-scheduler.checkpoint.multi.v1',sourceId,f.exportId,context,projection.projection,projection.state.head,projection.state.cursor,projection.state.revision];
+  const sign=async fields=>'ecdsa-p256-sha256:'+Buffer.from(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},pair.privateKey,new TextEncoder().encode(JSON.stringify(fields)))).toString('hex');
+  const verifierCode=(await loadRotation('../services/retired-multi-checkpoint-verifier/src/index.ts')).replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';",'const DurableObject=globalThis.V2TestBase,WorkerEntrypoint=globalThis.V2TestBase;').replace("'../../shared/scheduler-history-target'",`'${targetUrl}'`);
+  const {MultiVerifier}=await import(url(verifierCode));verifierStore=storage();
+  const verifier=new MultiVerifier({storage:verifierStore,id:{toString:()=> 'test-verifier'}},{MULTI_VERIFIER:{idFromName:()=>({toString:()=> 'test-verifier'})},MULTI_ENABLED:'true',MULTI_TARGET_OBJECT_ID:sourceId,MULTI_SOURCE_NAMESPACE:ns('1'),MULTI_CONTROL_TARGET:ns('9'),MULTI_JOURNAL_KEY:Buffer.alloc(32,91).toString('base64'),MULTI_PRIVATE_KEY:Buffer.from(await crypto.subtle.exportKey('pkcs8',pair.privateKey)).toString('base64'),MULTI_PUBLIC_KEY:publicKey,MULTI_JOURNAL:archive(),MULTI_SOURCE:f.s.env.RETIRED_EXPORT,MULTI_TARGET:{observe:x=>f.s.scheduler.retiredMultiProjection(x)},MULTI_GATE:{context:x=>control.captureRetiredMultiCheckpointContext(x)}});
+  await verifier.begin({exportId:f.exportId,lease});await verifier.next({lease});await verifier.prepare({lease});const {proof}=await verifier.finish({lease});
+  const wrong=[...fields];wrong[0]='cygnus.retired-scheduler.checkpoint.v1';await assert.rejects(control.prepareRetiredCheckpoint({lease,proof:JSON.stringify([...wrong,await sign(wrong)])}));
+  const changed=structuredClone(fields);changed[3].multiSeedIdentity.v2.indexRoot=tag('f');await assert.rejects(control.prepareRetiredCheckpoint({lease,proof:JSON.stringify([...changed,await sign(changed)])}));
+  const {V2OperationsControl:PriorControl}=await loadControl('./fixtures/v2-operations-control-before-completed-claims.ts');
+  const old=new PriorControl(f.c.db,f.c.journal,{current:()=>f.c.seed.current()},f.c.config,undefined,f.c.targetWitness,bridge,f.c.multi);
+  assert.equal((await old.status()).maintenance,true);
+  const stale=f.c.db.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+  const prepared=await control.prepareRetiredCheckpoint({lease,proof});assert.equal(prepared.prepared,true);assert.equal(prepared.activationAuthorized,false);
+  const last=JSON.parse(f.c.db.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state);assert.equal(JSON.parse(last.lastBody)[0],'cygnus.v2-operations.control-event.v18-multi-checkpoint');
+  await assert.rejects(old.status(),/current event differs/);
+  await assert.rejects(f.s.scheduler.retiredSeal({lease,proof}),/unavailable/);
+  assert.equal((await f.s.scheduler.retiredMultiSeal({lease,proof})).sealed,true);
+  const completed=await control.completeRetiredCheckpoint({lease,exportId:f.exportId});assert.equal(completed.completed,true);assert.equal(completed.activationAuthorized,false);
+  assert.equal((await control.observeRetiredCheckpointFinal({lease,exportId:f.exportId})).proof,proof);
+  await assert.rejects(control.captureRetiredCheckpointContext({lease,exportId:f.exportId}));
+  // Continue through actual genesis, archive observer, retained control fence,
+  // seed closure and successor choice. Source/activation evidence is synthetic.
+  const genesisCode=(await loadRotation('../services/retired-history-genesis/src/multi.ts')).replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';",'const DurableObject=globalThis.V2TestBase,WorkerEntrypoint=globalThis.V2TestBase;');
+  const {RetiredMultiHistoryGenesis}=await import(url(genesisCode));genesisStore=storage();genesisStore.list=async()=>new Map();genesisStore.getAlarm=async()=>null;
+  const genesisArchive=archive(),genesisKey=Buffer.alloc(32,92).toString('base64');
+  const genesis=new RetiredMultiHistoryGenesis({storage:genesisStore,id:{toString:()=> 'genesis-test'}},{MULTI_GENESIS:{idFromName:()=>({toString:()=> 'genesis-test'})},MULTI_ENABLED:'true',MULTI_TARGET_NAMESPACE:ns('9'),MULTI_TARGET_OBJECT_ID:sourceId,MULTI_GENESIS_KEY:genesisKey,MULTI_CHECKPOINT_PUBLIC_KEY:publicKey,MULTI_JOURNAL:genesisArchive,MULTI_SEED:f.c.seed,MULTI_CONTROL:{observe:x=>control.observeRetiredCheckpointFinal(x)},MULTI_TARGET:{observe:x=>f.s.scheduler.retiredMultiSealObservation(x)},MULTI_SOURCE:f.s.env.RETIRED_EXPORT});
+  await genesis.begin({lease,exportId:f.exportId});assert.equal((await genesis.commit({lease,exportId:f.exportId})).activationAuthorized,false);
+  const {observeMultiRetiredCheckpoint}=await loadControl('../services/v2-successor-choice/src/retired-multi.ts');
+  const retired={observe:x=>observeMultiRetiredCheckpoint(genesisArchive,f.c.journal,f.c.seed,{targetNamespace:ns('9'),controlId:'target-control',schedulerId:sourceId,genesisKey,controlKey:f.c.config.historyKey,checkpointPublicKey:publicKey},x)};
+  assert.equal((await retired.observe(lease)).seed.kind,'quarantine-seed-v2');
+  const {ControlRetirementFence}=await loadControl('../services/v2-control-retirement-fence/src/fence.ts');
+  const fence=new ControlRetirementFence(f.c.journal,{controlId:'target-control',targetNamespace:ns('9'),predecessorSeq:completed.seq,predecessorHead:completed.head,controlKey:f.c.config.historyKey,fenceKey:Buffer.alloc(32,93).toString('base64'),fenceId:'fence',multiCheckpoint:true,checkpointPublicKey:publicKey});
+  await fence.fence();const {SeedClosure}=await loadControl('../services/v2-seed-closure/src/closure.ts');
+  const closure=new SeedClosure(archive(),{operations:{observe:x=>fence.observeBound(x,f.c.config.admissionKey)},seed:f.c.seed,retired},{targetNamespace:ns('9'),controlId:'target-control',fenceId:'fence',key:Buffer.alloc(32,94).toString('base64'),multi:true});
+  assert.equal((await closure.record(lease)).activationAuthorized,false);
+  const {SuccessorChoice}=await loadControl('../services/v2-successor-choice/src/choice.ts'),targetObject=n=>({worker:'worker'+n,className:'Object'+n,objectId:n.repeat(64),versionId:'33333333-3333-4333-8333-333333333333'});
+  const choice=new SuccessorChoice(archive(),closure,retired,{sourceNamespace:ns('9'),sourceControlId:'target-control',sourceGeneration:lease.epoch,closureFenceId:'fence',closureScope:'control-slot-and-quarantine-seed',retiredSchedulerId:sourceId,targets:{accountId:'a'.repeat(32),scheduler:targetObject('1'),operations:targetObject('2'),history:targetObject('3'),vault:targetObject('4')},key:Buffer.alloc(32,95).toString('base64')});
+  assert.equal((await choice.select(lease)).activationAuthorized,false);assert.equal((await choice.observeContext(lease)).retired.seed.kind,'quarantine-seed-v2');
+  // Replay uses the actual retained import and re-observes the real choice;
+  // the source and activation fixture remain synthetic.
+  const replayCode=(await loadRotation('../services/retired-multi-full-replay/src/replay.ts')).replace("'../../shared/scheduler-history-target'",`'${targetUrl}'`),{RetiredMultiFullReplay}=await import(url(replayCode)),progress=archive();
+  const replay=new RetiredMultiFullReplay(f.journal,progress,{source:f.s.env.RETIRED_EXPORT,choice},{targetNamespace:ns('9'),sourceNamespace:ns('1'),objectId:sourceId,exportId:f.exportId,importKey:f.s.env.RETIRED_IMPORT_KEY,replayKey:Buffer.alloc(32,96).toString('base64'),encryptionKey:Buffer.alloc(32,97).toString('base64'),checkpointPublicKey:publicKey});
+  assert.equal((await replay.begin(lease)).activationAuthorized,false);assert.equal((await replay.next({revision:1,lease})).complete,true);
+  const replayed=await replay.finish(lease);assert.equal(replayed.capturedExportReplayed,true);assert.equal(replayed.activationAuthorized,false);
+  const report=await replay.observeReport(lease);assert.equal(report.reportDigest,replayed.reportDigest);assert.equal(report.sourceCurrentVerified,false);
+  const {RetiredSuccessorRoot}=await loadControl('../services/v2-retired-successor-history/src/root.ts'),rootArchive=archive(),rootConfig={sourceNamespace:ns('9'),sourceControlId:'target-control',sourceGeneration:lease.epoch,accountId:'a'.repeat(32),historyTarget:targetObject('3'),key:Buffer.alloc(32,98).toString('base64'),multi:true};
+  const root=new RetiredSuccessorRoot(rootArchive,replay,rootConfig,'3'.repeat(64)),rootResult=await root.record(lease);
+  assert.equal(rootResult.format,'cygnus.retired-successor-history.multi.v1');assert.equal(rootResult.multiSeedDigest,context.multiSeedDigest);assert.equal(rootResult.indexEnforced,false);assert.equal(rootResult.activationAuthorized,false);
+  assert.equal((await root.current(lease)).digest,rootResult.digest);
+  const alteredReport={async observeReport(x){const r=await replay.observeReport(x);r.multiSeedIdentity.v2.indexRoot=tag('f');return r;}};
+  await assert.rejects(new RetiredSuccessorRoot(rootArchive,alteredReport,rootConfig,'3'.repeat(64)).current(lease),/unavailable/);
+  await assert.rejects(new RetiredSuccessorRoot(archive(),replay,{...rootConfig,multi:false},'3'.repeat(64)).record(lease),/unavailable/);
+  assert.throws(()=>new RetiredSuccessorRoot(archive(),replay,rootConfig,'4'.repeat(64)),/unavailable/);
+  const reportBody=progress.objects.get(report.reportKey);progress.objects.set(report.reportKey,reportBody+' ');await assert.rejects(replay.observeReport(lease),/unavailable/);progress.objects.set(report.reportKey,reportBody);
+  const replayConfig={targetNamespace:ns('9'),sourceNamespace:ns('1'),objectId:sourceId,exportId:f.exportId,importKey:f.s.env.RETIRED_IMPORT_KEY,replayKey:Buffer.alloc(32,96).toString('base64'),encryptionKey:Buffer.alloc(32,97).toString('base64'),checkpointPublicKey:publicKey};
+  for(const alter of ['identity','signature','proof-domain']){const forgedChoice={async observeContext(x){const value=await choice.observeContext(x);if(alter==='identity')value.retired.seed.identity.v2.pauseHead=tag('f');else{const p=JSON.parse(value.retired.checkpointProof);if(alter==='signature')p[8]='ecdsa-p256-sha256:'+'0'.repeat(128);else p[0]='cygnus.retired-scheduler.checkpoint.v1';value.retired.checkpointProof=JSON.stringify(p);}return value;}};const rejected=new RetiredMultiFullReplay(f.journal,archive(),{source:f.s.env.RETIRED_EXPORT,choice:forgedChoice},replayConfig);await assert.rejects(rejected.begin(lease),/unavailable/);}
+  const alteredSource={readStart:x=>f.s.env.RETIRED_EXPORT.readStart(x),async readNext(x){const value=await f.s.env.RETIRED_EXPORT.readNext(x),snapshot=JSON.parse(value.record.snapshot);snapshot.jobs[0].state='superseded';const job=JSON.parse(snapshot.jobs[0].job);job.state='superseded';snapshot.jobs[0].job=JSON.stringify(job);value.record.snapshot=JSON.stringify(snapshot);value.record.archive=JSON.stringify({revision:value.record.revision,snapshot:value.record.snapshot});return value;}};
+  const wrongSource=new RetiredMultiFullReplay(f.journal,archive(),{source:alteredSource,choice},replayConfig);await wrongSource.begin(lease);await assert.rejects(wrongSource.next({revision:1,lease}),/unavailable/);
+  // Simulated stale local projection with its newer retained journal intact.
+  f.c.db.sql.exec('UPDATE v2_control SET state=? WHERE id=1',stale);
+  await assert.rejects(old.status(),/journal rollback/);await assert.rejects(control.status(),/journal rollback/);
+ }finally{genesisStore?.db.close();verifierStore?.db.close();f.close();}
+});
+
 test('multi-source Scheduler rejects altered inventories, binding, lease and result flags',async()=>{
  const f=await integrated();try{
   const {control,lease}=f.c;await control.importQuarantinedAdmissions({lease,retirementId,offset:0});await control.importMultiSourceAdmissions({lease,offset:0});
