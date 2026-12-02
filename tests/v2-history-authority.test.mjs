@@ -837,6 +837,35 @@ test('terminal admission compaction retains authenticated membership and retry s
   f.storage.db.close();
 });
 
+test('admission operations reject an authenticated trie with children under the wrong branch',async()=>{
+ const f=controlFixture();f.config.indexKey=Buffer.alloc(32,13).toString('base64');f.instance=new V2OperationsControl(f.storage,f.archive,f.history,f.config);
+ try {
+  await f.instance.bootstrap();await simulateVerifiedActivation(f);
+  const requests=['first','second','third'].map(id=>({id:`malformed-${id}`,kind:'scheduler-start',capability:'cap:v1:'+'a'.repeat(64)}));
+  for(const request of requests)await f.instance.cancelScheduler(request);
+  await f.instance.pause();await f.instance.enableAdmissionIndex();
+  await f.instance.compactAdmission({id:requests[0].id});await f.instance.compactAdmission({id:requests[1].id});
+  const state=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state);
+  const path=digest=>`v2-admission-index/${f.config.controlId}/${digest.slice('hmac-sha256:v2:'.length)}.json`;
+  const fields=JSON.parse(f.archive.objects.get(path(state.indexRoot)));assert.equal(fields[3].kind,'branch');
+  const refs=[fields[3].left,fields[3].right],firstRef=refs.find(ref=>JSON.parse(f.archive.objects.get(path(ref)))[3].row.id===requests[0].id);
+  assert.ok(firstRef);const firstPath=path(firstRef),firstBody=f.archive.objects.get(firstPath);
+  f.archive.objects.delete(firstPath);await assert.rejects(f.instance.lookupScheduler(requests[0]),/node missing/);
+  f.archive.objects.set(firstPath,firstBody+' ');await assert.rejects(f.instance.lookupScheduler(requests[0]),/node authentication|node size/);f.archive.objects.set(firstPath,firstBody);
+  [fields[3].left,fields[3].right]=[fields[3].right,fields[3].left];
+  const sign=async(secret,body)=>'hmac-sha256:v2:'+hex(await crypto.subtle.sign('HMAC',await crypto.subtle.importKey('raw',Buffer.from(secret,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']),enc.encode(JSON.stringify(body))));
+  const malformedRoot=await sign(f.config.indexKey,fields);f.archive.objects.set(path(malformedRoot),JSON.stringify(fields));
+  const event=JSON.parse(state.lastBody);event[6].indexRoot=malformedRoot;event[7][6]=malformedRoot;event[8]=await sign(f.config.historyKey,event.slice(0,8));
+  const malformedState={...state,indexRoot:malformedRoot,head:event[8],lastBody:JSON.stringify(event)};
+  const eventPath=`v2-control/${f.config.controlId}/${String(state.seq).padStart(16,'0')}.json`;f.archive.objects.set(eventPath,malformedState.lastBody);f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',JSON.stringify(malformedState));
+  await assert.rejects(f.instance.lookupScheduler(requests[0]),/branch path/);
+  await assert.rejects(f.instance.compactAdmission({id:requests[2].id}),/branch path/);
+  f.archive.objects.set(eventPath,state.lastBody);f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',JSON.stringify(state));
+  assert.deepEqual(await f.instance.lookupScheduler(requests[0]),{state:'cancelled',epoch:2});
+  assert.deepEqual(await f.instance.compactAdmission({id:requests[2].id}),{compacted:true,quiescenceVerified:false});
+ } finally {f.storage.db.close();}
+});
+
 test('compaction refuses active admissions, unresolved legacy owners and missing or reused index keys',async()=>{
   const f=controlFixture();await f.instance.bootstrap();
   await assert.rejects(f.instance.enableAdmissionIndex(),/key unavailable/);

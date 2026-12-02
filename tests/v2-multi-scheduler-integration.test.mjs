@@ -60,6 +60,18 @@ async function integrated(sourceRows){
  return {c,s,start,exportId,journal,close(){c.db.db.close();s.db.close();}};
 }
 
+async function importBoth(f){
+ const {control,lease}=f.c;
+ await control.importQuarantinedAdmissions({lease,retirementId,offset:0});
+ await control.importMultiSourceAdmissions({lease,offset:0});
+}
+
+async function oldImporter(f){
+ const code=(await loadRotation('./fixtures/rotation-v2-before-local-stop.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint = globalThis.V2TestBase;').replace("'../../rotation/src/index'",`'${baseUrl}'`).replace("'../../shared/scheduler-history-receipt'",`'${receiptUrl}'`).replace("'../../shared/scheduler-history-v2'",`'${codecUrl}'`).replace("'../../shared/scheduler-history-target'",`'${targetUrl}'`).replace("'../../shared/scheduler-index-proof'",`'${indexProofUrl}'`).replace("'../../shared/v2-replay-receipt'",`'${replayReceiptUrl}'`);
+ const {RetiredSchedulerImport:OldImporter}=await import(url(code));
+ return new OldImporter(f.s.storage,f.journal,f.s.env.RETIRED_EXPORT,f.s.env.RETIRED_GATE,f.s.env.RETIRED_IMPORT_KEY,'c'.repeat(64),'true',ns('1'),ns('9'));
+}
+
 test('real multi-source proof gates real Scheduler history import and keeps checkpoint closed',async()=>{
  const f=await integrated();try{
   const {control,lease}=f.c,op={exportId:f.exportId,lease};
@@ -99,10 +111,71 @@ test('multi-source Scheduler rejects altered inventories, binding, lease and res
 test('older v1 importer cannot consume the authenticated multi-source state',async()=>{
  const f=await integrated();try{
   const {control,lease}=f.c;await control.importQuarantinedAdmissions({lease,retirementId,offset:0});await control.importMultiSourceAdmissions({lease,offset:0});await f.s.scheduler.retiredBegin({exportId:f.exportId,lease});
-  const oldCode=(await loadRotation('./fixtures/rotation-v2-before-local-stop.ts')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint = globalThis.V2TestBase;').replace("'../../rotation/src/index'",`'${baseUrl}'`).replace("'../../shared/scheduler-history-receipt'",`'${receiptUrl}'`).replace("'../../shared/scheduler-history-v2'",`'${codecUrl}'`).replace("'../../shared/scheduler-history-target'",`'${targetUrl}'`).replace("'../../shared/scheduler-index-proof'",`'${indexProofUrl}'`).replace("'../../shared/v2-replay-receipt'",`'${replayReceiptUrl}'`);
-  const {RetiredSchedulerImport:OldImporter}=await import(url(oldCode));const old=new OldImporter(f.s.storage,f.journal,f.s.env.RETIRED_EXPORT,f.s.env.RETIRED_GATE,f.s.env.RETIRED_IMPORT_KEY,'c'.repeat(64),'true',ns('1'),ns('9'));
+  const old=await oldImporter(f);
   await assert.rejects(old.status({lease}),/unavailable/);
   const path=[...f.c.seedArchive.objects.keys()].find(k=>k.endsWith('-multi-rows.json'));f.c.seedArchive.objects.delete(path);await assert.rejects(f.s.scheduler.retiredNext({lease}));
+ }finally{f.close();}
+});
+
+test('old importer cannot initialize before the v15 target through the legacy gate',async()=>{
+ const f=await integrated();try{
+  await importBoth(f);const old=await oldImporter(f),lease=f.c.lease;
+  await assert.rejects(old.begin({exportId:f.exportId,lease}),/multi-source combined proof unavailable/);
+  assert.equal(f.s.db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name='v2_retired_import'").get().n,0);
+  assert.equal(f.journal.objects.size,0);
+  assert.equal((await f.s.scheduler.retiredBegin({exportId:f.exportId,lease})).phase,'importing');
+ }finally{f.close();}
+});
+
+test('pending import retries an interrupted claim and resolves a lost R2 acknowledgement',async()=>{
+ const f=await integrated();try{
+  await importBoth(f);const lease=f.c.lease;await f.s.scheduler.retiredBegin({exportId:f.exportId,lease});
+  const put=f.journal.put.bind(f.journal);let mode='before';
+  f.journal.put=async(k,v,options)=>{
+   if(mode==='before'){mode='after';throw Error('write interrupted');}
+   if(mode==='after'){mode='done';await put(k,v,options);throw Error('acknowledgement lost');}
+   return put(k,v,options);
+  };
+  await assert.rejects(f.s.scheduler.retiredNext({lease}),/unavailable/);
+  const pending=f.s.db.prepare('SELECT state,pending FROM v2_retired_import').get();
+  assert.ok(pending.pending);assert.equal(JSON.parse(pending.state).seq,0);
+  assert.equal((await f.s.scheduler.retiredNext({lease})).phase,'prepared');
+  assert.equal(f.s.db.prepare('SELECT pending FROM v2_retired_import').get().pending,pending.pending);
+  assert.equal((await f.s.scheduler.retiredNext({lease})).phase,'prepared');
+  assert.equal((await f.s.scheduler.retiredCommit({lease})).phase,'complete');
+  assert.equal((await f.s.scheduler.retiredStatus({lease})).revision,1);
+ }finally{f.close();}
+});
+
+test('pending import cannot overwrite or commit a conflicting journal claim',async()=>{
+ const f=await integrated();try{
+  await importBoth(f);const lease=f.c.lease;await f.s.scheduler.retiredBegin({exportId:f.exportId,lease});
+  const put=f.journal.put.bind(f.journal);f.journal.put=async()=>{throw Error('write interrupted');};
+  await assert.rejects(f.s.scheduler.retiredNext({lease}),/unavailable/);
+  const genesis=[...f.journal.objects.keys()][0],claim=genesis.replace('00000000.json','00000001.json');
+  f.journal.objects.set(claim,'conflicting late write');f.journal.put=put;
+  await assert.rejects(f.s.scheduler.retiredNext({lease}),/unavailable/);
+  await assert.rejects(f.s.scheduler.retiredCommit({lease}),/unavailable/);
+  assert.equal(f.journal.objects.get(claim),'conflicting late write');
+  assert.equal(JSON.parse(f.s.db.prepare('SELECT state FROM v2_retired_import').get().state).seq,0);
+ }finally{f.close();}
+});
+
+test('lost commit acknowledgement is observable and a stale SQLite snapshot is rejected',async()=>{
+ const f=await integrated();try{
+  await importBoth(f);const lease=f.c.lease;await f.s.scheduler.retiredBegin({exportId:f.exportId,lease});
+  const stale=f.s.db.prepare('SELECT state FROM v2_retired_import').get().state;
+  await f.s.scheduler.retiredNext({lease});
+  const transaction=f.s.storage.transactionSync.bind(f.s.storage);let loseAck=true;
+  f.s.storage.transactionSync=fn=>{const result=transaction(fn);if(loseAck){loseAck=false;throw Error('commit acknowledgement lost');}return result;};
+  await assert.rejects(f.s.scheduler.retiredCommit({lease}),/commit acknowledgement lost/);
+  assert.equal((await f.s.scheduler.retiredStatus({lease})).phase,'complete');
+  await assert.rejects(f.s.scheduler.retiredCommit({lease}),/unavailable/);
+  // Model restoration of the pre-import SQLite projection while retaining its journal.
+  f.s.db.exec('DELETE FROM v2_retired_jobs; DELETE FROM jobs');
+  f.s.db.prepare('UPDATE v2_retired_import SET state=?,pending=NULL').run(stale);
+  await assert.rejects(f.s.scheduler.retiredStatus({lease}),/unavailable/);
+  await assert.rejects(f.s.scheduler.retiredNext({lease}),/unavailable/);
  }finally{f.close();}
 });
 
