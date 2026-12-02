@@ -85,7 +85,8 @@ export type MultiQuarantineObservation={identity:SourceSeedIdentity;rows:Admissi
 interface MultiQuarantineProof {readV2():Promise<MultiQuarantineObservation>}
 interface LegacyProofs {assertRetiredBound(input:{lease:LegacyInput['lease'];bundle:LegacyBundle}):Promise<void>; observe(input:{retirementId:string;bundle:LegacyBundle}):Promise<{observed:true;unresolvedAdmissions:number;topologyVerified:false;quiescenceVerified:false;externalWriterFenceVerified:false;credentialFenceVerified:false;currentSourceVerified:false;restoreAuthorized:false;importAuthorized:false;activationAuthorized:false}>}
 export type RetiredExportStart={cursor:string;end:number;sourceNamespace:string;retirementId:string;bookmark:string;epoch:number;quarantineCommitment:string;manifestTag:string;unresolvedAdmissions:Array<{id:string;epoch:number;kind:string}>;provisional:true;quiescenceVerified:false;currentSourceVerified:false;topologyVerified:false;archiveInventoryComplete:false;restoreAuthorized:false;activationAuthorized:false};
-interface RetiredCheckpointSource {schedulerObjectId():string;readStart(input:{exportId:string}):Promise<RetiredExportStart>;publicKey?():string;observe?(input:{exportId:string}):Promise<{proof:string;objectId:string;exportId:string;projection:string;importHead:string;preparedSeq:number;preparedHead:string;activationAuthorized:false;restoreAuthorized:false}>}
+type RetiredSealObservation={proof:string;objectId:string;exportId:string;projection:string;importHead:string;preparedSeq:number;preparedHead:string;activationAuthorized:false;restoreAuthorized:false};
+interface RetiredCheckpointSource {schedulerObjectId():string;readStart(input:{exportId:string}):Promise<RetiredExportStart>;publicKey?():string;observe?(input:{exportId:string}):Promise<RetiredSealObservation>;observeMulti?(input:{exportId:string}):Promise<RetiredSealObservation>}
 export type RetiredCheckpointContext={controlId:string;targetNamespace:string;schedulerObjectId:string;leaseId:string;leaseEpoch:number;contextDigest:string;evidenceDigest:string;seq:number;head:string;admissionSet:string;totalAdmissions:number;sourceNamespace:string;retirementId:string;sourceBookmark:string;sourceEpoch:number;quarantineCommitment:string;manifestTag:string;exportId:string;exportEnd:number;quiescenceVerified:false;activationAuthorized:false};
 export type RetiredMultiCheckpointContext=RetiredCheckpointContext&{multiSeedDigest:string;multiSeedIdentity:SeedIdentity;sourceCurrentVerified:false;indexEnforced:false;issuerInventoryVerified:false;restoreAuthorized:false};
 function fail(message: string): never { throw new Error(`v2 operations control: ${message}`); }
@@ -1193,11 +1194,22 @@ export class V2OperationsControl {
     else {const actual=proof[0]==='cygnus.retired-scheduler.checkpoint.multi.v1'?await this.captureRetiredMultiCheckpointContext({lease:input.lease,exportId:context.exportId}):await this.captureRetiredCheckpointContext({lease:input.lease,exportId:context.exportId});if(JSON.stringify(actual)!==JSON.stringify(context))fail('retired context differs');}
     state=await this.advance(action);this.same(state);return this.assertRetiredPrepared(input);
   }
+  private async observeRetiredSeal(state:State,exportId:string):Promise<RetiredSealObservation> {
+    const binding=this.retiredCheckpoint;if(!binding)fail('retired seal unavailable');
+    // The authenticated checkpoint state chooses the binding, never the caller.
+    // Missing multi bindings fail closed instead of using the legacy entrypoint.
+    if(state.quarantineSeed?.kind==='quarantine-seed-v2'){
+      if(!binding.observeMulti)fail('multi-source retired seal unavailable');
+      return snapshot(await binding.observeMulti({exportId}));
+    }
+    if(!binding.observe)fail('retired seal unavailable');
+    return snapshot(await binding.observe({exportId}));
+  }
   async completeRetiredCheckpoint(input:{lease:QuarantineInput['lease'];exportId:string}):Promise<{completed:true;seq:number;head:string;activationAuthorized:false;restoreAuthorized:false}> {
-    input=snapshot(input);if(!input||!input.lease||!this.retiredCheckpoint?.observe)fail('retired completion unavailable');let state=this.read();if(!state||!state.retiredCheckpoint)fail('retired completion unavailable');const proof=state.retiredCheckpoint.proof,fields=await this.retiredProof(proof);
+    input=snapshot(input);if(!input||!input.lease||!this.retiredCheckpoint)fail('retired completion unavailable');let state=this.read();if(!state||!state.retiredCheckpoint)fail('retired completion unavailable');const proof=state.retiredCheckpoint.proof,fields=await this.retiredProof(proof);
     if(fields[2]!==input.exportId)fail('retired completion unavailable');this.assertSeedCheckpoint(state,fields[3] as RetiredCheckpointContext);
     const preparedSeq=state.retiredCheckpoint.phase==='prepared'?state.seq:state.retiredCheckpoint.preparedSeq,preparedHead=state.retiredCheckpoint.phase==='prepared'?state.head:state.retiredCheckpoint.preparedHead;
-    const seal=await this.retiredCheckpoint.observe({exportId:input.exportId});if(!seal||seal.proof!==proof||seal.objectId!==fields[1]||seal.exportId!==fields[2]||seal.projection!==fields[4]||seal.importHead!==fields[5]||seal.preparedSeq!==preparedSeq||seal.preparedHead!==preparedHead||seal.activationAuthorized!==false||seal.restoreAuthorized!==false)fail('retired seal differs');
+    const seal=await this.observeRetiredSeal(state,input.exportId);if(!seal||seal.proof!==proof||seal.objectId!==fields[1]||seal.exportId!==fields[2]||seal.projection!==fields[4]||seal.importHead!==fields[5]||seal.preparedSeq!==preparedSeq||seal.preparedHead!==preparedHead||seal.activationAuthorized!==false||seal.restoreAuthorized!==false)fail('retired seal differs');
     if(state.pending)await this.assertPendingRetired(state,input.lease);else await this.assertMigrationEvidence(input.lease);this.same(state);
     if(state.retiredCheckpoint.phase==='completed'){
       await this.assertRetiredPrepareEvent(state,input.lease,fields[3] as RetiredCheckpointContext);
@@ -1206,7 +1218,7 @@ export class V2OperationsControl {
     }
     const action:Action={kind:'retired-complete',id:input.lease.id,admissionEpoch:input.lease.epoch,contextDigest:input.lease.contextDigest,evidenceDigest:input.lease.evidenceDigest,baseSeq:state.seq,baseHead:state.head,checkpointAdmissionSet:state.admissionSet,checkpointProof:proof};
     if(state.pending&&JSON.stringify(state.pending)!==JSON.stringify(action))fail('retired completion pending differs');
-    state=await this.advance(action);const again=await this.retiredCheckpoint.observe({exportId:input.exportId});if(JSON.stringify(again)!==JSON.stringify(seal))fail('retired seal changed');await this.assertMigrationEvidence(input.lease);await this.assertRetiredPrepareEvent(state,input.lease,fields[3] as RetiredCheckpointContext);this.same(state);
+    state=await this.advance(action);const again=await this.observeRetiredSeal(state,input.exportId);if(JSON.stringify(again)!==JSON.stringify(seal))fail('retired seal changed');await this.assertMigrationEvidence(input.lease);await this.assertRetiredPrepareEvent(state,input.lease,fields[3] as RetiredCheckpointContext);this.same(state);
     return {completed:true,seq:state.seq,head:state.head,activationAuthorized:false,restoreAuthorized:false};
   }
   /** Check the independently retained predecessor, not just its digest in the final event. */
@@ -1225,7 +1237,7 @@ export class V2OperationsControl {
   /** Independent read-only observation; never releases or activates the gate. */
   async observeRetiredCheckpointFinal(source:{lease:QuarantineInput['lease'];exportId:string}):Promise<{completed:true;seq:number;head:string;proof:string;objectId:string;exportId:string;projection:string;importHead:string;preparedSeq:number;preparedHead:string;activationAuthorized:false;restoreAuthorized:false}> {
     const input=snapshot(source),binding=this.retiredCheckpoint;
-    if(!input||!input.lease||!binding?.observe||typeof input.exportId!=='string')fail('retired final unavailable');
+    if(!input||!input.lease||!binding||typeof input.exportId!=='string')fail('retired final unavailable');
     const state=this.read(),checkpoint=state?.retiredCheckpoint;
     if(!state||state.pending||checkpoint?.phase!=='completed'||!Number.isSafeInteger(checkpoint.preparedSeq)||!tagged(checkpoint.preparedHead)||state.seq!==checkpoint.preparedSeq!+1)fail('retired final unavailable');
     const receipt=await this.retiredProof(checkpoint.proof),context=receipt[3] as RetiredCheckpointContext;this.assertSeedCheckpoint(state,context);
@@ -1233,7 +1245,7 @@ export class V2OperationsControl {
     let event:unknown;try{event=JSON.parse(state.lastBody);}catch{return fail('retired final event invalid');}
     if(!Array.isArray(event)||event[0]!== (state.quarantineSeed!==undefined?(state.quarantineSeed.kind==='quarantine-seed-v2'?(state.retiredCheckpoint?MULTI_CHECKPOINT_DOMAIN:MULTI_SEED_DOMAIN):QUARANTINE_SEED_DOMAIN):RETIRED_CHECKPOINT_DOMAIN)||event[5]!=='retired-complete'||!event[6]||event[6].kind!=='retired-complete'||event[6].checkpointProof!==checkpoint.proof||event[6].id!==input.lease.id||event[6].admissionEpoch!==input.lease.epoch||event[6].contextDigest!==input.lease.contextDigest||event[6].evidenceDigest!==input.lease.evidenceDigest||event[6].checkpointAdmissionSet!==state.admissionSet||event[6].baseSeq!==checkpoint.preparedSeq||event[6].baseHead!==checkpoint.preparedHead||event[4]!==checkpoint.preparedHead)fail('retired final event differs');
     await this.assertRetiredPrepareEvent(state,input.lease,context);
-    const seal=snapshot(await binding.observe({exportId:input.exportId}));
+    const seal=await this.observeRetiredSeal(state,input.exportId);
     if(!seal||seal.proof!==checkpoint.proof||seal.objectId!==receipt[1]||seal.exportId!==receipt[2]||seal.projection!==receipt[4]||seal.importHead!==receipt[5]||seal.preparedSeq!==checkpoint.preparedSeq||seal.preparedHead!==checkpoint.preparedHead||seal.activationAuthorized!==false||seal.restoreAuthorized!==false)fail('retired final seal differs');
     await this.assertMigrationEvidence(input.lease);await this.assertRetiredPrepareEvent(state,input.lease,context);this.same(state);
     if(binding.schedulerObjectId()!==receipt[1])fail('retired final target changed');

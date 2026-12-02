@@ -2,6 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {DatabaseSync} from 'node:sqlite';
+import {Miniflare,convertV4MiniflareOptions} from 'miniflare';
 import ts from 'typescript';
 const loadControl=async path=>{const source=await readFile(new URL(path,import.meta.url),'utf8'),js=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;return import('data:text/javascript;base64,'+Buffer.from(js).toString('base64'));};
 const {V2OperationsControl}=await loadControl('../services/shared/v2-operations-control.ts'),{MultiQuarantineSeed}=await loadControl('../services/v2-quarantine-seed/src/multi-seed.ts');
@@ -72,6 +73,29 @@ async function oldImporter(f){
  return new OldImporter(f.s.storage,f.journal,f.s.env.RETIRED_EXPORT,f.s.env.RETIRED_GATE,f.s.env.RETIRED_IMPORT_KEY,'c'.repeat(64),'true',ns('1'),ns('9'));
 }
 
+// Exercise the real control entrypoint and its service bindings with a
+// synthetic prepared SQLite state and matching retained journal.
+async function workerSealRouting(f,lease,publicKey,seal){
+ const control=(await loadRotation('../services/v2-control/src/index.ts')).replace("'../../shared/v2-operations-control'","'../../shared/v2-operations-control.js'"),shared=await loadRotation('../services/shared/v2-operations-control.ts');
+ const seed=await f.c.seed.current(),json=value=>JSON.stringify(JSON.stringify(value));
+ const mocks=`import {WorkerEntrypoint} from 'cloudflare:workers';let good=0,legacy=0,wrong=0;const value=JSON.parse(${json(seal)});export class History extends WorkerEntrypoint{current(){return JSON.parse(${json(seed)});}}export class Good extends WorkerEntrypoint{observe(){good++;return structuredClone(value);}}export class Legacy extends WorkerEntrypoint{observe(){legacy++;return structuredClone(value);}}export class Wrong extends WorkerEntrypoint{observe(){wrong++;return {...structuredClone(value),proof:'wrong'};}}export class Counts extends WorkerEntrypoint{status(){return {good,legacy,wrong};}}export default {fetch(){return new Response(null,{status:404})}};`;
+ const client=`export default {async fetch(req,env){const x=await req.json();try{return Response.json({ok:true,value:await env[x.binding][x.method](x.input)})}catch(e){return Response.json({ok:false,error:String(e)})}}};`;
+ const modules=[{type:'ESModule',path:'services/v2-control/src/index.js',contents:control},{type:'ESModule',path:'services/shared/v2-operations-control.js',contents:shared}];
+ const bindings={CONTROL_ID:f.c.config.controlId,TARGET_NAMESPACE:f.c.config.targetNamespace,HISTORY_KEY:f.c.config.historyKey,ADMISSION_KEY:f.c.config.admissionKey,QUARANTINE_SEED_ENABLED:'true',QUARANTINE_IMPORT_ENABLED:'true',QUARANTINE_SOURCE_NAMESPACE:ns('1'),QUARANTINE_SEED_RETIREMENT_ID:retirementId,MULTI_SEED_ENABLED:'true',MULTI_IMPORT_ENABLED:'true',MULTI_ROWS_KEY:rowsKey,MULTI_SOURCE_CONTROL_ID:'source-control',MULTI_SOURCE_NAMESPACE:ns('2'),MULTI_SOURCE_OBJECT_ID:sourceId,MULTI_PAUSE_SEQUENCE:'5',MULTI_PAUSE_HEAD:head,RETIRED_CHECKPOINT_ENABLED:'true',RETIRED_CHECKPOINT_SCHEDULER_ID:sourceId,RETIRED_CHECKPOINT_PUBLIC_KEY:publicKey};
+ const workers=['good','missing','wrong'].map(mode=>({name:`control-${mode}`,compatibilityDate:'2026-11-30',modules,durableObjects:{CONTROL:{className:'ControlState',useSQLite:true}},r2Buckets:{CONTROL_ARCHIVE:`control-${mode}`},bindings,serviceBindings:{HISTORY:{name:'mocks',entrypoint:'History'},RETIRED_CHECKPOINT_SEAL:{name:'mocks',entrypoint:'Legacy'},...(mode==='missing'?{}:{RETIRED_MULTI_CHECKPOINT_SEAL:{name:'mocks',entrypoint:mode==='good'?'Good':'Wrong'}})}}));
+ const mf=new Miniflare(convertV4MiniflareOptions({unsafeInspectDurableObjects:true,workers:[{name:'mocks',modules:true,script:mocks,compatibilityDate:'2026-11-30'},...workers,{name:'client',modules:true,script:client,compatibilityDate:'2026-11-30',serviceBindings:{GOOD:{name:'control-good',entrypoint:'V2RetiredCheckpointAdmin'},MISSING:{name:'control-missing',entrypoint:'V2RetiredCheckpointAdmin'},WRONG:{name:'control-wrong',entrypoint:'V2RetiredCheckpointAdmin'},FINAL:{name:'control-good',entrypoint:'V2RetiredCheckpointFinal'},COUNTS:{name:'mocks',entrypoint:'Counts'}}}]}));
+ try{
+  const state=f.c.db.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state,rows=f.c.db.sql.exec('SELECT id,epoch,kind,owner,verifier,completed FROM v2_control_admissions').toArray();
+  for(const mode of ['good','missing','wrong']){const name=`control-${mode}`,bucket=await mf.getR2Bucket('CONTROL_ARCHIVE',name);for(const [key,value] of f.c.journal.objects)await bucket.put(key,value);const ns=await mf.getDurableObjectNamespace('CONTROL',name);await assert.rejects(ns.getByName('control').status(),/bootstrapped/);const storage=await mf.unsafeGetDurableObjectStorage(name,'ControlState',{name:'control'});await storage.exec('INSERT INTO v2_control VALUES(1,?)',state);for(const row of rows)await storage.exec('INSERT INTO v2_control_admissions VALUES(?,?,?,?,?,?)',row.id,row.epoch,row.kind,row.owner,row.verifier,row.completed);}
+  const worker=await mf.getWorker('client'),call=async(binding,method,input)=>await(await worker.fetch('http://localhost/',{method:'POST',body:JSON.stringify({binding,method,input})})).json(),input={lease,exportId:f.exportId};
+  const missing=await call('MISSING','complete',input);assert.equal(missing.ok,false);assert.match(missing.error,/multi-source retired seal unavailable/);
+  const wrong=await call('WRONG','complete',input);assert.equal(wrong.ok,false);assert.match(wrong.error,/retired seal differs/);
+  const good=await call('GOOD','complete',input);assert.equal(good.ok,true,good.error);assert.equal(good.value.activationAuthorized,false);
+  const final=await call('FINAL','observe',input);assert.equal(final.ok,true,final.error);assert.equal(final.value.proof,seal.proof);
+  const counts=(await call('COUNTS','status',{})).value;assert.equal(counts.legacy,0);assert.equal(counts.wrong,1);assert.ok(counts.good>=3);
+ }finally{await mf.dispose();}
+}
+
 test('real multi-source proof gates real Scheduler history import and keeps checkpoint closed',async()=>{
  const f=await integrated();try{
   const {control,lease}=f.c,op={exportId:f.exportId,lease};
@@ -96,7 +120,7 @@ test('multi-source checkpoint binds both quarantines through prepare, Scheduler 
   const pair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
   const publicKey=Buffer.from(await crypto.subtle.exportKey('spki',pair.publicKey)).toString('base64');
   f.s.env.RETIRED_CHECKPOINT_PUBLIC_KEY=publicKey;
-  const bridge={schedulerObjectId:()=>sourceId,publicKey:()=>publicKey,readStart:x=>f.s.env.RETIRED_EXPORT.readStart(x),observe:x=>f.s.scheduler.retiredMultiSealObservation(x)};
+  const bridge={schedulerObjectId:()=>sourceId,publicKey:()=>publicKey,readStart:x=>f.s.env.RETIRED_EXPORT.readStart(x),observe:()=>{throw Error('legacy seal must not be called');},observeMulti:x=>f.s.scheduler.retiredMultiSealObservation(x)};
   f.c.control=new V2OperationsControl(f.c.db,f.c.journal,{current:()=>f.c.seed.current()},f.c.config,undefined,f.c.targetWitness,bridge,f.c.multi);
   f.s.env.RETIRED_CHECKPOINT_PREPARED={assert:x=>f.c.control.assertRetiredPrepared(x)};
   const {control,lease}=f.c;await importBoth(f);
@@ -121,6 +145,10 @@ test('multi-source checkpoint binds both quarantines through prepare, Scheduler 
   await assert.rejects(old.status(),/current event differs/);
   await assert.rejects(f.s.scheduler.retiredSeal({lease,proof}),/unavailable/);
   assert.equal((await f.s.scheduler.retiredMultiSeal({lease,proof})).sealed,true);
+  await workerSealRouting(f,lease,publicKey,await f.s.scheduler.retiredMultiSealObservation({exportId:f.exportId}));
+  const multiObserve=bridge.observeMulti;bridge.observeMulti=undefined;
+  await assert.rejects(control.completeRetiredCheckpoint({lease,exportId:f.exportId}),/multi-source retired seal unavailable/);
+  bridge.observeMulti=multiObserve;
   const completed=await control.completeRetiredCheckpoint({lease,exportId:f.exportId});assert.equal(completed.completed,true);assert.equal(completed.activationAuthorized,false);
   assert.equal((await control.observeRetiredCheckpointFinal({lease,exportId:f.exportId})).proof,proof);
   await assert.rejects(control.captureRetiredCheckpointContext({lease,exportId:f.exportId}));
