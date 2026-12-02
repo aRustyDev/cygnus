@@ -1297,7 +1297,7 @@ test('receipt snapshots caller input before registration and seals before mutati
   assert.equal(registered.admission.id,'issuer:job');assert.deepEqual(completed,registered);assert.equal(f.db.prepare('SELECT path FROM rotation_receipts').get().path,'managed');
 });
 
-test('real Vault, stage client, signer, generation journal and protected bridge compose for an ordinary write',async()=>{
+test('ordinary Vault write stays fenced when wired to unreceipted generation stage',async()=>{
  const {f,control}=await actualLedgerFixture(true),objects=new Map(),items=new Map(),vaultObject='c'.repeat(64),bridgeObject='b'.repeat(64),vaultId='a'.repeat(26),authorityId='generation-root',commitKey=Buffer.alloc(32,61).toString('base64'),transportKey=Buffer.alloc(32,62).toString('base64'),keys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']),seal=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
  f.context.id={toString:()=>vaultObject};Object.assign(f.env,{V2_STAGE_PROOF_SIGNING_ENABLED:'true',V2_GENERATION_AUTHORITY_ID:authorityId,V2_GENERATION:'1',V2_BRIDGE_OBJECT_ID:bridgeObject,V2_PROVIDER_VAULT_ID:vaultId,V2_STAGE_COMMIT_KEY:commitKey,V2_STAGE_SIGNING_PRIVATE_KEY:Buffer.from(await crypto.subtle.exportKey('pkcs8',keys.privateKey)).toString('base64')});
  const source=await readFile(new URL('../services/v2-generation-authority/src/journal.ts',import.meta.url),'utf8'),{GenerationAuthority}=await import(toUrl(source));
@@ -1315,8 +1315,8 @@ test('real Vault, stage client, signer, generation journal and protected bridge 
  // Independent read adapter is a fake. The protected generation bridge still
  // has no action-bound general read or publication path.
  f.env.ADAPTER={async readVersion({itemId}){return {data:items.get(itemId)}}};
- const api=new KVWorkerV2({}, {VAULT:{getByName:()=>f.vault}});await api.write({path:'key',requestId:'real-composition',data:{value:'synthetic'}});assert.equal(dispatched,1);assert.equal((await authority.status()).claims,1);
- await authority.seal({controlId:'integrated-control',targetNamespace:'sha256:'+'f'.repeat(64),controlEpoch:2});const replay=await bridge.fetch(new Request('http://container/stage-generation',{method:'POST',body:JSON.stringify(captured)}));assert.equal(replay.status,503);assert.equal(dispatched,1);
+ const api=new KVWorkerV2({}, {VAULT:{getByName:()=>f.vault}});await assert.rejects(api.write({path:'key',requestId:'real-composition',data:{value:'synthetic'}}),/unavailable|reconciliation/);assert.equal(dispatched,0);assert.equal(captured,undefined);assert.equal((await authority.status()).claims,0);
+ await authority.seal({controlId:'integrated-control',targetNamespace:'sha256:'+'f'.repeat(64),controlEpoch:2});assert.equal(dispatched,0);
 });
 
 async function configureReservationSigner(f) {

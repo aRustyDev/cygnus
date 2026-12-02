@@ -29,15 +29,6 @@ function matches(input:StageInput,proof:StageProof):boolean {
     typeof proof.vaultId==='string' && /^[a-z0-9]{26}$/.test(proof.vaultId) && typeof proof.commitment==='string' && /^hmac-sha256:v2:[0-9a-f]{64}$/.test(proof.commitment) &&
     typeof proof.signature==='string' && /^ecdsa-p256-sha256:[0-9a-f]{128}$/.test(proof.signature);
 }
-async function itemId(response:Response):Promise<string> {
-  if(!response.ok || !response.body) return denied();
-  const reader=response.body.getReader();let bytes=0;const chunks:Uint8Array[]=[];
-  try {for(;;){const x=await reader.read();if(x.done)break;bytes+=x.value.byteLength;if(bytes>4096){await reader.cancel();return denied();}chunks.push(x.value);}}finally{reader.releaseLock();}
-  const data=new Uint8Array(bytes);let at=0;for(const part of chunks){data.set(part,at);at+=part.byteLength;}
-  let parsed:unknown;try{parsed=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(data));}catch{return denied();}
-  if(!keys(parsed,['itemId']))return denied();const value=(parsed as {itemId:unknown}).itemId;
-  if(typeof value!=='string'||!value||value.length>512)return denied();return value;
-}
 async function completionVerifier(text:string):Promise<CryptoKey> {try{if(typeof text!=='string'||!text||text.length>2048||btoa(atob(text))!==text)return denied();return await crypto.subtle.importKey('spki',Uint8Array.from(atob(text),x=>x.charCodeAt(0)),{name:'ECDSA',namedCurve:'P-256'},false,['verify']);}catch{return denied();}}
 async function completed(response:Response,proof:StageProof,env:Env,key:CryptoKey):Promise<{itemId:string;completion:Completion}> {
   if(!response.ok || !response.body) return denied();
@@ -57,17 +48,7 @@ export class GenerationStageClient extends WorkerEntrypoint<Env> {
       const response=await this.env.BRIDGE.getByName('vault').fetch('http://container/stage-generation-completed',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({proof,data:input.data})});return await completed(response,proof,this.env,key);
     }catch{return denied();}
   }
-  async stage(source:StageInput):Promise<{itemId:string}> {
-    if(this.env.GENERATION_CLIENT_ENABLED!=='true') return denied();
-    try {
-      const input=inputSnapshot(source);
-      // Only the signature and frozen payload go to the bridge; never forward
-      // the admission capability. Data lives only in this request's memory.
-      const proof=await this.env.SIGNER.signStage(structuredClone(input));
-      if(!matches(input,proof)) return denied();
-      const response=await this.env.BRIDGE.getByName('vault').fetch('http://container/stage-generation',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({proof,data:input.data})});
-      return {itemId:await itemId(response)};
-    } catch {return denied();}
-  }
+  /** The unsigned acknowledgement cannot prove a running generation. */
+  async stage(_source:StageInput):Promise<{itemId:string}> {return denied();}
 }
 export default {fetch():Response{return new Response('Not Found',{status:404});}};
