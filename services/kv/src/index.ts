@@ -67,6 +67,9 @@ export class Vault extends DurableObject<VaultEnv> {
 
   protected operationLedger = () => this.env.OPERATIONS;
 
+  // V2 checks its local stop synchronously in the active-pointer transaction.
+  protected assertPublicationCommit = (): void => {};
+
   protected scheduleRecovery = async (deadline: number): Promise<void> => {
     const existing=await this.ctx.storage.getAlarm();
     if (existing===null || existing>deadline) await this.ctx.storage.setAlarm(deadline);
@@ -367,6 +370,7 @@ export class Vault extends DurableObject<VaultEnv> {
       await this.operationLedger().preparePublication(publication);
       await this.scheduleRecovery(Date.now() + 1000);
       const result = this.ctx.storage.transactionSync(() => {
+        this.assertPublicationCommit();
         const sql = this.ctx.storage.sql;
         if (sql.exec('SELECT path FROM quarantined_paths WHERE path = ?', input.path).toArray().length) fail('conflict: path is quarantined');
         const finished = sql.exec<{ path: string; version: number; digest: string }>('SELECT path, version, digest FROM operations WHERE operation_id = ?', input.operationId).toArray()[0];

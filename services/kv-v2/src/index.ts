@@ -24,7 +24,7 @@ type LegacyLedger = ConstructorParameters<typeof Vault>[1]['OPERATIONS'];
 type MutationKind = 'preparePublication'|'completePublication'|'prepareDeletion'|'completeDeletion';
 type LedgerFn<K extends keyof LegacyLedger> = LegacyLedger[K] extends (input: infer I) => infer R ? (input: I & {admission: Admission} & (K extends MutationKind ? {expectedRevision:number;intentDigest:string} : object)) => R : never;
 type V2Ledger = { [K in Exclude<keyof LegacyLedger,'begin'|'finish'|'status'>]: LedgerFn<K> } & { assertNeverIssued(input: {admission:Admission;path:string;jobId:string;version:number}): Promise<void>; nextRevision(input: {admission:Admission}): Promise<number>; verifyCommittedBatch(input: {admission:Admission;intents:Array<{revision:number;step:string;intentDigest:string}>}): Promise<void>; fenceNeverIssued(input: {admission:Admission;path:string;jobId:string;version:number;expectedRevision:number;intentDigest:string}): Promise<void>; reconcile(input: {admission:Admission;expectedRevision:number;step:string;intentDigest:string}): Promise<void>; fenceAbsent(input: {admission:Admission;expectedRevision:number;step:string;intentDigest:string;jobId:string}): Promise<void> };
-type ExtraEnv = { V2_STAGE_PROOF_SIGNING_ENABLED:string; V2_GENERATION_AUTHORITY_ID:string; V2_GENERATION:string; V2_BRIDGE_OBJECT_ID:string; V2_PROVIDER_VAULT_ID:string; V2_STAGE_COMMIT_KEY:string; V2_STAGE_SIGNING_PRIVATE_KEY:string; ISSUER_WRITER_FENCE:{begin(input:{admission:Admission;writerId:string;writerCapability:string;method:string}):Promise<void>;complete(input:{admission:Admission;writerId:string;writerCapability:string;method:string}):Promise<void>}; V2_VAULT_RECEIPT_SIGNING_KEY: string; V2_ISSUER_RECONCILE_PROOF: {assertReconcile(input:Admission):Promise<void>}; V2_VAULT_RECONCILE_PROOF: {assertReconcile(input:Admission):Promise<void>}; V2_LEDGER: V2Ledger; V2_ISSUER_LEDGER: Pick<V2Ledger,'publicationHighWater'>; V2_STAGE:{stage(input:{admission:Admission;operationId:string;path:string;version:number;data:Record<string,unknown>}):Promise<{itemId:string}>}; V2_STAGE_RECEIPT:{assertIssuerReceipt(input:{admission:Admission;operationId:string;path:string;version:number;itemId:string;data:Record<string,unknown>}):Promise<void>}; V2_LEDGER_RECOVERY: Pick<V2Ledger,'reconcile'|'fenceAbsent'|'verifyCommittedBatch'>; V2_VAULT_NAMESPACE: string; V2_VAULT_STATE_KEY: string; V2_VAULT_ADMISSIONS: VaultAdmissions; V2_ISSUER_PROOF: { assertEpoch(input: Admission): Promise<void> };
+type ExtraEnv = { V2_VAULT_STOP_ENABLED:string; V2_VAULT_STOP_CONTROL_ID:string; V2_VAULT_STOP_TARGET_NAMESPACE:string; V2_VAULT_STOP_PRIVATE_KEY:string; V2_STAGE_PROOF_SIGNING_ENABLED:string; V2_GENERATION_AUTHORITY_ID:string; V2_GENERATION:string; V2_BRIDGE_OBJECT_ID:string; V2_PROVIDER_VAULT_ID:string; V2_STAGE_COMMIT_KEY:string; V2_STAGE_SIGNING_PRIVATE_KEY:string; ISSUER_WRITER_FENCE:{begin(input:{admission:Admission;writerId:string;writerCapability:string;method:string}):Promise<void>;complete(input:{admission:Admission;writerId:string;writerCapability:string;method:string}):Promise<void>}; V2_VAULT_RECEIPT_SIGNING_KEY: string; V2_ISSUER_RECONCILE_PROOF: {assertReconcile(input:Admission):Promise<void>}; V2_VAULT_RECONCILE_PROOF: {assertReconcile(input:Admission):Promise<void>}; V2_LEDGER: V2Ledger; V2_ISSUER_LEDGER: Pick<V2Ledger,'publicationHighWater'>; V2_STAGE:{stage(input:{admission:Admission;operationId:string;path:string;version:number;data:Record<string,unknown>}):Promise<{itemId:string}>}; V2_STAGE_RECEIPT:{assertIssuerReceipt(input:{admission:Admission;operationId:string;path:string;version:number;itemId:string;data:Record<string,unknown>}):Promise<void>}; V2_LEDGER_RECOVERY: Pick<V2Ledger,'reconcile'|'fenceAbsent'|'verifyCommittedBatch'>; V2_VAULT_NAMESPACE: string; V2_VAULT_STATE_KEY: string; V2_VAULT_ADMISSIONS: VaultAdmissions; V2_ISSUER_PROOF: { assertEpoch(input: Admission): Promise<void> };
   V2_RECEIPT_REPAIR_ENABLED:string; V2_GATE_RECOVERY:{assertConsumedReconcile(input:IssuerRepair):Promise<void>};
   V2_SUCCESSOR_OBSERVATION_ENABLED:string;
   V2_SUCCESSOR_LEDGER:{assertSuccessorPublication(input:{admission:Admission;path:string;previousJobId:string;previousVersion:number;nextJobId:string;nextVersion:number;accountId:string;serviceTokenId:string;itemId:string;itemDigest:string;receiptDigest:string}):Promise<void>};
@@ -49,6 +49,23 @@ type ExtraEnv = { V2_STAGE_PROOF_SIGNING_ENABLED:string; V2_GENERATION_AUTHORITY
   };
 };
 type LocalAdmission = Identity & { epoch: number | null; phase: 'beginning' | 'active' | 'finishing' };
+const VAULT_V2_SCHEMA=[
+        'CREATE TABLE v2_vault_genesis_intent (singleton INTEGER PRIMARY KEY CHECK(singleton=1), admission_id TEXT NOT NULL, admission_epoch INTEGER NOT NULL, state_digest TEXT NOT NULL, proof TEXT NOT NULL)',
+        'CREATE TABLE v2_vault_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), namespace TEXT NOT NULL)',
+        'CREATE TABLE v2_vault_admission (singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL, kind TEXT NOT NULL, capability TEXT NOT NULL, epoch INTEGER, phase TEXT NOT NULL)',
+        'CREATE TABLE v2_write_intents (singleton INTEGER PRIMARY KEY CHECK(singleton=1), admission_id TEXT NOT NULL, path TEXT NOT NULL, operation_id TEXT NOT NULL, cas INTEGER, digest TEXT NOT NULL, previous_revision INTEGER NOT NULL, previous_digest TEXT NOT NULL, tag TEXT NOT NULL)',
+        'CREATE TABLE v2_vault_head (singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL, digest TEXT NOT NULL, state_digest TEXT NOT NULL, dirty INTEGER NOT NULL)',
+        'CREATE TABLE v2_vault_commit_intents (singleton INTEGER PRIMARY KEY CHECK(singleton=1), admission_id TEXT NOT NULL, previous_revision INTEGER NOT NULL, previous_digest TEXT NOT NULL, state_digest TEXT NOT NULL, intents_commitment TEXT NOT NULL)',
+        'CREATE TABLE v2_migration_intent (singleton INTEGER PRIMARY KEY CHECK(singleton=1), lease_id TEXT NOT NULL, lease_epoch INTEGER NOT NULL, verifier TEXT NOT NULL, bundle_digest TEXT NOT NULL, phase TEXT NOT NULL, state_digest TEXT, authority_digest TEXT)',
+        'CREATE TABLE v2_capacity_reservations (path TEXT PRIMARY KEY, job_id TEXT UNIQUE NOT NULL, version INTEGER NOT NULL, remaining INTEGER NOT NULL)',
+        'CREATE TABLE v2_cancel_intents (singleton INTEGER PRIMARY KEY CHECK(singleton=1), path TEXT NOT NULL, job_id TEXT NOT NULL, version INTEGER NOT NULL, ledger_revision INTEGER NOT NULL)',
+        'CREATE TABLE v2_ledger_intents (admission_id TEXT NOT NULL, revision INTEGER NOT NULL, step TEXT NOT NULL, operation_id TEXT NOT NULL, intent_digest TEXT NOT NULL, phase TEXT NOT NULL, PRIMARY KEY(admission_id,revision))',
+        'CREATE TABLE v2_issuer_receipt_absences (path TEXT PRIMARY KEY, job_id TEXT UNIQUE NOT NULL, version INTEGER NOT NULL, admission_id TEXT NOT NULL, admission_epoch INTEGER NOT NULL, digest TEXT NOT NULL)',
+        'CREATE TABLE v2_issuer_receipt_intents (singleton INTEGER PRIMARY KEY CHECK(singleton=1), admission_id TEXT NOT NULL, admission_epoch INTEGER NOT NULL, admission_capability TEXT NOT NULL, path TEXT NOT NULL, job_id TEXT NOT NULL, version INTEGER NOT NULL, digest TEXT NOT NULL, previous_revision INTEGER NOT NULL, previous_digest TEXT NOT NULL, mode TEXT NOT NULL)',
+      ];
+const VAULT_STOP_TABLES=[...VAULT_SCHEMA.map(statement=>statement.match(/^CREATE TABLE IF NOT EXISTS ([A-Za-z0-9_]+)/)![1]),...VAULT_V2_SCHEMA.map(statement=>statement.match(/^CREATE TABLE ([A-Za-z0-9_]+)/)![1])];
+const VAULT_STOP_MARKER='CREATE TABLE v2_vault_local_stop (id INTEGER PRIMARY KEY CHECK(id=1))';
+const vaultStopTriggers=()=>VAULT_STOP_TABLES.flatMap(table=>['INSERT','UPDATE','DELETE'].map(op=>`CREATE TRIGGER v2_stop_${table}_${op.toLowerCase()} BEFORE ${op} ON ${table} BEGIN SELECT RAISE(ABORT,'vault local stop held'); END`));
 const KIND = 'vault-v2-mutation';
 function capability(): string {
   return 'cap:v1:' + Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, '0')).join('');
@@ -71,6 +88,34 @@ export class VaultV2 extends Vault {
   #settling: Promise<void> | null = null;
   #issuerInFlight = false;
   #activeAdmission: Admission | null = null;
+  #localStopped():boolean { return this.ctx.storage.sql.exec("SELECT name FROM sqlite_master WHERE name='v2_vault_local_stop'").toArray().length!==0; }
+  #assertStopSchema(stopped:boolean):void {
+    const expected=[...VAULT_SCHEMA.map(statement=>statement.replace(' IF NOT EXISTS','')),...VAULT_V2_SCHEMA,...(stopped?[VAULT_STOP_MARKER,...vaultStopTriggers()]:[])];
+    const names=expected.map(statement=>statement.match(/^CREATE (?:TABLE|TRIGGER) ([A-Za-z0-9_]+)/)![1]).sort();
+    const objects=this.ctx.storage.sql.exec<{name:string;type:string;sql:string}>("SELECT name,type,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name <> '_cf_METADATA' ORDER BY name").toArray();
+    if(objects.length!==names.length||objects.some((o,i)=>o.name!==names[i]||!['table','trigger'].includes(o.type)))fail('vault stop schema differs');
+    for(const statement of expected){const name=statement.match(/^CREATE (?:TABLE|TRIGGER) ([A-Za-z0-9_]+)/)![1],object=objects.find(o=>o.name===name);if(!object||object.sql!==statement)fail('vault stop schema differs');}
+  }
+  protected override assertPublicationCommit = ():void => { if(this.#localStopped())fail('vault local stop held'); };
+  /** Stop compliant publication locally before Operations seals the generation. */
+  async stopLocalPublications(input:{epoch:number}) {
+    const env=this.#env();if(env.V2_VAULT_STOP_ENABLED!=='true')fail('vault local stop disabled');
+    input=structuredClone(input);const objectId=this.ctx.id.toString(),controlId=env.V2_VAULT_STOP_CONTROL_ID,targetNamespace=env.V2_VAULT_STOP_TARGET_NAMESPACE,keyText=env.V2_VAULT_STOP_PRIVATE_KEY;
+    if(!input||!Number.isSafeInteger(input.epoch)||input.epoch<1||!/^[0-9a-f]{64}$/.test(objectId)||!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(controlId)||!/^sha256:[0-9a-f]{64}$/.test(targetNamespace)||typeof keyText!=='string'||!keyText||keyText.length>2048)fail('invalid vault stop identity');
+    let stopKey:CryptoKey;try{const decode=(text:string)=>{const raw=atob(text);if(!text||text.length>2048||btoa(raw)!==text)fail('invalid vault stop key');return Uint8Array.from(raw,c=>c.charCodeAt(0));};stopKey=await crypto.subtle.importKey('pkcs8',decode(keyText),{name:'ECDSA',namedCurve:'P-256'},true,['sign']);const own=await crypto.subtle.exportKey('jwk',stopKey);if(!own.x||!own.y)fail('invalid vault stop key');for(const other of [env.V2_VAULT_RECEIPT_SIGNING_KEY,env.V2_STAGE_SIGNING_PRIVATE_KEY]){if(!other)continue;const key=await crypto.subtle.importKey('pkcs8',decode(other),{name:'ECDSA',namedCurve:'P-256'},true,['sign']),jwk=await crypto.subtle.exportKey('jwk',key);if(own.x===jwk.x&&own.y===jwk.y)fail('vault stop key must differ');}}catch{return fail('vault stop signing key unavailable');}
+    if((await this.ctx.storage.list({limit:1})).size || await this.ctx.storage.getAlarm()!==null)fail('vault stop unsupported KV or alarm');
+    this.ctx.storage.transactionSync(()=>{
+      const sql=this.ctx.storage.sql,exists=this.#localStopped(),triggers=vaultStopTriggers();
+      this.#assertStopSchema(exists);
+      if(!exists){sql.exec(VAULT_STOP_MARKER);sql.exec('INSERT INTO v2_vault_local_stop VALUES(1)');for(const trigger of triggers)sql.exec(trigger);}
+      this.#assertStopSchema(true);
+    });
+    let signature:string;try{const fields=['cygnus.v2-vault.local-stop.v1',controlId,targetNamespace,objectId,input.epoch];signature='ecdsa-p256-sha256:'+Array.from(new Uint8Array(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},stopKey,new TextEncoder().encode(JSON.stringify(fields)))),v=>v.toString(16).padStart(2,'0')).join('');}catch{return fail('vault stop signing unavailable');}
+    if((await this.ctx.storage.list({limit:1})).size || await this.ctx.storage.getAlarm()!==null)fail('vault stop unsupported KV or alarm');
+    this.#assertStopSchema(true);
+    if(!this.#localStopped()||env.V2_VAULT_STOP_ENABLED!=='true'||env.V2_VAULT_STOP_CONTROL_ID!==controlId||env.V2_VAULT_STOP_TARGET_NAMESPACE!==targetNamespace||env.V2_VAULT_STOP_PRIVATE_KEY!==keyText||this.ctx.id.toString()!==objectId)fail('vault stop changed');
+    return {controlId,targetNamespace,vaultObjectId:objectId,epoch:input.epoch,signature};
+  }
   protected override operationLedger = (): LegacyLedger => {
     const admission=this.#activeAdmission;
     if (!admission) return fail('ledger admission unavailable');
@@ -102,31 +147,20 @@ export class VaultV2 extends Vault {
       // explicit authenticated migration, including an apparently empty v1 DB.
       const objects=sql.exec<{name:string;type:string;sql:string | null}>("SELECT name,type,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name <> '_cf_METADATA' ORDER BY name").toArray();
       if ((await ctx.storage.list({limit:1})).size || await ctx.storage.getAlarm() !== null) fail('legacy storage requires an authenticated migration');
-      const v2Schema=[
-        'CREATE TABLE v2_vault_genesis_intent (singleton INTEGER PRIMARY KEY CHECK(singleton=1), admission_id TEXT NOT NULL, admission_epoch INTEGER NOT NULL, state_digest TEXT NOT NULL, proof TEXT NOT NULL)',
-        'CREATE TABLE v2_vault_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), namespace TEXT NOT NULL)',
-        'CREATE TABLE v2_vault_admission (singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL, kind TEXT NOT NULL, capability TEXT NOT NULL, epoch INTEGER, phase TEXT NOT NULL)',
-        'CREATE TABLE v2_write_intents (singleton INTEGER PRIMARY KEY CHECK(singleton=1), admission_id TEXT NOT NULL, path TEXT NOT NULL, operation_id TEXT NOT NULL, cas INTEGER, digest TEXT NOT NULL, previous_revision INTEGER NOT NULL, previous_digest TEXT NOT NULL, tag TEXT NOT NULL)',
-        'CREATE TABLE v2_vault_head (singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL, digest TEXT NOT NULL, state_digest TEXT NOT NULL, dirty INTEGER NOT NULL)',
-        'CREATE TABLE v2_vault_commit_intents (singleton INTEGER PRIMARY KEY CHECK(singleton=1), admission_id TEXT NOT NULL, previous_revision INTEGER NOT NULL, previous_digest TEXT NOT NULL, state_digest TEXT NOT NULL, intents_commitment TEXT NOT NULL)',
-        'CREATE TABLE v2_migration_intent (singleton INTEGER PRIMARY KEY CHECK(singleton=1), lease_id TEXT NOT NULL, lease_epoch INTEGER NOT NULL, verifier TEXT NOT NULL, bundle_digest TEXT NOT NULL, phase TEXT NOT NULL, state_digest TEXT, authority_digest TEXT)',
-        'CREATE TABLE v2_capacity_reservations (path TEXT PRIMARY KEY, job_id TEXT UNIQUE NOT NULL, version INTEGER NOT NULL, remaining INTEGER NOT NULL)',
-        'CREATE TABLE v2_cancel_intents (singleton INTEGER PRIMARY KEY CHECK(singleton=1), path TEXT NOT NULL, job_id TEXT NOT NULL, version INTEGER NOT NULL, ledger_revision INTEGER NOT NULL)',
-        'CREATE TABLE v2_ledger_intents (admission_id TEXT NOT NULL, revision INTEGER NOT NULL, step TEXT NOT NULL, operation_id TEXT NOT NULL, intent_digest TEXT NOT NULL, phase TEXT NOT NULL, PRIMARY KEY(admission_id,revision))',
-        'CREATE TABLE v2_issuer_receipt_absences (path TEXT PRIMARY KEY, job_id TEXT UNIQUE NOT NULL, version INTEGER NOT NULL, admission_id TEXT NOT NULL, admission_epoch INTEGER NOT NULL, digest TEXT NOT NULL)',
-        'CREATE TABLE v2_issuer_receipt_intents (singleton INTEGER PRIMARY KEY CHECK(singleton=1), admission_id TEXT NOT NULL, admission_epoch INTEGER NOT NULL, admission_capability TEXT NOT NULL, path TEXT NOT NULL, job_id TEXT NOT NULL, version INTEGER NOT NULL, digest TEXT NOT NULL, previous_revision INTEGER NOT NULL, previous_digest TEXT NOT NULL, mode TEXT NOT NULL)',
-      ];
-      const expected=[...VAULT_SCHEMA.map(statement => statement.replace(' IF NOT EXISTS','')),...v2Schema];
+
+      const expected=[...VAULT_SCHEMA.map(statement => statement.replace(' IF NOT EXISTS','')),...VAULT_V2_SCHEMA];
+      const stopped=objects.some(object=>object.name==='v2_vault_local_stop');
+      if(stopped)expected.push(VAULT_STOP_MARKER,...vaultStopTriggers());
       if (!objects.length) {
         ctx.storage.transactionSync(() => {
           for (const statement of expected) sql.exec(statement);
           sql.exec('INSERT INTO v2_vault_identity VALUES (1, ?)', env.V2_VAULT_NAMESPACE);
         });
       } else {
-        const expectedNames=expected.map(statement => statement.match(/^CREATE TABLE ([A-Za-z0-9_]+)/)![1]).sort();
-        if (objects.length!==expectedNames.length || objects.some((object,index) => object.type!=='table' || object.name!==expectedNames[index])) fail('legacy or partial schema requires an authenticated migration');
+        const expectedNames=expected.map(statement => statement.match(/^CREATE (?:TABLE|TRIGGER) ([A-Za-z0-9_]+)/)![1]).sort();
+        if (objects.length!==expectedNames.length || objects.some((object,index) => !['table','trigger'].includes(object.type) || object.name!==expectedNames[index])) fail('legacy or partial schema requires an authenticated migration');
         for (const statement of expected) {
-          const name=statement.match(/^CREATE TABLE ([A-Za-z0-9_]+)/)![1], found=objects.find(object => object.name===name);
+          const name=statement.match(/^CREATE (?:TABLE|TRIGGER) ([A-Za-z0-9_]+)/)![1], found=objects.find(object => object.name===name);
           if (!found || found.sql!==statement) fail('schema differs');
         }
         const rows = sql.exec<{ namespace: string }>('SELECT namespace FROM v2_vault_identity WHERE singleton=1').toArray();
@@ -796,6 +830,7 @@ export class VaultV2 extends Vault {
    * This authorizes no retry and says nothing about earlier provider calls. */
   async assertStage(input:{admission:Admission;operationId:string;path:string;version:number;data:Record<string,unknown>}):Promise<void> {
     if (!input || input.admission?.kind!==KIND || typeof input.operationId!=='string' || !/^[A-Za-z0-9-]{1,128}$/.test(input.operationId) || typeof input.path!=='string' || !input.path || input.path.length>512 || !Number.isSafeInteger(input.version) || input.version<1) fail('invalid stage proof');
+    if(this.#localStopped())fail('vault local stop held');
     const active=this.#activeAdmission, local=this.#local(),head=this.#head();
     if (!this.#inFlight || !active || JSON.stringify(active)!==JSON.stringify(input.admission) || !local || local.phase!=='active' || local.id!==active.id || local.epoch!==active.epoch || local.capability!==active.capability || !head?.dirty) fail('stage admission unavailable');
     const rows=this.ctx.storage.sql.exec<{admission_id:string;path:string;operation_id:string;cas:number|null;digest:string;previous_revision:number;previous_digest:string;tag:string}>('SELECT admission_id,path,operation_id,cas,digest,previous_revision,previous_digest,tag FROM v2_write_intents').toArray(), row=rows[0];
@@ -805,7 +840,7 @@ export class VaultV2 extends Vault {
     await assert();
     if (row.tag!==await this.#writeIntentTag(active,{path:row.path,operationId:row.operation_id,cas:row.cas,digest:row.digest},head) || !input.data || typeof input.data!=='object' || Array.isArray(input.data) || !await verifySecret(this.env.INTEGRITY_KEY,input.path,input.data,row.digest,0,input.operationId)) fail('stage intent differs');
     const remote=await this.#env().V2_VAULT_HISTORY.current();await assert();
-    if (!this.#inFlight || JSON.stringify(this.#activeAdmission)!==JSON.stringify(active) || JSON.stringify(this.#local())!==JSON.stringify(local) || JSON.stringify(this.#head())!==JSON.stringify(head) || JSON.stringify(super.pending({path:input.path}))!==JSON.stringify(pending) || JSON.stringify(this.ctx.storage.sql.exec('SELECT current_version,managed FROM paths WHERE path=?',input.path).toArray()[0])!==JSON.stringify(current) || super.recoveryQuarantine({path:input.path})!==quarantine || JSON.stringify(super.completed({operationId:input.operationId}))!==JSON.stringify(completed) || this.ctx.storage.sql.exec('SELECT operation_id FROM stage_attempts WHERE operation_id=?',input.operationId).toArray().length!==1 || JSON.stringify(this.ctx.storage.sql.exec('SELECT admission_id,path,operation_id,cas,digest,previous_revision,previous_digest,tag FROM v2_write_intents').toArray())!==JSON.stringify(rows) || !remote || remote.revision!==head.revision || remote.digest!==head.digest || remote.stateDigest!==head.state_digest) fail('stage proof changed');
+    if (this.#localStopped() || !this.#inFlight || JSON.stringify(this.#activeAdmission)!==JSON.stringify(active) || JSON.stringify(this.#local())!==JSON.stringify(local) || JSON.stringify(this.#head())!==JSON.stringify(head) || JSON.stringify(super.pending({path:input.path}))!==JSON.stringify(pending) || JSON.stringify(this.ctx.storage.sql.exec('SELECT current_version,managed FROM paths WHERE path=?',input.path).toArray()[0])!==JSON.stringify(current) || super.recoveryQuarantine({path:input.path})!==quarantine || JSON.stringify(super.completed({operationId:input.operationId}))!==JSON.stringify(completed) || this.ctx.storage.sql.exec('SELECT operation_id FROM stage_attempts WHERE operation_id=?',input.operationId).toArray().length!==1 || JSON.stringify(this.ctx.storage.sql.exec('SELECT admission_id,path,operation_id,cas,digest,previous_revision,previous_digest,tag FROM v2_write_intents').toArray())!==JSON.stringify(rows) || !remote || remote.revision!==head.revision || remote.digest!==head.digest || remote.stateDigest!==head.state_digest) fail('stage proof changed');
   }
 
   /** Sign the exact currently admitted ordinary stage. This is a one-use
@@ -946,6 +981,7 @@ export class VaultV2 extends Vault {
       this.ctx.storage.sql.exec('DELETE FROM v2_cancel_intents WHERE singleton=1');
     },input);
   }
+
 
   async writeValue(input: {path:string;data:Record<string,unknown>;cas?:number;requestId?:string}) {
     const operationId=input.requestId ?? crypto.randomUUID();
@@ -1304,6 +1340,8 @@ export class VaultMigrationTargetV2 extends WorkerEntrypoint<ProofEnv> {
   bootstrapMigration(input:MigrationInput) { return this.env.VAULT.getByName('default').bootstrapMigration(input); }
   observeMigrationGenesis(input:MigrationInput & {nonce:string}) { return this.env.VAULT.getByName('default').observeMigrationGenesis(input); }
 }
+/** Private local stop; disabling the flag also fences raw namespace calls. */
+export class VaultV2LocalFence extends WorkerEntrypoint<ProofEnv> { stop(input:{epoch:number}) { return this.env.VAULT.getByName('default').stopLocalPublications(input); } }
 /** Bind only to the private adapter's ordinary stage gate. */
 export class OrdinaryStageProof extends WorkerEntrypoint<ProofEnv> {
   assertStage(input:{admission:Admission;operationId:string;path:string;version:number;data:Record<string,unknown>}) { return this.env.VAULT.getByName('default').assertStage(input); }

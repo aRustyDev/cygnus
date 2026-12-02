@@ -4,7 +4,7 @@ export default defineConfig({ worker: {
   name: 'cygnus-v2-vault-unconfigured', entrypoint: './src/index.ts', compatibilityDate: '2026-11-30', workersDev: false, previewUrls: false,
   exports: {
     VaultV2: exports.durableObject({ storage: 'sqlite' }), VaultIdentityV2: exports.worker(), VaultMigrationTargetV2: exports.worker(),
-    IssuerReservationProof: exports.worker(), OrdinaryStageProof: exports.worker(), IssuerStageProof: exports.worker(), KVReadV2: exports.worker(), RotationKVV2: exports.worker(), IssuerKVV2: exports.worker(),
+    VaultV2LocalFence: exports.worker(), IssuerReservationProof: exports.worker(), OrdinaryStageProof: exports.worker(), IssuerStageProof: exports.worker(), KVReadV2: exports.worker(), RotationKVV2: exports.worker(), IssuerKVV2: exports.worker(),
     AuditKVV2: exports.worker(), VaultLedgerRecovery: exports.worker(), VaultIssuerReceiptRepair: exports.worker(), VaultSuccessorObservation: exports.worker(), ReplacementVaultReader: exports.worker(),
   },
   env: {
@@ -18,7 +18,7 @@ export default defineConfig({ worker: {
     V2_CLAIM_RECOVERY: bindings.worker({worker:'cygnus-v2-ledger-unconfigured',exportName:'LedgerIssuerClaimRecoveryV2'}),
     V2_SUCCESSOR_LEDGER:bindings.worker({worker:'cygnus-v2-ledger-unconfigured',exportName:'LedgerSuccessorPublicationV2'}),
     V2_SUCCESSOR_OBSERVATION_ENABLED:bindings.text(''),
-    V2_STAGE_PROOF_SIGNING_ENABLED:bindings.text(''), V2_GENERATION_AUTHORITY_ID:bindings.text(''), V2_GENERATION:bindings.text(''), V2_BRIDGE_OBJECT_ID:bindings.text(''), V2_PROVIDER_VAULT_ID:bindings.text(''), V2_STAGE_COMMIT_KEY:bindings.secret(), V2_STAGE_SIGNING_PRIVATE_KEY:bindings.secret(),
+    V2_VAULT_STOP_ENABLED:bindings.text(''), V2_VAULT_STOP_CONTROL_ID:bindings.text(''), V2_VAULT_STOP_TARGET_NAMESPACE:bindings.text(''), V2_VAULT_STOP_PRIVATE_KEY:bindings.secret(), V2_STAGE_PROOF_SIGNING_ENABLED:bindings.text(''), V2_GENERATION_AUTHORITY_ID:bindings.text(''), V2_GENERATION:bindings.text(''), V2_BRIDGE_OBJECT_ID:bindings.text(''), V2_PROVIDER_VAULT_ID:bindings.text(''), V2_STAGE_COMMIT_KEY:bindings.secret(), V2_STAGE_SIGNING_PRIVATE_KEY:bindings.secret(),
     V2_RECEIPT_REPAIR_ENABLED: bindings.text(''),
     OPERATIONS: bindings.worker({ worker: 'cygnus-v2-legacy-operations-unconfigured' }),
     RECOVERY_OPERATIONS: bindings.worker({ worker: 'cygnus-v2-recovery-operations-unconfigured' }),

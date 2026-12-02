@@ -1233,7 +1233,7 @@ async function v11Fixture(generation=7) {
  const signed=async(pair,fields)=>'ecdsa-p256-sha256:'+hex(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},pair.privateKey,enc.encode(JSON.stringify(fields))));
  const stop={controlId:f.config.controlId,targetNamespace:f.config.targetNamespace,schedulerObjectId:f.config.schedulerStopObjectId,epoch:2};stop.signature=await signed(stopPair,['cygnus.v2-scheduler.local-stop.v1',stop.controlId,stop.targetNamespace,stop.schedulerObjectId,stop.epoch]);
  const seal={authorityId:f.config.generationAuthorityId,sourceRoot:f.config.generationSourceRoot,controlId:f.config.controlId,targetNamespace:f.config.targetNamespace,controlEpoch:2,generation,sealSequence:5,sealHead:'hmac-sha256:v2:'+'c'.repeat(64)};seal.signature=await signed(sealPair,['cygnus.generation.seal-proof.v1',seal.authorityId,seal.sourceRoot,seal.controlId,seal.targetNamespace,seal.controlEpoch,seal.generation,seal.sealSequence,seal.sealHead]);
- return {f,before,after,stop,seal,sealPair};
+ return {f,before,after,stop,seal,stopPair,sealPair};
 }
 
 test('v11 pause requires both independently pinned proofs and denies v10 raw transition',async()=>{
@@ -1318,3 +1318,37 @@ test('real generation authority cannot activate through retained pause alone',as
 
 test('v11 closure cannot displace an already committed control successor',async()=>{const {f,candidate,closure}=await actualV11Closure();try{f.config.indexKey=Buffer.alloc(32,73).toString('base64');await f.instance.enableAdmissionIndex();await assert.rejects(closure.close(candidate),/unavailable/);assert.equal((await f.instance.status()).maintenance,true);}finally{f.storage.db.close();}});
 test('v11 closure reconciles only an exact lost marker acknowledgement',async()=>{const {f,candidate,closure}=await actualV11Closure();try{const put=f.archive.put;f.archive.put=async(k,b,o)=>{const result=await put(k,b,o);if(b.includes('cygnus.generation-source.pause-closure.v1'))throw Error('lost acknowledgement');return result;};assert.equal((await closure.close(candidate)).closed,true);f.archive.put=put;assert.equal((await closure.close(candidate)).closed,true);await assert.rejects(closure.close({...candidate,evidence:'hmac-sha256:v2:'+'0'.repeat(64)}),/unavailable/);}finally{f.storage.db.close();}});
+
+async function v12Fixture() {
+ const {f,stop,seal,stopPair,sealPair}=await v11Fixture(1),vaultPair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+ await f.instance.pauseAfterGenerationSeal(stop,seal);Object.assign(f.config,{vaultStopPublicKey:Buffer.from(await crypto.subtle.exportKey('spki',vaultPair.publicKey)).toString('base64'),vaultStopObjectId:'d'.repeat(64)});
+ const before=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;const enabled=await f.instance.enableVaultStop(),after=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+ const state=JSON.parse(after),epoch=state.epoch+1,fields=['cygnus.v2-operations.control-event.v12-vault-stop',f.config.controlId,f.config.targetNamespace,state.seq+1,state.head,'test-activation',{},[epoch,false,0,state.totalAdmissions,null,state.admissionSet,1,state.schedulerStopProtocol,state.generationSealProtocol,state.vaultStopProtocol]],key=await crypto.subtle.importKey('raw',Buffer.from(historyKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']),head='hmac-sha256:v2:'+hex(await crypto.subtle.sign('HMAC',key,enc.encode(JSON.stringify(fields)))),body=JSON.stringify([...fields,head]);
+ f.archive.objects.set(`v2-control/control-one/${String(state.seq+1).padStart(16,'0')}.json`,body);f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',JSON.stringify({...state,seq:state.seq+1,epoch,maintenance:false,head,lastBody:body}));
+ const sign=async(pair,x)=>'ecdsa-p256-sha256:'+hex(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},pair.privateKey,enc.encode(JSON.stringify(x))));
+ const v={controlId:f.config.controlId,targetNamespace:f.config.targetNamespace,vaultObjectId:f.config.vaultStopObjectId,epoch};v.signature=await sign(vaultPair,['cygnus.v2-vault.local-stop.v1',v.controlId,v.targetNamespace,v.vaultObjectId,epoch]);
+ const sc={...stop,epoch};sc.signature=await sign(stopPair,['cygnus.v2-scheduler.local-stop.v1',sc.controlId,sc.targetNamespace,sc.schedulerObjectId,epoch]);
+ const se={...seal,controlEpoch:epoch};se.signature=await sign(sealPair,['cygnus.generation.seal-proof.v1',se.authorityId,se.sourceRoot,se.controlId,se.targetNamespace,epoch,se.generation,se.sealSequence,se.sealHead]);
+ return {f,before,after,enabled,v,sc,se,vaultPair};
+}
+test('v12 raw pause requires exact Vault stop, Scheduler stop and generation seal',async()=>{
+ const {f,enabled,v,sc,se}=await v12Fixture();try{assert.equal(enabled.activationAuthorized,false);await assert.rejects(f.instance.pause(),/stop proof required/);await assert.rejects(f.instance.pauseAfterGenerationSeal(sc,se),/proof unavailable/);
+ for(const [field,value] of [['controlId','other'],['targetNamespace','sha256:'+'0'.repeat(64)],['vaultObjectId','0'.repeat(64)],['epoch',v.epoch-1],['signature','ecdsa-p256-sha256:'+'0'.repeat(128)]])await assert.rejects(f.instance.pauseAfterVaultAndGeneration({...v,[field]:value},sc,se),/proof unavailable/);
+ const paused=await f.instance.pauseAfterVaultAndGeneration(v,sc,se);assert.equal(paused.maintenance,true);const saved=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state);assert.deepEqual(JSON.parse(saved.lastBody)[6].vaultStopProof,v);await assert.rejects(f.instance.acquireRestore({id:'restore-one',expectedRevision:12,expectedDigest:'hmac-sha256:v2:'+'e'.repeat(64)}),/restore lease unavailable/);
+ }finally{f.storage.db.close();}
+});
+test('v12 event and its predecessor rollback are rejected by the previous binary',async()=>{
+ const {f,before,after}=await v12Fixture();try{const source=await readFile(new URL('./fixtures/v2-operations-control-before-vault-stop.ts',import.meta.url),'utf8'),js=ts.transpileModule(source,options).outputText,{V2OperationsControl:Old}=await import('data:text/javascript;base64,'+Buffer.from(js).toString('base64')),old=new Old(f.storage,f.archive,f.history,f.config);
+ f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',after);await assert.rejects(old.status(),/current event differs/);f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',before);await assert.rejects(old.status(),/rollback|missing event/);await assert.rejects(f.instance.status(),/rollback|missing event/);
+ }finally{f.storage.db.close();}
+});
+
+test('v12 resumes exact pending pause after a lost acknowledgement and a fresh Vault signature',async()=>{
+ const {f,v,sc,se,vaultPair}=await v12Fixture();try{
+  const put=f.archive.put,get=f.archive.get;let unreadable=false;f.archive.put=async(key,body,opts)=>{const result=await put(key,body,opts);if(JSON.parse(body)[5]==='pause'){unreadable=true;throw Error('lost acknowledgement');}return result;};f.archive.get=async key=>{if(unreadable)throw Error('journal read unavailable');return get(key);};
+  await assert.rejects(f.instance.pauseAfterVaultAndGeneration(v,sc,se),/journal read unavailable/);unreadable=false;f.archive.put=put;
+  const fresh={...v,signature:'ecdsa-p256-sha256:'+hex(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},vaultPair.privateKey,enc.encode(JSON.stringify(['cygnus.v2-vault.local-stop.v1',v.controlId,v.targetNamespace,v.vaultObjectId,v.epoch]))))};assert.notEqual(fresh.signature,v.signature);
+  const raw=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state,tampered=JSON.parse(raw);tampered.pending.vaultStopProof.signature='ecdsa-p256-sha256:'+'0'.repeat(128);f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',JSON.stringify(tampered));await assert.rejects(f.instance.pauseAfterVaultAndGeneration(fresh,sc,se),/pending vault stop differs/);f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',raw);
+  assert.equal((await f.instance.pauseAfterVaultAndGeneration(fresh,sc,se)).maintenance,true);const state=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state);assert.deepEqual(JSON.parse(state.lastBody)[6].vaultStopProof,v);
+ }finally{f.storage.db.close();}
+});

@@ -1359,3 +1359,57 @@ test('empty-job quarantine prevents issuer proof before provider dispatch', asyn
   const issue=async()=>{await f.vault.assertIssuerReservation({admission,path:'managed',operationId:'job',version:1});providerCalls++;};
   await assert.rejects(issue(),/reservation unavailable/);assert.equal(providerCalls,0);
 });
+
+test('local Vault stop fences a publication resumed after Ledger preparation', async()=>{
+  const {f,control}=await actualLedgerFixture(true),items=new Map(),keys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+  f.context.id={toString:()=> 'c'.repeat(64)};Object.assign(f.env,{V2_VAULT_STOP_ENABLED:'true',V2_VAULT_STOP_CONTROL_ID:'control-one',V2_VAULT_STOP_TARGET_NAMESPACE:'sha256:'+'f'.repeat(64),V2_VAULT_STOP_PRIVATE_KEY:Buffer.from(await crypto.subtle.exportKey('pkcs8',keys.privateKey)).toString('base64')});
+  f.env.ADAPTER={async stageVersion({operationId,data}){items.set(operationId,data);return {itemId:operationId}},async readVersion({itemId}){return {data:items.get(itemId)}}};
+  let entered,release,calls=0;const started=new Promise(r=>entered=r),hold=new Promise(r=>release=r);
+  f.vault.scheduleRecovery=async()=>{if(++calls===2){entered();await hold;}};
+  const api=new KVWorkerV2({}, {VAULT:{getByName:()=>f.vault}}),write=api.write({path:'stopped',requestId:'stop-race',cas:0,data:{value:'synthetic'}});await started;
+  const proof=await f.vault.stopLocalPublications({epoch:2});assert.equal(proof.vaultObjectId,'c'.repeat(64));
+  assert.throws(()=>f.db.prepare("UPDATE paths SET current_version=8 WHERE path='stopped'").run(),/vault local stop held/);
+  assert.throws(()=>f.db.prepare("DELETE FROM v2_vault_admission").run(),/vault local stop held/);
+  release();await assert.rejects(write,/vault local stop held/);
+  assert.equal(f.db.prepare("SELECT current_version FROM paths WHERE path='stopped'").get().current_version,0);
+  assert.equal(f.db.prepare("SELECT count(*) AS n FROM versions WHERE path='stopped'").get().n,0);
+  assert.equal((await control.status()).outstanding,1);
+  const restarted=new VaultV2(f.context,f.env);await Promise.all(f.startups);const retry=await restarted.stopLocalPublications({epoch:2});assert.equal(retry.vaultObjectId,proof.vaultObjectId);
+});
+
+test('Vault stop refuses unsupported KV, alarms and unknown schema',async()=>{
+ for(const kind of ['kv','alarm','schema']){
+  const f=await fixture(),keys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);f.context.id={toString:()=> 'c'.repeat(64)};Object.assign(f.env,{V2_VAULT_STOP_ENABLED:'true',V2_VAULT_STOP_CONTROL_ID:'control-one',V2_VAULT_STOP_TARGET_NAMESPACE:'sha256:'+'f'.repeat(64),V2_VAULT_STOP_PRIVATE_KEY:Buffer.from(await crypto.subtle.exportKey('pkcs8',keys.privateKey)).toString('base64')});
+  if(kind==='kv')f.context.storage.list=async()=>new Map([['unknown','value']]);if(kind==='alarm')f.context.storage.getAlarm=async()=>123;if(kind==='schema')f.db.exec('CREATE TABLE unsupported_table (v TEXT)');
+  await assert.rejects(f.vault.stopLocalPublications({epoch:1}),/unsupported KV or alarm|schema differs/);assert.equal(f.db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='v2_vault_local_stop'").get().n,0,kind);
+ }
+});
+
+test('Vault stop refuses a late unsupported KV appearance after installing triggers',async()=>{
+ const f=await fixture(),keys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);f.context.id={toString:()=> 'c'.repeat(64)};Object.assign(f.env,{V2_VAULT_STOP_ENABLED:'true',V2_VAULT_STOP_CONTROL_ID:'control-one',V2_VAULT_STOP_TARGET_NAMESPACE:'sha256:'+'f'.repeat(64),V2_VAULT_STOP_PRIVATE_KEY:Buffer.from(await crypto.subtle.exportKey('pkcs8',keys.privateKey)).toString('base64')});
+ let calls=0;f.context.storage.list=async()=>++calls===1?new Map():new Map([['late','value']]);await assert.rejects(f.vault.stopLocalPublications({epoch:1}),/unsupported KV or alarm/);assert.equal(f.db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='v2_vault_local_stop'").get().n,1);assert.throws(()=>f.db.exec("INSERT INTO paths(path) VALUES('late')"),/vault local stop held/);
+});
+
+test('Vault stop triggers fence a write already executing in the exact prior binary',async()=>{
+ const {f,control}=await actualLedgerFixture(true),items=new Map(),keys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);f.context.id={toString:()=> 'c'.repeat(64)};Object.assign(f.env,{V2_VAULT_STOP_ENABLED:'true',V2_VAULT_STOP_CONTROL_ID:'control-one',V2_VAULT_STOP_TARGET_NAMESPACE:'sha256:'+'f'.repeat(64),V2_VAULT_STOP_PRIVATE_KEY:Buffer.from(await crypto.subtle.exportKey('pkcs8',keys.privateKey)).toString('base64')});
+ const oldBase=toUrl((await readFile(new URL('./fixtures/kv-before-vault-stop.ts',import.meta.url),'utf8')).replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';",'const DurableObject=globalThis.TestDurableObject; const WorkerEntrypoint=globalThis.TestWorkerEntrypoint;').replace("'../../shared/integrity'",JSON.stringify(integrity)).replace("'../../shared/v2-source-manifest'",JSON.stringify(new URL('../services/shared/v2-source-manifest.ts',import.meta.url).href)).replace("'../../shared/migration-inventory-schema'",JSON.stringify(new URL('../services/shared/migration-inventory-schema.ts',import.meta.url).href)));
+ const oldSource=(await readFile(new URL('./fixtures/kv-v2-before-vault-stop.ts',import.meta.url),'utf8')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.TestWorkerEntrypoint;').replace("'../../kv/src/index'",JSON.stringify(oldBase)).replace("'../../shared/integrity'",JSON.stringify(integrity)),{VaultV2:Old}=await import(toUrl(oldSource)),old=new Old(f.context,f.env);await Promise.all(f.startups);
+ f.env.ADAPTER={async stageVersion({operationId,data}){items.set(operationId,data);return {itemId:operationId}},async readVersion({itemId}){return {data:items.get(itemId)}}};let calls=0,entered,release;const start=new Promise(r=>entered=r),held=new Promise(r=>release=r);old.scheduleRecovery=async()=>{if(++calls===2){entered();await held;}};
+ const pending=old.writeValue({path:'legacy',requestId:'legacy-race',cas:0,data:{value:'synthetic'}});await start;await f.vault.stopLocalPublications({epoch:2});release();await assert.rejects(pending,/vault local stop held/);
+ assert.equal(f.db.prepare("SELECT current_version FROM paths WHERE path='legacy'").get().current_version,0);assert.equal((await control.status()).outstanding,1);
+});
+
+test('a legacy restore path can schedule PITR after a stop without independent deployment fencing',async()=>{
+ const f=await fixture(),keys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);f.context.id={toString:()=> 'c'.repeat(64)};Object.assign(f.env,{V2_VAULT_STOP_ENABLED:'true',V2_VAULT_STOP_CONTROL_ID:'control-one',V2_VAULT_STOP_TARGET_NAMESPACE:'sha256:'+'f'.repeat(64),V2_VAULT_STOP_PRIVATE_KEY:Buffer.from(await crypto.subtle.exportKey('pkcs8',keys.privateKey)).toString('base64')});
+ let scheduled=0;f.context.storage.sync=async()=>{};f.context.storage.getCurrentBookmark=async()=>'z';f.context.storage.onNextSessionRestoreBookmark=async()=>{scheduled++;return 'undo'};f.context.abort=()=>{throw Error('synthetic abort')};f.env.RECOVERY_OPERATIONS={async consumeRestore(){return {bookmark:'a'}},async recordRestoreBaseline(){},async recordRestoreUndo(){}};
+ const source=(await readFile(new URL('./fixtures/kv-before-vault-stop.ts',import.meta.url),'utf8')).replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';",'const DurableObject=globalThis.TestDurableObject; const WorkerEntrypoint=globalThis.TestWorkerEntrypoint;').replace("'../../shared/integrity'",JSON.stringify(integrity)).replace("'../../shared/v2-source-manifest'",JSON.stringify(new URL('../services/shared/v2-source-manifest.ts',import.meta.url).href)).replace("'../../shared/migration-inventory-schema'",JSON.stringify(new URL('../services/shared/migration-inventory-schema.ts',import.meta.url).href)),{Vault:Old}=await import(toUrl(source)),old=new Old(f.context,f.env);await Promise.all(f.startups);
+ await f.vault.stopLocalPublications({epoch:1});await assert.rejects(old.applyRestore({id:'legacy-restore'}),/synthetic abort/);assert.equal(scheduled,1);
+});
+
+test('Vault stop refuses altered schema during signing and on retry',async()=>{
+ const f=await fixture(),keys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);f.context.id={toString:()=> 'c'.repeat(64)};Object.assign(f.env,{V2_VAULT_STOP_ENABLED:'true',V2_VAULT_STOP_CONTROL_ID:'control-one',V2_VAULT_STOP_TARGET_NAMESPACE:'sha256:'+'f'.repeat(64),V2_VAULT_STOP_PRIVATE_KEY:Buffer.from(await crypto.subtle.exportKey('pkcs8',keys.privateKey)).toString('base64')});let reads=0;f.context.storage.list=async()=>{if(++reads===2)f.db.exec('CREATE TABLE late_table (v TEXT)');return new Map();};
+ await assert.rejects(f.vault.stopLocalPublications({epoch:1}),/schema differs/);assert.equal(f.db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='v2_vault_local_stop'").get().n,1);await assert.rejects(f.vault.stopLocalPublications({epoch:1}),/schema differs/);
+});
+test('Vault stop checks its signing key before installing irreversible triggers',async()=>{
+ for(const key of ['invalid-key',recoveryPrivate]){const f=await fixture();f.context.id={toString:()=> 'c'.repeat(64)};Object.assign(f.env,{V2_VAULT_STOP_ENABLED:'true',V2_VAULT_STOP_CONTROL_ID:'control-one',V2_VAULT_STOP_TARGET_NAMESPACE:'sha256:'+'f'.repeat(64),V2_VAULT_STOP_PRIVATE_KEY:key,V2_VAULT_RECEIPT_SIGNING_KEY:recoveryPrivate});await assert.rejects(f.vault.stopLocalPublications({epoch:1}),/signing key unavailable/);assert.equal(f.db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='v2_vault_local_stop'").get().n,0);}
+});
