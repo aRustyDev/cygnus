@@ -1902,3 +1902,17 @@ for(const version of [14,16]) test(`real v${version} source and closure feed the
   await storage.exec('UPDATE v2_control_admissions SET verifier=? WHERE id=?',tag('0'),'issuer:held');const later=await call('SEED','initialize',{});assert.equal(later.ok,true);assert.equal(later.value.activationAuthorized,false); // retained historical evidence only
  }finally{if(mf)await mf.dispose();f.storage.db.close();indexed.storage.db.close();}
 });
+
+test('v17 completed-claims seal fences the prior v16 control and a restored predecessor',async()=>{
+ const x=await v14Fixture(),{f}=x,trigger=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+ try{
+  f.config.schedulerStopTriggerPublicKey=Buffer.from(await crypto.subtle.exportKey('spki',trigger.publicKey)).toString('base64');
+  const proofs=await v14PauseProofs(x);await f.instance.pauseAfterVaultAndGuardedGeneration(proofs.vaultProof,proofs.schedulerProof,proofs.sealProof);await f.instance.enableSchedulerTriggerStop();
+  const before=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+  assert.deepEqual(await f.instance.enableCompletedClaimsSeal(),{enabled:true,quiescenceVerified:false,activationAuthorized:false});
+  const after=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+  const source=await readFile(new URL('./fixtures/v2-operations-control-before-completed-claims.ts',import.meta.url),'utf8'),js=ts.transpileModule(source,options).outputText,{V2OperationsControl:Old}=await import('data:text/javascript;base64,'+Buffer.from(js).toString('base64')),old=new Old(f.storage,f.archive,f.history,f.config);
+  await assert.rejects(old.status(),/current event differs/);f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',before);await assert.rejects(old.status(),/rollback|missing event/);await assert.rejects(f.instance.status(),/rollback|missing event/);f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',after);
+  assert.deepEqual(await f.instance.enableCompletedClaimsSeal(),{enabled:true,quiescenceVerified:false,activationAuthorized:false});
+ }finally{f.storage.db.close();}
+});

@@ -118,3 +118,50 @@ test('locked completion race rejects the loser and reconciles only the exact obs
   await assert.rejects(f.make().claim(p),/unavailable/);
  }finally{release();await delayed.catch(()=>{});}
 });
+
+test('completed-claims seal refuses unresolved claim and legacy seal cannot become a v4 proof',async()=>{
+ const f=await fixture({v3:true}),p=await proof(f),stop=await signedVaultStop(f),input={...f.control,vaultStop:stop};await f.make().claim(p);
+ await assert.rejects(f.make().sealGuardedCompletedClaims(input),/unavailable/);
+ const done=await f.make().complete(await observed(f,p));assert.equal(done.publicationAuthorized,false);
+ const seal=await f.make().sealGuardedCompletedClaims(input);assert.equal(seal.generation,1);
+ const fields=['cygnus.generation.seal-proof.v4-completed-claims',seal.authorityId,seal.sourceRoot,seal.controlId,seal.targetNamespace,seal.controlEpoch,seal.generation,seal.sealSequence,seal.sealHead,seal.vaultObjectId,seal.vaultStopKeyId];
+ assert.equal(await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},f.seal.publicKey,Buffer.from(seal.signature.slice(18),'hex'),e.encode(JSON.stringify(fields))),true);
+ assert.equal(JSON.parse([...f.a.objects.values()].at(-1))[0],'cygnus.generation.event.v4-completed-claims');
+ const Previous=await transpile('./fixtures/v2-generation-before-completed-claims.ts');await assert.rejects(new Previous.GenerationAuthority(f.a,f.v,authority,sourceRoot,key,f.sealKey).status(),/unavailable/);
+ await assert.rejects(f.make().sealGuarded(input),/unavailable/);
+ const legacy=await fixture({v3:true}),prior=await signedVaultStop(legacy);await legacy.make().sealGuarded({...legacy.control,vaultStop:prior});
+ assert.equal((await legacy.make().status()).sealed,true);await assert.rejects(legacy.make().sealGuardedCompletedClaims({...legacy.control,vaultStop:prior}),/unavailable/);
+ const withoutCompletion=await fixture({v2:false});await assert.rejects(withoutCompletion.make().sealGuardedCompletedClaims({...withoutCompletion.control,vaultStop:await signedVaultStop(withoutCompletion)}),/unavailable/);
+});
+
+test('completed-claims seal and an uncommitted claim compete for the retained slot',async()=>{
+ for(const winner of ['seal','claim']){
+  const f=await fixture({v3:true}),p=await proof(f),input={...f.control,vaultStop:await signedVaultStop(f)},put=f.a.put.bind(f.a);let release,entered;
+  const ready=new Promise(r=>entered=r),hold=new Promise(r=>release=r),delayedKind=winner==='seal'?'claim':'completed-claims-seal';
+  f.a.put=async(k,v,o)=>{if(v.includes(`"kind":"${delayedKind}"`)){entered();await hold;}return put(k,v,o);};
+  const pending=winner==='seal'?f.make().claim(p):f.make().sealGuardedCompletedClaims(input);
+  try{await ready;if(winner==='seal'){await f.make().sealGuardedCompletedClaims(input);release();await assert.rejects(pending,/unavailable/);await assert.rejects(f.make().claim(p),/unavailable/);}else{await f.make().claim(p);release();await assert.rejects(pending,/unavailable/);await assert.rejects(f.make().sealGuardedCompletedClaims(input),/unavailable/);await f.make().complete(await observed(f,p));await f.make().sealGuardedCompletedClaims(input);}}finally{release();await pending.catch(()=>{});}
+ }
+});
+
+test('v4 replay rejects an authenticated seal with an unresolved claim',async()=>{
+ const f=await fixture({v3:true}),p=await proof(f),stop=await signedVaultStop(f);await f.make().claim(p);const legacy=await f.make().sealGuarded({...f.control,vaultStop:stop});
+ const lastKey=[...f.a.objects.keys()].sort().at(-1),body=JSON.parse(f.a.objects.get(lastKey));body[0]='cygnus.generation.event.v4-completed-claims';body[5].kind='completed-claims-seal';
+ const k=await crypto.subtle.importKey('raw',Buffer.from(key,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);body[6]='hmac-sha256:v2:'+Buffer.from(await crypto.subtle.sign('HMAC',k,e.encode(JSON.stringify(body.slice(0,6))))).toString('hex');f.a.objects.set(lastKey,JSON.stringify(body));
+ assert.equal(legacy.generation,1);await assert.rejects(f.make().status(),/unavailable/);
+});
+
+test('completed-claims seal reconciles a lost append acknowledgement without a second seal',async()=>{
+ const f=await fixture({v3:true}),input={...f.control,vaultStop:await signedVaultStop(f)},put=f.a.put.bind(f.a);let lost=false;
+ f.a.put=async(k,v,o)=>{const value=await put(k,v,o);if(!lost&&v.includes('"kind":"completed-claims-seal"')){lost=true;throw Error('lost acknowledgement');}return value;};
+ await assert.rejects(f.make().sealGuardedCompletedClaims(input),/unavailable/);f.a.put=put;const count=f.a.objects.size,proof=await f.make().sealGuardedCompletedClaims(input);assert.equal(f.a.objects.size,count);assert.equal((await f.make().status()).sealed,true);assert.equal(proof.generation,1);await assert.rejects(f.make().sealGuarded(input),/unavailable/);
+});
+
+test('v4 seal covers only current claims after an earlier permissive generation',async()=>{
+ const f=await fixture({v3:true}),old=await proof(f);await f.make().claim(old);await f.make().sealGuarded({...f.control,vaultStop:await signedVaultStop(f)});
+ const stage=await keys(),bridge=await keys(),stop=await keys(),t={...f.target,generation:2,bridgeObjectId:'4'.repeat(64),vaultObjectId:'5'.repeat(64),vaultId:'b'.repeat(26),targetNamespace:'sha256:'+'d'.repeat(64),controlEpoch:8,stagePublicKey:await pub(stage),bridgeReceiptPublicKey:await pub(bridge),vaultStopPublicKey:await pub(stop)};
+ await f.make().activate({target:t,evidence,pauseEvidence:evidence,quarantinedOperationIds:[],quarantinedPaths:[]});
+ const next={...old,generation:2,bridgeObjectId:t.bridgeObjectId,vaultObjectId:t.vaultObjectId,vaultId:t.vaultId,operationId:'next-job',admission:{...old.admission,epoch:8}};next.signature=await sign(stage,['cygnus.generation.stage-proof.v1',next.authorityId,next.generation,next.bridgeObjectId,next.vaultObjectId,next.vaultId,next.operationId,next.path,next.version,next.commitment,next.admission.id,next.admission.kind,next.admission.epoch]);
+ await assert.rejects(f.make().claim(next),/unavailable/);const stopProof={controlId:t.controlId,targetNamespace:t.targetNamespace,vaultObjectId:t.vaultObjectId,epoch:t.controlEpoch};stopProof.signature=await sign(stop,['cygnus.v2-vault.local-stop.v1',stopProof.controlId,stopProof.targetNamespace,stopProof.vaultObjectId,stopProof.epoch]);
+ assert.equal((await f.make().sealGuardedCompletedClaims({controlId:t.controlId,targetNamespace:t.targetNamespace,controlEpoch:t.controlEpoch,vaultStop:stopProof})).generation,2);
+});

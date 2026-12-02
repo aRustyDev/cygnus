@@ -883,6 +883,9 @@ export class RotationSchedulerV2 extends RotationScheduler {
     if (JSON.stringify(before) !== JSON.stringify(after) || !authority || authority.restoreAuthorized !== false ||
         authority.anchorId !== state.evidence.anchorId || authority.revision !== before.revision || authority.digest !== before.acknowledged_digest)
       throw new Error('conflict: v2 scheduler authority diverged');
+    // Stop may have committed while an authority or admission RPC was in
+    // flight. Never return a current-head proof based on the pre-await check.
+    this.#requireReady();
   }
 
   protected override admitMutation = async <T>(kind: string, operation: () => Promise<T>): Promise<T> => {
