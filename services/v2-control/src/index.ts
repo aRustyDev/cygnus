@@ -113,6 +113,7 @@ export class ControlState extends DurableObject<Env> {
   assertQuarantineImported(input:Parameters<V2OperationsControl['assertQuarantineImported']>[0]){if(this.env.QUARANTINE_IMPORT_ENABLED!=='true')throw Error('quarantine import disabled');return this.#control.assertQuarantineImported(input);}
   importMultiSourceAdmissions(input:Parameters<V2OperationsControl['importMultiSourceAdmissions']>[0]){if(this.env.MULTI_IMPORT_ENABLED!=='true')throw Error('multi-source import disabled');return this.#control.importMultiSourceAdmissions(input);}
   assertSourceV2Imported(input:Parameters<V2OperationsControl['assertSourceV2Imported']>[0]){if(this.env.MULTI_IMPORT_ENABLED!=='true')throw Error('multi-source import disabled');return this.#control.assertSourceV2Imported(input);}
+  assertMultiQuarantineImported(input:Parameters<V2OperationsControl['assertMultiQuarantineImported']>[0]){if(this.env.MULTI_IMPORT_ENABLED!=='true'||this.env.QUARANTINE_IMPORT_ENABLED!=='true')throw Error('multi-source import disabled');return this.#control.assertMultiQuarantineImported(input);}
   captureRetiredCheckpointContext(input:Parameters<V2OperationsControl['captureRetiredCheckpointContext']>[0]){if(this.env.RETIRED_CHECKPOINT_ENABLED!=='true')throw Error('retired checkpoint disabled');return this.#control.captureRetiredCheckpointContext(input);}
   prepareRetiredCheckpoint(input:Parameters<V2OperationsControl['prepareRetiredCheckpoint']>[0]){if(this.env.RETIRED_CHECKPOINT_ENABLED!=='true')throw Error('retired checkpoint disabled');return this.#control.prepareRetiredCheckpoint(input);}
   assertRetiredPrepared(input:Parameters<V2OperationsControl['assertRetiredPrepared']>[0]){if(this.env.RETIRED_CHECKPOINT_ENABLED!=='true')throw Error('retired checkpoint disabled');return this.#control.assertRetiredPrepared(input);}
@@ -147,6 +148,7 @@ export class V2QuarantineImport extends WorkerEntrypoint<Env>{
 export class V2MultiQuarantineImport extends WorkerEntrypoint<Env>{
  import(input:Parameters<V2OperationsControl['importMultiSourceAdmissions']>[0]){return this.env.CONTROL.getByName('control').importMultiSourceAdmissions(input);}
  assertV2Imported(input:Parameters<V2OperationsControl['assertSourceV2Imported']>[0]){return this.env.CONTROL.getByName('control').assertSourceV2Imported(input);}
+ assertCombinedImported(input:Parameters<V2OperationsControl['assertMultiQuarantineImported']>[0]){return this.env.CONTROL.getByName('control').assertMultiQuarantineImported(input);}
 }
 /** Private verifier-only context; it never releases the migration lease. */
 export class V2RetiredCheckpointContext extends WorkerEntrypoint<Env>{

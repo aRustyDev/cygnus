@@ -15,6 +15,8 @@ export default defineConfig({ worker: {
     RETIRED_IMPORT_JOURNAL: bindings.r2({ name: 'cygnus-v2-retired-scheduler-import-unconfigured' }),
     RETIRED_EXPORT: bindings.worker({worker:'cygnus-retired-history-export-unconfigured',exportName:'RetiredHistoryExport'}),
     RETIRED_GATE: bindings.worker({worker:'cygnus-v2-control-unconfigured',exportName:'V2QuarantineImport'}),
+    RETIRED_MULTI_IMPORT_ENABLED: bindings.text('false'),
+    RETIRED_MULTI_GATE: bindings.worker({worker:'cygnus-v2-control-unconfigured',exportName:'V2MultiQuarantineImport'}),
     INDEX_APPLY_ENABLED:bindings.text('false'),INDEX_COMPLETION_ENABLED:bindings.text('false'),INDEX_CLOSURE_ENABLED:bindings.text('false'),INDEX_POST_PUBLIC_KEY:bindings.text(''),
     INDEX_SUCCESSOR_CLAIM:bindings.worker({worker:'cygnus-v2-index-successor-unconfigured',exportName:'IndexSuccessorClaim'}),
     SCHEDULER_STOP_PRIVATE_KEY:bindings.secret(),SCHEDULER_TRIGGER_STOP_PRIVATE_KEY:bindings.secret(),SCHEDULER_STOP_CONTROL_ID:bindings.text(''),SCHEDULER_STOP_TARGET_NAMESPACE:bindings.text(''),

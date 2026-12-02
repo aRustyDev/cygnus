@@ -39,7 +39,7 @@ type V2Env = BaseEnv & {
   SCHEDULER_STOP_PRIVATE_KEY:string; SCHEDULER_TRIGGER_STOP_PRIVATE_KEY:string; SCHEDULER_STOP_CONTROL_ID:string; SCHEDULER_STOP_TARGET_NAMESPACE:string;
   INDEX_APPLY_ENABLED:string; INDEX_COMPLETION_ENABLED:string; INDEX_CLOSURE_ENABLED:string; INDEX_POST_PUBLIC_KEY:string;
   RETIRED_CHECKPOINT_ENABLED:string; RETIRED_CHECKPOINT_PUBLIC_KEY:string; RETIRED_CHECKPOINT_PREPARED:{assert(input:{lease:Lease;proof:string}):Promise<{prepared:true;seq:number;head:string;proof:string;activationAuthorized:false;restoreAuthorized:false}>};
-  RETIRED_IMPORT_ENABLED:string; RETIRED_IMPORT_KEY:string; RETIRED_TARGET_OBJECT_ID:string; RETIRED_SOURCE_NAMESPACE:string; RETIRED_CONTROL_TARGET:string; RETIRED_IMPORT_JOURNAL:R2Bucket; RETIRED_EXPORT:Source; RETIRED_GATE:Gate;
+  RETIRED_IMPORT_ENABLED:string; RETIRED_IMPORT_KEY:string; RETIRED_TARGET_OBJECT_ID:string; RETIRED_SOURCE_NAMESPACE:string; RETIRED_CONTROL_TARGET:string; RETIRED_IMPORT_JOURNAL:R2Bucket; RETIRED_EXPORT:Source; RETIRED_GATE:Gate; RETIRED_MULTI_IMPORT_ENABLED:string; RETIRED_MULTI_GATE:MultiGate;
   INDEX_SUCCESSOR_CLAIM:{claim(input:{id:string;objectId:string;operation:string;action:IndexAction;preCommitment:string;guardTag:string;anchor:string;receipt:string;bundle:SignedMigrationBundle;lease:{id:string;epoch:number;capability:string};priorIndexClaimId?:string;priorIndexPostDigest?:string}):Promise<{claimed:true;activationAuthorized:false}>;complete(input:{id:string;objectId:string;operation:string;action:IndexAction;preCommitment:string;guardTag:string;anchor:string;receipt:string;bundle:SignedMigrationBundle;lease:{id:string;epoch:number;capability:string}}):Promise<{completed:true;postDigest:string;postProof:string;activationAuthorized:false}>};
   V2_CLAIM_ENABLED: string;
   V2_ISSUE_ENABLED: string;
@@ -341,10 +341,11 @@ export class RotationSchedulerV2 extends RotationScheduler {
   #retiredImport():RetiredSchedulerImport {
     const env=this.env as V2Env, id=this.ctx.id.toString();
     if(env.RETIRED_IMPORT_ENABLED!=='true') throw new Error('conflict: retired import disabled');
+    if(env.RETIRED_MULTI_IMPORT_ENABLED==='true' && (!env.RETIRED_MULTI_GATE || typeof env.RETIRED_MULTI_GATE.assertCombinedImported!=='function')) throw new Error('conflict: multi-source import gate unavailable');
     if(!/^[0-9a-f]{64}$/.test(env.RETIRED_TARGET_OBJECT_ID)||id!==env.RETIRED_TARGET_OBJECT_ID) throw new Error('conflict: retired import target differs');
     if ([env.MIGRATION_HISTORY_KEY,env.INDEX_OBSERVATION_KEY,env.RESTORE_OBSERVATION_KEY].some(key=>key && key===env.RETIRED_IMPORT_KEY)) throw new Error('conflict: retired import key must be separate');
     if(env.RETIRED_CHECKPOINT_ENABLED==='true' && [env.MIGRATION_ANCHOR_PUBLIC_KEY,env.MIGRATION_RECEIPT_PUBLIC_KEY].some(key=>key && key===env.RETIRED_CHECKPOINT_PUBLIC_KEY)) throw new Error('conflict: checkpoint public key must be separate');
-    return new RetiredSchedulerImport(this.ctx.storage,env.RETIRED_IMPORT_JOURNAL,env.RETIRED_EXPORT,env.RETIRED_GATE,env.RETIRED_IMPORT_KEY,id,env.RETIRED_IMPORT_ENABLED,env.RETIRED_SOURCE_NAMESPACE,env.RETIRED_CONTROL_TARGET,{enabled:env.RETIRED_CHECKPOINT_ENABLED,publicKey:env.RETIRED_CHECKPOINT_PUBLIC_KEY,prepared:env.RETIRED_CHECKPOINT_PREPARED});
+    return new RetiredSchedulerImport(this.ctx.storage,env.RETIRED_IMPORT_JOURNAL,env.RETIRED_EXPORT,env.RETIRED_GATE,env.RETIRED_IMPORT_KEY,id,env.RETIRED_IMPORT_ENABLED,env.RETIRED_SOURCE_NAMESPACE,env.RETIRED_CONTROL_TARGET,{enabled:env.RETIRED_CHECKPOINT_ENABLED,publicKey:env.RETIRED_CHECKPOINT_PUBLIC_KEY,prepared:env.RETIRED_CHECKPOINT_PREPARED},env.RETIRED_MULTI_IMPORT_ENABLED==='true'?env.RETIRED_MULTI_GATE:undefined);
   }
   retiredBegin(input:{exportId:string;lease:Lease}) {return this.#retiredImport().begin(input);}
   retiredNext(input:{lease:Lease}) {return this.#retiredImport().next(input);}
@@ -1826,8 +1827,9 @@ type Admission={id:string;kind:string;epoch:number};
 type Start={cursor:string;end:number;sourceNamespace:string;retirementId:string;bookmark:string;epoch:number;quarantineCommitment:string;manifestTag:string;unresolvedAdmissions:Admission[];provisional:true;quiescenceVerified:false;currentSourceVerified:false;topologyVerified:false;archiveInventoryComplete:false;restoreAuthorized:false;activationAuthorized:false};
 type Source={readStart(input:{exportId:string}):Promise<Start>;readNext(input:{exportId:string;cursor:string}):Promise<{cursor:string;record:{revision:number;snapshot:string;archive:string};provisional:true;quiescenceVerified:false;currentSourceVerified:false;restoreAuthorized:false;activationAuthorized:false}>};
 type Gate={assertImported(input:{lease:Lease;retirementId:string;sourceNamespace:string;targetNamespace:string;commitment:string;unresolvedAdmissions:Admission[]}):Promise<{matched:true;quiescenceVerified:false;activationAuthorized:false}>};
+type MultiGate={assertCombinedImported(input:Parameters<Gate['assertImported']>[0]):Promise<{matched:true;seedDigest:string;legacyImported:true;sourceV2Imported:true;sourceCurrentVerified:false;indexEnforced:false;issuerInventoryVerified:false;quiescenceVerified:false;restoreAuthorized:false;activationAuthorized:false}>};
 type Row={id:string;path:string;state:string;job:string;identity:string};
-type State={version:'cygnus.retired-scheduler-import.v1';objectId:string;exportId:string;binding:Start;lease:Omit<Lease,'capability'>;seq:number;cursor:string;revision:number;head:string|null;snapshot:string|null};
+type State={version:'cygnus.retired-scheduler-import.v1'|'cygnus.retired-scheduler-import.multi.v1';multiSeedDigest?:string;objectId:string;exportId:string;binding:Start;lease:Omit<Lease,'capability'>;seq:number;cursor:string;revision:number;head:string|null;snapshot:string|null};
 type Pending={before:State;after:State;rows:Row[];claim:string};
 const enc=new TextEncoder(), uuid=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/, tag=/^hmac-sha256:v2:[0-9a-f]{64}$/;
 function fail():never{throw Error('conflict: retired Scheduler import unavailable');}
@@ -1836,7 +1838,7 @@ function bytes(s:string){return enc.encode(s).length;}
 
 /** Provisional history only; no method activates a Scheduler or releases a lease. */
 export class RetiredSchedulerImport {
- constructor(private storage:DurableObjectStorage,private journal:R2Bucket,private source:Source,private gate:Gate,private key:string,private objectId:string,private enabled:string,private sourceNamespace:string,private controlTarget:string,private checkpoint?:{enabled:string;publicKey:string;prepared:{assert(input:{lease:Lease;proof:string}):Promise<{prepared:true;seq:number;head:string;proof:string;activationAuthorized:false;restoreAuthorized:false}>}}){}
+ constructor(private storage:DurableObjectStorage,private journal:R2Bucket,private source:Source,private gate:Gate,private key:string,private objectId:string,private enabled:string,private sourceNamespace:string,private controlTarget:string,private checkpoint?:{enabled:string;publicKey:string;prepared:{assert(input:{lease:Lease;proof:string}):Promise<{prepared:true;seq:number;head:string;proof:string;activationAuthorized:false;restoreAuthorized:false}>}},private multiGate?:MultiGate){}
  private async mac(x:unknown):Promise<string>{
   if(this.enabled!=='true'||!this.journal||!this.source||!this.gate||!/^[0-9a-f]{64}$/.test(this.objectId)||typeof this.key!=='string'||!/^[A-Za-z0-9+/]{43}=$/.test(this.key))fail();
   let raw:string;try{raw=atob(this.key);}catch{return fail();}if(raw.length!==32||btoa(raw)!==this.key)fail();
@@ -1884,16 +1886,20 @@ export class RetiredSchedulerImport {
    if(actualSnapshot!==snapshot)fail();
   }
   const boot=sql.exec<{state:string}>("SELECT state FROM v2_scheduler_bootstrap").toArray();
-  if(imported ? boot.length!==1||boot[0].state!==JSON.stringify({version:'cygnus.retired-scheduler-import.v1',activationAuthorized:false}) : boot.length!==0)fail();
+  if(imported ? boot.length!==1||boot[0].state!==JSON.stringify({version:this.multiGate?'cygnus.retired-scheduler-import.multi.v1':'cygnus.retired-scheduler-import.v1',activationAuthorized:false}) : boot.length!==0)fail();
  }
  private async freshStorage():Promise<void>{if((await this.storage.list({limit:1})).size||await this.storage.getAlarm()!==null)fail();}
  private rows():Row[]{const rows=this.storage.sql.exec<Row>('SELECT id,path,state,job,identity FROM v2_retired_jobs ORDER BY id COLLATE BINARY LIMIT 10001').toArray();if(rows.length>10000||bytes(JSON.stringify(rows))>512*1024)fail();return rows;}
  private state():{state:State;pending:Pending|null}|null{const r=this.storage.sql.exec<{state:string;pending:string|null}>('SELECT state,pending FROM v2_retired_import WHERE id=1').toArray()[0];if(!r)return null;try{const state=JSON.parse(r.state) as State,pending=r.pending===null?null:JSON.parse(r.pending) as Pending;if(JSON.stringify(state)!==r.state || (pending && JSON.stringify(pending)!==r.pending))fail();return {state,pending};}catch{return fail();}}
  private async projection(state:State,rows:Row[]){return this.mac(['cygnus.retired-scheduler-import.projection.v1',state,rows]);}
+ private async multiProof(start:Start,lease:Lease):Promise<string>{
+  if(!this.multiGate)fail();const r=structuredClone(await this.multiGate.assertCombinedImported(structuredClone({lease,retirementId:start.retirementId,sourceNamespace:start.sourceNamespace,targetNamespace:this.controlTarget,commitment:start.quarantineCommitment,unresolvedAdmissions:start.unresolvedAdmissions})));
+  if(!r||Object.keys(r).sort().join(',')!=='activationAuthorized,indexEnforced,issuerInventoryVerified,legacyImported,matched,quiescenceVerified,restoreAuthorized,seedDigest,sourceCurrentVerified,sourceV2Imported'||r.matched!==true||!tag.test(r.seedDigest)||r.legacyImported!==true||r.sourceV2Imported!==true||r.sourceCurrentVerified!==false||r.indexEnforced!==false||r.issuerInventoryVerified!==false||r.quiescenceVerified!==false||r.restoreAuthorized!==false||r.activationAuthorized!==false)fail();return r.seedDigest;
+ }
  private async evidence(s:State,lease:Lease){
-  if(!/^sha256:[0-9a-f]{64}$/.test(this.sourceNamespace)||!/^sha256:[0-9a-f]{64}$/.test(this.controlTarget)||s?.binding?.sourceNamespace!==this.sourceNamespace||!s||s.version!=='cygnus.retired-scheduler-import.v1'||s.objectId!==this.objectId||!uuid.test(s.exportId)||!lease||!equal(s.lease,{id:lease.id,epoch:lease.epoch,contextDigest:lease.contextDigest,evidenceDigest:lease.evidenceDigest})||!Number.isSafeInteger(s.seq)||s.seq<0||!Number.isSafeInteger(s.revision)||s.revision<0||s.revision>s.binding.end||(s.seq===0?s.head!==null:!tag.test(s.head||'')))fail();
-  const start=await this.source.readStart({exportId:s.exportId});if(!equal(start,s.binding)||!start.provisional||start.quiescenceVerified!==false||start.currentSourceVerified!==false||start.restoreAuthorized!==false||start.activationAuthorized!==false)fail();
-  const result=await this.gate.assertImported({lease,retirementId:start.retirementId,sourceNamespace:start.sourceNamespace,targetNamespace:this.controlTarget,commitment:start.quarantineCommitment,unresolvedAdmissions:start.unresolvedAdmissions});if(!result||result.matched!==true||result.quiescenceVerified!==false||result.activationAuthorized!==false)fail();
+  if(!/^sha256:[0-9a-f]{64}$/.test(this.sourceNamespace)||!/^sha256:[0-9a-f]{64}$/.test(this.controlTarget)||s?.binding?.sourceNamespace!==this.sourceNamespace||!s||(this.multiGate?s.version!=='cygnus.retired-scheduler-import.multi.v1'||!tag.test(s.multiSeedDigest||''):s.version!=='cygnus.retired-scheduler-import.v1'||s.multiSeedDigest!==undefined)||s.objectId!==this.objectId||!uuid.test(s.exportId)||!lease||!equal(s.lease,{id:lease.id,epoch:lease.epoch,contextDigest:lease.contextDigest,evidenceDigest:lease.evidenceDigest})||!Number.isSafeInteger(s.seq)||s.seq<0||!Number.isSafeInteger(s.revision)||s.revision<0||s.revision>s.binding.end||(s.seq===0?s.head!==null:!tag.test(s.head||'')))fail();
+  const start=structuredClone(await this.source.readStart({exportId:s.exportId}));if(!equal(start,s.binding)||!start.provisional||start.quiescenceVerified!==false||start.currentSourceVerified!==false||start.restoreAuthorized!==false||start.activationAuthorized!==false)fail();
+  if(this.multiGate){if(await this.multiProof(start,lease)!==s.multiSeedDigest)fail();}else{const result=await this.gate.assertImported({lease,retirementId:start.retirementId,sourceNamespace:start.sourceNamespace,targetNamespace:this.controlTarget,commitment:start.quarantineCommitment,unresolvedAdmissions:start.unresolvedAdmissions});if(!result||result.matched!==true||result.quiescenceVerified!==false||result.activationAuthorized!==false)fail();}
  }
  private async current(lease:Lease,allowPending=false,allowNext=false){
   const x=this.state();if(!x||(!allowPending&&x.pending))fail();this.freshBase(true,x.state.snapshot);await this.freshStorage();await this.evidence(x.state,lease);
@@ -1907,9 +1913,10 @@ export class RetiredSchedulerImport {
  }
  async begin(input:{exportId:string;lease:Lease}){
   input=structuredClone(input);if(!input||!uuid.test(input.exportId))fail();
-  const start=await this.source.readStart({exportId:input.exportId});
+  const start=structuredClone(await this.source.readStart({exportId:input.exportId}));
   if(!start||!Number.isSafeInteger(start.end)||start.end<0||start.end>4096||typeof start.cursor!=='string'||!/^sha256:[0-9a-f]{64}$/.test(start.sourceNamespace)||!tag.test(start.quarantineCommitment)||!tag.test(start.manifestTag))fail();
-  const state:State={version:'cygnus.retired-scheduler-import.v1',objectId:this.objectId,exportId:input.exportId,binding:start,lease:{id:input.lease.id,epoch:input.lease.epoch,contextDigest:input.lease.contextDigest,evidenceDigest:input.lease.evidenceDigest},seq:0,cursor:start.cursor,revision:0,head:null,snapshot:null};
+  const multiSeedDigest=this.multiGate?await this.multiProof(start,input.lease):undefined;
+  const state:State={version:this.multiGate?'cygnus.retired-scheduler-import.multi.v1':'cygnus.retired-scheduler-import.v1',...(multiSeedDigest?{multiSeedDigest}:{}),objectId:this.objectId,exportId:input.exportId,binding:start,lease:{id:input.lease.id,epoch:input.lease.epoch,contextDigest:input.lease.contextDigest,evidenceDigest:input.lease.evidenceDigest},seq:0,cursor:start.cursor,revision:0,head:null,snapshot:null};
   await this.evidence(state,input.lease);
   if(this.storage.sql.exec("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='v2_retired_import'").toArray().length){const previous=this.state();if(!previous||previous.pending||!equal(previous.state,state))fail();return this.status({lease:input.lease});}
   this.freshBase(false);await this.freshStorage();
@@ -1922,14 +1929,14 @@ export class RetiredSchedulerImport {
    const control=sql.exec<{ready:number;acknowledged_revision:number}>('SELECT ready,acknowledged_revision FROM v2_scheduler_control WHERE id=1').toArray()[0];if(!control||control.ready!==0||control.acknowledged_revision!==0)fail();
    sql.exec('ALTER TABLE v2_scheduler_control ADD COLUMN provisional_format INTEGER NOT NULL DEFAULT 1 CHECK (provisional_format=1)');
    sql.exec('CREATE TABLE v2_retired_import (id INTEGER PRIMARY KEY CHECK(id=1),state TEXT NOT NULL,pending TEXT)');sql.exec('CREATE TABLE v2_retired_jobs (id TEXT PRIMARY KEY,path TEXT NOT NULL,state TEXT NOT NULL,job TEXT NOT NULL,identity TEXT NOT NULL)');
-   sql.exec('INSERT INTO v2_retired_import VALUES (1,?,NULL)',JSON.stringify(state));sql.exec('INSERT INTO v2_scheduler_bootstrap VALUES (1,?)',JSON.stringify({version:'cygnus.retired-scheduler-import.v1',activationAuthorized:false}));
+   sql.exec('INSERT INTO v2_retired_import VALUES (1,?,NULL)',JSON.stringify(state));sql.exec('INSERT INTO v2_scheduler_bootstrap VALUES (1,?)',JSON.stringify({version:state.version,activationAuthorized:false}));
   });
   return {phase:start.end?'importing':'no_history',revision:0,capturedSnapshotImported:false,activationAuthorized:false,restoreAuthorized:false,quiescenceVerified:false};
  }
  async next(input:{lease:Lease}){
   input=structuredClone(input);const {x,rows,p}=await this.current(input.lease,true);let pending=x.pending;
   if(!pending){if(x.state.revision>=x.state.binding.end||await this.read(x.state.seq+1))fail();
-   const next=await this.source.readNext({exportId:x.state.exportId,cursor:x.state.cursor});
+   const next=structuredClone(await this.source.readNext({exportId:x.state.exportId,cursor:x.state.cursor}));
    if(!next||next.provisional!==true||next.quiescenceVerified!==false||next.currentSourceVerified!==false||next.restoreAuthorized!==false||next.activationAuthorized!==false||next.record.revision!==x.state.revision+1||next.record.archive!==JSON.stringify({revision:next.record.revision,snapshot:next.record.snapshot}))fail();
    const snap=parseSnapshot(next.record.snapshot);validateImportedFields(snap);const merged=new Map(rows.map(r=>[r.id,r]));
    for(const job of snap.jobs){const details=JSON.parse(job.job) as {accountId:string;serviceTokenId:string};const identity=await this.mac(['cygnus.retired-scheduler-import.job.v1',job.id,job.path,details.accountId.toLowerCase(),details.serviceTokenId.toLowerCase()]);const old=merged.get(job.id);if(old&&old.identity!==identity)fail();merged.set(job.id,{...job,identity});}
@@ -1970,7 +1977,7 @@ export class RetiredSchedulerImport {
   try{const raw=atob(this.checkpoint.publicKey);if(btoa(raw)!==this.checkpoint.publicKey||raw.length!==91)fail();const key=await crypto.subtle.importKey('spki',Uint8Array.from(raw,x=>x.charCodeAt(0)),{name:'ECDSA',namedCurve:'P-256'},false,['verify']);const signature=Uint8Array.from((a[8] as string).slice(18).match(/../g)!,x=>parseInt(x,16));if(!await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},key,signature,enc.encode(JSON.stringify(a.slice(0,8)))))fail();}catch{return fail();}return a;
  }
  async seal(input:{lease:Lease;proof:string}){
-  input=structuredClone(input);if(!this.checkpoint||this.checkpoint.enabled!=='true'||!input||typeof input.proof!=='string')fail();
+  input=structuredClone(input);if(this.multiGate||!this.checkpoint||this.checkpoint.enabled!=='true'||!input||typeof input.proof!=='string')fail();
   const prior=this.storage.sql.exec("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='v2_retired_seal'").toArray();
   if(prior.length){const observed=await this.observeSeal({exportId:this.state()?.state.exportId||''});if(observed.proof!==input.proof)fail();const marker=this.storage.sql.exec<{body:string}>('SELECT body FROM v2_retired_seal WHERE id=1').toArray()[0];const fields=JSON.parse(marker.body) as unknown[];const prepared=await this.checkpoint.prepared.assert(input);if(!prepared||prepared.prepared!==true||prepared.proof!==input.proof||prepared.seq!==fields[6]||prepared.head!==fields[7]||prepared.activationAuthorized!==false||prepared.restoreAuthorized!==false)fail();return {sealed:true,activationAuthorized:false,restoreAuthorized:false};}
   const before=await this.checkpoint.prepared.assert(input);if(!before||before.prepared!==true||before.proof!==input.proof||before.activationAuthorized!==false||before.restoreAuthorized!==false||!Number.isSafeInteger(before.seq)||!tag.test(before.head))fail();
@@ -1981,7 +1988,7 @@ export class RetiredSchedulerImport {
   return {sealed:true,activationAuthorized:false,restoreAuthorized:false};
  }
  async observeSeal(input:{exportId:string}){
-  input=structuredClone(input);if(!input||!uuid.test(input.exportId))fail();const x=this.state();if(!x||x.pending||x.state.exportId!==input.exportId||x.state.binding.end<1||x.state.revision!==x.state.binding.end||x.state.snapshot===null)fail();
+  input=structuredClone(input);if(this.multiGate||!input||!uuid.test(input.exportId))fail();const x=this.state();if(!x||x.state.version!=='cygnus.retired-scheduler-import.v1'||x.pending||x.state.exportId!==input.exportId||x.state.binding.end<1||x.state.revision!==x.state.binding.end||x.state.snapshot===null)fail();
   this.freshBase(true,x.state.snapshot,true);await this.freshStorage();const ddl=this.storage.sql.exec<{sql:string}>("SELECT sql FROM sqlite_schema WHERE type='table' AND name='v2_retired_seal'").toArray();if(ddl.length!==1||ddl[0].sql!=='CREATE TABLE v2_retired_seal (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)')fail();
   const seal=this.storage.sql.exec<{body:string}>('SELECT body FROM v2_retired_seal WHERE id=1').toArray();if(seal.length!==1)fail();let a:unknown;try{a=JSON.parse(seal[0].body);}catch{return fail();}const rows=this.rows(),p=await this.projection(x.state,rows);
   if(!Array.isArray(a)||a.length!==9||JSON.stringify(a)!==seal[0].body||a[0]!=='cygnus.retired-scheduler-import.seal.v1'||a[1]!==this.objectId||a[2]!==x.state.seq||a[3]!==x.state.head||a[4]!==p||typeof a[5]!=='string'||!Number.isSafeInteger(a[6])||typeof a[7]!=='string'||!tag.test(a[7])||a[8]!==await this.mac(a.slice(0,8)))fail();
@@ -1991,6 +1998,7 @@ export class RetiredSchedulerImport {
   return {proof:a[5] as string,objectId:this.objectId,exportId:input.exportId,projection:p,importHead:x.state.head,preparedSeq:a[6] as number,preparedHead:a[7] as string,activationAuthorized:false,restoreAuthorized:false};
  }
  async observeProjection(input:{lease:Lease}){
+  if(this.multiGate)fail();
   input=structuredClone(input);const {x,rows,p}=await this.current(input.lease);
   if(x.state.binding.end<1||x.state.revision!==x.state.binding.end||x.state.snapshot===null)fail();
   for(const row of rows){let job:unknown;try{job=JSON.parse(row.job);}catch{return fail();}if(!job||typeof job!=='object'||typeof (job as {accountId?:unknown}).accountId!=='string'||typeof (job as {serviceTokenId?:unknown}).serviceTokenId!=='string')fail();const item=job as {accountId:string;serviceTokenId:string};if(row.identity!==await this.mac(['cygnus.retired-scheduler-import.job.v1',row.id,row.path,item.accountId.toLowerCase(),item.serviceTokenId.toLowerCase()]))fail();}

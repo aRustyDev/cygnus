@@ -995,7 +995,7 @@ export class V2OperationsControl {
 
   /** Rebuild collision-safe, provenance-bound v2 tombstones from the encrypted
    * retained manifest. The original fields remain in that manifest. */
-  private async multiExpected(lease:QuarantineInput['lease']):Promise<{state:State;expected:AdmissionRow[]}> {
+  private async multiExpected(lease:QuarantineInput['lease']):Promise<{state:State;expected:AdmissionRow[];legacy:QuarantineObservation}> {
     if(!this.multi||!this.quarantine)fail('multi-source inventory unavailable');
     await this.assertRetirementEvidence(lease);const state=this.read(),pin=state?.quarantineSeed;
     if(!state||!pin||pin.kind!=='quarantine-seed-v2'||!pin.identity.v2)fail('multi-source seed unavailable');
@@ -1016,7 +1016,23 @@ export class V2OperationsControl {
       expected.push({id:selected,epoch:row.epoch,kind:'source-v2-admission',owner:SOURCE_V2_QUARANTINE,verifier,completed:2});
     }
     if(!this.config.multiRowsKey||await hmac(this.config.multiRowsKey,['cygnus.v2-control.multi-source-rows.v1',this.config.controlId,this.config.targetNamespace,value.rows])!==pin.identity.v2.rowsCommitment)fail('source rows commitment differs');
-    await this.assertRetirementEvidence(lease);this.same(state);return {state,expected};
+    await this.assertRetirementEvidence(lease);this.same(state);return {state,expected,legacy:q};
+  }
+
+  /** Exact historical union only; no source drain or activation proof. */
+  async assertMultiQuarantineImported(input:Parameters<V2OperationsControl['assertQuarantineImported']>[0]) {
+    input=snapshot(input);
+    if(!input || Object.keys(input).sort().join(',')!=='commitment,lease,retirementId,sourceNamespace,targetNamespace,unresolvedAdmissions' || !Array.isArray(input.unresolvedAdmissions) || input.targetNamespace!==this.config.targetNamespace || input.sourceNamespace!==this.quarantine?.sourceNamespace)fail('multi-source binding unavailable');
+    const first=await this.multiExpected(input.lease),pin=first.state.quarantineSeed;
+    if(first.state.pending || pin?.kind!=='quarantine-seed-v2' || first.legacy.retirementId!==input.retirementId || first.legacy.sourceNamespace!==input.sourceNamespace || first.legacy.commitment!==input.commitment || JSON.stringify(first.legacy.unresolvedAdmissions)!==JSON.stringify(input.unresolvedAdmissions))fail('multi-source binding differs');
+    const legacy:AdmissionRow[]=[];
+    for(const row of first.legacy.unresolvedAdmissions)legacy.push({id:row.id,epoch:row.epoch,kind:row.kind,owner:LEGACY_QUARANTINE,verifier:await hmac(this.config.admissionKey,['cygnus.v2-operations.quarantine-admission.v1',this.config.controlId,this.config.targetNamespace,input.lease.id,input.lease.epoch,input.sourceNamespace,input.retirementId,input.commitment,row]),completed:2});
+    const expected=[...legacy,...first.expected].sort((a,b)=>binaryCompare(a.id,b.id));
+    if(JSON.stringify(this.admissionRows())!==JSON.stringify(expected))fail('multi-source imported set differs');
+    const second=await this.multiExpected(input.lease);
+    if(JSON.stringify(second)!==JSON.stringify(first) || JSON.stringify(this.admissionRows())!==JSON.stringify(expected))fail('multi-source evidence changed');
+    this.same(first.state);
+    return {matched:true as const,seedDigest:pin.digest,legacyImported:true as const,sourceV2Imported:true as const,sourceCurrentVerified:false as const,indexEnforced:false as const,issuerInventoryVerified:false as const,quiescenceVerified:false as const,restoreAuthorized:false as const,activationAuthorized:false as const};
   }
 
   /** Import source v2 rows only as inert quarantined tombstones. */
