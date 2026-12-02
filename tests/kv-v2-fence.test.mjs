@@ -20,6 +20,7 @@ const { VaultV2, KVReadV2, default: KVWorkerV2, RotationKVV2, IssuerKVV2, AuditK
 const { signSecret } = await import(integrity);
 const authoritySource=await readFile(new URL('../services/shared/v2-vault-authority.ts', import.meta.url),'utf8');
 const { V2VaultAuthority }=await import(toUrl(authoritySource));
+const { VaultHistoryTerminal }=await import(toUrl(await readFile(new URL('../services/v2-vault-history-terminal/src/terminal.ts',import.meta.url),'utf8')));
 const controlSource=await readFile(new URL('../services/shared/v2-operations-control.ts', import.meta.url),'utf8');
 const { V2OperationsControl: NativeControl }=await import(toUrl(controlSource));
 // Synthetic fixture defaults; production requires an explicit persisted epoch.
@@ -226,6 +227,22 @@ test('v2 KV preserves CAS, versions, verified read, and soft delete with real au
   await api.delete({path:'key',requestId:'delete'});
   await assert.rejects(api.read({path:'key'}),/not_found/);
   assert.deepEqual((await api.read({path:'key',version:1})).data,{value:'one'});
+});
+
+test('Vault history terminal fences a late real KV write and its retained publication',async()=>{
+  const f=await fixture(false,true),items=new Map();await f.vault.bootstrapEmpty();
+  f.env.ADAPTER={async stageVersion({operationId,data}){items.set(operationId,structuredClone(data));return{itemId:operationId};},async readVersion({itemId}){return{data:structuredClone(items.get(itemId))};}};
+  const api=new KVWorkerV2({}, {VAULT:{getByName:()=>f.vault}}),head=await f.env.V2_VAULT_HISTORY.current(),archive=f.historyArchive.archive,put=archive.put.bind(archive);
+  let start,release,write;const entered=new Promise(r=>start=r),wait=new Promise(r=>release=r);
+  try{
+    archive.put=async(k,v,o)=>{if(v.includes('cygnus.v2-vault-history.v1')){start();await wait;}return put(k,v,o);};
+    write=api.write({path:'key',data:{value:'secret'},cas:0,requestId:'one'});await entered;
+    const terminal=new VaultHistoryTerminal(archive,{namespace:f.env.V2_VAULT_NAMESPACE,revision:head.revision,digest:head.digest,stateDigest:head.stateDigest,fenceId:'retire-one',historyKey:Buffer.alloc(32,8).toString('base64'),terminalKey:Buffer.alloc(32,9).toString('base64')});
+    assert.equal((await terminal.fence()).activationAuthorized,false);release();await assert.rejects(write,/unavailable|differs/);
+    assert.equal(f.db.prepare('SELECT dirty FROM v2_vault_head').get().dirty,1);
+    await assert.rejects(api.read({path:'key'}),/admission|reconciliation|history/);
+    await assert.rejects(f.env.V2_VAULT_HISTORY.current(),/pending|rollback/);
+  }finally{release?.();await write?.catch(()=>{});f.db.close();f.historyArchive.journalDb.close();}
 });
 
 test('v2 write holds exclusive admission during staging and fences a lost response', async () => {

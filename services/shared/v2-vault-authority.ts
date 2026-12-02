@@ -231,15 +231,26 @@ export class V2VaultAuthority {
   assertSuccessorMarker(input:{admission:VaultAdmission;marker:VaultMigrationMarker|null}){return this.#assertMarker(input,false);}
   /** Verify the exact retained prior event, including a lost-next-ack case. */
   async assertRepairPrior(input:{revision:number;digest:string;stateDigest:string;nextStateDigest:string;admission:VaultAdmission}):Promise<void> {
-    if(!input || !Number.isSafeInteger(input.revision) || input.revision<0 || !tag.test(input.digest) || !tag.test(input.stateDigest) || !tag.test(input.nextStateDigest) || input.admission?.kind!=='issuer-v2-dispatch')fail('invalid repair prior');
+    if(!input || !Number.isSafeInteger(input.revision) || input.revision<0 || input.revision>Number.MAX_SAFE_INTEGER-2 || !tag.test(input.digest) || !tag.test(input.stateDigest) || !tag.test(input.nextStateDigest) || input.admission?.kind!=='issuer-v2-dispatch')fail('invalid repair prior');
     await (this.control.assertReconcile?.(input.admission) ?? Promise.reject(new Error('reconciliation proof unavailable')));
     const state=this.state();if(!state)fail('not bootstrapped');
     const verifier=await this.admissionVerifier(input.admission);
+    // A pending lost-ack repair may coexist with its exact journal successor,
+    // but never a terminal marker or a different retained event. This remains
+    // an observation: a successor can appear after the last check.
+    const checkPendingSlot=async()=>{
+      const object=await this.archive.get(this.path(input.revision+1));
+      if(!object)return;
+      if(!state.pending)fail('journal rollback');
+      const fields=['cygnus.v2-vault-history.v1',this.namespace,input.revision+1,input.digest,input.nextStateDigest,verifier];
+      const expected=JSON.stringify([...fields,await this.sign(fields)]);
+      if(object.size!==enc.encode(expected).byteLength||object.size>8192||await object.text()!==expected)fail('repair successor differs');
+    };
     if(state.revision===input.revision){
       if(state.digest!==input.digest || state.stateDigest!==input.stateDigest)fail('repair prior differs');
       await this.verify(state);
       if(state.pending && JSON.stringify(state.pending)!==JSON.stringify({revision:input.revision+1,stateDigest:input.nextStateDigest,admission:verifier}))fail('repair pending differs');
-      if(!state.pending && await this.archive.head(this.path(input.revision+1)))fail('journal rollback');
+      await checkPendingSlot();
       if(await this.archive.head(this.path(input.revision+2)))fail('journal rollback');
     } else if(state.revision===input.revision+1){
       await this.stable(state);let event:unknown;try{event=JSON.parse(state.body);}catch{return fail('invalid repair event');}
@@ -251,6 +262,7 @@ export class V2VaultAuthority {
     await (this.control.assertReconcile?.(input.admission) ?? Promise.reject(new Error('reconciliation proof unavailable')));this.same(state);
     if(!await this.exact(this.path(input.revision),body))fail('repair prior changed');
     await (this.control.assertReconcile?.(input.admission) ?? Promise.reject(new Error('reconciliation proof unavailable')));this.same(state);
+    if(state.revision===input.revision){await checkPendingSlot();this.same(state);}
   }
   async record(input: { revision:number; previousDigest:string; stateDigest:string; admission:VaultAdmission }): Promise<{revision:number;digest:string;stateDigest:string}> {
     return this.recordInner(input,false);
