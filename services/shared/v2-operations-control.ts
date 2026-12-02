@@ -268,7 +268,7 @@ export class V2OperationsControl {
   private index():V2AdmissionIndex { const k=this.config.indexKey;if(typeof k!=='string')fail('admission index key unavailable');const keys=[decodeKey(k),decodeKey(this.config.historyKey),decodeKey(this.config.admissionKey)];if(keys[0].every((v,i)=>v===keys[1][i])||keys[0].every((v,i)=>v===keys[2][i]))fail('admission index key must be distinct');return new V2AdmissionIndex(this.archive,this.config.controlId,this.config.targetNamespace,k); }
   private async indexKeyId():Promise<string> {this.index();return hmac(this.config.indexKey!,['cygnus.v2-admission-index.key-id.v1',this.config.controlId,this.config.targetNamespace]);}
   private async indexed(state:State,id:string):Promise<AdmissionRow|null> {if(state.indexRoot===undefined)return null;return this.index().lookup(state.indexRoot,id);}
-  /** A bounded historical view of one retained v14 or v16 pause. This does not check
+  /** A bounded historical view of one retained v14, v16 or v17 pause. This does not check
    * the closure marker or establish that later writers and issuer effects have
    * stopped; the private Worker verifies the marker separately. */
   async historicalAdmissionInventory(input:{pauseSequence:number;pauseHead:string}) {
@@ -277,10 +277,14 @@ export class V2OperationsControl {
     const state=this.read();
     if(!state || state.guardedSealProtocol!==1 || !state.maintenance || state.pending!==null || state.lease!==null || state.seq!==input.pauseSequence || state.head!==input.pauseHead)fail('historical admission inventory unavailable');
     let event:unknown;try{event=JSON.parse(state.lastBody);}catch{return fail('historical admission inventory unavailable');}
-    if(!Array.isArray(event) || event[0]!==(state.schedulerTriggerStopKey!==undefined?TRIGGER_STOP_DOMAIN:GUARDED_SEAL_DOMAIN) || event[5]!=='pause' || !event[6] || typeof event[6]!=='object' || Array.isArray(event[6]) || event[6].kind!=='pause')fail('historical admission inventory unavailable');
+    if(!Array.isArray(event) || event[0]!==(state.completedClaimsSealProtocol===1?COMPLETED_CLAIMS_SEAL_DOMAIN:state.schedulerTriggerStopKey!==undefined?TRIGGER_STOP_DOMAIN:GUARDED_SEAL_DOMAIN) || event[5]!=='pause' || !event[6] || typeof event[6]!=='object' || Array.isArray(event[6]) || event[6].kind!=='pause')fail('historical admission inventory unavailable');
     if(state.schedulerTriggerStopKey!==undefined){
       const stop=event[6].schedulerStopProof as LocalStopProof|undefined;
       if(!stop || Object.keys(stop).sort().join(',')!=='controlId,epoch,schedulerObjectId,signature,targetNamespace' || !state.schedulerStopProtocol || stop.controlId!==this.config.controlId || stop.targetNamespace!==this.config.targetNamespace || stop.schedulerObjectId!==state.schedulerStopProtocol.objectId || stop.epoch!==state.epoch-1 || !await verifyLocalStop(stop,state.schedulerTriggerStopKey,triggerStopDomain))fail('historical Scheduler stop proof unavailable');
+    }
+    if(state.completedClaimsSealProtocol===1){
+      const action=event[6],vault=action.vaultStopProof as VaultStopProof|undefined,seal=action.guardedSealProof as GuardedGenerationSealProof|undefined,pin=state.generationSealProtocol,vpin=state.vaultStopProtocol;
+      if(Object.keys(action).sort().join(',')!=='admissionEpoch,guardedSealProof,kind,running,schedulerStopProof,sealHead,sealSequence,vaultStopProof'||action.running!==true||action.admissionEpoch!==state.epoch-1||!pin||!vpin||!vault||vault.controlId!==this.config.controlId||vault.targetNamespace!==this.config.targetNamespace||vault.vaultObjectId!==vpin.objectId||vault.epoch!==state.epoch-1||!await verifyVaultStop(vault,vpin.key)||!seal||seal.authorityId!==pin.authorityId||seal.sourceRoot!==pin.sourceRoot||seal.controlId!==this.config.controlId||seal.targetNamespace!==this.config.targetNamespace||seal.controlEpoch!==state.epoch-1||seal.generation!==pin.generation||seal.vaultObjectId!==vpin.objectId||seal.sealSequence!==action.sealSequence||seal.sealHead!==action.sealHead||!await verifyGuardedGenerationSeal(seal,pin.key,true)||seal.vaultStopKeyId!==await canonicalPublicKeyId(vpin.key))fail('historical completed-claims seal unavailable');
     }
     const serialized=await this.verifyCurrent(state),rows=JSON.parse(serialized) as AdmissionRow[];
     if(rows.length>256 || encoder.encode(serialized).byteLength>262144)fail('historical admission inventory exceeds bound');

@@ -19,6 +19,33 @@ test('seal wins the next event slot and fences a delayed completion',async()=>{c
 test('completion winning the slot still cannot authorize publication or clear path quarantine',async()=>{const f=await fixture(),p=await proof(f);await f.make().claim(p);const x=await observed(f,p);let release,pending;try{const put=f.a.put;let entered;const ready=new Promise(r=>entered=r),hold=new Promise(r=>release=r);f.a.put=async(k,v,o)=>{if(v.includes('"kind":"seal"')){entered();await hold;}return put(k,v,o)};pending=f.make().seal(f.control);await ready;const r=await f.make().complete(x);assert.equal(r.publicationAuthorized,false);release();await assert.rejects(pending,/unavailable/);await f.make().seal(f.control);await assert.rejects(f.make().complete(x),/unavailable/);assert.equal((await f.make().status()).claims,1);}finally{release?.();await pending?.catch(()=>{});}});
 test('lost completion acknowledgement retries only the exact signed observation while running',async()=>{const f=await fixture(),p=await proof(f);await f.make().claim(p);const x=await observed(f,p),put=f.a.put;f.a.put=async(k,v,o)=>{const out=await put(k,v,o);if(v.includes('"kind":"complete"'))throw Error('lost');return out};await assert.rejects(f.make().complete(x),/unavailable/);f.a.put=put;await assert.rejects(f.make().complete(await observed(f,p,'different')),/unavailable/);assert.equal((await f.make().complete(x)).publicationAuthorized,false);});
 test('v2 marker rejects the exact previous binary and reserves the last event for sealing',async()=>{const f=await fixture({max:4}),old=new Old(f.a,f.v,authority,sourceRoot,key,f.sealKey,4),p=await proof(f);await assert.rejects(old.status(),/unavailable/);await f.make().claim(p);await f.make().complete(await observed(f,p));await f.make().seal(f.control);assert.equal((await f.make().status()).sealed,true);});
+test('capacity reserves each unresolved completion and a strict seal against claims and cancellations',async()=>{
+ const f=await fixture({v3:true,max:4}),first=await proof(f),second=await newProof(f,'job-two','secret/other');
+ await f.make().claim(first);
+ await assert.rejects(f.make().claim(second),/unavailable/);
+ await assert.rejects(f.make().cancel(await abort(f,second)),/unavailable/);
+ await f.make().complete(await observed(f,first));
+ await f.make().sealGuardedCompletedClaims({...f.control,vaultStop:await signedVaultStop(f)});
+ assert.equal((await f.make().observeSealed()).completedClaimsSealVerified,true);
+});
+test('concurrent claims cannot both consume completion capacity',async()=>{
+ const f=await fixture({v3:true,max:4}),first=await proof(f),second=await newProof(f,'job-two','secret/other'),put=f.a.put.bind(f.a);
+ let release,entered,held=false;const ready=new Promise(r=>entered=r),hold=new Promise(r=>release=r);
+ f.a.put=async(k,v,o)=>{if(v.includes('"kind":"claim"')&&!held){held=true;entered();await hold;}return put(k,v,o);};
+ const delayed=f.make().claim(first);
+ try{await ready;await f.make().claim(second);release();await assert.rejects(delayed,/unavailable/);await assert.rejects(f.make().claim(first),/unavailable/);await f.make().complete(await observed(f,second));await f.make().sealGuardedCompletedClaims({...f.control,vaultStop:await signedVaultStop(f)});}finally{release();await delayed.catch(()=>{});}
+});
+test('an older overcommitted journal remains readable and permits available completions',async()=>{
+ const f=await fixture({v3:true,max:6}),first=await proof(f),second=await newProof(f,'job-two','secret/other'),third=await newProof(f,'job-three','secret/third'),Previous=await transpile('./fixtures/v2-generation-before-completed-claims.ts');
+ const old=new Previous.GenerationAuthority(f.a,f.v,authority,sourceRoot,key,f.sealKey,6);
+ await old.claim(first);await old.claim(second);await old.claim(third);
+ assert.equal((await f.make().status()).claims,3);
+ await assert.rejects(f.make().cancel(await abort(f,await newProof(f,'job-four','secret/fourth'))),/unavailable/);
+ await assert.rejects(f.make().sealGuardedCompletedClaims({...f.control,vaultStop:await signedVaultStop(f)}),/unavailable/);
+ await f.make().complete(await observed(f,first));
+ // The old writer consumed slots already: the last slot remains reserved for a seal.
+ await assert.rejects(f.make().complete(await observed(f,second)),/unavailable/);
+});
 test('bridge, Vault and authority keys must be distinct',async()=>{const f=await fixture({v2:false});await f.make().seal(f.control);const k=await keys(),target={...f.target,generation:2,bridgeObjectId:'4'.repeat(64),vaultObjectId:'5'.repeat(64),vaultId:'b'.repeat(26),targetNamespace:'sha256:'+'d'.repeat(64),stagePublicKey:await pub(k),bridgeReceiptPublicKey:await pub(k),controlEpoch:8};await assert.rejects(f.make().activate({target,evidence,pauseEvidence:evidence,quarantinedOperationIds:[],quarantinedPaths:[]}),/unavailable/);});
 
 test('v1-to-v2 handoff fences the previous binary and cannot downgrade later',async()=>{const f=await fixture({v2:false});await f.make().seal(f.control);const vault=await keys(),bridge=await keys(),t={...f.target,generation:2,bridgeObjectId:'4'.repeat(64),vaultObjectId:'5'.repeat(64),vaultId:'b'.repeat(26),targetNamespace:'sha256:'+'d'.repeat(64),controlEpoch:8,stagePublicKey:await pub(vault),bridgeReceiptPublicKey:await pub(bridge)};await f.make().activate({target:t,evidence,pauseEvidence:evidence,quarantinedOperationIds:[],quarantinedPaths:[]});const old=new Old(f.a,f.v,authority,sourceRoot,key,f.sealKey);await assert.rejects(old.status(),/unavailable/);await f.make().seal({controlId:'control',targetNamespace:t.targetNamespace,controlEpoch:8});const vault3=await keys(),next={...t,generation:3,bridgeObjectId:'6'.repeat(64),vaultObjectId:'7'.repeat(64),vaultId:'c'.repeat(26),targetNamespace:'sha256:'+'e'.repeat(64),controlEpoch:9,stagePublicKey:await pub(vault3)};delete next.bridgeReceiptPublicKey;await assert.rejects(f.make().activate({target:next,evidence,pauseEvidence:evidence,quarantinedOperationIds:[],quarantinedPaths:[]}),/unavailable/);assert.equal((await f.make().status()).generation,2);});
