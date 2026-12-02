@@ -99,13 +99,13 @@ createServer(async (request, response) => {
     return;
   }
   response.setHeader("Content-Type", "application/json");
-  if (request.method !== "POST" || !["/stage", "/stage-bound", "/find", "/find-after-local-stage", "/read", "/read-staged"].includes(request.url)) {
+  if (request.method !== "POST" || !["/stage", "/stage-bound", "/read-staged-bound", "/find", "/find-after-local-stage", "/read", "/read-staged"].includes(request.url)) {
     response.writeHead(404).end(JSON.stringify({ error: "not found" }));
     return;
   }
   // Even a direct container request must not use the legacy stage route when
   // this container was started with the successor credential.
-  if ((request.url === "/stage" && generationProtected) || (request.url === "/stage-bound" && !generationProtected) || (generationProtected && !authorizedContainerKey(request.headers["x-cygnus-container-key"]))) {
+  if ((request.url === "/stage" && generationProtected) || (["/stage-bound", "/read-staged-bound"].includes(request.url) && !generationProtected) || (generationProtected && !authorizedContainerKey(request.headers["x-cygnus-container-key"]))) {
     response.writeHead(404).end(JSON.stringify({ error: "not found" }));
     return;
   }
@@ -119,6 +119,7 @@ createServer(async (request, response) => {
     if (request.url === "/stage-bound") {
       result = await stageInBoundVault(vaultId, input, serializedStage);
     }
+    if (request.url === "/read-staged-bound") result = await stageInBoundVault(vaultId, input, x => readStaged(x.itemId));
     if (request.url === "/find") result = await find(input.operationId);
     if (request.url === "/find-after-local-stage") result = await findAfterLocalStage(input);
     if (request.url === "/read") result = await read(input.itemId);

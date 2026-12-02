@@ -16,3 +16,22 @@ test('generation consumers bind the entrypoints exported by the configured autho
     assert.ok(config.includes(`${binding}:bindings.worker({worker:'${name}',exportName:'${entrypoint}'})`));
   }
 });
+
+test('stage client and authority target their configured private exports', async () => {
+  const read = (path) => readFile(new URL(`../services/${path}`, import.meta.url), 'utf8');
+  const [vault, bridge, client, authority, verifier] = await Promise.all([
+    read('kv-v2/cloudflare.config.ts'), read('adapter-generation/cloudflare.config.ts'),
+    read('adapter-generation-client/cloudflare.config.ts'), read('v2-generation-authority/cloudflare.config.ts'),
+    read('v2-generation-verified-target/cloudflare.config.ts'),
+  ]);
+  for (const [producer, consumer, binding, entrypoint, bindingType, exportType] of [
+    [vault, client, 'SIGNER', 'OrdinaryStageProof', 'worker', 'worker'],
+    [bridge, client, 'BRIDGE', 'GenerationPasswordBridge', 'durableObject', 'durableObject'],
+    [verifier, authority, 'GENERATION_VERIFIER', 'VerifiedTarget', 'worker', 'worker'],
+  ]) {
+    const name = producer.match(/worker:\s*\{\s*name:\s*'([^']+)'/)?.[1];
+    assert.ok(name);
+    assert.match(producer, new RegExp(`${entrypoint}:\\s*exports\\.${exportType}\\(`));
+    assert.ok(consumer.includes(`${binding}:bindings.${bindingType}({worker:'${name}',exportName:'${entrypoint}'})`));
+  }
+});

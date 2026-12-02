@@ -383,7 +383,7 @@ export class VaultV2 extends Vault {
     const completed=operationId ? super.completed({operationId}) : null;
     if (kind==='reserve' || kind==='v2-reserveRotation' || kind==='v2-write') {
       if (completed && completed.path!==path) throw new LocalRejection('conflict: operation ID reused');
-      if (!completed && quarantine) throw new LocalRejection('conflict: path is quarantined');
+      if (!completed && quarantine!==null) throw new LocalRejection('conflict: path is quarantined');
       if (!completed && sql.exec('SELECT path FROM deletion_outbox WHERE path=?',path).toArray().length) throw new LocalRejection('conflict: deletion is pending');
       if (!completed && (kind==='reserve' || kind==='v2-reserveRotation') && pending && (pending.operation_id!==operationId || pending.digest!==value.digest || pending.kind!==value.kind)) throw new LocalRejection('conflict: a write is pending');
       if (!completed && kind==='v2-write' && pending && pending.operation_id!==operationId && (pending.kind!=='write' || sql.exec('SELECT operation_id FROM stage_attempts WHERE operation_id=?',pending.operation_id).toArray().length)) throw new LocalRejection('conflict: a write is pending');
@@ -409,13 +409,13 @@ export class VaultV2 extends Vault {
     }
     if (kind==='quarantine') {
       const previous=super.recoveryQuarantine({path});
-      if (previous && previous!==value.jobId) throw new LocalRejection('conflict: path is quarantined by another job');
+      if (previous!==null && previous!==value.jobId) throw new LocalRejection('conflict: path is quarantined by another job');
     }
     if (kind==='delete' && current?.current_version) {
       if (current.managed) throw new LocalRejection('forbidden: managed credential');
       if (pending) throw new LocalRejection('conflict: a write is pending');
     }
-    if (kind==='markManaged' && (quarantine || pending)) throw new LocalRejection('conflict: path has unresolved work');
+    if (kind==='markManaged' && (quarantine!==null || pending)) throw new LocalRejection('conflict: path has unresolved work');
     if (kind==='beginStage' && (!pending || pending.operation_id!==operationId)) throw new LocalRejection('conflict: reservation not found');
     if (kind==='cancelRotation' || kind==='v2-cancelRotation') {
       if (typeof value.jobId==='string' && super.completed({operationId:value.jobId})) throw new LocalRejection('conflict: rotation already committed');
@@ -799,13 +799,13 @@ export class VaultV2 extends Vault {
     const active=this.#activeAdmission, local=this.#local(),head=this.#head();
     if (!this.#inFlight || !active || JSON.stringify(active)!==JSON.stringify(input.admission) || !local || local.phase!=='active' || local.id!==active.id || local.epoch!==active.epoch || local.capability!==active.capability || !head?.dirty) fail('stage admission unavailable');
     const rows=this.ctx.storage.sql.exec<{admission_id:string;path:string;operation_id:string;cas:number|null;digest:string;previous_revision:number;previous_digest:string;tag:string}>('SELECT admission_id,path,operation_id,cas,digest,previous_revision,previous_digest,tag FROM v2_write_intents').toArray(), row=rows[0];
-    const pending=super.pending({path:input.path});
-    if (rows.length!==1 || row.admission_id!==active.id || row.path!==input.path || row.operation_id!==input.operationId || row.previous_revision!==head.revision || row.previous_digest!==head.digest || !pending || pending.path!==input.path || pending.operation_id!==input.operationId || pending.version!==input.version || pending.kind!=='write' || pending.digest!==row.digest || this.ctx.storage.sql.exec('SELECT operation_id FROM stage_attempts WHERE operation_id=?',input.operationId).toArray().length!==1) fail('stage reservation differs');
+    const pending=super.pending({path:input.path}),current=this.ctx.storage.sql.exec<{current_version:number;managed:number}>('SELECT current_version,managed FROM paths WHERE path=?',input.path).toArray()[0],quarantine=super.recoveryQuarantine({path:input.path}),completed=super.completed({operationId:input.operationId});
+    if (rows.length!==1 || row.admission_id!==active.id || row.path!==input.path || row.operation_id!==input.operationId || row.previous_revision!==head.revision || row.previous_digest!==head.digest || !pending || pending.path!==input.path || pending.operation_id!==input.operationId || pending.version!==input.version || pending.kind!=='write' || pending.digest!==row.digest || !current || !Number.isSafeInteger(current.current_version) || current.current_version<0 || current.managed!==0 || pending.version!==current.current_version+1 || (row.cas!==null && row.cas!==current.current_version) || quarantine!==null || completed || this.ctx.storage.sql.exec('SELECT operation_id FROM stage_attempts WHERE operation_id=?',input.operationId).toArray().length!==1) fail('stage reservation differs');
     const assert=()=>this.#env().V2_VAULT_ADMISSIONS.assertEpoch(input.admission);
     await assert();
     if (row.tag!==await this.#writeIntentTag(active,{path:row.path,operationId:row.operation_id,cas:row.cas,digest:row.digest},head) || !input.data || typeof input.data!=='object' || Array.isArray(input.data) || !await verifySecret(this.env.INTEGRITY_KEY,input.path,input.data,row.digest,0,input.operationId)) fail('stage intent differs');
     const remote=await this.#env().V2_VAULT_HISTORY.current();await assert();
-    if (!this.#inFlight || JSON.stringify(this.#activeAdmission)!==JSON.stringify(active) || JSON.stringify(this.#local())!==JSON.stringify(local) || JSON.stringify(this.#head())!==JSON.stringify(head) || JSON.stringify(super.pending({path:input.path}))!==JSON.stringify(pending) || JSON.stringify(this.ctx.storage.sql.exec('SELECT admission_id,path,operation_id,cas,digest,previous_revision,previous_digest,tag FROM v2_write_intents').toArray())!==JSON.stringify(rows) || !remote || remote.revision!==head.revision || remote.digest!==head.digest || remote.stateDigest!==head.state_digest) fail('stage proof changed');
+    if (!this.#inFlight || JSON.stringify(this.#activeAdmission)!==JSON.stringify(active) || JSON.stringify(this.#local())!==JSON.stringify(local) || JSON.stringify(this.#head())!==JSON.stringify(head) || JSON.stringify(super.pending({path:input.path}))!==JSON.stringify(pending) || JSON.stringify(this.ctx.storage.sql.exec('SELECT current_version,managed FROM paths WHERE path=?',input.path).toArray()[0])!==JSON.stringify(current) || super.recoveryQuarantine({path:input.path})!==quarantine || JSON.stringify(super.completed({operationId:input.operationId}))!==JSON.stringify(completed) || this.ctx.storage.sql.exec('SELECT operation_id FROM stage_attempts WHERE operation_id=?',input.operationId).toArray().length!==1 || JSON.stringify(this.ctx.storage.sql.exec('SELECT admission_id,path,operation_id,cas,digest,previous_revision,previous_digest,tag FROM v2_write_intents').toArray())!==JSON.stringify(rows) || !remote || remote.revision!==head.revision || remote.digest!==head.digest || remote.stateDigest!==head.state_digest) fail('stage proof changed');
   }
 
   /** Sign the exact currently admitted ordinary stage. This is a one-use
@@ -842,7 +842,7 @@ export class VaultV2 extends Vault {
       if (this.ctx.storage.sql.exec('SELECT path FROM v2_issuer_receipt_absences WHERE job_id=? OR (path=? AND version=?) LIMIT 1',input.operationId,input.path,input.version).toArray().length) fail('issuer receipt was fenced absent');
       if (!row || row.path !== input.path || row.operation_id !== input.operationId || row.version !== input.version || row.kind !== 'rotation' || row.digest !== null) fail('reservation differs');
       const path = this.ctx.storage.sql.exec<{current_version:number;managed:number}>('SELECT current_version,managed FROM paths WHERE path=?',input.path).toArray()[0];
-      if (!path || !path.managed || path.current_version + 1 !== row.version || super.recoveryQuarantine({ path: input.path }) || super.completed({ operationId: input.operationId })) fail('reservation unavailable');
+      if (!path || !path.managed || path.current_version + 1 !== row.version || super.recoveryQuarantine({ path: input.path })!==null || super.completed({ operationId: input.operationId })) fail('reservation unavailable');
       return JSON.stringify([row, path.current_version, path.managed]);
     };
     await this.#env().V2_ISSUER_PROOF.assertEpoch(input.admission);
@@ -879,7 +879,7 @@ export class VaultV2 extends Vault {
       const auxiliary=()=>{this.#assertRepairAuxiliaryEmpty();if(this.ctx.storage.sql.exec('SELECT 1 FROM v2_issuer_receipt_intents LIMIT 1').toArray().length || this.ctx.storage.sql.exec('SELECT 1 FROM v2_cancel_intents LIMIT 1').toArray().length)fail('successor auxiliary state requires reconciliation');};
       const capture=()=>{
         const sql=this.ctx.storage.sql,path=sql.exec<{current_version:number;managed:number}>('SELECT current_version,managed FROM paths WHERE path=?',i.path).toArray(),versions=sql.exec<{version:number;item_id:string;digest:string;deleted_at:string|null}>('SELECT version,item_id,digest,deleted_at FROM versions WHERE path=? AND version=?',i.path,x.previousVersion).toArray(),operations=sql.exec<{path:string;version:number;digest:string}>('SELECT path,version,digest FROM operations WHERE operation_id=?',x.previousJobId).toArray(),receipt=super.rotationReceipt({path:i.path,jobId:x.previousJobId,version:x.previousVersion}),pending=super.pending({path:i.path}),capacity=sql.exec<{job_id:string;version:number;remaining:number}>('SELECT job_id,version,remaining FROM v2_capacity_reservations WHERE path=?',i.path).toArray();
-        if(path.length!==1 || path[0].managed!==1 || path[0].current_version!==x.previousVersion || versions.length!==1 || versions[0].deleted_at!==null || typeof versions[0].item_id!=='string' || !versions[0].item_id || versions[0].item_id.length>512 || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(versions[0].digest) || operations.length!==1 || operations[0].path!==i.path || operations[0].version!==x.previousVersion || operations[0].digest!==versions[0].digest || !receipt || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(receipt) || !pending || pending.kind!=='rotation' || pending.operation_id!==i.jobId || pending.version!==i.version || pending.digest!==null || capacity.length!==1 || capacity[0].job_id!==i.jobId || capacity[0].version!==i.version || capacity[0].remaining!==8 || super.recoveryQuarantine({path:i.path}) || super.completed({operationId:i.jobId}) || sql.exec('SELECT path FROM v2_issuer_receipt_absences WHERE job_id=? OR (path=? AND version=?) LIMIT 1',i.jobId,i.path,i.version).toArray().length)fail('successor Vault state differs');
+        if(path.length!==1 || path[0].managed!==1 || path[0].current_version!==x.previousVersion || versions.length!==1 || versions[0].deleted_at!==null || typeof versions[0].item_id!=='string' || !versions[0].item_id || versions[0].item_id.length>512 || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(versions[0].digest) || operations.length!==1 || operations[0].path!==i.path || operations[0].version!==x.previousVersion || operations[0].digest!==versions[0].digest || !receipt || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(receipt) || !pending || pending.kind!=='rotation' || pending.operation_id!==i.jobId || pending.version!==i.version || pending.digest!==null || capacity.length!==1 || capacity[0].job_id!==i.jobId || capacity[0].version!==i.version || capacity[0].remaining!==8 || super.recoveryQuarantine({path:i.path})!==null || super.completed({operationId:i.jobId}) || sql.exec('SELECT path FROM v2_issuer_receipt_absences WHERE job_id=? OR (path=? AND version=?) LIMIT 1',i.jobId,i.path,i.version).toArray().length)fail('successor Vault state differs');
         return {path:path[0],version:versions[0],operation:operations[0],receipt,pending,capacity:capacity[0]};
       };
       await ops();auxiliary();const marker=this.#repairMarker(),markerSnapshot=JSON.stringify(marker);await env.V2_VAULT_HISTORY.assertSuccessorMarker({admission:a,marker});if(JSON.stringify(this.#repairMarker())!==markerSnapshot)fail('successor migration marker changed');
@@ -939,8 +939,8 @@ export class VaultV2 extends Vault {
         // The ledger permanently burns this path/version. Until an allocator
         // can advance above the fence, keep this path quarantined.
         const existing=super.recoveryQuarantine({path:input.path});
-        if (existing && existing!==input.jobId) fail('path quarantined by another job');
-        if (!existing) this.ctx.storage.sql.exec('INSERT INTO quarantined_paths VALUES (?,?)',input.path,input.jobId);
+        if (existing!==null && existing!==input.jobId) fail('path quarantined by another job');
+        if (existing===null) this.ctx.storage.sql.exec('INSERT INTO quarantined_paths VALUES (?,?)',input.path,input.jobId);
       }
       this.ctx.storage.sql.exec('DELETE FROM v2_capacity_reservations WHERE path=? AND job_id=?',input.path,input.jobId);
       this.ctx.storage.sql.exec('DELETE FROM v2_cancel_intents WHERE singleton=1');
@@ -1072,7 +1072,7 @@ export class VaultV2 extends Vault {
       const pending=super.pending({path:i.path});
       if(!pending || pending.kind!=='rotation' || pending.operation_id!==i.jobId || pending.version!==i.version || pending.digest!==null || this.ctx.storage.sql.exec('SELECT path FROM v2_issuer_receipt_absences WHERE job_id=? OR (path=? AND version=?) LIMIT 1',i.jobId,i.path,i.version).toArray().length)fail('issuer reservation differs');
       const path=this.ctx.storage.sql.exec<{current_version:number;managed:number}>('SELECT current_version,managed FROM paths WHERE path=?',i.path).toArray()[0];
-      if(!path || path.managed!==1 || path.current_version+1!==i.version || super.recoveryQuarantine({path:i.path}) || super.completed({operationId:i.jobId}))fail('issuer reservation unavailable');
+      if(!path || path.managed!==1 || path.current_version+1!==i.version || super.recoveryQuarantine({path:i.path})!==null || super.completed({operationId:i.jobId}))fail('issuer reservation unavailable');
       const rows=this.ctx.storage.sql.exec<{admission_id:string;admission_epoch:number;admission_capability:string;path:string;job_id:string;version:number;digest:string;previous_revision:number;previous_digest:string;mode:string}>('SELECT * FROM v2_issuer_receipt_intents WHERE singleton=1').toArray();
       const receipt=super.rotationReceipt({path:i.path,jobId:i.jobId,version:i.version}),head=this.#head();
       let archiveRequired=rows.length!==0;
@@ -1090,7 +1090,7 @@ export class VaultV2 extends Vault {
           await env.V2_GATE_RECOVERY.assertConsumedReconcile(input);await ops();
           this.ctx.storage.transactionSync(()=>{
             this.#assertRepairAuxiliaryEmpty();
-            if(JSON.stringify(this.#repairMarker())!==marker || JSON.stringify(this.#head())!==JSON.stringify(previous) || JSON.stringify(super.pending({path:i.path}))!==JSON.stringify(pending) || JSON.stringify(this.ctx.storage.sql.exec('SELECT current_version,managed FROM paths WHERE path=?',i.path).toArray()[0])!==JSON.stringify(path) || super.recoveryQuarantine({path:i.path}) || super.completed({operationId:i.jobId}) || super.rotationReceipt({path:i.path,jobId:i.jobId,version:i.version}) || this.ctx.storage.sql.exec('SELECT singleton FROM v2_issuer_receipt_intents LIMIT 1').toArray().length || this.ctx.storage.sql.exec('SELECT path FROM v2_issuer_receipt_absences WHERE job_id=? OR (path=? AND version=?) LIMIT 1',i.jobId,i.path,i.version).toArray().length)fail('issuer receipt repair changed');
+            if(JSON.stringify(this.#repairMarker())!==marker || JSON.stringify(this.#head())!==JSON.stringify(previous) || JSON.stringify(super.pending({path:i.path}))!==JSON.stringify(pending) || JSON.stringify(this.ctx.storage.sql.exec('SELECT current_version,managed FROM paths WHERE path=?',i.path).toArray()[0])!==JSON.stringify(path) || super.recoveryQuarantine({path:i.path})!==null || super.completed({operationId:i.jobId}) || super.rotationReceipt({path:i.path,jobId:i.jobId,version:i.version}) || this.ctx.storage.sql.exec('SELECT singleton FROM v2_issuer_receipt_intents LIMIT 1').toArray().length || this.ctx.storage.sql.exec('SELECT path FROM v2_issuer_receipt_absences WHERE job_id=? OR (path=? AND version=?) LIMIT 1',i.jobId,i.path,i.version).toArray().length)fail('issuer receipt repair changed');
             this.ctx.storage.sql.exec('UPDATE v2_vault_head SET dirty=1 WHERE singleton=1');
             this.ctx.storage.sql.exec("INSERT INTO v2_issuer_receipt_intents VALUES (1,?,?,?,?,?,?,?,?,?,'repair')",a.id,a.epoch,a.capability,i.path,i.jobId,i.version,observed.receiptDigest,previous.revision,previous.digest);
             this.ctx.storage.sql.exec('INSERT INTO rotation_receipts VALUES (?,?,?,?)',i.jobId,i.path,i.version,observed.receiptDigest);

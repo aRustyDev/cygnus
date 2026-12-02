@@ -124,10 +124,10 @@ type GenerationStageProof = {
 };
 const generationEncoder = new TextEncoder();
 const unavailable = () => new Response("bridge stage unavailable", { status: 503, headers: { "Cache-Control": "no-store" } });
-async function readBoundedJson(request: Request): Promise<unknown> {
+async function readBoundedJson(request: Request | Response, limit = 1_048_576): Promise<unknown> {
   if (!request.body) throw new Error("body unavailable");
   const reader = request.body.getReader(), chunks: Uint8Array[] = []; let length = 0;
-  try { for (;;) { const { done, value } = await reader.read(); if (done) break; length += value.byteLength; if (length > 1_048_576) throw new Error("body too large"); chunks.push(value); } }
+  try { for (;;) { const { done, value } = await reader.read(); if (done) break; length += value.byteLength; if (length > limit) { await reader.cancel(); throw new Error("body too large"); } chunks.push(value); } }
   finally { reader.releaseLock(); }
   const bytes = new Uint8Array(length); let offset = 0; for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
   return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
@@ -175,8 +175,21 @@ export class GenerationPasswordBridge extends PasswordBridge {
       if (!grant || grant.claimed !== true || grant.dispatchAuthorized !== true) return unavailable();
       // The container compares expectedVaultId with its own startup environment
       // before any SDK access, including when a stale container remains alive.
-      return await super.fetch(new Request("http://container/stage-bound", { method: "POST", headers: {"content-type":"application/json", "x-cygnus-container-key":this.env.GENERATION_CONTAINER_KEY},
-        body: JSON.stringify({ expectedVaultId: proof.vaultId, operationId: proof.operationId, path: proof.path, version: proof.version, data }) }));
+      const headers={"content-type":"application/json", "x-cygnus-container-key":this.env.GENERATION_CONTAINER_KEY};
+      const staged=await super.fetch(new Request("http://container/stage-bound", {method:"POST",headers,
+        body:JSON.stringify({expectedVaultId:proof.vaultId,operationId:proof.operationId,path:proof.path,version:proof.version,data})}));
+      if(!staged.ok) {await staged.body?.cancel();return unavailable();}
+      const receipt=await readBoundedJson(staged,4096);
+      if(!exactKeys(receipt,["itemId"]) || typeof receipt.itemId!=="string" || !receipt.itemId || receipt.itemId.length>512)return unavailable();
+      // This readback is scoped to the exact just-claimed action. It cannot be
+      // invoked as a public read, retried after ambiguity, or authorize release.
+      const readback=await super.fetch(new Request("http://container/read-staged-bound", {method:"POST",headers,
+        body:JSON.stringify({expectedVaultId:proof.vaultId,itemId:receipt.itemId})}));
+      if(!readback.ok) {await readback.body?.cancel();return unavailable();}
+      const found=await readBoundedJson(readback);
+      if(!exactKeys(found,["operationId","path","version","data"]) || found.operationId!==proof.operationId || found.path!==proof.path || found.version!==proof.version ||
+         !found.data || typeof found.data!=="object" || Array.isArray(found.data) || JSON.stringify(found.data)!==JSON.stringify(data) || !await payloadMatches(this.env.GENERATION_PAYLOAD_KEY,proof,found.data as Record<string,unknown>)) return unavailable();
+      return Response.json({itemId:receipt.itemId},{headers:{"Cache-Control":"no-store"}});
     } catch { return unavailable(); }
   }
 }

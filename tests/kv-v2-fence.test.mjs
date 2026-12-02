@@ -1280,7 +1280,7 @@ test('receipt snapshots caller input before registration and seals before mutati
   assert.equal(registered.admission.id,'issuer:job');assert.deepEqual(completed,registered);assert.equal(f.db.prepare('SELECT path FROM rotation_receipts').get().path,'managed');
 });
 
-test('real Vault signer, generation journal and protected bridge compose for an ordinary write',async()=>{
+test('real Vault, stage client, signer, generation journal and protected bridge compose for an ordinary write',async()=>{
  const {f,control}=await actualLedgerFixture(true),objects=new Map(),items=new Map(),vaultObject='c'.repeat(64),bridgeObject='b'.repeat(64),vaultId='a'.repeat(26),authorityId='generation-root',commitKey=Buffer.alloc(32,61).toString('base64'),transportKey=Buffer.alloc(32,62).toString('base64'),keys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']),seal=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
  f.context.id={toString:()=>vaultObject};Object.assign(f.env,{V2_STAGE_PROOF_SIGNING_ENABLED:'true',V2_GENERATION_AUTHORITY_ID:authorityId,V2_GENERATION:'1',V2_BRIDGE_OBJECT_ID:bridgeObject,V2_PROVIDER_VAULT_ID:vaultId,V2_STAGE_COMMIT_KEY:commitKey,V2_STAGE_SIGNING_PRIVATE_KEY:Buffer.from(await crypto.subtle.exportKey('pkcs8',keys.privateKey)).toString('base64')});
  const source=await readFile(new URL('../services/v2-generation-authority/src/journal.ts',import.meta.url),'utf8'),{GenerationAuthority}=await import(toUrl(source));
@@ -1290,9 +1290,72 @@ test('real Vault signer, generation journal and protected bridge compose for an 
  const authority=new GenerationAuthority(archive,verifier,authorityId,'sha256:'+'1'.repeat(64),Buffer.alloc(32,63).toString('base64'),Buffer.from(await crypto.subtle.exportKey('pkcs8',seal.privateKey)).toString('base64'));
  await authority.activate({target:{generation:1,bridgeObjectId:bridgeObject,vaultObjectId:vaultObject,vaultId,stagePublicKey:Buffer.from(await crypto.subtle.exportKey('spki',keys.publicKey)).toString('base64'),controlId:'integrated-control',targetNamespace:'sha256:'+'f'.repeat(64),controlEpoch:2},evidence:'hmac-sha256:v2:'+'2'.repeat(64),pauseEvidence:null,quarantinedOperationIds:[],quarantinedPaths:[]});
  const bridgeSource=(await readFile(new URL('../services/adapter/src/index.ts',import.meta.url),'utf8')).replace('import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";','const DurableObject=globalThis.TestDurableObject; const WorkerEntrypoint=globalThis.TestWorkerEntrypoint;'),{GenerationPasswordBridge}=await import(toUrl(bridgeSource));
- let dispatched=0,captured;const container={running:true,async setInactivityTimeout(){},getTcpPort(){return {async fetch(request){const url=new URL(typeof request==='string'?request:request.url);if(url.pathname==='/health')return new Response(null,{status:200});assert.equal(url.pathname,'/stage-bound');assert.equal(request.headers.get('x-cygnus-container-key'),transportKey);const data=await request.json();assert.equal(data.expectedVaultId,vaultId);dispatched++;items.set(data.operationId,data.data);return Response.json({itemId:data.operationId});}}}};
+ let dispatched=0,captured;const container={running:true,async setInactivityTimeout(){},getTcpPort(){return {async fetch(request){const url=new URL(typeof request==='string'?request:request.url);if(url.pathname==='/health')return new Response(null,{status:200});assert.equal(request.headers.get('x-cygnus-container-key'),transportKey);const data=await request.json();assert.equal(data.expectedVaultId,vaultId);if(url.pathname==='/read-staged-bound'){const item=items.get(data.itemId);return Response.json({operationId:data.itemId,path:'key',version:1,data:item});}assert.equal(url.pathname,'/stage-bound');dispatched++;items.set(data.operationId,data.data);return Response.json({itemId:data.operationId});}}}};
  const bridge=new GenerationPasswordBridge({id:{toString:()=>bridgeObject},container},{GENERATION_STAGE_ENABLED:'true',GENERATION_AUTHORITY_ID:authorityId,GENERATION:'1',GENERATION_PAYLOAD_KEY:commitKey,GENERATION_CONTAINER_KEY:transportKey,GENERATION_AUTHORITY:authority,OP_VAULT_ID:vaultId,OP_SERVICE_ACCOUNT_TOKEN:'synthetic'});
- f.env.ADAPTER={async findStagedVersion(){return null},async stageVersion({operationId,path,version,data}){const admission=f.db.prepare('SELECT id,kind,epoch,capability FROM v2_vault_admission').get(),proof=await f.vault.signOrdinaryStage({admission,operationId,path,version,data});captured={proof,data};const r=await bridge.fetch(new Request('http://container/stage-generation',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(captured)}));assert.equal(r.status,200);return r.json();},async readVersion({itemId}){return {data:items.get(itemId)}}};
+ const {OrdinaryStageProof}=await import(v2),clientSource=(await readFile(new URL('../services/adapter-generation-client/src/index.ts',import.meta.url),'utf8')).replace("import { WorkerEntrypoint } from 'cloudflare:workers';",'const WorkerEntrypoint=globalThis.TestWorkerEntrypoint;'),{GenerationStageClient}=await import(toUrl(clientSource));
+ const signer=new OrdinaryStageProof({}, {VAULT:{getByName:()=>f.vault}}),client=new GenerationStageClient({}, {GENERATION_CLIENT_ENABLED:'true',SIGNER:{async signStage(input){const proof=await signer.signStage(input);captured={proof,data:structuredClone(input.data)};return proof}},BRIDGE:{getByName:()=>({fetch:(url,init)=>bridge.fetch(new Request(url,init))})}});
+ f.env.V2_STAGE={stage:input=>client.stage(input)};
+ // Independent read adapter is a fake. The protected generation bridge still
+ // has no action-bound general read or publication path.
+ f.env.ADAPTER={async readVersion({itemId}){return {data:items.get(itemId)}}};
  const api=new KVWorkerV2({}, {VAULT:{getByName:()=>f.vault}});await api.write({path:'key',requestId:'real-composition',data:{value:'synthetic'}});assert.equal(dispatched,1);assert.equal((await authority.status()).claims,1);
  await authority.seal({controlId:'integrated-control',targetNamespace:'sha256:'+'f'.repeat(64),controlEpoch:2});const replay=await bridge.fetch(new Request('http://container/stage-generation',{method:'POST',body:JSON.stringify(captured)}));assert.equal(replay.status,503);assert.equal(dispatched,1);
+});
+
+async function configureReservationSigner(f) {
+ const keys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);f.context.id={toString:()=> 'c'.repeat(64)};
+ Object.assign(f.env,{V2_STAGE_PROOF_SIGNING_ENABLED:'true',V2_GENERATION_AUTHORITY_ID:'generation-root',V2_GENERATION:'2',V2_BRIDGE_OBJECT_ID:'b'.repeat(64),V2_PROVIDER_VAULT_ID:'a'.repeat(26),V2_STAGE_COMMIT_KEY:Buffer.alloc(32,61).toString('base64'),V2_STAGE_SIGNING_PRIVATE_KEY:Buffer.from(await crypto.subtle.exportKey('pkcs8',keys.privateKey)).toString('base64')});
+}
+
+test('ordinary stage signer rejects changed reservation, path generation and quarantine state',async()=>{
+ const cases=[
+  {name:'pending version',change:f=>f.db.prepare('UPDATE pending SET version=2 WHERE path=?').run('key'),version:2},
+  {name:'current version',change:f=>f.db.prepare('UPDATE paths SET current_version=1 WHERE path=?').run('key')},
+  {name:'managed path',change:f=>f.db.prepare('UPDATE paths SET managed=1 WHERE path=?').run('key')},
+  {name:'path quarantine',change:f=>f.db.prepare('INSERT INTO quarantined_paths VALUES (?,?)').run('key','quarantine')},
+  {name:'empty quarantine job',change:f=>f.db.prepare('INSERT INTO quarantined_paths VALUES (?,?)').run('key','')},
+  {name:'completed operation',change:f=>f.db.prepare('INSERT INTO operations VALUES (?,?,?,?)').run('tamper-op','key',1,'hmac-sha256:v2:'+'a'.repeat(64))},
+  {name:'missing stage marker',change:f=>f.db.prepare('DELETE FROM stage_attempts WHERE operation_id=?').run('tamper-op')},
+ ];
+ for(const item of cases){const {f,control}=await actualLedgerFixture(true);await configureReservationSigner(f);let staged=0;f.env.ADAPTER={async stageVersion({operationId,path,version,data}){const admission=f.db.prepare('SELECT id,kind,epoch,capability FROM v2_vault_admission').get();item.change(f);await assert.rejects(f.vault.signOrdinaryStage({admission,operationId,path,version:item.version??version,data}),/stage reservation differs/,item.name);throw Error('no provider dispatch');},async readVersion(){staged++;throw Error('unexpected read');}};
+  const api=new KVWorkerV2({}, {VAULT:{getByName:()=>f.vault}});await assert.rejects(api.write({path:'key',requestId:'tamper-op',cas:0,data:{value:'secret'}}),/no provider dispatch/,item.name);assert.equal(staged,0,item.name);assert.equal((await control.status()).outstanding,1,item.name);
+ }
+});
+
+test('ordinary signer detects reservation state changed during async authority check',async()=>{
+ const {f,control}=await actualLedgerFixture(true);await configureReservationSigner(f);let entered,release;const started=new Promise(r=>entered=r),held=new Promise(r=>release=r);const history=f.env.V2_VAULT_HISTORY,current=history.current.bind(history);
+ f.env.ADAPTER={async stageVersion({operationId,path,version,data}){const admission=f.db.prepare('SELECT id,kind,epoch,capability FROM v2_vault_admission').get();let calls=0;history.current=async()=>{if(++calls===1){entered();await held;}return current();};await assert.rejects(f.vault.signOrdinaryStage({admission,operationId,path,version,data}),/stage proof changed/);throw Error('no provider dispatch');},async readVersion(){throw Error('unexpected read');}};
+ const api=new KVWorkerV2({}, {VAULT:{getByName:()=>f.vault}}),pending=api.write({path:'key',requestId:'race-op',cas:0,data:{value:'secret'}});await started;f.db.prepare('UPDATE paths SET current_version=1 WHERE path=?').run('key');release();await assert.rejects(pending,/no provider dispatch/);assert.equal((await control.status()).outstanding,1);
+});
+
+test('ordinary stage signer accepts create-only CAS and next version after a soft deletion',async()=>{
+ const {f}=await actualLedgerFixture(true);await configureReservationSigner(f);const items=new Map(),versions=[];
+ f.env.ADAPTER={async stageVersion({operationId,path,version,data}){const admission=f.db.prepare('SELECT id,kind,epoch,capability FROM v2_vault_admission').get(),proof=await f.vault.signOrdinaryStage({admission,operationId,path,version,data});versions.push(proof.version);items.set(operationId,data);return {itemId:operationId};},async readVersion({itemId}){return {data:items.get(itemId)}}};
+ const api=new KVWorkerV2({}, {VAULT:{getByName:()=>f.vault}});assert.equal((await api.write({path:'key',requestId:'first',cas:0,data:{value:'one'}})).version,1);await api.delete({path:'key',requestId:'delete-first'});assert.equal((await api.write({path:'key',requestId:'second',cas:1,data:{value:'two'}})).version,2);assert.deepEqual(versions,[1,2]);
+});
+
+test('empty-job quarantine blocks Vault preflight without dispatching provider writes', async () => {
+  const f=await fixture();await f.vault.bootstrapEmpty();
+  f.db.prepare('INSERT INTO quarantined_paths VALUES (?,?)').run('blocked','');
+  const digest=await f.vault.stateDigestTest();
+  f.db.prepare('UPDATE v2_vault_head SET state_digest=? WHERE singleton=1').run(digest);
+  f.env.V2_VAULT_HISTORY.head.stateDigest=digest;
+  let stages=0;f.env.ADAPTER={async stageVersion(){stages++;throw Error('unexpected stage');},async readVersion(){throw Error('unexpected read');}};
+  const api=new KVWorkerV2({}, {VAULT:{getByName:()=>f.vault}});
+  const rotation=new RotationKVV2({}, {VAULT:{getByName:()=>f.vault}});
+  await assert.rejects(api.write({path:'blocked',requestId:'blocked-write',data:{value:'synthetic'}}),/quarantined/);
+  await assert.rejects(rotation.markManaged({path:'blocked',requestId:'blocked-manage'}),/unresolved work/);
+  await assert.rejects(rotation.quarantineRotation({path:'blocked',jobId:'other',requestId:'blocked-quarantine'}),/quarantined by another job/);
+  assert.equal(stages,0);assert.equal(f.state(),null);
+});
+
+test('empty-job quarantine prevents issuer proof before provider dispatch', async () => {
+  const f=await fixture();await f.vault.bootstrapEmpty();
+  await f.vault.markManaged({path:'managed',requestId:'manage'});
+  await f.vault.reserve({path:'managed',operationId:'job',kind:'rotation',digest:null});
+  const admission=await f.issuer();
+  f.db.prepare('INSERT INTO quarantined_paths VALUES (?,?)').run('managed','');
+  let providerCalls=0;
+  const issue=async()=>{await f.vault.assertIssuerReservation({admission,path:'managed',operationId:'job',version:1});providerCalls++;};
+  await assert.rejects(issue(),/reservation unavailable/);assert.equal(providerCalls,0);
 });
