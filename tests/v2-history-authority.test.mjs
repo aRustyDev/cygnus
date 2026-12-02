@@ -1352,3 +1352,96 @@ test('v12 resumes exact pending pause after a lost acknowledgement and a fresh V
   assert.equal((await f.instance.pauseAfterVaultAndGeneration(fresh,sc,se)).maintenance,true);const state=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state);assert.deepEqual(JSON.parse(state.lastBody)[6].vaultStopProof,v);
  }finally{f.storage.db.close();}
 });
+
+async function v13VaultFixture(){
+ const f=controlFixture(),scheduler=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']),seal=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']),vault=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+ const pub=async x=>Buffer.from(await crypto.subtle.exportKey('spki',x.publicKey)).toString('base64');
+ Object.assign(f.config,{schedulerStopPublicKey:await pub(scheduler),schedulerStopObjectId:'a'.repeat(64),generationSealPublicKey:await pub(seal),generationAuthorityId:'authority-one',generationSourceRoot:'sha256:'+'b'.repeat(64),generation:7,vaultStopPublicKey:await pub(vault),vaultStopObjectId:'c'.repeat(64)});
+ await f.instance.bootstrap();await f.instance.enableSchedulerRunningFinish();await f.instance.enableSchedulerStop();await f.instance.enableGenerationSeal();await f.instance.enableVaultStop();
+ return {f,scheduler,seal,vault};
+}
+async function simulateV13Activation(f){
+ const s=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state),fields=['cygnus.v2-operations.control-event.v13-vault-running',f.config.controlId,f.config.targetNamespace,s.seq+1,s.head,'test-activation',{},[2,false,0,s.totalAdmissions,null,s.admissionSet,1,s.schedulerStopProtocol,s.generationSealProtocol,s.vaultStopProtocol,1]],key=await crypto.subtle.importKey('raw',Buffer.from(historyKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+ const digest='hmac-sha256:v2:'+hex(await crypto.subtle.sign('HMAC',key,enc.encode(JSON.stringify(fields)))),body=JSON.stringify([...fields,digest]);f.archive.objects.set(`v2-control/control-one/${String(s.seq+1).padStart(16,'0')}.json`,body);f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',JSON.stringify({...s,seq:s.seq+1,epoch:2,maintenance:false,head:digest,lastBody:body}));
+}
+async function v13PauseProofs(x){
+ const {f,scheduler,seal,vault}=x,sign=async(pair,fields)=>'ecdsa-p256-sha256:'+hex(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},pair.privateKey,enc.encode(JSON.stringify(fields))));
+ const schedulerProof={controlId:f.config.controlId,targetNamespace:f.config.targetNamespace,schedulerObjectId:f.config.schedulerStopObjectId,epoch:2};schedulerProof.signature=await sign(scheduler,['cygnus.v2-scheduler.local-stop.v1',schedulerProof.controlId,schedulerProof.targetNamespace,schedulerProof.schedulerObjectId,schedulerProof.epoch]);
+ const vaultProof={controlId:f.config.controlId,targetNamespace:f.config.targetNamespace,vaultObjectId:f.config.vaultStopObjectId,epoch:2};vaultProof.signature=await sign(vault,['cygnus.v2-vault.local-stop.v1',vaultProof.controlId,vaultProof.targetNamespace,vaultProof.vaultObjectId,vaultProof.epoch]);
+ const sealProof={authorityId:f.config.generationAuthorityId,sourceRoot:f.config.generationSourceRoot,controlId:f.config.controlId,targetNamespace:f.config.targetNamespace,controlEpoch:2,generation:f.config.generation,sealSequence:5,sealHead:'hmac-sha256:v2:'+'c'.repeat(64)};sealProof.signature=await sign(seal,['cygnus.generation.seal-proof.v1',sealProof.authorityId,sealProof.sourceRoot,sealProof.controlId,sealProof.targetNamespace,sealProof.controlEpoch,sealProof.generation,sealProof.sealSequence,sealProof.sealHead]);
+ return {vaultProof,schedulerProof,sealProof};
+}
+
+test('v13 upgrade rejects exact v12 control and restored predecessor',async()=>{
+ const {f}=await v13VaultFixture();try{
+  const prior=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+  await assert.rejects(f.instance.runningVaultEpoch(),/vault running finish unavailable/);
+  await assert.rejects(f.instance.beginVaultRunning({id:'early',kind:'vault-v2-mutation',capability:'cap:v1:'+'a'.repeat(64),expectedEpoch:1}),/unavailable/);
+  assert.deepEqual(await f.instance.enableVaultRunningFinish(),{enabled:true,quiescenceVerified:false,activationAuthorized:false});
+  const after=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+  const source=await readFile(new URL('./fixtures/v2-operations-control-before-vault-running.ts',import.meta.url),'utf8'),js=ts.transpileModule(source,options).outputText,{V2OperationsControl:Old}=await import('data:text/javascript;base64,'+Buffer.from(js).toString('base64')),old=new Old(f.storage,f.archive,f.history,f.config);
+  await assert.rejects(old.status(),/current event differs/);f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',prior);await assert.rejects(old.status(),/rollback|missing event/);await assert.rejects(f.instance.status(),/rollback|missing event/);
+  f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',after);assert.deepEqual(await f.instance.enableVaultRunningFinish(),{enabled:true,quiescenceVerified:false,activationAuthorized:false});
+ }finally{f.storage.db.close();}
+});
+
+test('v13 Vault running completion and pause contend for the retained event',async()=>{
+ for(const winner of ['pause','finish']){
+  const x=await v13VaultFixture(),{f}=x;let release,pending;
+  try{
+   await f.instance.enableVaultRunningFinish();await simulateV13Activation(f);const proofs=await v13PauseProofs(x),input={id:'vault-held',kind:'vault-v2-mutation',capability:'cap:v1:'+'a'.repeat(64),expectedEpoch:2};
+   await assert.rejects(f.instance.beginVault(input),/unavailable/);const held=await f.instance.beginVaultRunning(input);assert.throws(()=>f.instance.finishVault(held),/legacy vault finish unavailable/);
+   const before=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state,slot=String(JSON.parse(before).seq+1).padStart(16,'0')+'.json',put=f.archive.put;let entered;const started=new Promise(r=>entered=r),hold=new Promise(r=>release=r);
+   f.archive.put=async(k,b,o)=>{if(k.endsWith(slot)&&JSON.parse(b)[5]===(winner==='pause'?'finish':'pause')){assert.equal(o.onlyIf.get('If-None-Match'),'*');entered();await hold;}return put(k,b,o);};
+   const pause=()=>f.instance.pauseAfterVaultAndGeneration(proofs.vaultProof,proofs.schedulerProof,proofs.sealProof);
+   pending=winner==='pause'?f.instance.finishVaultRunning(held):pause();await started;f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',before);
+   if(winner==='pause'){const p=await pause();assert.equal(p.outstanding,1);release();await assert.rejects(pending);await assert.rejects(f.instance.finishVaultRunning(held),/fenced/);const status=await f.instance.status();assert.equal(status.maintenance,true);assert.equal(status.outstanding,1);await assert.rejects(f.instance.acquireRestore({id:'restore',expectedRevision:12,expectedDigest:'hmac-sha256:v2:'+'e'.repeat(64)}),/unavailable/);}
+   else {await f.instance.finishVaultRunning(held);release();await assert.rejects(pending);const status=await f.instance.status();assert.equal(status.maintenance,false);assert.equal(status.outstanding,0);}
+  }finally{release?.();if(pending)await pending.catch(()=>{});f.storage.db.close();}
+ }
+});
+
+test('v13 rejects raw legacy Vault cancellation and reports no drain proof',async()=>{
+ const x=await v13VaultFixture(),{f}=x;try{await f.instance.enableVaultRunningFinish();await simulateV13Activation(f);const input={id:'tombstone',kind:'vault-v2-mutation',capability:'cap:v1:'+'b'.repeat(64)};await assert.rejects(f.instance.cancelVault(input),/recovery unavailable/);assert.equal((await f.instance.status()).quiescenceVerified,false);await assert.rejects(f.instance.acquireMigration({id:'migration',capability:'cap:v1:'+'a'.repeat(64),contextDigest:'hmac-sha256:v2:'+'a'.repeat(64)}),/unavailable/);}finally{f.storage.db.close();}
+});
+
+test('v13 upgrade recovers an exact lost journal acknowledgement',async()=>{
+ const {f}=await v13VaultFixture();try{
+  const put=f.archive.put,get=f.archive.get;let unreadable=false;
+  f.archive.put=async(k,b,o)=>{const value=await put(k,b,o);if(JSON.parse(b)[5]==='vault-running-enable'){unreadable=true;throw Error('lost acknowledgement');}return value;};
+  f.archive.get=async k=>{if(unreadable)throw Error('journal read unavailable');return get(k);};
+  await assert.rejects(f.instance.enableVaultRunningFinish(),/journal read unavailable/);unreadable=false;f.archive.put=put;
+  assert.deepEqual(await f.instance.enableVaultRunningFinish(),{enabled:true,quiescenceVerified:false,activationAuthorized:false});assert.equal((await f.instance.status()).maintenance,true);
+ }finally{f.storage.db.close();}
+});
+
+test('v13 upgrade does not certify an earlier completed Vault effect as drained',async()=>{
+ const x=await v13VaultFixture(),{f}=x;let release;try{
+  const s=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state),fields=['cygnus.v2-operations.control-event.v12-vault-stop',f.config.controlId,f.config.targetNamespace,s.seq+1,s.head,'test-activation',{},[2,false,0,s.totalAdmissions,null,s.admissionSet,1,s.schedulerStopProtocol,s.generationSealProtocol,s.vaultStopProtocol]],key=await crypto.subtle.importKey('raw',Buffer.from(historyKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']),head='hmac-sha256:v2:'+hex(await crypto.subtle.sign('HMAC',key,enc.encode(JSON.stringify(fields)))),body=JSON.stringify([...fields,head]);
+  f.archive.objects.set(`v2-control/control-one/${String(s.seq+1).padStart(16,'0')}.json`,body);f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',JSON.stringify({...s,seq:s.seq+1,epoch:2,maintenance:false,head,lastBody:body}));
+  const held=await f.instance.beginVault({id:'legacy-effect',kind:'vault-v2-mutation',capability:'cap:v1:'+'b'.repeat(64),expectedEpoch:2}),delayed=new Promise(r=>{release=()=>r('late provider effect');});
+  await f.instance.finishVault(held);const p=await v13PauseProofs(x);assert.equal((await f.instance.pauseAfterVaultAndGeneration(p.vaultProof,p.schedulerProof,p.sealProof)).outstanding,0);
+  assert.deepEqual(await f.instance.enableVaultRunningFinish(),{enabled:true,quiescenceVerified:false,activationAuthorized:false});await assert.rejects(f.instance.acquireRestore({id:'restore',expectedRevision:12,expectedDigest:'hmac-sha256:v2:'+'e'.repeat(64)}),/unavailable/);release();assert.equal(await delayed,'late provider effect');
+ }finally{release?.();f.storage.db.close();}
+});
+
+test('v13 denies every raw Vault recovery observation even for an existing tombstone',async()=>{
+ const {f}=await v13VaultFixture();try {
+  const input={id:'legacy-tombstone',kind:'vault-v2-mutation',capability:'cap:v1:'+'a'.repeat(64)};
+  assert.equal((await f.instance.cancelVault(input)).state,'cancelled');
+  assert.equal((await f.instance.lookupVault(input)).state,'cancelled');
+  await f.instance.enableVaultRunningFinish();
+  for (const call of [()=>f.instance.lookupVault(input),()=>f.instance.reconcileVault(input),()=>f.instance.cancelVault(input),()=>f.instance.cancelVaultUnderRestore({...input,restoreId:'restore',restoreEpoch:1}),()=>f.instance.fencedAbsentVault({...input,id:'absent',expectedEpoch:1}),()=>f.instance.assertVaultReconcile({...input,epoch:1})]) await assert.rejects(call(),/recovery unavailable|cancellation unavailable/);
+ }finally{f.storage.db.close();}
+});
+
+test('v13 denies raw active and completed Vault admission lookup before and after pause',async()=>{
+ const x=await v13VaultFixture(),{f}=x;try {
+  await f.instance.enableVaultRunningFinish();await simulateV13Activation(f);
+  const input={id:'v13-held',kind:'vault-v2-mutation',capability:'cap:v1:'+'b'.repeat(64),expectedEpoch:2},held=await f.instance.beginVaultRunning(input);
+  await assert.rejects(f.instance.lookupVault(input),/recovery unavailable/);await assert.rejects(f.instance.reconcileVault(input),/recovery unavailable/);
+  await f.instance.finishVaultRunning(held);await assert.rejects(f.instance.lookupVault(input),/recovery unavailable/);await assert.rejects(f.instance.reconcileVault(input),/recovery unavailable/);
+  const next={...input,id:'held-before-pause',capability:'cap:v1:'+'c'.repeat(64)},active=await f.instance.beginVaultRunning(next),proofs=await v13PauseProofs(x);assert.equal((await f.instance.pauseAfterVaultAndGeneration(proofs.vaultProof,proofs.schedulerProof,proofs.sealProof)).outstanding,1);
+  await assert.rejects(f.instance.assertVaultReconcile(active),/recovery unavailable/);await assert.rejects(f.instance.lookupVault(next),/recovery unavailable/);await assert.rejects(f.instance.reconcileVault(next),/recovery unavailable/);await assert.rejects(f.instance.fencedAbsentVault({...next,id:'absent',expectedEpoch:2}),/recovery unavailable/);
+ }finally{f.storage.db.close();}
+});

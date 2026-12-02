@@ -5,7 +5,7 @@ type LegacyInput={lease:{id:string;epoch:number;capability:string};bundle:Signed
 
 interface Env {
   VAULT_LOCAL_FENCE:{stop(input:{epoch:number}):Promise<VaultStopProof>};
-  VAULT_STOP_UPGRADE_ENABLED:string; VAULT_STOP_PUBLIC_KEY:string; VAULT_STOP_OBJECT_ID:string;
+  VAULT_RUNNING_FINISH_UPGRADE_ENABLED:string; VAULT_STOP_UPGRADE_ENABLED:string; VAULT_STOP_PUBLIC_KEY:string; VAULT_STOP_OBJECT_ID:string;
   GENERATION_SEAL:{seal(input:{controlId:string;targetNamespace:string;controlEpoch:number}):Promise<GenerationSealProof>};
   GENERATION_SEAL_UPGRADE_ENABLED:string; GENERATION_SEAL_PUBLIC_KEY:string; GENERATION_AUTHORITY_ID:string; GENERATION_SOURCE_ROOT:string; GENERATION:string;
   SCHEDULER_LOCAL_FENCE:{stop(input:{epoch:number}):Promise<LocalStopProof>};
@@ -58,6 +58,12 @@ export class ControlState extends DurableObject<Env> {
   cancelSchedulerUnderRestore(input: {id:string;kind:string;capability:string;restoreId:string;restoreEpoch:number}) { return this.#control.cancelSchedulerUnderRestore(input); }
   cancelIssuerUnderRestore(input: {id:string;kind:string;capability:string;restoreId:string;restoreEpoch:number}) { return this.#control.cancelIssuerUnderRestore(input); }
   beginVault(input: { id: string; kind: string; capability: string; expectedEpoch:number }) { return this.#control.beginVault(input); }
+  runningVaultEpoch() { return this.#control.runningVaultEpoch(); }
+  beginVaultRunning(input:{id:string;kind:string;capability:string;expectedEpoch:number}) { return this.#control.beginVaultRunning(input); }
+  assertVaultRunning(input:SchedulerAdmission) { return this.#control.assertVaultRunning(input); }
+  finishVaultRunning(input:SchedulerAdmission) { return this.#control.finishVaultRunning(input); }
+  enableVaultRunningFinish() { if(this.env.VAULT_RUNNING_FINISH_UPGRADE_ENABLED!=='true')throw Error('vault running finish upgrade disabled');return this.#control.enableVaultRunningFinish(); }
+
   beginIdentity(input: {id:string;kind:string;capability:string;expectedEpoch:number}) {return this.#control.beginIdentity(input);}
   assertIdentity(input:SchedulerAdmission) {return this.#control.assertIdentity(input);}
   finishIdentity(input:SchedulerAdmission) {return this.#control.finishIdentity(input);}
@@ -187,6 +193,24 @@ export class V2VaultAdmissions extends WorkerEntrypoint<Env> {
   reconcile(input: {id:string;kind:string;capability:string;restoreId?:string;restoreEpoch?:number}) { return this.#state().reconcileVault(input); }
   cancel(input: {id:string;kind:string;capability:string}) { return this.#state().cancelVault(input); }
   cancelUnderRestore(input: {id:string;kind:string;capability:string;restoreId:string;restoreEpoch:number}) { return this.#state().cancelVaultUnderRestore(input); }
+}
+/** Narrow v13 Vault capability: no legacy finish, cancel or reconciliation. */
+export class V2VaultRunningAdmissions extends WorkerEntrypoint<Env> {
+  #state() { return this.env.CONTROL.getByName('control'); }
+  runningEpoch() { return this.#state().runningVaultEpoch(); }
+  begin(input:{id:string;kind:string;capability:string;expectedEpoch:number}) { return this.#state().beginVaultRunning(input); }
+  assertEpoch(input:SchedulerAdmission) { return this.#state().assertVaultRunning(input); }
+  finish(input:SchedulerAdmission) { return this.#state().finishVaultRunning(input); }
+  // Uncertain admissions remain fenced until an independently proven recovery
+  // protocol exists. Expose explicit denial, not missing RPC methods.
+  fencedAbsent(_input:{id:string;kind:string;capability:string;expectedEpoch:number}):never { throw Error('vault running admission recovery unavailable'); }
+  reconcile(_input:{id:string;kind:string;capability:string;restoreId?:string;restoreEpoch?:number}):never { throw Error('vault running admission recovery unavailable'); }
+  cancel(_input:{id:string;kind:string;capability:string}):never { throw Error('vault running admission recovery unavailable'); }
+  cancelUnderRestore(_input:{id:string;kind:string;capability:string;restoreId:string;restoreEpoch:number}):never { throw Error('vault running admission recovery unavailable'); }
+}
+/** A separately authorized upgrade does not establish quiescence. */
+export class V2VaultRunningFinishUpgrade extends WorkerEntrypoint<Env> {
+  enable() { if(this.env.VAULT_RUNNING_FINISH_UPGRADE_ENABLED!=='true') throw Error('vault running finish upgrade disabled');return this.env.CONTROL.getByName('control').enableVaultRunningFinish(); }
 }
 /** Vault collaborators can check an admission without authority to finish it. */
 export class V2VaultProof extends WorkerEntrypoint<Env> {

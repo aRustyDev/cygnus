@@ -27,7 +27,7 @@ export default defineConfig({ worker: {
     V2_ISSUER_LEDGER: bindings.worker({ worker: 'cygnus-v2-ledger-unconfigured', exportName: 'LedgerIssuerV2' }),
     V2_LEDGER_RECOVERY: bindings.worker({ worker: 'cygnus-v2-ledger-unconfigured', exportName: 'LedgerVaultRecoveryV2' }),
     V2_VAULT_HISTORY: bindings.worker({ worker: 'cygnus-v2-vault-history-unconfigured', exportName: 'VaultHistoryWriter' }),
-    V2_VAULT_ADMISSIONS: bindings.worker({ worker: 'cygnus-v2-control-unconfigured', exportName: 'V2VaultAdmissions' }),
+    V2_VAULT_ADMISSIONS: bindings.worker({ worker: 'cygnus-v2-control-unconfigured', exportName: 'V2VaultRunningAdmissions' }),
     V2_VAULT_RECONCILE_PROOF: bindings.worker({ worker: 'cygnus-v2-control-unconfigured', exportName: 'V2VaultProof' }),
     V2_ISSUER_PROOF: bindings.worker({ worker: 'cygnus-v2-control-unconfigured', exportName: 'V2IssuerProof' }),
     V2_ISSUER_RECONCILE_PROOF: bindings.worker({ worker: 'cygnus-v2-control-unconfigured', exportName: 'V2IssuerProof' }),

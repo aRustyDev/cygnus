@@ -35,3 +35,11 @@ test('stage client and authority target their configured private exports', async
     assert.ok(consumer.includes(`${binding}:bindings.${bindingType}({worker:'${name}',exportName:'${entrypoint}'})`));
   }
 });
+
+test('the example Vault uses the v13 running-only admission capability', async () => {
+  const read = (path) => readFile(new URL(`../services/${path}`, import.meta.url), 'utf8');
+  const [vault, control] = await Promise.all([read('kv-v2/cloudflare.config.ts'), read('v2-control/cloudflare.config.ts')]);
+  assert.match(vault, /V2_VAULT_ADMISSIONS:\s*bindings\.worker\(\{\s*worker:\s*'cygnus-v2-control-unconfigured',\s*exportName:\s*'V2VaultRunningAdmissions'\s*\}\)/);
+  assert.match(control, /V2VaultRunningAdmissions:\s*exports\.worker\(\)/);
+  assert.match(control, /VAULT_RUNNING_FINISH_UPGRADE_ENABLED:\s*bindings\.text\('false'\)/);
+});
