@@ -5,13 +5,13 @@ const namespace = /^sha256:[0-9a-f]{64}$/;
 const sig = /^ecdsa-p256-sha256:[0-9a-f]{128}$/;
 const stopEncoder=new TextEncoder();
 const stopDomain='cygnus.v2-scheduler.local-stop.v1';
-const fields = (p: Omit<LocalStopProof,'signature'>) => [stopDomain,p.controlId,p.targetNamespace,p.schedulerObjectId,p.epoch];
+const triggerStopDomain='cygnus.v2-scheduler.local-stop.v2-triggers';
+const fields = (p: Omit<LocalStopProof,'signature'>,domain:string) => [domain,p.controlId,p.targetNamespace,p.schedulerObjectId,p.epoch];
 function valid(p: Omit<LocalStopProof,'signature'>): boolean {return !!p && id.test(p.controlId) && namespace.test(p.targetNamespace) && objectId.test(p.schedulerObjectId) && Number.isSafeInteger(p.epoch) && p.epoch>0;}
 function decode(s:string):Uint8Array<ArrayBuffer> {if(typeof s!=='string'||s.length>2048||!s)throw new Error('invalid Scheduler stop key');const v=atob(s);if(btoa(v)!==s)throw new Error('invalid Scheduler stop key');return Uint8Array.from(v,c=>c.charCodeAt(0));}
-async function signLocalStop(p:Omit<LocalStopProof,'signature'>,privateKey:string):Promise<LocalStopProof> {
+async function signLocalStop(p:Omit<LocalStopProof,'signature'>,key:CryptoKey,domain:string):Promise<LocalStopProof> {
  if(!valid(p))throw new Error('invalid Scheduler stop identity');
- const key=await crypto.subtle.importKey('pkcs8',decode(privateKey),{name:'ECDSA',namedCurve:'P-256'},false,['sign']);
- const bytes=await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},key,stopEncoder.encode(JSON.stringify(fields(p))));
+ const bytes=await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},key,stopEncoder.encode(JSON.stringify(fields(p,domain))));
  return {...p,signature:'ecdsa-p256-sha256:'+Array.from(new Uint8Array(bytes),x=>x.toString(16).padStart(2,'0')).join('')};
 }
 
@@ -36,7 +36,7 @@ function readOnlyArchive(reader:ArchiveReader) {
     list(input:{prefix:string;limit:number}) {return reader.list(input);} };
 }
 type V2Env = BaseEnv & {
-  SCHEDULER_STOP_PRIVATE_KEY:string; SCHEDULER_STOP_CONTROL_ID:string; SCHEDULER_STOP_TARGET_NAMESPACE:string;
+  SCHEDULER_STOP_PRIVATE_KEY:string; SCHEDULER_TRIGGER_STOP_PRIVATE_KEY:string; SCHEDULER_STOP_CONTROL_ID:string; SCHEDULER_STOP_TARGET_NAMESPACE:string;
   INDEX_APPLY_ENABLED:string; INDEX_COMPLETION_ENABLED:string; INDEX_CLOSURE_ENABLED:string; INDEX_POST_PUBLIC_KEY:string;
   RETIRED_CHECKPOINT_ENABLED:string; RETIRED_CHECKPOINT_PUBLIC_KEY:string; RETIRED_CHECKPOINT_PREPARED:{assert(input:{lease:Lease;proof:string}):Promise<{prepared:true;seq:number;head:string;proof:string;activationAuthorized:false;restoreAuthorized:false}>};
   RETIRED_IMPORT_ENABLED:string; RETIRED_IMPORT_KEY:string; RETIRED_TARGET_OBJECT_ID:string; RETIRED_SOURCE_NAMESPACE:string; RETIRED_CONTROL_TARGET:string; RETIRED_IMPORT_JOURNAL:R2Bucket; RETIRED_EXPORT:Source; RETIRED_GATE:Gate;
@@ -217,6 +217,54 @@ function triggerDefinitions(): Record<string, string> {
   return definitions;
 }
 
+// Protect supported SQL tables present at stop time. PITR, DDL, KV, alarms
+// and already-dispatched RPCs still require an independent fence.
+const SCHEDULER_STOP_MARKER='CREATE TABLE v2_scheduler_local_stop (id INTEGER PRIMARY KEY CHECK(id=1))';
+const SCHEDULER_STOP_TABLES:Record<string,string[]>={
+  schedules:['CREATE TABLE schedules (path TEXT PRIMARY KEY, config TEXT NOT NULL, next_due INTEGER NOT NULL)'],
+  pending_schedules:['CREATE TABLE pending_schedules (path TEXT PRIMARY KEY, config TEXT NOT NULL)'],
+  jobs:['CREATE TABLE jobs (id TEXT PRIMARY KEY, path TEXT NOT NULL, state TEXT NOT NULL, job TEXT NOT NULL)'],
+  audit_outbox:['CREATE TABLE audit_outbox (id TEXT PRIMARY KEY, event TEXT NOT NULL)'],
+  audit_identities:['CREATE TABLE audit_identities (id TEXT PRIMARY KEY, event TEXT NOT NULL)'],
+  adoption:['CREATE TABLE adoption (path TEXT PRIMARY KEY, version INTEGER NOT NULL, job_id TEXT NOT NULL, deadline INTEGER NOT NULL, consumers TEXT NOT NULL, acknowledgements TEXT NOT NULL)'],
+  history_revision:['CREATE TABLE history_revision (id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL, rebased INTEGER NOT NULL DEFAULT 0, base_revision INTEGER NOT NULL DEFAULT 0)'],
+  history_outbox:['CREATE TABLE history_outbox (revision INTEGER PRIMARY KEY, snapshot TEXT NOT NULL)'],
+  v2_scheduler_control:['CREATE TABLE v2_scheduler_control (id INTEGER PRIMARY KEY CHECK (id = 1), ready INTEGER NOT NULL, acknowledged_revision INTEGER NOT NULL, acknowledged_digest TEXT)','CREATE TABLE v2_scheduler_control (id INTEGER PRIMARY KEY CHECK (id = 1), ready INTEGER NOT NULL, acknowledged_revision INTEGER NOT NULL, acknowledged_digest TEXT, provisional_format INTEGER NOT NULL DEFAULT 1 CHECK (provisional_format=1))'],
+  v2_scheduler_dirty:['CREATE TABLE v2_scheduler_dirty (seq INTEGER PRIMARY KEY AUTOINCREMENT, table_name TEXT NOT NULL, op TEXT NOT NULL, item_key TEXT NOT NULL, row_json TEXT)'],
+  v2_scheduler_outbox:['CREATE TABLE v2_scheduler_outbox (revision INTEGER PRIMARY KEY, delta TEXT NOT NULL)'],
+  v2_scheduler_bootstrap:['CREATE TABLE v2_scheduler_bootstrap (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL)'],
+  v2_scheduler_admission:['CREATE TABLE v2_scheduler_admission (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), id TEXT NOT NULL, kind TEXT NOT NULL, capability TEXT NOT NULL, epoch INTEGER, phase TEXT NOT NULL)'],
+  v2_scheduler_dispatch:['CREATE TABLE v2_scheduler_dispatch (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), admission_id TEXT NOT NULL, epoch INTEGER NOT NULL, revision INTEGER NOT NULL, previous_digest TEXT NOT NULL, delta TEXT NOT NULL, commitment TEXT NOT NULL)'],
+  scheduler_target_import:['CREATE TABLE scheduler_target_import (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL)'],
+  scheduler_target_jobs:['CREATE TABLE scheduler_target_jobs (job_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, ordinal INTEGER NOT NULL, identity_tag TEXT NOT NULL, payload_tag TEXT NOT NULL, segment_commitment TEXT NOT NULL, previous_commitment TEXT)'],
+  scheduler_target_lookup:['CREATE TABLE scheduler_target_lookup (id INTEGER PRIMARY KEY CHECK (id=1), state TEXT NOT NULL, mac TEXT NOT NULL)'],
+  cygnus_v2_restore_markers:['CREATE TABLE cygnus_v2_restore_markers (id TEXT PRIMARY KEY)'],
+  v2_retired_import:['CREATE TABLE v2_retired_import (id INTEGER PRIMARY KEY CHECK(id=1),state TEXT NOT NULL,pending TEXT)'],
+  v2_retired_jobs:['CREATE TABLE v2_retired_jobs (id TEXT PRIMARY KEY,path TEXT NOT NULL,state TEXT NOT NULL,job TEXT NOT NULL,identity TEXT NOT NULL)'],
+  v2_retired_seal:['CREATE TABLE v2_retired_seal (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)'],
+};
+const SCHEDULER_REQUIRED_STOP_TABLES=Object.keys(SCHEDULER_STOP_TABLES).slice(0,14);
+function schedulerStopTriggers(tableNames:string[]):Record<string,string> {
+  const triggers:Record<string,string>={};
+  for(const table of tableNames)for(const op of ['INSERT','UPDATE','DELETE']) {
+    const name=`v2_scheduler_stop_${table}_${op.toLowerCase()}`;
+    triggers[name]=`CREATE TRIGGER ${name} BEFORE ${op} ON ${table} BEGIN SELECT RAISE(ABORT,'scheduler local stop held'); END`;
+  }
+  return triggers;
+}
+function assertSchedulerStopSchema(sql:SqlStorage,stopped:boolean):string[] {
+  const objects=sql.exec<{name:string;type:string;sql:string|null}>("SELECT name,type,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' AND name NOT IN ('__cf_kv','_cf_KV','_cf_METADATA','__miniflare_do_name') ORDER BY name").toArray();
+  const tableNames=objects.filter(o=>o.type==='table' && o.name!=='v2_scheduler_local_stop').map(o=>o.name);
+  if(SCHEDULER_REQUIRED_STOP_TABLES.some(n=>!tableNames.includes(n)))throw new Error('conflict: Scheduler stop schema differs');
+  for(const name of tableNames){const actual=objects.find(o=>o.name===name);if(!SCHEDULER_STOP_TABLES[name] || !actual || !SCHEDULER_STOP_TABLES[name].includes(actual.sql??''))throw new Error('conflict: Scheduler stop schema differs');}
+  const marker=objects.find(o=>o.name==='v2_scheduler_local_stop');
+  if(stopped ? !marker || marker.type!=='table' || marker.sql!==SCHEDULER_STOP_MARKER : !!marker)throw new Error('conflict: Scheduler stop schema differs');
+  const expected:Record<string,string>={...triggerDefinitions(),one_active_job:"CREATE UNIQUE INDEX one_active_job ON jobs(path) WHERE state NOT IN ('complete', 'superseded')",...(stopped?schedulerStopTriggers([...tableNames,'v2_scheduler_local_stop']):{})};
+  for(const o of objects){if(o.type==='table')continue;if(!expected[o.name] || o.sql!==expected[o.name] || (o.name==='one_active_job'?o.type!=='index':o.type!=='trigger'))throw new Error('conflict: Scheduler stop schema differs');}
+  if(Object.keys(expected).some(n=>!objects.some(o=>o.name===n)))throw new Error('conflict: Scheduler stop schema differs');
+  return tableNames;
+}
+
 // Check the actual storage before invoking the v1 constructor: its DDL and
 // migration code must never touch a legacy or partly initialized namespace.
 async function preflightSchema(storage: DurableObjectStorage): Promise<void> {
@@ -279,6 +327,7 @@ async function preflightSchema(storage: DurableObjectStorage): Promise<void> {
   const columns = sql.exec<{ name: string }>('PRAGMA table_info(history_revision)').toArray();
   if (!['revision', 'rebased', 'base_revision'].every(name => columns.some(column => column.name === name)) ||
       sql.exec('SELECT revision, rebased, base_revision FROM history_revision WHERE id = 1').toArray().length !== 1) throw new Error('conflict: v2 scheduler schema incomplete');
+  if (objects.some(row=>row.name==='v2_scheduler_local_stop')) assertSchedulerStopSchema(sql,true);
 }
 
 export class RotationSchedulerV2 extends RotationScheduler {
@@ -668,15 +717,28 @@ export class RotationSchedulerV2 extends RotationScheduler {
 
   // Separate marker preserves capture triggers when a stale binary writes.
   async stopLocalWrites(input:{epoch:number}):Promise<LocalStopProof> {
-    if(!input||!Number.isSafeInteger(input.epoch)||input.epoch<1)throw new Error('invalid Scheduler stop epoch');
+    return this.#stopLocalWrites(input,false);
+  }
+  async stopLocalWritesGuarded(input:{epoch:number}):Promise<LocalStopProof> {
+    return this.#stopLocalWrites(input,true);
+  }
+  async #stopLocalWrites(input:{epoch:number},guarded:boolean):Promise<LocalStopProof> {
+    input=structuredClone(input);
+    const env=this.env as V2Env, controlId=env.SCHEDULER_STOP_CONTROL_ID,targetNamespace=env.SCHEDULER_STOP_TARGET_NAMESPACE,objectId=this.ctx.id.toString(),keyText=guarded?env.SCHEDULER_TRIGGER_STOP_PRIVATE_KEY:env.SCHEDULER_STOP_PRIVATE_KEY;
+    const identity={controlId,targetNamespace,schedulerObjectId:objectId,epoch:input?.epoch};
+    if(!input||Object.keys(input).sort().join(',')!=='epoch'||!valid(identity))throw new Error('invalid Scheduler stop identity');
+    let key:CryptoKey;try{key=await crypto.subtle.importKey('pkcs8',decode(keyText),{name:'ECDSA',namedCurve:'P-256'},false,['sign']);}catch{throw new Error('conflict: Scheduler stop signing key unavailable');}
+    if((await this.ctx.storage.list({limit:1})).size || await this.ctx.storage.getAlarm()!==null)throw new Error('conflict: Scheduler stop unsupported KV or alarm');
     this.ctx.storage.transactionSync(()=>{
-      const sql=this.ctx.storage.sql;
-      sql.exec('CREATE TABLE IF NOT EXISTS v2_scheduler_local_stop (id INTEGER PRIMARY KEY CHECK(id=1))');
-      sql.exec('INSERT OR IGNORE INTO v2_scheduler_local_stop VALUES(1)');
+      const sql=this.ctx.storage.sql,stopped=this.#localStopped();
+      const tables=assertSchedulerStopSchema(sql,stopped);
+      if(!stopped){sql.exec(SCHEDULER_STOP_MARKER);sql.exec('INSERT INTO v2_scheduler_local_stop VALUES(1)');for(const ddl of Object.values(schedulerStopTriggers([...tables,'v2_scheduler_local_stop'])))sql.exec(ddl);}
+      assertSchedulerStopSchema(sql,true);
     });
-    const env=this.env as V2Env;
-    const proof=await signLocalStop({controlId:env.SCHEDULER_STOP_CONTROL_ID,targetNamespace:env.SCHEDULER_STOP_TARGET_NAMESPACE,schedulerObjectId:this.ctx.id.toString(),epoch:input.epoch},env.SCHEDULER_STOP_PRIVATE_KEY);
-    if(!this.#localStopped())throw new Error('conflict: Scheduler local stop changed');
+    const proof=await signLocalStop(identity,key,guarded?triggerStopDomain:stopDomain);
+    if((await this.ctx.storage.list({limit:1})).size || await this.ctx.storage.getAlarm()!==null)throw new Error('conflict: Scheduler stop unsupported KV or alarm');
+    assertSchedulerStopSchema(this.ctx.storage.sql,true);
+    if(!this.#localStopped()||env.SCHEDULER_STOP_CONTROL_ID!==controlId||env.SCHEDULER_STOP_TARGET_NAMESPACE!==targetNamespace||(guarded?env.SCHEDULER_TRIGGER_STOP_PRIVATE_KEY:env.SCHEDULER_STOP_PRIVATE_KEY)!==keyText||this.ctx.id.toString()!==objectId)throw new Error('conflict: Scheduler local stop changed');
     return proof;
   }
   #localStopped():boolean {
@@ -1668,6 +1730,10 @@ export class SchedulerV2Issue extends WorkerEntrypoint<V2Env> {
 /** Narrow one-way local fence, used by Operations before v9 pause. */
 export class SchedulerV2LocalFence extends WorkerEntrypoint<V2Env> {
   stop(input:{epoch:number}) { return this.env.SCHEDULER_V2.getByName('rotation-scheduler').stopLocalWrites(input); }
+}
+/** Separate key and domain for the trigger-guarded control format. */
+export class SchedulerV2TriggerFence extends WorkerEntrypoint<V2Env> {
+  stop(input:{epoch:number}) { return this.env.SCHEDULER_V2.getByName('rotation-scheduler').stopLocalWritesGuarded(input); }
 }
 
 /** Private recovery binding; it cannot resume the gate or authorize issuance. */

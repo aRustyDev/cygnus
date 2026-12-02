@@ -12,6 +12,8 @@ interface Env {
   GENERATION_SEAL:{seal(input:{controlId:string;targetNamespace:string;controlEpoch:number}):Promise<GenerationSealProof>;sealGuarded(input:{controlId:string;targetNamespace:string;controlEpoch:number;vaultStop:VaultStopProof}):Promise<GuardedGenerationSealProof>};
   GENERATION_SEAL_UPGRADE_ENABLED:string; GENERATION_SEAL_PUBLIC_KEY:string; GENERATION_AUTHORITY_ID:string; GENERATION_SOURCE_ROOT:string; GENERATION:string;
   SCHEDULER_LOCAL_FENCE:{stop(input:{epoch:number}):Promise<LocalStopProof>};
+  SCHEDULER_TRIGGER_FENCE:{stop(input:{epoch:number}):Promise<LocalStopProof>};
+  SCHEDULER_TRIGGER_STOP_PUBLIC_KEY:string; SCHEDULER_TRIGGER_STOP_UPGRADE_ENABLED:string;
   SCHEDULER_STOP_PUBLIC_KEY:string; SCHEDULER_STOP_OBJECT_ID:string; SCHEDULER_STOP_UPGRADE_ENABLED:string;
   RUNNING_FINISH_UPGRADE_ENABLED:string;
   CONTROL: DurableObjectNamespace<ControlState>; CONTROL_ARCHIVE: R2Bucket; CONTROL_ID: string; TARGET_NAMESPACE: string; HISTORY_KEY: string; ADMISSION_KEY: string; ADMISSION_INDEX_KEY:string; ADMISSION_COMPACTION_ENABLED:string;
@@ -27,7 +29,7 @@ export class ControlState extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.#control = new V2OperationsControl(ctx.storage, env.CONTROL_ARCHIVE, env.HISTORY,
-      { vaultStopPublicKey:env.VAULT_STOP_PUBLIC_KEY,vaultStopObjectId:env.VAULT_STOP_OBJECT_ID,generationSealPublicKey:env.GENERATION_SEAL_PUBLIC_KEY,generationAuthorityId:env.GENERATION_AUTHORITY_ID,generationSourceRoot:env.GENERATION_SOURCE_ROOT,generation:Number(env.GENERATION),schedulerStopPublicKey:env.SCHEDULER_STOP_PUBLIC_KEY,schedulerStopObjectId:env.SCHEDULER_STOP_OBJECT_ID,controlId: env.CONTROL_ID, targetNamespace: env.TARGET_NAMESPACE, historyKey: env.HISTORY_KEY, admissionKey: env.ADMISSION_KEY, indexKey: env.ADMISSION_INDEX_KEY,...(env.QUARANTINE_SEED_ENABLED==='true'?{quarantineSeed:{sourceNamespace:env.QUARANTINE_SOURCE_NAMESPACE,retirementId:env.QUARANTINE_SEED_RETIREMENT_ID,...(env.MULTI_SEED_ENABLED==='true'?{v2:{controlId:env.MULTI_SOURCE_CONTROL_ID,targetNamespace:env.MULTI_SOURCE_NAMESPACE,objectId:env.MULTI_SOURCE_OBJECT_ID,pauseSequence:Number(env.MULTI_PAUSE_SEQUENCE),pauseHead:env.MULTI_PAUSE_HEAD}}:{})},...(env.MULTI_SEED_ENABLED==='true'?{multiRowsKey:env.MULTI_ROWS_KEY}:{})}:{}) },
+      { vaultStopPublicKey:env.VAULT_STOP_PUBLIC_KEY,vaultStopObjectId:env.VAULT_STOP_OBJECT_ID,generationSealPublicKey:env.GENERATION_SEAL_PUBLIC_KEY,generationAuthorityId:env.GENERATION_AUTHORITY_ID,generationSourceRoot:env.GENERATION_SOURCE_ROOT,generation:Number(env.GENERATION),schedulerStopPublicKey:env.SCHEDULER_STOP_PUBLIC_KEY,schedulerStopTriggerPublicKey:env.SCHEDULER_TRIGGER_STOP_PUBLIC_KEY,schedulerStopObjectId:env.SCHEDULER_STOP_OBJECT_ID,controlId: env.CONTROL_ID, targetNamespace: env.TARGET_NAMESPACE, historyKey: env.HISTORY_KEY, admissionKey: env.ADMISSION_KEY, indexKey: env.ADMISSION_INDEX_KEY,...(env.QUARANTINE_SEED_ENABLED==='true'?{quarantineSeed:{sourceNamespace:env.QUARANTINE_SOURCE_NAMESPACE,retirementId:env.QUARANTINE_SEED_RETIREMENT_ID,...(env.MULTI_SEED_ENABLED==='true'?{v2:{controlId:env.MULTI_SOURCE_CONTROL_ID,targetNamespace:env.MULTI_SOURCE_NAMESPACE,objectId:env.MULTI_SOURCE_OBJECT_ID,pauseSequence:Number(env.MULTI_PAUSE_SEQUENCE),pauseHead:env.MULTI_PAUSE_HEAD}}:{})},...(env.MULTI_SEED_ENABLED==='true'?{multiRowsKey:env.MULTI_ROWS_KEY}:{})}:{}) },
       {assertRetiredBound:input=>env.RETIRED_PROOF.assertRetiredBound(input),observe:input=>env.RETIREMENT_WITNESS.observe(input)},
       {sourceNamespace:env.QUARANTINE_SOURCE_NAMESPACE,read:input=>env.QUARANTINE_WITNESS.read(input)},
       {schedulerObjectId:()=>env.RETIRED_CHECKPOINT_SCHEDULER_ID,readStart:input=>env.RETIRED_CHECKPOINT_EXPORT.readStart(input),publicKey:()=>env.RETIRED_CHECKPOINT_PUBLIC_KEY,observe:input=>env.RETIRED_CHECKPOINT_SEAL.observe(input)},
@@ -96,6 +98,7 @@ export class ControlState extends DurableObject<Env> {
   enableGenerationSeal() { if(this.env.GENERATION_SEAL_UPGRADE_ENABLED!=='true')throw new Error('generation seal upgrade disabled');if(!/^[1-9][0-9]*$/.test(this.env.GENERATION)||!Number.isSafeInteger(Number(this.env.GENERATION)))throw new Error('generation unavailable');return this.#control.enableGenerationSeal(); }
   pauseAfterGenerationSeal(stop:LocalStopProof,seal:GenerationSealProof) { return this.#control.pauseAfterGenerationSeal(stop,seal); }
   enableSchedulerStop() { if(this.env.SCHEDULER_STOP_UPGRADE_ENABLED!=='true')throw new Error('Scheduler stop upgrade disabled');return this.#control.enableSchedulerStop(); }
+  enableSchedulerTriggerStop() { if(this.env.SCHEDULER_TRIGGER_STOP_UPGRADE_ENABLED!=='true')throw new Error('Scheduler trigger-stop upgrade disabled');return this.#control.enableSchedulerTriggerStop(); }
   pauseAfterSchedulerStop(input:LocalStopProof) { return this.#control.pauseAfterSchedulerStop(input); }
   pause() { return this.#control.pause(); }
   acquireMigration(input: {id:string;capability:string;contextDigest:string}) { return this.#control.acquireMigration(input); }
@@ -289,6 +292,9 @@ export class V2LegacyAdmissionImport extends WorkerEntrypoint<Env> {
 export class V2SchedulerStopUpgrade extends WorkerEntrypoint<Env> {
   enable(){if(this.env.SCHEDULER_STOP_UPGRADE_ENABLED!=='true')throw new Error('Scheduler stop upgrade disabled');return this.env.CONTROL.getByName('control').enableSchedulerStop();}
 }
+export class V2SchedulerTriggerStopUpgrade extends WorkerEntrypoint<Env> {
+  enable(){if(this.env.SCHEDULER_TRIGGER_STOP_UPGRADE_ENABLED!=='true')throw new Error('Scheduler trigger-stop upgrade disabled');return this.env.CONTROL.getByName('control').enableSchedulerTriggerStop();}
+}
 export class V2GenerationSealUpgrade extends WorkerEntrypoint<Env> {
   enable(){if(this.env.GENERATION_SEAL_UPGRADE_ENABLED!=='true')throw new Error('generation seal upgrade disabled');return this.env.CONTROL.getByName('control').enableGenerationSeal();}
 }
@@ -306,7 +312,7 @@ export class V2OperationsRestore extends WorkerEntrypoint<Env> {
   status() { return this.#state().status(); }
   async pause() {
     const state=this.#state(),status=await state.schedulerStopStatus();
-    if(status.enabled && !status.maintenance){const vault=status.vaultStopEnabled?await this.env.VAULT_LOCAL_FENCE.stop({epoch:status.epoch}):null;const stop=await this.env.SCHEDULER_LOCAL_FENCE.stop({epoch:status.epoch});if(status.generationEnabled){if(status.guardedSealEnabled){if(!vault)throw Error('Vault stop required');const seal=await this.env.GENERATION_SEAL.sealGuarded({controlId:this.env.CONTROL_ID,targetNamespace:this.env.TARGET_NAMESPACE,controlEpoch:status.epoch,vaultStop:vault});return state.pauseAfterVaultAndGuardedGeneration(vault,stop,seal);}const seal=await this.env.GENERATION_SEAL.seal({controlId:this.env.CONTROL_ID,targetNamespace:this.env.TARGET_NAMESPACE,controlEpoch:status.epoch});return vault?state.pauseAfterVaultAndGeneration(vault,stop,seal):state.pauseAfterGenerationSeal(stop,seal);}return state.pauseAfterSchedulerStop(stop);}
+    if(status.enabled && !status.maintenance){const vault=status.vaultStopEnabled?await this.env.VAULT_LOCAL_FENCE.stop({epoch:status.epoch}):null;const stop=await (status.triggerEnabled?this.env.SCHEDULER_TRIGGER_FENCE:this.env.SCHEDULER_LOCAL_FENCE).stop({epoch:status.epoch});if(status.generationEnabled){if(status.guardedSealEnabled){if(!vault)throw Error('Vault stop required');const seal=await this.env.GENERATION_SEAL.sealGuarded({controlId:this.env.CONTROL_ID,targetNamespace:this.env.TARGET_NAMESPACE,controlEpoch:status.epoch,vaultStop:vault});return state.pauseAfterVaultAndGuardedGeneration(vault,stop,seal);}const seal=await this.env.GENERATION_SEAL.seal({controlId:this.env.CONTROL_ID,targetNamespace:this.env.TARGET_NAMESPACE,controlEpoch:status.epoch});return vault?state.pauseAfterVaultAndGeneration(vault,stop,seal):state.pauseAfterGenerationSeal(stop,seal);}return state.pauseAfterSchedulerStop(stop);}
     return state.pause();
   }
   acquireRestore(input: { id: string; expectedRevision: number; expectedDigest: string }) { return this.#state().acquireRestore(input); }

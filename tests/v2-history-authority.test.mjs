@@ -1564,6 +1564,30 @@ async function v14PauseProofs(x){
 }
 async function v14Fixture(generation=7){const x=await v13VaultFixture(generation);await x.f.instance.enableVaultRunningFinish();await x.f.instance.enableGuardedGenerationSeal();await simulateV14Activation(x.f);return x;}
 
+test('v16 rejects legacy signers and older control after upgrade',async()=>{
+ const x=await v14Fixture(),{f}=x,trigger=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']),pub=async p=>Buffer.from(await crypto.subtle.exportKey('spki',p.publicKey)).toString('base64');
+ try{
+  f.config.schedulerStopTriggerPublicKey=await pub(trigger);await assert.rejects(f.instance.enableSchedulerTriggerStop(),/unavailable/);
+  const p=await v14PauseProofs(x);await f.instance.pauseAfterVaultAndGuardedGeneration(p.vaultProof,p.schedulerProof,p.sealProof);
+  for(const prior of [x.scheduler,x.seal,x.vault]){const j=await crypto.subtle.exportKey('jwk',prior.publicKey),xx=Buffer.from(j.x,'base64url'),yy=Buffer.from(j.y,'base64url');f.config.schedulerStopTriggerPublicKey=Buffer.concat([Buffer.from('3039301306072a8648ce3d020106082a8648ce3d030107032200','hex'),Buffer.from([2+(yy[31]&1)]),xx]).toString('base64');await assert.rejects(f.instance.enableSchedulerTriggerStop(),/key invalid/);}
+  f.config.schedulerStopTriggerPublicKey=await pub(trigger);const before=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+  assert.deepEqual(await f.instance.enableSchedulerTriggerStop(),{enabled:true,quiescenceVerified:false,activationAuthorized:false});const after=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;
+  const source=await readFile(new URL('./fixtures/v2-operations-control-before-trigger-stop.ts',import.meta.url),'utf8'),js=ts.transpileModule(source,options).outputText,{V2OperationsControl:Old}=await import('data:text/javascript;base64,'+Buffer.from(js).toString('base64')),old=new Old(f.storage,f.archive,f.history,f.config);
+  await assert.rejects(old.status(),/current event differs/);f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',before);await assert.rejects(old.status(),/rollback|missing event/);await assert.rejects(f.instance.status(),/rollback|missing event/);f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',after);
+  assert.deepEqual(await f.instance.enableSchedulerTriggerStop(),{enabled:true,quiescenceVerified:false,activationAuthorized:false});
+  const s=JSON.parse(after),fields=['cygnus.v2-operations.control-event.v16-scheduler-trigger-stop',f.config.controlId,f.config.targetNamespace,s.seq+1,s.head,'test-activation',{},[2,false,0,s.totalAdmissions,null,s.admissionSet,1,s.schedulerStopProtocol,s.generationSealProtocol,s.vaultStopProtocol,1,1,s.schedulerTriggerStopKey]],key=await crypto.subtle.importKey('raw',Buffer.from(historyKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']),head='hmac-sha256:v2:'+hex(await crypto.subtle.sign('HMAC',key,enc.encode(JSON.stringify(fields)))),body=JSON.stringify([...fields,head]);
+  f.archive.objects.set(`v2-control/control-one/${String(s.seq+1).padStart(16,'0')}.json`,body);f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',JSON.stringify({...s,seq:s.seq+1,epoch:2,maintenance:false,head,lastBody:body}));
+  const proofs=await v14PauseProofs(x),proof=proofs.schedulerProof,sign=async domain=>'ecdsa-p256-sha256:'+hex(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},trigger.privateKey,enc.encode(JSON.stringify([domain,proof.controlId,proof.targetNamespace,proof.schedulerObjectId,proof.epoch]))));
+  await assert.rejects(f.instance.pauseAfterVaultAndGuardedGeneration(proofs.vaultProof,proof,proofs.sealProof),/unavailable/);proof.signature=await sign('cygnus.v2-scheduler.local-stop.v1');await assert.rejects(f.instance.pauseAfterVaultAndGuardedGeneration(proofs.vaultProof,proof,proofs.sealProof),/unavailable/);
+  proof.signature=await sign('cygnus.v2-scheduler.local-stop.v2-triggers');const put=f.archive.put,get=f.archive.get;let unreadable=false;
+  f.archive.put=async(k,b,o)=>{const value=await put(k,b,o);if(JSON.parse(b)[5]==='pause'){unreadable=true;throw Error('lost acknowledgement');}return value;};f.archive.get=async k=>{if(unreadable)throw Error('journal read unavailable');return get(k);};
+  await assert.rejects(f.instance.pauseAfterVaultAndGuardedGeneration(proofs.vaultProof,proof,proofs.sealProof),/journal read unavailable/);unreadable=false;f.archive.put=put;
+  const pending=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state,corrupt=JSON.parse(pending);corrupt.pending.schedulerStopProof.signature='ecdsa-p256-sha256:'+'0'.repeat(128);f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',JSON.stringify(corrupt));await assert.rejects(f.instance.pauseAfterVaultAndGuardedGeneration(proofs.vaultProof,proof,proofs.sealProof),/pending Scheduler stop differs/);f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',pending);
+  assert.equal((await f.instance.pauseAfterVaultAndGuardedGeneration(proofs.vaultProof,proof,proofs.sealProof)).maintenance,true);
+  const paused=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state);assert.deepEqual(JSON.parse(paused.lastBody)[6].schedulerStopProof,proof);await assert.rejects(f.instance.historicalAdmissionInventory({pauseSequence:paused.seq,pauseHead:paused.head}),/unavailable/);
+ }finally{f.storage.db.close();}
+});
+
 test('v14 upgrade fences previous control and restored predecessor',async()=>{
  const {f}=await v13VaultFixture();try{
   await assert.rejects(f.instance.enableGuardedGenerationSeal(),/unavailable/);await f.instance.enableVaultRunningFinish();
