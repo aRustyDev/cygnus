@@ -101,8 +101,9 @@ export class RetainedCheckpoint {
     return { head, activationAuthorized: false };
   }
 
-  async observe(): Promise<{ head: Head | null; pending: boolean; activationAuthorized: false }> {
+  async observe(): Promise<{ head: Head | null; journalHead: string | null; pending: boolean; activationAuthorized: false }> {
     const captured = this.state();
+    let journalHead: string | null = null;
     if (captured.value.committed) {
       const head = captured.value.committed;
       const item = await this.archive.get(this.path(head.sequence));
@@ -113,6 +114,7 @@ export class RetainedCheckpoint {
       try { record = JSON.parse(serialized) as Record; } catch { return fail(); }
       await this.verify(record);
       if (record.body.sequence !== head.sequence) fail();
+      journalHead = record.body.journalHead;
     }
     if (captured.value.pending) {
       await this.verify(captured.value.pending);
@@ -120,6 +122,15 @@ export class RetainedCheckpoint {
       if (body.sequence !== (captured.value.committed?.sequence ?? 0) + 1 || body.previous !== (captured.value.committed?.digest ?? null)) fail();
     }
     if (captured.raw !== this.store.read()) fail();
-    return { head: captured.value.committed, pending: captured.value.pending !== null, activationAuthorized: false };
+    return { head: captured.value.committed, journalHead, pending: captured.value.pending !== null, activationAuthorized: false };
+  }
+
+  /** Reports a point-in-time observation; it never authorizes a later effect. */
+  async assertCurrent(expected: Head, journalHead: string): Promise<{ current: true; activationAuthorized: false }> {
+    const pinned = structuredClone(expected);
+    if (!pinned || Object.keys(pinned).sort().join(',') !== 'digest,sequence' || !Number.isSafeInteger(pinned.sequence) || pinned.sequence < 1 || !digestPattern.test(pinned.digest) || !digestPattern.test(journalHead)) fail();
+    const observed = await this.observe();
+    if (observed.pending || !observed.head || observed.head.sequence !== pinned.sequence || observed.head.digest !== pinned.digest || observed.journalHead !== journalHead) fail();
+    return { current: true, activationAuthorized: false };
   }
 }

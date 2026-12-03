@@ -57,6 +57,10 @@ export class CheckpointAuthority extends DurableObject<Env> {
   async observe() {
     return (await this.checkpoint()).observe();
   }
+
+  async assertCurrent(expected: Head, journalHead: string) {
+    return (await this.checkpoint()).assertCurrent(expected, journalHead);
+  }
 }
 
 export default { fetch() { return new Response(null, { status: 404 }); } };

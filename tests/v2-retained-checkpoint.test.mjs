@@ -76,3 +76,26 @@ test('different concurrent transitions cannot both commit', async () => {
   assert.deepEqual(results.map(result => result.status).sort(), ['fulfilled', 'rejected']);
   assert.equal((await f.make().observe()).head.sequence, 1);
 });
+
+test('current observation binds the checkpoint and journal heads', async () => {
+  const f = await fixture();
+  const first = await f.make().commit(null, journal(1));
+  assert.equal((await f.make().observe()).journalHead, journal(1));
+  assert.deepEqual(await f.make().assertCurrent({ digest: first.head.digest, sequence: first.head.sequence }, journal(1)), { current: true, activationAuthorized: false });
+  await assert.rejects(f.make().assertCurrent(first.head, journal(2)), /unavailable/);
+  const second = await f.make().commit(first.head, journal(2));
+  await assert.rejects(f.make().assertCurrent(first.head, journal(1)), /unavailable/);
+  assert.deepEqual(await f.make().assertCurrent(second.head, journal(2)), { current: true, activationAuthorized: false });
+});
+
+test('a pending write prevents asserting the previous head', async () => {
+  const f = await fixture();
+  const first = await f.make().commit(null, journal(1));
+  const put = f.archive.put.bind(f.archive);
+  f.archive.put = async () => { throw new Error('unavailable'); };
+  await assert.rejects(f.make().commit(first.head, journal(2)), /unavailable/);
+  await assert.rejects(f.make().assertCurrent(first.head, journal(1)), /unavailable/);
+  f.archive.put = put;
+  const second = await f.make().commit(first.head, journal(2));
+  assert.deepEqual(await f.make().assertCurrent(second.head, journal(2)), { current: true, activationAuthorized: false });
+});
