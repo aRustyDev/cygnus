@@ -1377,21 +1377,59 @@ test('empty-job quarantine prevents issuer proof before provider dispatch', asyn
   await assert.rejects(issue(),/reservation unavailable/);assert.equal(providerCalls,0);
 });
 
-test('local Vault stop fences a publication resumed after Ledger preparation', async()=>{
+test('local Vault stop waits for an admitted publication before installing triggers', async()=>{
   const {f,control}=await actualLedgerFixture(true),items=new Map(),keys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
   f.context.id={toString:()=> 'c'.repeat(64)};Object.assign(f.env,{V2_VAULT_STOP_ENABLED:'true',V2_VAULT_STOP_CONTROL_ID:'control-one',V2_VAULT_STOP_TARGET_NAMESPACE:'sha256:'+'f'.repeat(64),V2_VAULT_STOP_PRIVATE_KEY:Buffer.from(await crypto.subtle.exportKey('pkcs8',keys.privateKey)).toString('base64')});
   f.env.ADAPTER={async stageVersion({operationId,data}){items.set(operationId,data);return {itemId:operationId}},async readVersion({itemId}){return {data:items.get(itemId)}}};
   let entered,release,calls=0;const started=new Promise(r=>entered=r),hold=new Promise(r=>release=r);
   f.vault.scheduleRecovery=async()=>{if(++calls===2){entered();await hold;}};
   const api=new KVWorkerV2({}, {VAULT:{getByName:()=>f.vault}}),write=api.write({path:'stopped',requestId:'stop-race',cas:0,data:{value:'synthetic'}});await started;
+  await assert.rejects(f.vault.stopLocalPublications({epoch:2}),/vault operation in flight/);
+  assert.equal(f.db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name='v2_vault_local_stop'").get().n,0);
+  release();await write;
+  assert.equal((await control.status()).outstanding,0);
   const proof=await f.vault.stopLocalPublications({epoch:2});assert.equal(proof.vaultObjectId,'c'.repeat(64));
   assert.throws(()=>f.db.prepare("UPDATE paths SET current_version=8 WHERE path='stopped'").run(),/vault local stop held/);
-  assert.throws(()=>f.db.prepare("DELETE FROM v2_vault_admission").run(),/vault local stop held/);
-  release();await assert.rejects(write,/vault local stop held/);
-  assert.equal(f.db.prepare("SELECT current_version FROM paths WHERE path='stopped'").get().current_version,0);
-  assert.equal(f.db.prepare("SELECT count(*) AS n FROM versions WHERE path='stopped'").get().n,0);
-  assert.equal((await control.status()).outstanding,1);
+  assert.throws(()=>f.db.prepare("INSERT INTO v2_vault_admission VALUES (1,'later','vault-v2-mutation','cap:v1:later',2,'beginning')").run(),/vault local stop held/);
   const restarted=new VaultV2(f.context,f.env);await Promise.all(f.startups);const retry=await restarted.stopLocalPublications({epoch:2});assert.equal(retry.vaultObjectId,proof.vaultObjectId);
+});
+
+test('stopped Vault refuses external recovery and issuer calls before side effects',async()=>{
+ const f=await fixture(),keys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+ f.context.id={toString:()=> 'c'.repeat(64)};Object.assign(f.env,{V2_VAULT_STOP_ENABLED:'true',V2_VAULT_STOP_CONTROL_ID:'control-one',V2_VAULT_STOP_TARGET_NAMESPACE:'sha256:'+'f'.repeat(64),V2_VAULT_STOP_PRIVATE_KEY:Buffer.from(await crypto.subtle.exportKey('pkcs8',keys.privateKey)).toString('base64')});
+ await f.vault.bootstrapEmpty();
+ const capability='cap:v1:'+'a'.repeat(64),admission={id:'issuer:job',kind:'issuer-v2-dispatch',epoch:1,capability};
+ f.db.prepare("INSERT INTO v2_vault_admission VALUES (1,?,?,?,1,'active')").run('pending','vault-v2-mutation',capability);
+ f.db.prepare('UPDATE v2_vault_head SET dirty=1').run();
+ f.db.prepare("INSERT INTO v2_ledger_intents VALUES (?,?,?,?,?,'pending')").run('pending',1,'vault-prepare-publication','job','sha256:'+'a'.repeat(64));
+ let remote=0;
+ f.env.ISSUER_WRITER_FENCE={async begin(){remote++},async complete(){remote++}};
+ f.env.V2_VAULT_RECONCILE_PROOF={async assertReconcile(){remote++}};
+ f.env.V2_LEDGER_RECOVERY={async reconcile(){remote++},async fenceAbsent(){remote++}};
+ await f.vault.stopLocalPublications({epoch:1});
+ for(const call of [()=>f.vault.recordIssuerReceipt({admission,path:'key',jobId:'job',version:1,digest:'hmac-sha256:v2:'+'b'.repeat(64)}),()=>f.vault.reconcileV2LedgerIntent(),()=>f.vault.reconcileV2Admission(),()=>f.vault.bootstrapMigration({}),()=>f.vault.markManaged({path:'key',requestId:'stopped'})])await assert.rejects(call(),/vault local stop held/);
+ assert.equal(remote,0);
+ assert.equal(f.db.prepare("SELECT phase FROM v2_ledger_intents WHERE admission_id='pending'").get().phase,'pending');
+ f.db.close();
+});
+
+test('late begin acknowledgement cannot resume after settlement and local stop',async()=>{
+ const f=await fixture(),keys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+ f.context.id={toString:()=> 'c'.repeat(64)};Object.assign(f.env,{V2_VAULT_STOP_ENABLED:'true',V2_VAULT_STOP_CONTROL_ID:'control-one',V2_VAULT_STOP_TARGET_NAMESPACE:'sha256:'+'f'.repeat(64),V2_VAULT_STOP_PRIVATE_KEY:Buffer.from(await crypto.subtle.exportKey('pkcs8',keys.privateKey)).toString('base64')});
+ await f.vault.bootstrapEmpty();
+ let entered,release,assertions=0;const started=new Promise(r=>entered=r),held=new Promise(r=>release=r);
+ f.gate.begin=async input=>{entered();await held;return {...input,epoch:input.expectedEpoch};};
+ f.gate.cancel=async()=>({state:'cancelled',epoch:1});
+ f.env.V2_ISSUER_PROOF={async assertEpoch(){}};
+ f.gate.assertEpoch=async()=>{assertions++;};
+ const pending=f.vault.markManaged({path:'late',requestId:'late-ack'});await started;
+ await assert.rejects(f.vault.assertIssuerReservation({admission:{id:'issuer:job',kind:'issuer-v2-dispatch',epoch:1,capability:'cap:v1:'+'a'.repeat(64)},path:'missing',operationId:'job',version:1}),/reservation/);
+ assert.equal(f.db.prepare('SELECT count(*) AS n FROM v2_vault_admission').get().n,0);
+ await f.vault.stopLocalPublications({epoch:1});
+ release();await assert.rejects(pending,/vault local stop held|beginning admission changed/);
+ assert.equal(assertions,0);
+ assert.equal(f.db.prepare("SELECT count(*) AS n FROM paths WHERE path='late'").get().n,0);
+ f.db.close();
 });
 
 test('Vault stop refuses unsupported KV, alarms and unknown schema',async()=>{

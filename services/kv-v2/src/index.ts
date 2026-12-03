@@ -110,6 +110,9 @@ export class VaultV2 extends Vault {
   #issuerInFlight = false;
   #activeAdmission: Admission | null = null;
   #localStopped():boolean { return this.ctx.storage.sql.exec("SELECT name FROM sqlite_master WHERE name='v2_vault_local_stop'").toArray().length!==0; }
+  // SQL triggers protect local rows, not external calls that precede them.
+  // This check cannot revoke a call already dispatched or fence an old binary.
+  #assertNotStopped():void { if(this.#localStopped())fail('vault local stop held'); }
   #assertStopSchema(stopped:boolean):void {
     const expected=[...VAULT_SCHEMA.map(statement=>statement.replace(' IF NOT EXISTS','')),...VAULT_V2_SCHEMA,...(stopped?[VAULT_STOP_MARKER,...vaultStopTriggers()]:[])];
     const names=expected.map(statement=>statement.match(/^CREATE (?:TABLE|TRIGGER) ([A-Za-z0-9_]+)/)![1]).sort();
@@ -126,6 +129,9 @@ export class VaultV2 extends Vault {
     let stopKey:CryptoKey;try{const decode=(text:string)=>{const raw=atob(text);if(!text||text.length>2048||btoa(raw)!==text)fail('invalid vault stop key');return Uint8Array.from(raw,c=>c.charCodeAt(0));};stopKey=await crypto.subtle.importKey('pkcs8',decode(keyText),{name:'ECDSA',namedCurve:'P-256'},true,['sign']);const own=await crypto.subtle.exportKey('jwk',stopKey);if(!own.x||!own.y)fail('invalid vault stop key');for(const other of [env.V2_VAULT_RECEIPT_SIGNING_KEY,env.V2_STAGE_SIGNING_PRIVATE_KEY]){if(!other)continue;const key=await crypto.subtle.importKey('pkcs8',decode(other),{name:'ECDSA',namedCurve:'P-256'},true,['sign']),jwk=await crypto.subtle.exportKey('jwk',key);if(own.x===jwk.x&&own.y===jwk.y)fail('vault stop key must differ');}}catch{return fail('vault stop signing key unavailable');}
     if((await this.ctx.storage.list({limit:1})).size || await this.ctx.storage.getAlarm()!==null)fail('vault stop unsupported KV or alarm');
     this.ctx.storage.transactionSync(()=>{
+      // Within this instance, an active compliant operation owns the right to
+      // finish its downstream calls. Retry the stop after it has settled.
+      if(this.#inFlight || this.#issuerInFlight || this.#beginning || this.#settling)fail('vault operation in flight');
       const sql=this.ctx.storage.sql,exists=this.#localStopped(),triggers=vaultStopTriggers();
       this.#assertStopSchema(exists);
       if(!exists){sql.exec(VAULT_STOP_MARKER);sql.exec('INSERT INTO v2_vault_local_stop VALUES(1)');for(const trigger of triggers)sql.exec(trigger);}
@@ -362,6 +368,7 @@ export class VaultV2 extends Vault {
   }
   /** Initializing nonempty legacy state requires a separate authenticated migration. */
   async bootstrapEmpty(): Promise<void> {
+    this.#assertNotStopped();
     if (this.#issuerInFlight || this.#inFlight || this.#local()) fail('admission requires reconciliation');
     const proof=await this.#signRecoveryProof(['cygnus.v2-vault-empty-ready.v1',this.#env().V2_VAULT_NAMESPACE]);
     await this.#env().V2_VAULT_HISTORY.assertEmptyReady({proof});
@@ -369,6 +376,7 @@ export class VaultV2 extends Vault {
   }
   /** Private maintenance-only import. It never releases the migration lease. */
   async bootstrapMigration(input:MigrationInput):Promise<{imported:true;activationAuthorized:false}> {
+    this.#assertNotStopped();
     if (this.#inFlight || this.#issuerInFlight || this.#settling || this.#local()) fail('migration requires a drained target');
     this.#inFlight=true;
     try {
@@ -602,6 +610,7 @@ export class VaultV2 extends Vault {
     this.ctx.storage.sql.exec('DELETE FROM v2_vault_admission WHERE singleton=1 AND id=? AND capability=?', input.id, input.capability);
   }
   async #finish(input: Admission): Promise<void> {
+    this.#assertNotStopped();
     const row = this.#local();
     if (!row || row.id !== input.id || row.capability !== input.capability || row.kind !== input.kind || row.epoch !== input.epoch || !['active','finishing'].includes(row.phase)) fail('admission differs');
     this.ctx.storage.sql.exec("UPDATE v2_vault_admission SET phase='finishing' WHERE singleton=1");
@@ -611,6 +620,7 @@ export class VaultV2 extends Vault {
 
   /** A journalled tombstone fences a late begin before this intent is removed. */
   async #settleBeginning(): Promise<void> {
+    this.#assertNotStopped();
     if (this.#settling) return this.#settling;
     const row=this.#local();
     if (!row || row.phase!=='beginning') fail('beginning admission unavailable');
@@ -629,6 +639,7 @@ export class VaultV2 extends Vault {
     try { await task; } finally { if (this.#settling===task) this.#settling=null; }
   }
   protected override guardMutation = async <T>(kind: string, operation: () => Promise<T>, input?: unknown): Promise<T> => {
+    this.#assertNotStopped();
     if (this.#issuerInFlight || this.#inFlight || this.#local()) fail('admission requires reconciliation');
     this.#inFlight = true;
     const token={}; this.#flightToken=token;
@@ -641,6 +652,9 @@ export class VaultV2 extends Vault {
       let admission: Admission;
       try { admission = await this.#env().V2_VAULT_ADMISSIONS.begin({...identity,expectedEpoch}); }
       catch (error) { try { await this.#settleBeginning(); } catch { /* Keep uncertain intent fenced. */ } throw error; }
+      this.#assertNotStopped();
+      const current=this.#local();
+      if(this.#settling || this.#flightToken!==token || this.#beginning?.id!==identity.id || this.#beginning.token!==token || !current || current.id!==identity.id || current.kind!==identity.kind || current.capability!==identity.capability || current.epoch!==expectedEpoch || current.phase!=='beginning') fail('beginning admission changed');
       if (this.#beginning?.id===identity.id) this.#beginning=null;
       if (!admission || admission.id !== identity.id || admission.kind !== KIND || admission.capability !== identity.capability || !Number.isSafeInteger(admission.epoch) || admission.epoch !== expectedEpoch) fail('admission differs');
       this.ctx.storage.sql.exec("UPDATE v2_vault_admission SET epoch=?,phase='active' WHERE singleton=1", admission.epoch);
@@ -767,6 +781,7 @@ export class VaultV2 extends Vault {
   /** Complete only the exact previously signed empty genesis while paused.
    * This never calls a provider or releases any other admission. */
   async reconcileEmptyGenesis():Promise<{revision:0}> {
+    this.#assertNotStopped();
     if (this.#inFlight || this.#issuerInFlight) fail('admission in flight');
     this.#inFlight=true;
     try {
@@ -793,6 +808,7 @@ export class VaultV2 extends Vault {
 
   /** No replay or automatic release of an uncertain active mutation. */
   async reconcileV2Admission(restore?: { restoreId: string; restoreEpoch: number }): Promise<void> {
+    this.#assertNotStopped();
     if (this.#inFlight) fail('admission in flight');
     this.#inFlight = true;
     try {
@@ -821,6 +837,7 @@ export class VaultV2 extends Vault {
    * adapter outcomes remain separate and require independent reconciliation.
    */
   async reconcileV2LedgerIntent(): Promise<{outcome:'committed'|'absent';revision:number}> {
+    this.#assertNotStopped();
     if (this.#inFlight || this.#issuerInFlight) fail('admission in flight');
     const local=this.#local(),head=this.#head();
     if (!local || local.phase!=='active' || !local.epoch || !head?.dirty) fail('dirty admission unavailable');
@@ -857,6 +874,7 @@ export class VaultV2 extends Vault {
   /** Drain only a mutation that persisted its completed boundary. No provider
    * or adapter RPC is issued here; all earlier interruptions remain fenced. */
   async reconcileCompletedV2Mutation(): Promise<{revision:number}> {
+    this.#assertNotStopped();
     if (this.#inFlight || this.#issuerInFlight) fail('admission in flight');
     this.#inFlight=true;
     try {
@@ -894,6 +912,7 @@ export class VaultV2 extends Vault {
    * delayed bridge create is quiescent and therefore does not authorize
    * publication or release. Missing and ambiguous results remain fenced. */
   async inspectInterruptedWrite():Promise<{outcome:'found'|'unconfirmed';path:string;operationId:string;version:number}> {
+    this.#assertNotStopped();
     if (this.#inFlight || this.#issuerInFlight) fail('admission in flight');
     this.#inFlight=true;
     try {
@@ -968,6 +987,7 @@ export class VaultV2 extends Vault {
   }
 
   async #assertIssuerReservation(input: { admission: Admission; path: string; operationId: string; version: number }): Promise<void> {
+    this.#assertNotStopped();
     if (!input || input.admission?.kind !== 'issuer-v2-dispatch' || typeof input.path !== 'string' || !input.path ||
         input.path.length > 512 || typeof input.operationId !== 'string' || !/^[A-Za-z0-9-]{1,121}$/.test(input.operationId) || input.admission.id!==`issuer:${input.operationId}` || !Number.isSafeInteger(input.version) || input.version < 1) fail('invalid issuer reservation');
     await this.#env().V2_ISSUER_PROOF.assertEpoch(input.admission);
@@ -998,6 +1018,7 @@ export class VaultV2 extends Vault {
   }
 
   async assertIssuerReservation(input: { admission: Admission; path: string; operationId: string; version: number }): Promise<void> {
+    this.#assertNotStopped();
     if (this.#issuerInFlight) fail('issuer proof in flight');
     this.#issuerInFlight=true;
     try { await this.#assertIssuerReservation(input); }
@@ -1006,6 +1027,7 @@ export class VaultV2 extends Vault {
 
   /** Observe the exact active prior credential while the next issuer holds Ops. */
   async observeSuccessor(source:{admission:Admission;issuance:Issuance;previousJobId:string;previousVersion:number}):Promise<{itemId:string;itemDigest:string;receiptDigest:string;historyVerified:true;providerCurrentVerified:false;quiescenceProven:false;successorAuthorized:false}> {
+    this.#assertNotStopped();
     const env=this.#env();if(env.V2_SUCCESSOR_OBSERVATION_ENABLED!=='true')fail('successor observation disabled');
     const x=structuredClone(source),a=x?.admission,i=x?.issuance,uuid=(v:unknown)=>typeof v==='string'&&/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(v);
     if(!a || a.kind!=='issuer-v2-dispatch' || !i || !uuid(i.jobId) || a.id!==`issuer:${i.jobId}` || !uuid(x.previousJobId) || x.previousJobId===i.jobId || typeof i.path!=='string' || !i.path || i.path.length>512 || !Number.isSafeInteger(x.previousVersion) || x.previousVersion<1 || !Number.isSafeInteger(i.version) || i.version!==x.previousVersion+1 || typeof i.accountId!=='string' || !/^[0-9a-f]{32}$/i.test(i.accountId) || typeof i.serviceTokenId!=='string' || !uuid(i.serviceTokenId.toLowerCase()))fail('invalid successor observation');
@@ -1030,6 +1052,7 @@ export class VaultV2 extends Vault {
 
   /** Stage only the issuer payload bound to the committed receipt. */
   async assertIssuerStage(input:{admission:Admission;operationId:string;path:string;version:number;data:Record<string,unknown>}):Promise<void> {
+    this.#assertNotStopped();
     if(this.#issuerInFlight) fail('issuer proof in flight');this.#issuerInFlight=true;
     try {
       await this.#assertIssuerReservation(input);
@@ -1146,6 +1169,7 @@ export class VaultV2 extends Vault {
   }
   /** Issuer owns the existing admission throughout provider issuance. */
   async recordIssuerReceipt(input: {admission:Admission;path:string;jobId:string;version:number;digest:string}): Promise<void> {
+    this.#assertNotStopped();
     input=structuredClone(input);
     if (!input || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(input.digest)) fail('invalid receipt');
     if (this.#issuerInFlight) fail('issuer proof in flight');
@@ -1192,6 +1216,7 @@ export class VaultV2 extends Vault {
   /** Prepare an exact positive readback receipt during maintenance only.
    * This does not archive the intent, establish drain, or permit promotion. */
   async prepareRecoveredIssuerReceipt(source:IssuerRepair):Promise<{itemId:string;digest:string;itemDigest:string;archiveRequired:boolean;quiescenceProven:false;promotionAuthorized:false}> {
+    this.#assertNotStopped();
     const env=this.#env();if(env.V2_RECEIPT_REPAIR_ENABLED!=='true')fail('issuer receipt repair disabled');
     const input=structuredClone(source),i=input?.issuance,a=input?.admission;
     if(!i || !a || a.kind!=='issuer-v2-dispatch' || a.id!==`issuer:${i.jobId}` || typeof i.jobId!=='string' || !/^[A-Za-z0-9-]{1,121}$/.test(i.jobId) || typeof i.path!=='string' || !i.path || i.path.length>512 || !Number.isSafeInteger(i.version) || i.version<1)fail('invalid issuer receipt repair');
@@ -1241,6 +1266,7 @@ export class VaultV2 extends Vault {
   }
   /** Burn an absent receipt before any delayed receipt RPC can complete. */
   async fenceAbsentIssuerReceipt(input: {admission:Admission;path:string;jobId:string;version:number;digest:string}): Promise<{revision:number}> {
+    this.#assertNotStopped();
     if (!input || input.admission?.kind!=='issuer-v2-dispatch' || typeof input.path!=='string' || !input.path || input.path.length>512 || typeof input.jobId!=='string' || !/^[A-Za-z0-9-]{1,121}$/.test(input.jobId) || input.admission.id!==`issuer:${input.jobId}` || !Number.isSafeInteger(input.version) || input.version<1 || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(input.digest)) fail('invalid issuer receipt absence');
     if (this.#inFlight || this.#issuerInFlight || this.#local()) fail('admission in flight');
     this.#issuerInFlight=true;
@@ -1274,6 +1300,7 @@ export class VaultV2 extends Vault {
   }
   /** Reconcile the exact already-written receipt; never reissue or release. */
   async reconcileV2IssuerReceipt(input: {admission:Admission;path:string;jobId:string;version:number;digest:string}): Promise<{revision:number}> {
+    this.#assertNotStopped();
     if (!input || input.admission?.kind!=='issuer-v2-dispatch' || input.admission.id!==`issuer:${input.jobId}` || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(input.digest)) fail('invalid issuer receipt recovery');
     if (this.#inFlight || this.#issuerInFlight || this.#local()) fail('admission in flight');
     const rows=this.ctx.storage.sql.exec<{admission_id:string;admission_epoch:number;admission_capability:string;path:string;job_id:string;version:number;digest:string;previous_revision:number;previous_digest:string;mode:string}>('SELECT * FROM v2_issuer_receipt_intents WHERE singleton=1').toArray();
@@ -1317,6 +1344,7 @@ export class VaultV2 extends Vault {
   }
   /** Inspect the exact completed receipt outcome after a lost recovery reply. */
   async inspectIssuerReceiptRecovery(input: {admission:Admission;path:string;jobId:string;version:number;digest:string}): Promise<{outcome:'committed'|'absent';revision:number}> {
+    this.#assertNotStopped();
     if (!input || input.admission?.kind!=='issuer-v2-dispatch' || typeof input.path!=='string' || !input.path || typeof input.jobId!=='string' || !/^[A-Za-z0-9-]{1,121}$/.test(input.jobId) || input.admission.id!==`issuer:${input.jobId}` || !Number.isSafeInteger(input.version) || input.version<1 || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(input.digest)) fail('invalid issuer receipt inspection');
     if (this.#inFlight || this.#issuerInFlight || this.#local()) fail('admission in flight');
     this.#issuerInFlight=true;
@@ -1387,6 +1415,7 @@ export class VaultV2 extends Vault {
   override async observeMigrationState(_input:{id:string;epoch:number;operationsBookmark:string;expectedSourceIdentity:string}):Promise<never> { return fail('legacy migration source disabled'); }
   /** Read-only, source-bundle-bound genesis observation under the held lease. */
   async observeMigrationGenesis(input:MigrationInput & {nonce:string}):Promise<{kind:'ledger'|'vault';namespace:string;bundleDigest:string;leaseId:string;leaseEpoch:number;revision:0;digest:string;stateDigest:string;nonce:string;signature:string}> {
+    this.#assertNotStopped();
     if(this.#inFlight || this.#issuerInFlight || this.#settling || this.#local()) fail('migration observation unavailable');
     this.#inFlight=true;
     try {
