@@ -2144,6 +2144,24 @@ test('disabled retired importer rejects before touching service bindings',async(
   assert.equal(reads,0);f.db.close();
 });
 
+test('retired Scheduler import rejects malformed or authoritative source flags before retaining state',async()=>{
+ const {RetiredSchedulerImport}=await import(url(rawCode)),tag=x=>'hmac-sha256:v2:'+x.repeat(64);
+ const sourceNamespace='sha256:'+'b'.repeat(64),targetNamespace='sha256:'+'a'.repeat(64),exportId='22222222-2222-4222-8222-222222222222';
+ const lease={id:'migration',epoch:1,capability:'cap:v1:'+'a'.repeat(64),contextDigest:tag('c'),evidenceDigest:tag('d')};
+ const start={cursor:'cursor0',end:1,sourceNamespace,retirementId:'33333333-3333-4333-8333-333333333333',bookmark:'bookmark',epoch:1,quarantineCommitment:tag('e'),manifestTag:tag('f'),unresolvedAdmissions:[{id:'legacy',kind:'writer',epoch:1}],provisional:true,quiescenceVerified:false,currentSourceVerified:false,topologyVerified:false,archiveInventoryComplete:false,restoreAuthorized:false,activationAuthorized:false};
+ for(const [field,value] of [['provisional','true'],['provisional',false],['quiescenceVerified',true],['currentSourceVerified',true],['topologyVerified',true],['archiveInventoryComplete',true],['restoreAuthorized',true],['activationAuthorized',true],['topologyVerified',undefined],['archiveInventoryComplete',undefined]]){
+  const f=await sqlFixture();let gates=0,writes=0;
+  try{
+   const source={async readStart(){return {...start,[field]:value};}},gate={async assertImported(){gates++;return {matched:true,quiescenceVerified:false,activationAuthorized:false};}};
+   const journal={async put(){writes++;throw Error('unexpected journal write');},async get(){return null;}};
+   const importer=new RetiredSchedulerImport(f.storage,journal,source,gate,Buffer.alloc(32,63).toString('base64'),'c'.repeat(64),'true',sourceNamespace,targetNamespace);
+   await assert.rejects(importer.begin({exportId,lease}),/unavailable/);
+   assert.equal(gates,0);assert.equal(writes,0);
+   assert.equal(f.db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name='v2_retired_import'").get().n,0);
+  }finally{f.db.close();}
+ }
+});
+
 async function retiredSealFixture(stopAtBegin=false){
  const f=await sqlFixture(),{RetiredSchedulerImport}=await import(url(rawCode)),pair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
  const objectId='c'.repeat(64),exportId='22222222-2222-4222-8222-222222222222',sourceNamespace='sha256:'+'b'.repeat(64),targetNamespace='sha256:'+'a'.repeat(64),t=x=>'hmac-sha256:v2:'+x.repeat(64);
