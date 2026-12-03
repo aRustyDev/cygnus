@@ -177,6 +177,16 @@ test('closed control imports the full retired Operations inventory through priva
   assert.equal((await call('INVENTORY','verify',{lease,retirementId})).ok,false);
   await storage.exec('UPDATE v2_control_admissions SET kind=? WHERE id=?',rows[0].kind,rows[0].id);
   assert.equal((await call('INVENTORY','verify',{lease,retirementId})).result.matched,true);
+  // Model a restored SQLite snapshot from before import, while R2 still retains the journal.
+  const savedInventory=[...(await storage.exec('SELECT state FROM v2_legacy_operations_inventory WHERE id=1'))][0].state;
+  await storage.exec('DELETE FROM v2_legacy_operations_inventory WHERE id=1');
+  await mf.unsafeEvictDurableObject('control','ControlState',{name:'control'});
+  assert.equal((await call('INVENTORY','verify',{lease,retirementId})).ok,false);
+  const replay=await call('INVENTORY','importWithStatus',{lease,retirementId});
+  assert.equal(replay.result.imported,false);assert.equal(replay.result.activationAuthorized,false);
+  assert.equal([...(await storage.exec('SELECT state FROM v2_legacy_operations_inventory WHERE id=1'))].length,0);
+  await storage.exec('INSERT INTO v2_legacy_operations_inventory (id,state) VALUES (1,?)',savedInventory);
+  assert.equal((await call('INVENTORY','verify',{lease,retirementId})).result.matched,true);
   const status=await call('STATUS','status',{});assert.equal(status.result.maintenance,true);assert.equal(status.result.legacyUnresolved,13);
  }finally{await mf.dispose();}
 });
