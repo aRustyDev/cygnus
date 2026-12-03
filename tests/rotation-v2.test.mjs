@@ -2144,7 +2144,7 @@ test('disabled retired importer rejects before touching service bindings',async(
   assert.equal(reads,0);f.db.close();
 });
 
-async function retiredSealFixture(){
+async function retiredSealFixture(stopAtBegin=false){
  const f=await sqlFixture(),{RetiredSchedulerImport}=await import(url(rawCode)),pair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
  const objectId='c'.repeat(64),exportId='22222222-2222-4222-8222-222222222222',sourceNamespace='sha256:'+'b'.repeat(64),targetNamespace='sha256:'+'a'.repeat(64),t=x=>'hmac-sha256:v2:'+x.repeat(64);
  const lease={id:'migration',epoch:1,capability:'cap:v1:'+'a'.repeat(64),contextDigest:t('c'),evidenceDigest:t('d')};
@@ -2153,15 +2153,28 @@ async function retiredSealFixture(){
  const job={id:'j1',path:'access/test',state:'complete',job:JSON.stringify({jobId:'j1',path:'access/test',state:'complete',accountId:'account',serviceTokenId:'token'})};
  const snapshot=JSON.stringify({schedules:[],pendingSchedules:[],jobs:[job],adoption:[]});
  const source={async readStart(){return structuredClone(start);},async readNext(){return {cursor:'cursor1',record:{revision:1,snapshot,archive:JSON.stringify({revision:1,snapshot})},...flags};}};
- const gate={async assertImported(){return {matched:true,quiescenceVerified:false,activationAuthorized:false};}},map=new Map();
+ const gate={async assertImported(input){if(JSON.stringify(input.lease)!==JSON.stringify(lease))throw Error('lease differs');return {matched:true,quiescenceVerified:false,activationAuthorized:false};}},map=new Map();
  const journal={async put(k,v){if(map.has(k))return null;map.set(k,v);return {};},async get(k){const v=map.get(k);return v===undefined?null:{size:Buffer.byteLength(v),text:async()=>v};}};
  let preparedProof='',valid=true,checks=0;const prepared={async assert(input){checks++;if(!valid||input.proof!==preparedProof||JSON.stringify(input.lease)!==JSON.stringify(lease))throw Error('prepare changed');return {prepared:true,seq:4,head:t('8'),proof:preparedProof,activationAuthorized:false,restoreAuthorized:false};}};
  const importer=new RetiredSchedulerImport(f.storage,journal,source,gate,Buffer.alloc(32,63).toString('base64'),objectId,'true',sourceNamespace,targetNamespace,{enabled:'true',publicKey:Buffer.from(await crypto.subtle.exportKey('spki',pair.publicKey)).toString('base64'),prepared});
- await importer.begin({exportId,lease});await importer.next({lease});await importer.commit({lease});const projection=await importer.observeProjection({lease});
+ await importer.begin({exportId,lease});if(stopAtBegin)return {...f,importer,lease,exportId,map,journal};await importer.next({lease});await importer.commit({lease});const projection=await importer.observeProjection({lease});
  const context={controlId:'control',targetNamespace,schedulerObjectId:objectId,leaseId:lease.id,leaseEpoch:lease.epoch,contextDigest:lease.contextDigest,evidenceDigest:lease.evidenceDigest,seq:3,head:t('7'),admissionSet:t('9'),totalAdmissions:1,sourceNamespace,retirementId:start.retirementId,sourceBookmark:start.bookmark,sourceEpoch:start.epoch,quarantineCommitment:start.quarantineCommitment,manifestTag:start.manifestTag,exportId,exportEnd:1,quiescenceVerified:false,activationAuthorized:false};
  const fields=['cygnus.retired-scheduler.checkpoint.v1',objectId,exportId,context,projection.projection,projection.state.head,projection.state.cursor,1],sig='ecdsa-p256-sha256:'+Buffer.from(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},pair.privateKey,encoder.encode(JSON.stringify(fields)))).toString('hex');preparedProof=JSON.stringify([...fields,sig]);
  return {...f,importer,lease,exportId,proof:preparedProof,map,prepared,setValid(x){valid=x;},get checks(){return checks;}};
 }
+test('retired import inspection diagnoses interrupted preparation without granting retry',async()=>{
+ const f=await retiredSealFixture(true);try{
+  const {importer,lease,journal,map}=f;assert.equal((await importer.inspect({lease})).phase,'importing');
+  const put=journal.put;journal.put=async()=>{throw Error('write unavailable');};await assert.rejects(importer.next({lease}),/unavailable/);
+  let value=await importer.inspect({lease});assert.equal(value.phase,'pending_local');assert.equal(value.pendingRevision,1);assert.equal(value.safeToRetry,false);assert.equal(value.restoreAuthorized,false);assert.equal(value.activationAuthorized,false);
+  await assert.rejects(importer.inspect({lease:{...lease,capability:'cap:v1:'+'b'.repeat(64)}}),/lease differs/);
+  journal.put=put;await importer.next({lease});value=await importer.inspect({lease});assert.equal(value.phase,'pending_retained');assert.equal(value.safeToRetry,false);
+  const key=[...map.keys()].find(k=>k.endsWith('/00000001.json')),body=map.get(key);map.set(key,'changed');await assert.rejects(importer.inspect({lease}),/unavailable/);map.set(key,body);
+  const get=journal.get;let claimReads=0;journal.get=async k=>{if(k===key&&++claimReads===2)return {size:7,text:async()=> 'changed'};return get(k);};await assert.rejects(importer.inspect({lease}),/unavailable/);journal.get=get;assert.equal(map.get(key),body);
+  map.set(key.replace('00000001.json','00000002.json'),'late');await assert.rejects(importer.inspect({lease}),/unavailable/);map.delete(key.replace('00000001.json','00000002.json'));
+  await importer.commit({lease});value=await importer.inspect({lease});assert.equal(value.phase,'complete');assert.equal(value.pendingRevision,null);assert.equal(value.capturedSnapshotImported,true);
+ }finally{f.db.close();}
+});
 test('retired checkpoint seals exact target and retains independently checked marker',async()=>{const f=await retiredSealFixture();try{assert.equal((await f.importer.seal({lease:f.lease,proof:f.proof})).sealed,true);const o=await f.importer.observeSeal({exportId:f.exportId});assert.equal(o.proof,f.proof);assert.equal(o.restoreAuthorized,false);assert.equal(f.checks,2);await assert.rejects(f.importer.status({lease:f.lease}),/unavailable/);await assert.rejects(f.importer.next({lease:f.lease}),/unavailable/);await f.importer.seal({lease:f.lease,proof:f.proof});f.db.exec('DROP TABLE v2_retired_seal');await assert.rejects(f.importer.status({lease:f.lease}),/unavailable/);}finally{f.db.close();}});
 test('retired seal keeps ambiguous publication fenced until exact prepared lease returns',async()=>{const f=await retiredSealFixture();try{const assertPrepared=f.prepared.assert;let n=0;f.prepared.assert=async x=>{if(++n===2)throw Error('lost prepared fence');return assertPrepared(x);};await assert.rejects(f.importer.seal({lease:f.lease,proof:f.proof}),/lost prepared fence/);assert.equal([...f.map.keys()].some(k=>k.endsWith('/00000002.json')),true);await assert.rejects(f.importer.status({lease:f.lease}),/unavailable/);f.prepared.assert=assertPrepared;assert.equal((await f.importer.seal({lease:f.lease,proof:f.proof})).sealed,true);}finally{f.db.close();}});
 test('retired seal rejects altered proof, target, or prepared generation',async()=>{for(const change of ['proof','target','prepared']){const f=await retiredSealFixture();try{let proof=f.proof;if(change==='proof'){const p=JSON.parse(proof);p[4]='hmac-sha256:v2:'+'0'.repeat(64);proof=JSON.stringify(p);f.prepared.assert=async()=>({prepared:true,seq:4,head:'hmac-sha256:v2:'+'8'.repeat(64),proof,activationAuthorized:false,restoreAuthorized:false});}if(change==='target')f.db.exec("UPDATE jobs SET state='superseded'");if(change==='prepared')f.setValid(false);await assert.rejects(f.importer.seal({lease:f.lease,proof}));}finally{f.db.close();}}});

@@ -358,6 +358,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
   retiredNext(input:{lease:Lease}) {return this.#retiredMutation(importer=>importer.next(input));}
   retiredCommit(input:{lease:Lease}) {return this.#retiredMutation(importer=>importer.commit(input));}
   retiredStatus(input:{lease:Lease}) {return this.#retiredImport().status(input);}
+  retiredInspection(input:{lease:Lease}) {return this.#retiredMutation(importer=>importer.inspect(input));}
   retiredProjection(input:{lease:Lease}) {return this.#retiredImport().observeProjection(input);}
   retiredSeal(input:{lease:Lease;proof:string}) {return this.#retiredMutation(importer=>importer.seal(input));}
   retiredSealObservation(input:{exportId:string}) {return this.#retiredImport().observeSeal(input);}
@@ -1830,6 +1831,11 @@ export class SchedulerV2RetiredImport extends WorkerEntrypoint<V2Env> {
   historicalJob(input:{lease:Lease;jobId:string}){return this.#target().retiredHistoricalJob(input);}
 }
 
+/** Read-only diagnosis of interrupted retired imports, never a retry grant. */
+export class SchedulerV2RetiredInspection extends WorkerEntrypoint<V2Env> {
+  inspect(input:{lease:Lease}) {return this.env.SCHEDULER_V2.getByName('rotation-scheduler').retiredInspection(input);}
+}
+
 /** Private projection for the independent retired-history verifier. */
 export class SchedulerV2RetiredProjection extends WorkerEntrypoint<V2Env> {
   observe(input:{lease:Lease}) {return this.env.SCHEDULER_V2.getByName('rotation-scheduler').retiredProjection(input);}
@@ -2065,6 +2071,21 @@ export class RetiredSchedulerImport {
   for(const row of rows){let job:unknown;try{job=JSON.parse(row.job);}catch{return fail();}if(!job||typeof job!=='object'||typeof (job as {accountId?:unknown}).accountId!=='string'||typeof (job as {serviceTokenId?:unknown}).serviceTokenId!=='string')fail();const item=job as {accountId:string;serviceTokenId:string};if(row.identity!==await this.mac(['cygnus.retired-scheduler-import.job.v1',row.id,row.path,item.accountId.toLowerCase(),item.serviceTokenId.toLowerCase()]))fail();}
   await this.freshStorage();this.freshBase(true,x.state.snapshot);if(!equal(this.state(),x)||!equal(this.rows(),rows))fail();
   return {state:x.state,rows,projection:p,activationAuthorized:false,restoreAuthorized:false};
+ }
+ async inspect(input:{lease:Lease}){
+  input=structuredClone(input);
+  const inspect=async()=>{
+   const {x,rows,p}=await this.current(input.lease,true),pending=x.pending;
+   if(!pending)return {x,rows,p,claim:null,phase:x.state.binding.end===0?'no_history':x.state.revision===x.state.binding.end?'complete':'importing'};
+   if(!equal(pending.before,x.state)||pending.after.seq!==x.state.seq+1||pending.after.revision!==x.state.revision+1||!equal({...pending.after,seq:x.state.seq,revision:x.state.revision,cursor:x.state.cursor,head:x.state.head,snapshot:x.state.snapshot},x.state))fail();
+   const expectedHead=await this.mac(['cygnus.retired-scheduler-import.head.v1',x.state.head,pending.after.seq,x.state.exportId,pending.after.cursor]);
+   const fields=['cygnus.retired-scheduler-import.event.v1',this.objectId,pending.after.seq,x.state.head,p,await this.projection(pending.after,pending.rows),expectedHead];
+   if(pending.after.head!==expectedHead||pending.claim!==JSON.stringify([...fields,await this.mac(fields)])||await this.read(pending.after.seq+1))fail();
+   const claim=await this.read(pending.after.seq);if(claim!==null&&claim!==pending.claim)fail();
+   return {x,rows,p,claim,phase:claim===null?'pending_local':'pending_retained'};
+  };
+  const before=await inspect(),after=await inspect();if(!equal(before,after))fail();
+  return {phase:before.phase,revision:before.x.state.revision,pendingRevision:before.x.pending?.after.revision??null,jobs:before.rows.length,capturedSnapshotImported:before.x.state.snapshot!==null,safeToRetry:false,currentSourceVerified:false,quiescenceVerified:false,restoreAuthorized:false,activationAuthorized:false};
  }
  async status(input:{lease:Lease}){input=structuredClone(input);const {x,rows}=await this.current(input.lease);return {phase:x.state.binding.end===0?'no_history':x.state.revision===x.state.binding.end?'complete':'importing',revision:x.state.revision,jobs:rows.length,capturedSnapshotImported:x.state.snapshot!==null,activationAuthorized:false,restoreAuthorized:false,quiescenceVerified:false};}
  async historicalJob(input:{lease:Lease;jobId:string}){input=structuredClone(input);if(!input||typeof input.jobId!=='string'||!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(input.jobId))fail();const {x,rows}=await this.current(input.lease);if(x.state.binding.end===0||x.state.revision!==x.state.binding.end)fail();const found=rows.find(r=>r.id===input.jobId);return {job:found?{id:found.id,path:found.path,state:found.state,job:found.job}:null,activationAuthorized:false,restoreAuthorized:false,quiescenceVerified:false};}
