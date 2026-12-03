@@ -241,3 +241,54 @@ export function validateTargetIdentifiers(input:{operationsSnapshot:string;vault
     }
   }
 }
+
+/**
+ * Derive a historical, non-authorizing projection for a retired source. This
+ * validates consistency of caller-supplied evidence; it does not authenticate
+ * the caller, source, witness, Vault, archive or their currentness. Never feed
+ * this result to the ordinary Ledger importer as authority to initialize it.
+ */
+export function planRetiredLedgerProjection(input:{operationsSnapshot:string;operationsArchive:string;vaultSnapshot:string;retirementId:string;unresolvedAdmissions:Array<{id:string;epoch:number;kind:string}>}):{
+  projection:{publications:Row[];deletions:Row[];attempts:Row[];quarantines:Row[]};
+  unresolvedAdmissions:number;legacyRegistryEntries:number;legacyGenerationHighWater:number;
+  sourceAuthenticated:false;identityImported:false;quiescenceVerified:false;importAuthorized:false;restoreAuthorized:false;activationAuthorized:false;
+} {
+  if (!input || typeof input.retirementId!=='string' || !/^[0-9a-f-]{36}$/i.test(input.retirementId) || !Array.isArray(input.unresolvedAdmissions) || input.unresolvedAdmissions.length<1 || input.unresolvedAdmissions.length>1000) fail('invalid retired observation');
+  const ops=parseTables(input.operationsSnapshot,'cygnus.v1-ledger-inventory.v2');
+  const archive=archiveMap(input.operationsArchive), retired=rows(ops,'retirement'), control=rows(ops,'control');
+  if(retired.length!==1 || control.length!==1) fail('retirement differs');
+  const r=retired[0], c=control[0], key=`retirements/${encodeURIComponent(input.retirementId)}.json`;
+  if(r.id!==input.retirementId || r.state!=='archived' || r.epoch!==c.epoch || c.id!==1 || c.maintenance!==1 || !integer(r.epoch) || typeof r.evidence!=='string' || archive.get(key)!==r.evidence) fail('retirement differs');
+  let evidence:unknown;try{evidence=JSON.parse(r.evidence);}catch{return fail('retirement differs');}
+  if(!evidence || typeof evidence!=='object' || Array.isArray(evidence) || JSON.stringify(evidence)!==r.evidence) fail('retirement differs');
+  const e=evidence as Row;
+  if(Object.keys(e).join(',')!=='id,epoch,reason,operator,requestId,createdAt,admissions,disposition,resumeAuthorized' || e.id!==r.id || e.epoch!==r.epoch || e.reason!==r.reason || e.operator!==r.operator || e.requestId!==r.request_id || e.createdAt!==r.created_at || e.disposition!=='unresolved' || e.resumeAuthorized!==false || !Array.isArray(e.admissions)) fail('retirement differs');
+  const normalize=(items:unknown[]):Map<string,string>=>{
+    const result=new Map<string,string>();
+    for(const item of items){
+      if(!item || typeof item!=='object' || Array.isArray(item)) fail('retired admissions differ');
+      const x=item as Row;
+      if(!text(x.id) || !integer(x.epoch) || (x.epoch as number)>=(r.epoch as number) || !text(x.kind) || result.has(x.id)) fail('retired admissions differ');
+      result.set(x.id,JSON.stringify([x.epoch,x.kind]));
+    }
+    return result;
+  };
+  const expected=normalize(input.unresolvedAdmissions), retiredRows=normalize(rows(ops,'retirement_admissions')),
+    evidenceRows=normalize(e.admissions), pending=normalize(rows(ops,'admissions').filter(x=>x.completed===0));
+  const same=(a:Map<string,string>,b:Map<string,string>)=>a.size===b.size && [...a].every(([id,value])=>b.get(id)===value);
+  if(!same(expected,retiredRows) || !same(expected,evidenceRows) || !same(expected,pending)) fail('retired admissions differ');
+  archive.delete(key);
+  const archiveBody=JSON.stringify(['cygnus.v1-ledger-archive.v1',[...archive.entries()]]);
+  const encode=(tables:Tables)=>JSON.stringify(['cygnus.v1-ledger-inventory.v2',[...tables.entries()]]);
+  const withoutRetirement=new Map(ops);withoutRetirement.set('retirement',[]);withoutRetirement.set('retirement_admissions',[]);
+  const historical={operationsSnapshot:encode(withoutRetirement),operationsArchive:archiveBody,vaultSnapshot:input.vaultSnapshot};
+  // Validate the original identity rows and all Vault/archive relationships
+  // before deriving a projection that deliberately excludes identity state.
+  reconcileLegacySource(historical);
+  const replay=rows(ops,'token_replay')[0];
+  const projectionTables=new Map(withoutRetirement);projectionTables.set('token_registry',[]);projectionTables.set('token_writers',[]);projectionTables.set('token_replay',[{id:1,cursor:'',next_generation:0}]);
+  const projected={...historical,operationsSnapshot:encode(projectionTables)};
+  const projection=planLegacyLedgerImport(projected);validateTargetIdentifiers(projected);
+  return {projection,unresolvedAdmissions:expected.size,legacyRegistryEntries:rows(ops,'token_registry').length,legacyGenerationHighWater:replay.next_generation as number,
+    sourceAuthenticated:false,identityImported:false,quiescenceVerified:false,importAuthorized:false,restoreAuthorized:false,activationAuthorized:false};
+}
