@@ -1242,11 +1242,37 @@ export class OperationsState extends DurableObject<Env> {
     return { id: row.id, epoch: row.epoch, reason: row.reason, operator: row.operator, createdAt: row.created_at, state: row.state, preserved: count, outstanding: this.status().outstanding };
   }
 
+  /** Unknown application tables are not included in the captured inventory. */
+  private assertRetiredInventorySchema(): void {
+    const expected=[...operationsMigrationSchema.map(table=>table.name),'scheduler_history','scheduler_history_dispatch'].sort();
+    const actual=this.ctx.storage.sql.exec<{name:string}>("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*' AND name NOT IN ('_cf_METADATA','_cf_KV','__cf_kv','__miniflare_do_name') ORDER BY name").toArray().map(row=>row.name);
+    // This source version defines no application triggers or views. Their
+    // behavior is not captured in the migrated rows or Scheduler history.
+    const extra=this.ctx.storage.sql.exec("SELECT name FROM sqlite_schema WHERE type IN ('trigger','view') AND name NOT GLOB 'sqlite_*' LIMIT 1").toArray();
+    if(JSON.stringify(actual)!==JSON.stringify(expected) || extra.length) throw new Error('conflict: retired migration schema unavailable');
+    // Neither history table is part of the 15-table inventory. History is
+    // exported separately, and dispatch must be empty, so reject additional or
+    // changed columns rather than silently discarding unrecognized state.
+    for (const [table, shape] of [
+      ['scheduler_history', [['revision','INTEGER',0,1],['snapshot','TEXT',1,0]]],
+      ['scheduler_history_dispatch', [['id','TEXT',0,1],['epoch','INTEGER',1,0],['revision','INTEGER',0,0],['snapshot','TEXT',0,0],['state','TEXT',1,0]]],
+    ] as const) {
+      const columns=this.ctx.storage.sql.exec<{name:string;type:string;notnull:number;pk:number;hidden:number}>(`PRAGMA table_xinfo(${table})`).toArray();
+      if (columns.length!==shape.length || columns.some((c,i)=>c.name!==shape[i][0] || c.type.toUpperCase()!==shape[i][1] || c.notnull!==shape[i][2] || c.pk!==shape[i][3] || c.hidden!==0)) throw new Error('conflict: retired migration schema unavailable');
+    }
+  }
+
+  /** KV entries and alarms are not represented in the retired SQL inventory. */
+  private async assertRetiredStorageEmpty(): Promise<void> {
+    if ((await this.ctx.storage.list({limit:1})).size!==0 || await this.ctx.storage.getAlarm()!==null) throw new Error('conflict: retired migration non-SQL state requires reconciliation');
+  }
+
   async retiredMigrationObservation(input:{id:string}):Promise<{bookmark:string;epoch:number;maintenance:true;outstanding:number;snapshot:string;retirementArchive:string}> {
     if (!input || typeof input.id!=='string' || !/^[0-9a-f-]{36}$/i.test(input.id)) throw new Error('conflict: retired migration source unavailable');
     const capture=()=>{
       const state=this.status(), retirement=this.retirementStatus();
       if (!retirement || retirement.id!==input.id || retirement.state!=='archived' || !state.maintenance || state.epoch!==retirement.epoch) throw new Error('conflict: retired migration source unavailable');
+      this.assertRetiredInventorySchema();
       // A history dispatch can share an ID with an outstanding admission, so
       // the aggregate outstanding count alone does not account for it.
       if (this.ctx.storage.sql.exec('SELECT id FROM scheduler_history_dispatch LIMIT 1').toArray().length) throw new Error('conflict: scheduler history dispatch requires reconciliation');
@@ -1254,11 +1280,12 @@ export class OperationsState extends DurableObject<Env> {
       if (new TextEncoder().encode(snapshot).byteLength>2_000_000) throw new Error('conflict: retired migration source unavailable');
       return {epoch:state.epoch,maintenance:true as const,outstanding:state.outstanding,snapshot};
     };
-    const before=capture(),bookmark=await this.currentBookmark();
+    const before=capture();await this.assertRetiredStorageEmpty();const bookmark=await this.currentBookmark();
     if (!bookmark || bookmark.length>1024) throw new Error('conflict: retired migration source unavailable');
     const object=await this.env.OPERATIONS_ARCHIVE.get(`retirements/${encodeURIComponent(input.id)}.json`);
     if (!object || !Number.isSafeInteger(object.size) || object.size<1 || object.size>100_000) throw new Error('conflict: retired migration archive unavailable');
     const retirementArchive=await object.text();
+    await this.assertRetiredStorageEmpty();
     if (new TextEncoder().encode(retirementArchive).byteLength!==object.size || await this.currentBookmark()!==bookmark || JSON.stringify(capture())!==JSON.stringify(before)) throw new Error('conflict: retired migration source changed');
     return {bookmark,...before,retirementArchive};
   }
@@ -1270,13 +1297,16 @@ export class OperationsState extends DurableObject<Env> {
     const capture=()=>{
       const status=this.status(),retirement=this.retirementStatus();
       if(!retirement || retirement.id!==input.id || retirement.state!=='archived' || !status.maintenance || status.epoch!==retirement.epoch) throw new Error('conflict: retired scheduler history unavailable');
+      this.assertRetiredInventorySchema();
       if(this.ctx.storage.sql.exec('SELECT id FROM scheduler_history_dispatch LIMIT 1').toArray().length) throw new Error('conflict: scheduler history dispatch requires reconciliation');
       const row=this.ctx.storage.sql.exec<{n:number;min:number|null;max:number|null}>('SELECT COUNT(*) AS n,MIN(revision) AS min,MAX(revision) AS max FROM scheduler_history').one();
       if(!Number.isSafeInteger(row.n) || row.n<0 || row.n>4096 || (row.n===0 ? row.min!==null || row.max!==null : row.min!==1 || row.max!==row.n)) throw new Error('conflict: retired scheduler history incomplete');
       return {retirementId:input.id,epoch:status.epoch,end:row.n};
     };
-    const before=capture(),bookmark=await this.currentBookmark();
+    const before=capture();await this.assertRetiredStorageEmpty();const bookmark=await this.currentBookmark();
     if(!bookmark || bookmark.length>1024 || JSON.stringify(capture())!==JSON.stringify(before) || await this.currentBookmark()!==bookmark || JSON.stringify(capture())!==JSON.stringify(before)) throw new Error('conflict: retired scheduler history changed');
+    await this.assertRetiredStorageEmpty();
+    if(await this.currentBookmark()!==bookmark || JSON.stringify(capture())!==JSON.stringify(before)) throw new Error('conflict: retired scheduler history changed');
     return {...before,bookmark};
   }
 

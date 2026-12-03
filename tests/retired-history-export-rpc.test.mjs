@@ -13,7 +13,7 @@ const identity=id=>'sha256:'+createHash('sha256').update(JSON.stringify(['cygnus
 
 test('retired export seals exact committed history and quarantine, independent of subsequent source changes',async()=>{
  const schema={type:'ESModule',path:'services/shared/migration-inventory-schema.js',contents:await load('../services/shared/migration-inventory-schema.ts')};
- const source=[{type:'ESModule',path:'services/operations/src/index.js',contents:await load('../services/operations/src/index.ts',[["'../../shared/migration-inventory-schema'","'../../shared/migration-inventory-schema.js'"],["currentBookmark(): Promise<string> { return this.ctx.storage.getCurrentBookmark(); }","currentBookmark(): Promise<string> { return Promise.resolve('test-only-stable-bookmark'); }"]])},schema];
+ const source=[{type:'ESModule',path:'services/operations/src/index.js',contents:await load('../services/operations/src/index.ts',[["'../../shared/migration-inventory-schema'","'../../shared/migration-inventory-schema.js'"],["currentBookmark(): Promise<string> { return this.ctx.storage.getCurrentBookmark(); }","currentBookmark(): Promise<string> { return Promise.resolve('test-only-stable-bookmark'); } async testKv(on:boolean){if(on)await this.ctx.storage.put('test-unaccounted','value');else await this.ctx.storage.delete('test-unaccounted');} async alarm(){} async testAlarm(on:boolean){if(on)await this.ctx.storage.setAlarm(Date.now()+3600000);else await this.ctx.storage.deleteAlarm();}"]])},schema];
  const witness=[
   {type:'ESModule',path:'services/v2-retirement-witness/src/index.js',contents:await load('../services/v2-retirement-witness/src/index.ts',[["'./witness'","'./witness.js'"],["'./quarantine'","'./quarantine.js'"]])},
   {type:'ESModule',path:'services/v2-retirement-witness/src/quarantine.js',contents:await load('../services/v2-retirement-witness/src/quarantine.ts',[["'../../shared/migration-inventory-schema'","'../../shared/migration-inventory-schema.js'"]])},
@@ -39,6 +39,25 @@ test('retired export seals exact committed history and quarantine, independent o
   await state.retire({id:retirementId,expectedAdmissionIds:ids,reason:'test',operator:'operator',requestId:'request',confirm:true});
   const clientWorker=await mf.getWorker('client'),rpc=async(binding,method,input)=>await(await clientWorker.fetch('http://local/',{method:'POST',body:JSON.stringify({binding,method,input})})).json(),call=(method,input)=>rpc('EXPORT',method,input);
   const sourceStorage=await mf.unsafeGetDurableObjectStorage('source','OperationsState',{name:'control'});
+  await sourceStorage.exec('CREATE TABLE extra_migration_state (id TEXT)');
+  assert.equal((await rpc('CAPTURE','capture',{retirementId})).ok,false);
+  await assert.rejects(state.retiredSchedulerHistoryState({id:retirementId}),/migration schema unavailable/);
+  await sourceStorage.exec('DROP TABLE extra_migration_state');
+  await sourceStorage.exec('CREATE TRIGGER extra_migration_trigger AFTER INSERT ON admissions BEGIN SELECT 1; END');
+  assert.equal((await rpc('CAPTURE','capture',{retirementId})).ok,false);
+  await sourceStorage.exec('DROP TRIGGER extra_migration_trigger');
+  for(const method of ['testKv','testAlarm']){
+    await state[method](true);
+    assert.equal((await rpc('CAPTURE','capture',{retirementId})).ok,false);
+    await assert.rejects(state.retiredSchedulerHistoryState({id:retirementId}),/non-SQL state requires reconciliation/);
+    await state[method](false);
+  }
+  for(const table of ['scheduler_history','scheduler_history_dispatch']){
+    await sourceStorage.exec(`ALTER TABLE ${table} ADD COLUMN extra_state TEXT`);
+    assert.equal((await rpc('CAPTURE','capture',{retirementId})).ok,false);
+    await assert.rejects(state.retiredSchedulerHistoryState({id:retirementId}),/migration schema unavailable/);
+    await sourceStorage.exec(`ALTER TABLE ${table} DROP COLUMN extra_state`);
+  }
   // A restored or delayed marker can share an outstanding ID without changing
   // the aggregate count. Neither a capture nor source history may ignore it.
   await sourceStorage.exec("INSERT INTO scheduler_history_dispatch VALUES (?,?,NULL,NULL,'legacy')",ids[0],1);

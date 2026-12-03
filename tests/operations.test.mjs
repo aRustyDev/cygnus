@@ -12,6 +12,9 @@ const { OperationsState, OperationsRecovery, OperationsAdmin, OperationsMetrics,
 
 function fixture(db = new DatabaseSync(':memory:')) {
   const storage = {
+    kv: new Map(), alarm: null,
+    async list() { return new Map(this.kv); },
+    async getAlarm() { return this.alarm; },
     sql: { databaseSize: 32768, exec(query, ...params) {
       const statement = db.prepare(query);
       const rows = statement.columns().length ? statement.all(...params) : (statement.run(...params), []);
@@ -1333,6 +1336,42 @@ test('retired migration observations reject an unaccounted history dispatch even
  await state.retire({id,expectedAdmissionIds:[admission.id],reason:'test',operator:'op',requestId:'r',confirm:true});
  assert.equal((await state.retiredMigrationObservation({id})).outstanding,1);
  assert.equal((await state.retiredSchedulerHistoryState({id})).end,0);
+ for(const table of ['extra_migration_state','_cf_unrecognized','__cf_unrecognized']){
+  state.ctx.storage.sql.exec(`CREATE TABLE ${table} (id TEXT)`);
+  await assert.rejects(state.retiredMigrationObservation({id}),/migration schema unavailable/);
+  await assert.rejects(state.retiredSchedulerHistoryState({id}),/migration schema unavailable/);
+  state.ctx.storage.sql.exec(`DROP TABLE ${table}`);
+ }
+ state.ctx.storage.sql.exec('CREATE VIEW extra_migration_view AS SELECT id FROM admissions');
+ await assert.rejects(state.retiredMigrationObservation({id}),/migration schema unavailable/);
+ await assert.rejects(state.retiredSchedulerHistoryState({id}),/migration schema unavailable/);
+ state.ctx.storage.sql.exec('DROP VIEW extra_migration_view');
+ state.ctx.storage.sql.exec('CREATE TRIGGER extra_migration_trigger AFTER INSERT ON admissions BEGIN SELECT 1; END');
+ await assert.rejects(state.retiredMigrationObservation({id}),/migration schema unavailable/);
+ await assert.rejects(state.retiredSchedulerHistoryState({id}),/migration schema unavailable/);
+ state.ctx.storage.sql.exec('DROP TRIGGER extra_migration_trigger');
+ state.ctx.storage.kv.set('unaccounted','value');
+ await assert.rejects(state.retiredMigrationObservation({id}),/non-SQL state requires reconciliation/);
+ await assert.rejects(state.retiredSchedulerHistoryState({id}),/non-SQL state requires reconciliation/);
+ state.ctx.storage.kv.clear();state.ctx.storage.alarm=Date.now()+60_000;
+ await assert.rejects(state.retiredMigrationObservation({id}),/non-SQL state requires reconciliation/);
+ await assert.rejects(state.retiredSchedulerHistoryState({id}),/non-SQL state requires reconciliation/);
+ state.ctx.storage.alarm=null;
+ for(const table of ['scheduler_history','scheduler_history_dispatch']){
+  state.ctx.storage.sql.exec(`ALTER TABLE ${table} ADD COLUMN extra_state TEXT`);
+  await assert.rejects(state.retiredMigrationObservation({id}),/migration schema unavailable/);
+  await assert.rejects(state.retiredSchedulerHistoryState({id}),/migration schema unavailable/);
+  state.ctx.storage.sql.exec(`ALTER TABLE ${table} DROP COLUMN extra_state`);
+ }
+ state.currentBookmark=async()=>{state.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS extra_migration_state (id TEXT)');return 'bookmark';};
+ await assert.rejects(state.retiredMigrationObservation({id}),/migration schema unavailable/);
+ state.ctx.storage.sql.exec('DROP TABLE extra_migration_state');state.currentBookmark=async()=> 'bookmark';
+ state.currentBookmark=async()=>{state.ctx.storage.sql.exec('ALTER TABLE scheduler_history ADD COLUMN late_state TEXT');return 'bookmark';};
+ await assert.rejects(state.retiredSchedulerHistoryState({id}),/migration schema unavailable/);
+ state.ctx.storage.sql.exec('ALTER TABLE scheduler_history DROP COLUMN late_state');state.currentBookmark=async()=> 'bookmark';
+ state.currentBookmark=async()=>{state.ctx.storage.kv.set('late','value');return 'bookmark';};
+ await assert.rejects(state.retiredMigrationObservation({id}),/non-SQL state requires reconciliation/);
+ state.ctx.storage.kv.clear();state.currentBookmark=async()=> 'bookmark';
  // The union count is still one, but this additional dispatch is not in the
  // 15-table inventory or the retained Scheduler history.
  state.ctx.storage.sql.exec("INSERT INTO scheduler_history_dispatch VALUES (?,?,NULL,NULL,'legacy')",admission.id,admission.epoch);
