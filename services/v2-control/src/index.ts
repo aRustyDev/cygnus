@@ -6,8 +6,9 @@ type LegacyInput={lease:{id:string;epoch:number;capability:string};bundle:Signed
 
 interface Env {
   DRAINED_CLAIMS_SEAL_UPGRADE_ENABLED:string; DRAINED_BRIDGE_OBJECT_ID:string; DRAINED_VAULT_ID:string; DRAINED_STAGE_KEY_ID:string; DRAINED_BRIDGE_RECEIPT_KEY_ID:string;
-  SOURCE_ADMISSION_INVENTORY_ENABLED:string;
+  SOURCE_ADMISSION_INVENTORY_ENABLED:string; DRAINED_SOURCE_ADMISSION_INVENTORY_ENABLED:string;
   SOURCE_ADMISSION_CLOSURE:{observe(input:Candidate):Promise<{retained:true;sourceCurrentVerified:false;quiescenceVerified:false;activationAuthorized:false}>};
+  DRAINED_SOURCE_ADMISSION_CLOSURE:{observe(input:Candidate):Promise<{format:'cygnus.generation-source.drained-pause-closure.v1';retained:true;sourceCurrentVerified:false;quiescenceVerified:false;activationAuthorized:false}>};
   VAULT_LOCAL_FENCE:{stop(input:{epoch:number}):Promise<VaultStopProof>};
   COMPLETED_CLAIMS_SEAL_UPGRADE_ENABLED:string; GUARDED_SEAL_UPGRADE_ENABLED:string; VAULT_RUNNING_FINISH_UPGRADE_ENABLED:string; VAULT_STOP_UPGRADE_ENABLED:string; VAULT_STOP_PUBLIC_KEY:string; VAULT_STOP_OBJECT_ID:string;
   GENERATION_SEAL:{seal(input:{controlId:string;targetNamespace:string;controlEpoch:number}):Promise<GenerationSealProof>;sealGuarded(input:{controlId:string;targetNamespace:string;controlEpoch:number;vaultStop:VaultStopProof}):Promise<GuardedGenerationSealProof>;sealGuardedCompletedClaims(input:{controlId:string;targetNamespace:string;controlEpoch:number;vaultStop:VaultStopProof}):Promise<GuardedGenerationSealProof>};
@@ -92,6 +93,19 @@ export class ControlState extends DurableObject<Env> {
     if(this.env.SOURCE_ADMISSION_INVENTORY_ENABLED!=='true')throw Error('historical admission inventory disabled');
     return {...await this.#control.historicalAdmissionInventory(input),objectId:this.ctx.id.toString()};
   }
+  async historicalDrainedAdmissionInventory(source:{pauseSequence:number;pauseHead:string;objectId:string;candidate:Candidate}) {
+    const pinned=drainedSourceConfig(this.env);if(pinned.values[0]!=='true')throw Error('drained historical admission inventory disabled');
+    const input=structuredClone(source),c=input?.candidate,p=c?.priorTarget,objectId=this.ctx.id.toString();
+    if(!input||Object.keys(input).sort().join(',')!=='candidate,objectId,pauseHead,pauseSequence'||input.objectId!==objectId||!c||c.pauseEvidence!==input.pauseHead||c.authorityId!==this.env.GENERATION_AUTHORITY_ID||c.sourceRoot!==this.env.GENERATION_SOURCE_ROOT||!p||p.controlId!==this.env.CONTROL_ID||p.targetNamespace!==this.env.TARGET_NAMESPACE||p.vaultObjectId!==this.env.VAULT_STOP_OBJECT_ID||p.generation!==Number(this.env.GENERATION))throw Error('historical admission inventory unavailable');
+    await verifyDrainedSourceClosure(pinned.closure,c);assertDrainedSourceConfig(this.env,pinned);
+    const request={pauseSequence:input.pauseSequence,pauseHead:input.pauseHead},value=await this.#control.historicalDrainedAdmissionInventory(request);
+    assertDrainedSourceConfig(this.env,pinned);
+    if(value.epoch!==p.controlEpoch+1)throw Error('historical admission inventory differs');
+    await verifyDrainedSourceClosure(pinned.closure,c);assertDrainedSourceConfig(this.env,pinned);
+    const after=await this.#control.historicalDrainedAdmissionInventory(request);
+    assertDrainedSourceConfig(this.env,pinned);if(JSON.stringify(after)!==JSON.stringify(value))throw Error('historical admission inventory changed');
+    return {...after,objectId};
+  }
   schedulerStopStatus() { return this.#control.schedulerStopStatus(); }
   enableVaultStop() { if(this.env.VAULT_STOP_UPGRADE_ENABLED!=='true')throw new Error('vault stop upgrade disabled');return this.#control.enableVaultStop(); }
   pauseAfterVaultAndGuardedGeneration(vault:VaultStopProof,stop:LocalStopProof,seal:GuardedGenerationSealProof) { return this.#control.pauseAfterVaultAndGuardedGeneration(vault,stop,seal); }
@@ -129,19 +143,33 @@ export class ControlState extends DurableObject<Env> {
   assertRestore(input: { id: string; epoch: number }) { return this.#control.assertRestore(input); }
 }
 /** Historical, bounded evidence only; it cannot admit or resolve work. */
-export class V2SourceAdmissionInventory extends WorkerEntrypoint<Env> {
-  async observe(source:{pauseSequence:number;pauseHead:string;objectId:string;candidate:Candidate}) {
-    if(this.env.SOURCE_ADMISSION_INVENTORY_ENABLED!=='true')throw Error('historical admission inventory disabled');
+const drainedSourceKeys=['DRAINED_SOURCE_ADMISSION_INVENTORY_ENABLED','DRAINED_CLAIMS_SEAL_UPGRADE_ENABLED','CONTROL_ID','TARGET_NAMESPACE','GENERATION_AUTHORITY_ID','GENERATION_SOURCE_ROOT','GENERATION','GENERATION_SEAL_PUBLIC_KEY','VAULT_STOP_OBJECT_ID','VAULT_STOP_PUBLIC_KEY','SCHEDULER_STOP_OBJECT_ID','SCHEDULER_STOP_PUBLIC_KEY','SCHEDULER_TRIGGER_STOP_PUBLIC_KEY','DRAINED_BRIDGE_OBJECT_ID','DRAINED_VAULT_ID','DRAINED_STAGE_KEY_ID','DRAINED_BRIDGE_RECEIPT_KEY_ID','HISTORY_KEY','ADMISSION_KEY','ADMISSION_INDEX_KEY'] as const;
+function drainedSourceConfig(env:Env){return {values:drainedSourceKeys.map(key=>env[key]),closure:env.DRAINED_SOURCE_ADMISSION_CLOSURE,archive:env.CONTROL_ARCHIVE,control:env.CONTROL};}
+function assertDrainedSourceConfig(env:Env,pinned:ReturnType<typeof drainedSourceConfig>){if(env.DRAINED_SOURCE_ADMISSION_CLOSURE!==pinned.closure||env.CONTROL_ARCHIVE!==pinned.archive||env.CONTROL!==pinned.control||drainedSourceKeys.some((key,i)=>env[key]!==pinned.values[i]))throw Error('historical admission configuration changed');}
+async function verifyDrainedSourceClosure(binding:Env['DRAINED_SOURCE_ADMISSION_CLOSURE'],c:Candidate):Promise<void>{let r:Awaited<ReturnType<Env['DRAINED_SOURCE_ADMISSION_CLOSURE']['observe']>>;try{r=await binding.observe(structuredClone(c));}catch{throw Error('historical admission closure unavailable');}if(!r||Object.keys(r).sort().join(',')!=='activationAuthorized,format,quiescenceVerified,retained,sourceCurrentVerified'||r.format!=='cygnus.generation-source.drained-pause-closure.v1'||r.retained!==true||r.sourceCurrentVerified!==false||r.quiescenceVerified!==false||r.activationAuthorized!==false)throw Error('historical admission closure unavailable');}
+async function observeSourceInventory(env:Env,source:{pauseSequence:number;pauseHead:string;objectId:string;candidate:Candidate},drained:boolean) {
+    if((drained?env.DRAINED_SOURCE_ADMISSION_INVENTORY_ENABLED:env.SOURCE_ADMISSION_INVENTORY_ENABLED)!=='true')throw Error('historical admission inventory disabled');
     const input=structuredClone(source),c=input?.candidate,p=c?.priorTarget;
-    if(!input || Object.keys(input).sort().join(',')!=='candidate,objectId,pauseHead,pauseSequence' || !Number.isSafeInteger(input.pauseSequence) || input.pauseSequence<1 || typeof input.pauseHead!=='string' || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(input.pauseHead) || typeof input.objectId!=='string' || !/^[0-9a-f]{64}$/.test(input.objectId) || !c || c.pauseEvidence!==input.pauseHead || c.authorityId!==this.env.GENERATION_AUTHORITY_ID || c.sourceRoot!==this.env.GENERATION_SOURCE_ROOT || !p || p.controlId!==this.env.CONTROL_ID || p.targetNamespace!==this.env.TARGET_NAMESPACE || p.vaultObjectId!==this.env.VAULT_STOP_OBJECT_ID || p.generation!==Number(this.env.GENERATION))throw Error('historical admission inventory unavailable');
-    const closure=async()=>{let r:{retained:true;sourceCurrentVerified:false;quiescenceVerified:false;activationAuthorized:false};try{r=await this.env.SOURCE_ADMISSION_CLOSURE.observe(structuredClone(c));}catch{throw Error('historical admission closure unavailable');}if(!r || Object.keys(r).sort().join(',')!=='activationAuthorized,quiescenceVerified,retained,sourceCurrentVerified' || r.retained!==true || r.sourceCurrentVerified!==false || r.quiescenceVerified!==false || r.activationAuthorized!==false)throw Error('historical admission closure unavailable');};
-    const stub=this.env.CONTROL.getByName('control');if(stub.id.toString()!==input.objectId)throw Error('historical admission identity differs');
-    await closure();const request={pauseSequence:input.pauseSequence,pauseHead:input.pauseHead},first=await stub.historicalAdmissionInventory(request);
-    if(first.objectId!==input.objectId || first.controlId!==this.env.CONTROL_ID || first.targetNamespace!==this.env.TARGET_NAMESPACE || first.epoch!==p.controlEpoch+1)throw Error('historical admission inventory differs');
-    await closure();const second=await stub.historicalAdmissionInventory(request);
+    if(!input || Object.keys(input).sort().join(',')!=='candidate,objectId,pauseHead,pauseSequence' || !Number.isSafeInteger(input.pauseSequence) || input.pauseSequence<1 || typeof input.pauseHead!=='string' || !/^hmac-sha256:v2:[0-9a-f]{64}$/.test(input.pauseHead) || typeof input.objectId!=='string' || !/^[0-9a-f]{64}$/.test(input.objectId) || !c || c.pauseEvidence!==input.pauseHead || c.authorityId!==env.GENERATION_AUTHORITY_ID || c.sourceRoot!==env.GENERATION_SOURCE_ROOT || !p || p.controlId!==env.CONTROL_ID || p.targetNamespace!==env.TARGET_NAMESPACE || p.vaultObjectId!==env.VAULT_STOP_OBJECT_ID || p.generation!==Number(env.GENERATION))throw Error('historical admission inventory unavailable');
+    const closure=async()=>{let r:Awaited<ReturnType<Env['SOURCE_ADMISSION_CLOSURE']['observe']>>;try{r=await env.SOURCE_ADMISSION_CLOSURE.observe(structuredClone(c));}catch{throw Error('historical admission closure unavailable');}if(!r||Object.keys(r).sort().join(',')!=='activationAuthorized,quiescenceVerified,retained,sourceCurrentVerified'||r.retained!==true||r.sourceCurrentVerified!==false||r.quiescenceVerified!==false||r.activationAuthorized!==false)throw Error('historical admission closure unavailable');};
+    const stub=env.CONTROL.getByName('control');if(stub.id.toString()!==input.objectId)throw Error('historical admission identity differs');
+    // The v19 DO performs both closure observations and both state snapshots
+    // internally, so a direct binding cannot bypass the closure. Avoid a
+    // second full replay here; it adds no cross-request atomicity.
+    if(drained){const pinned=drainedSourceConfig(env),value=await stub.historicalDrainedAdmissionInventory(input);assertDrainedSourceConfig(env,pinned);if(stub.id.toString()!==input.objectId||value.objectId!==input.objectId||value.controlId!==env.CONTROL_ID||value.targetNamespace!==env.TARGET_NAMESPACE||value.epoch!==p.controlEpoch+1)throw Error('historical admission inventory differs');return value;}
+    const read=()=>stub.historicalAdmissionInventory({pauseSequence:input.pauseSequence,pauseHead:input.pauseHead});
+    await closure();const first=await read();
+    if(first.objectId!==input.objectId || first.controlId!==env.CONTROL_ID || first.targetNamespace!==env.TARGET_NAMESPACE || first.epoch!==p.controlEpoch+1)throw Error('historical admission inventory differs');
+    await closure();const second=await read();
     if(stub.id.toString()!==input.objectId || JSON.stringify(first)!==JSON.stringify(second))throw Error('historical admission inventory changed');
     return first;
-  }
+}
+export class V2SourceAdmissionInventory extends WorkerEntrypoint<Env> {
+  async observe(source:{pauseSequence:number;pauseHead:string;objectId:string;candidate:Candidate}){return observeSourceInventory(this.env,source,false);}
+}
+/** v19 inventory requires the separate, explicitly pinned v19 closure reader. */
+export class V2DrainedSourceAdmissionInventory extends WorkerEntrypoint<Env> {
+  observe(source:{pauseSequence:number;pauseHead:string;objectId:string;candidate:Candidate}){return observeSourceInventory(this.env,source,true);}
 }
 
 /** Quarantine-only maintenance capability; it cannot release or resume. */
@@ -330,6 +358,7 @@ export class V2OperationsRestore extends WorkerEntrypoint<Env> {
   status() { return this.#state().status(); }
   async pause() {
     const state=this.#state(),status=await state.schedulerStopStatus();
+    if(status.drainedClaimsSealEnabled===true)throw Error('drained claims pause requires dedicated coordinator');
     if(status.enabled && !status.maintenance){const vault=status.vaultStopEnabled?await this.env.VAULT_LOCAL_FENCE.stop({epoch:status.epoch}):null;const stop=await (status.triggerEnabled?this.env.SCHEDULER_TRIGGER_FENCE:this.env.SCHEDULER_LOCAL_FENCE).stop({epoch:status.epoch});if(status.generationEnabled){if(status.guardedSealEnabled){if(!vault)throw Error('Vault stop required');const sealInput={controlId:this.env.CONTROL_ID,targetNamespace:this.env.TARGET_NAMESPACE,controlEpoch:status.epoch,vaultStop:vault};const seal=await (status.completedClaimsSealEnabled?this.env.GENERATION_SEAL.sealGuardedCompletedClaims(sealInput):this.env.GENERATION_SEAL.sealGuarded(sealInput));return state.pauseAfterVaultAndGuardedGeneration(vault,stop,seal);}const seal=await this.env.GENERATION_SEAL.seal({controlId:this.env.CONTROL_ID,targetNamespace:this.env.TARGET_NAMESPACE,controlEpoch:status.epoch});return vault?state.pauseAfterVaultAndGeneration(vault,stop,seal):state.pauseAfterGenerationSeal(stop,seal);}return state.pauseAfterSchedulerStop(stop);}
     return state.pause();
   }

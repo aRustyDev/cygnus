@@ -34,10 +34,10 @@ test('proof fails if a retained terminal changes or disappears while being obser
  f.store.get=async k=>{if(k===path&&++hits===3)f.store.values.delete(path);return get(k);};await assert.rejects(f.make().proveDrained(f.identity),/unavailable/);f.store.get=get;f.store.values.set(path,saved);assert.equal((await f.make().proveDrained(f.identity)).vaultStopSignature,f.stop.signature);
  f.store.values.delete(path);await assert.rejects(f.make().proveDrained(f.identity),/unavailable/);
 });
-test('proof entrypoint is private, defaults off and has no configured callers',async()=>{
+test('proof entrypoint is private, defaults off and only the disabled Vault quarantine binds it',async()=>{
  const {readdir}=await import('node:fs/promises'),services=new URL('../services/',import.meta.url),authorityConfig=await readFile(new URL('v2-generation-authority/cloudflare.config.ts',services),'utf8');
  assert.match(authorityConfig,/GenerationDrainProof:exports\.worker\(\)/);assert.match(authorityConfig,/GENERATION_DRAIN_PROOF_ENABLED:bindings\.text\('false'\)/);assert.match(authorityConfig,/workersDev:false/);assert.match(authorityConfig,/previewUrls:false/);
- for(const entry of await readdir(services,{withFileTypes:true})){if(!entry.isDirectory())continue;let config;try{config=await readFile(new URL(`${entry.name}/cloudflare.config.ts`,services),'utf8');}catch(error){if(error.code==='ENOENT')continue;throw error;}assert.doesNotMatch(config,/exportName:\s*['"]GenerationDrainProof['"]/);}
+ for(const entry of await readdir(services,{withFileTypes:true})){if(!entry.isDirectory())continue;let config;try{config=await readFile(new URL(`${entry.name}/cloudflare.config.ts`,services),'utf8');}catch(error){if(error.code==='ENOENT')continue;throw error;}if(entry.name==='kv-v2'){assert.match(config,/V2_VAULT_DRAIN_REPAIR_ENABLED:bindings\.text\(''\)/);assert.match(config,/V2_VAULT_DRAIN_PROOF:bindings\.worker\(\{worker:'cygnus-v2-generation-unconfigured',exportName:'GenerationDrainProof'\}\)/);}else assert.doesNotMatch(config,/exportName:\s*['"]GenerationDrainProof['"]/);}
 });
 test('historical replay binds all prior public targets and returns isolated snapshots',async()=>{
  const f=await fixture();await f.make().sealGuardedCompletedClaims({controlId:f.target.controlId,targetNamespace:f.target.targetNamespace,controlEpoch:f.target.controlEpoch,vaultStop:f.stop});

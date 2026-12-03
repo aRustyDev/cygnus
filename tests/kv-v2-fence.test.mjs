@@ -1444,8 +1444,32 @@ async function retiredStartupFixture(){
  const sealNow=async()=>{const stopProof=await f.vault.stopLocalPublications({epoch});await authority.sealGuarded({controlId,targetNamespace,controlEpoch:epoch,vaultStop:stopProof});};
  const resetStop=()=>{for(const {name} of f.db.prepare("SELECT name FROM sqlite_schema WHERE type='trigger' AND name LIKE 'v2_stop_%'").all())f.db.exec(`DROP TRIGGER "${name.replaceAll('"','""')}"`);f.db.exec('DROP TABLE IF EXISTS v2_vault_local_stop');};
  const restart=async()=>{const index=f.startups.length,instance=new VaultFixture(f.context,env);await Promise.all(f.startups.slice(index));return instance;};
- return {...f,objects,authority,env,sealNow,resetStop,restart,root,authorityId};
+ return {...f,objects,authority,env,sealNow,resetStop,restart,root,authorityId,target,epoch,stage,bridge,seal,stop,exportKey};
 }
+
+async function drainedRetirementFixture(){
+ const f=await retiredStartupFixture(),{target,authority,epoch}=f;
+ const identity={authorityId:f.authorityId,sourceRoot:f.root,generation:target.generation,bridgeObjectId:target.bridgeObjectId,vaultObjectId:target.vaultObjectId,vaultId:target.vaultId,controlId:target.controlId,targetNamespace:target.targetNamespace,controlEpoch:epoch};
+ authority.reserveDrain=true;
+ const stop=await f.vault.stopLocalPublications({epoch});await authority.drain(identity);await authority.sealDrained({...identity,vaultStop:stop});f.resetStop();
+ const keyId=async key=>'sha256:'+Buffer.from(await crypto.subtle.digest('SHA-256',await crypto.subtle.exportKey('spki',key.publicKey))).toString('hex');
+ Object.assign(f.env,{V2_VAULT_RETIREMENT_REPAIR_ENABLED:'',V2_VAULT_DRAIN_REPAIR_ENABLED:'true',V2_VAULT_DRAIN_CONTROL_EPOCH:String(epoch),V2_BRIDGE_OBJECT_ID:target.bridgeObjectId,V2_PROVIDER_VAULT_ID:target.vaultId,V2_VAULT_DRAIN_AUTHORITY_PUBLIC_KEY:await f.exportKey(f.seal,'spki'),V2_VAULT_DRAIN_STOP_PUBLIC_KEY:target.vaultStopPublicKey,V2_VAULT_DRAIN_STAGE_KEY_ID:await keyId(f.stage),V2_VAULT_DRAIN_BRIDGE_RECEIPT_KEY_ID:await keyId(f.bridge),V2_VAULT_DRAIN_PROOF:{proveDrained:x=>authority.proveDrained(x)}});
+ return f;
+}
+
+test('v5 retirement startup rejects changed proof bindings and configuration across awaits',async()=>{
+ for(const field of ['V2_VAULT_DRAIN_REPAIR_ENABLED','V2_VAULT_RETIREMENT_REPAIR_ENABLED','V2_RETIRED_CAPTURE_ENABLED','V2_VAULT_STOP_ENABLED','V2_GENERATION_AUTHORITY_ID','V2_GENERATION_SOURCE_ROOT','V2_GENERATION','V2_VAULT_DRAIN_CONTROL_EPOCH','V2_BRIDGE_OBJECT_ID','V2_PROVIDER_VAULT_ID','V2_VAULT_STOP_CONTROL_ID','V2_VAULT_STOP_TARGET_NAMESPACE','V2_VAULT_DRAIN_AUTHORITY_PUBLIC_KEY','V2_VAULT_DRAIN_STOP_PUBLIC_KEY','V2_VAULT_DRAIN_STAGE_KEY_ID','V2_VAULT_DRAIN_BRIDGE_RECEIPT_KEY_ID','V2_VAULT_DRAIN_PROOF','V2_VAULT_STOP_PRIVATE_KEY','V2_VAULT_NAMESPACE','V2_VAULT_STATE_KEY','INTEGRITY_KEY']){
+  const f=await drainedRetirementFixture();try{const original=f.env.V2_VAULT_DRAIN_PROOF;f.env.V2_VAULT_DRAIN_PROOF={async proveDrained(input){const value=await original.proveDrained(input);f.env[field]=field==='V2_VAULT_DRAIN_PROOF'?{}:'changed';return value;}};await assert.rejects(f.restart(),/drained retirement startup changed/,field);assert.equal(f.db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name='v2_vault_local_stop'").get().n,0,field);}finally{f.db.close()}
+ }
+});
+
+test('v5 retirement startup re-observes the terminal after installing the stop',async()=>{
+ const f=await drainedRetirementFixture();try{const original=f.env.V2_VAULT_DRAIN_PROOF;let calls=0;f.env.V2_VAULT_DRAIN_PROOF={async proveDrained(input){const result=await original.proveDrained(input);if(++calls===2)return {...result,sealHead:'hmac-sha256:v2:'+'a'.repeat(64)};return result;}};await assert.rejects(f.restart(),/drained retirement proof unavailable/);assert.equal(f.db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name='v2_vault_local_stop'").get().n,1);assert.throws(()=>f.db.prepare("INSERT INTO paths(path) VALUES('late')").run(),/vault local stop held/);}finally{f.db.close()}
+});
+
+test('v5 retirement startup rejects changed key configuration during the second observation',async()=>{
+ const f=await drainedRetirementFixture();try{const original=f.env.V2_VAULT_DRAIN_PROOF;let calls=0;f.env.V2_VAULT_DRAIN_PROOF={async proveDrained(input){const result=await original.proveDrained(input);if(++calls===2)f.env.V2_VAULT_DRAIN_AUTHORITY_PUBLIC_KEY='changed';return result;}};await assert.rejects(f.restart(),/drained retirement proof changed/);assert.equal(f.db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name='v2_vault_local_stop'").get().n,1);}finally{f.db.close()}
+});
 
 test('retirement-only startup re-installs the stop after a simulated restored Vault loses it',async()=>{
  const f=await retiredStartupFixture();try{await f.sealNow();f.resetStop();await assert.rejects(f.restart(),/retired Vault remains quarantined/);assert.equal(f.db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='trigger' AND name LIKE 'v2_stop_%'").get().n,66);assert.throws(()=>f.db.prepare("INSERT INTO paths(path) VALUES('late')").run(),/vault local stop held/);}finally{f.db.close()}

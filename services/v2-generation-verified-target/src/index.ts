@@ -6,6 +6,8 @@ function closure(e:Env){if(e.GENERATION_VERIFIER_ENABLED!=='true'||!/^[1-9][0-9]
 export class GenerationSourceClosure extends WorkerEntrypoint<Env>{close(x:Candidate){if(this.env.SOURCE_CLOSURE_ENABLED!=='true')throw Error('source closure disabled');return closure(this.env).close(x);}observe(x:Candidate){return closure(this.env).observe(x);}}
 /** Read-only historical closure proof; it cannot occupy the source slot. */
 export class GenerationSourceClosureReader extends WorkerEntrypoint<Env>{observe(x:Candidate){return closure(this.env).observe(x);}}
+/** Explicit v19 reader; a v17-configured observer cannot satisfy this RPC. */
+export class GenerationDrainedSourceClosureReader extends WorkerEntrypoint<Env>{async observe(x:Candidate){if(this.env.REQUIRE_DRAINED_CLAIMS_SEAL!=='true'||this.env.REQUIRE_COMPLETED_CLAIMS_SEAL==='true')throw Error('drained source closure disabled');return {format:'cygnus.generation-source.drained-pause-closure.v1' as const,...await closure(this.env).observe(x)};}}
 /** Activation remains closed; the source witness is only historical evidence. */
 export class VerifiedTarget extends WorkerEntrypoint<Env>{assertTarget(x:Candidate){return closure(this.env).assertTarget(x);}}
 export default {fetch(){return new Response(null,{status:404});}};
