@@ -1327,6 +1327,26 @@ test('recovery dispatch remains fenced while a pending R2 history write is in fl
  assert.equal(reopened.schedulerHistoryStatus().revision,1);db.close();
 });
 
+test('retired migration observations reject an unaccounted history dispatch even when its ID is already outstanding',async()=>{
+ const db=new DatabaseSync(':memory:'),state=fixture(db);state.currentBookmark=async()=> 'bookmark';
+ const admission=state.begin({id:'gateway-pending',kind:'gateway'}),id=crypto.randomUUID();
+ await state.retire({id,expectedAdmissionIds:[admission.id],reason:'test',operator:'op',requestId:'r',confirm:true});
+ assert.equal((await state.retiredMigrationObservation({id})).outstanding,1);
+ assert.equal((await state.retiredSchedulerHistoryState({id})).end,0);
+ // The union count is still one, but this additional dispatch is not in the
+ // 15-table inventory or the retained Scheduler history.
+ state.ctx.storage.sql.exec("INSERT INTO scheduler_history_dispatch VALUES (?,?,NULL,NULL,'legacy')",admission.id,admission.epoch);
+ assert.equal(state.status().outstanding,1);
+ await assert.rejects(state.retiredMigrationObservation({id}),/dispatch requires reconciliation/);
+ await assert.rejects(state.retiredSchedulerHistoryState({id}),/dispatch requires reconciliation/);
+ state.ctx.storage.sql.exec('DELETE FROM scheduler_history_dispatch');const get=state.env.OPERATIONS_ARCHIVE.get;
+ state.env.OPERATIONS_ARCHIVE.get=async key=>{const value=await get(key);if(key.startsWith('retirements/'))state.ctx.storage.sql.exec("INSERT INTO scheduler_history_dispatch VALUES (?,?,NULL,NULL,'legacy')",admission.id,admission.epoch);return value;};
+ await assert.rejects(state.retiredMigrationObservation({id}),/dispatch requires reconciliation/);
+ state.ctx.storage.sql.exec('DELETE FROM scheduler_history_dispatch');state.currentBookmark=async()=>{state.ctx.storage.sql.exec("INSERT OR IGNORE INTO scheduler_history_dispatch VALUES (?,?,NULL,NULL,'legacy')",admission.id,admission.epoch);return 'bookmark';};
+ await assert.rejects(state.retiredSchedulerHistoryState({id}),/dispatch requires reconciliation/);
+ db.close();
+});
+
 test('an unmarked recovery admission is conservatively fenced on object startup',async()=>{
  for(const dropTable of [false,true]) {
   const db=new DatabaseSync(':memory:'),state=fixture(db);state.pause();

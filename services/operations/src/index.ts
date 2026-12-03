@@ -1247,6 +1247,9 @@ export class OperationsState extends DurableObject<Env> {
     const capture=()=>{
       const state=this.status(), retirement=this.retirementStatus();
       if (!retirement || retirement.id!==input.id || retirement.state!=='archived' || !state.maintenance || state.epoch!==retirement.epoch) throw new Error('conflict: retired migration source unavailable');
+      // A history dispatch can share an ID with an outstanding admission, so
+      // the aggregate outstanding count alone does not account for it.
+      if (this.ctx.storage.sql.exec('SELECT id FROM scheduler_history_dispatch LIMIT 1').toArray().length) throw new Error('conflict: scheduler history dispatch requires reconciliation');
       const snapshot=JSON.stringify(['cygnus.v1-ledger-inventory.v2',captureMigrationRows(this.ctx.storage.sql,operationsMigrationSchema)]);
       if (new TextEncoder().encode(snapshot).byteLength>2_000_000) throw new Error('conflict: retired migration source unavailable');
       return {epoch:state.epoch,maintenance:true as const,outstanding:state.outstanding,snapshot};
@@ -1267,6 +1270,7 @@ export class OperationsState extends DurableObject<Env> {
     const capture=()=>{
       const status=this.status(),retirement=this.retirementStatus();
       if(!retirement || retirement.id!==input.id || retirement.state!=='archived' || !status.maintenance || status.epoch!==retirement.epoch) throw new Error('conflict: retired scheduler history unavailable');
+      if(this.ctx.storage.sql.exec('SELECT id FROM scheduler_history_dispatch LIMIT 1').toArray().length) throw new Error('conflict: scheduler history dispatch requires reconciliation');
       const row=this.ctx.storage.sql.exec<{n:number;min:number|null;max:number|null}>('SELECT COUNT(*) AS n,MIN(revision) AS min,MAX(revision) AS max FROM scheduler_history').one();
       if(!Number.isSafeInteger(row.n) || row.n<0 || row.n>4096 || (row.n===0 ? row.min!==null || row.max!==null : row.min!==1 || row.max!==row.n)) throw new Error('conflict: retired scheduler history incomplete');
       return {retirementId:input.id,epoch:status.epoch,end:row.n};

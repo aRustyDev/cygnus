@@ -38,10 +38,16 @@ test('retired export seals exact committed history and quarantine, independent o
   const ids=['private-admission-00','private-admission-01','z','z\0tail','é','e\u0301','\uE000','🧪','x'.repeat(256),'alpha\tbeta','案','\uFEFFleading','private-admission-12'].sort((a,b)=>Buffer.compare(Buffer.from(a),Buffer.from(b)));for(const id of ids)await state.begin({id,kind:id==='\uFEFFleading'?'\uFEFFprivate-kind':'private-kind'});await state.pause();const retirementId='ABCDEF12-ABCD-4ABC-8ABC-ABCDEF123456',exportId='22222222-2222-4222-8222-222222222222';
   await state.retire({id:retirementId,expectedAdmissionIds:ids,reason:'test',operator:'operator',requestId:'request',confirm:true});
   const clientWorker=await mf.getWorker('client'),rpc=async(binding,method,input)=>await(await clientWorker.fetch('http://local/',{method:'POST',body:JSON.stringify({binding,method,input})})).json(),call=(method,input)=>rpc('EXPORT',method,input);
+  const sourceStorage=await mf.unsafeGetDurableObjectStorage('source','OperationsState',{name:'control'});
+  // A restored or delayed marker can share an outstanding ID without changing
+  // the aggregate count. Neither a capture nor source history may ignore it.
+  await sourceStorage.exec("INSERT INTO scheduler_history_dispatch VALUES (?,?,NULL,NULL,'legacy')",ids[0],1);
+  assert.equal((await state.status()).outstanding,13);assert.equal((await rpc('CAPTURE','capture',{retirementId})).ok,false);
+  await assert.rejects(state.retiredSchedulerHistoryState({id:retirementId}),/dispatch requires reconciliation/);
+  await sourceStorage.exec('DELETE FROM scheduler_history_dispatch');
   assert.equal((await rpc('CAPTURE','capture',{retirementId})).ok,true);
   const start=await call('begin',{exportId,retirementId});assert.equal(start.ok,true,start.error);assert.equal(start.result.end,2);assert.equal(start.result.unresolved,13);assert.equal(start.result.quiescenceVerified,false);assert.equal(start.result.activationAuthorized,false);
   assert.equal((await call('copy',{exportId,revision:2})).ok,false);
-  const sourceStorage=await mf.unsafeGetDurableObjectStorage('source','OperationsState',{name:'control'});
   await sourceStorage.exec('DELETE FROM scheduler_history WHERE revision=2');assert.equal((await call('copy',{exportId,revision:1})).ok,false);await sourceStorage.exec('INSERT INTO scheduler_history VALUES (?,?)',2,snapshots[1]);
   await sourceStorage.exec('UPDATE admissions SET kind=? WHERE id=?','changed',ids[0]);assert.equal((await call('copy',{exportId,revision:1})).ok,false);await sourceStorage.exec('UPDATE admissions SET kind=? WHERE id=?','private-kind',ids[0]);
   const first=await call('copy',{exportId,revision:1});assert.equal(first.ok,true,first.error);assert.deepEqual(await call('copy',{exportId,revision:1}),first);
