@@ -466,7 +466,7 @@ test('target identifier limits reject inaccessible paths, items and operations',
 test('held target lease imports thirteen authenticated quarantine tombstones, retries and rejects rollback',async()=>{
  const f=await fixture(),retirementId='11111111-1111-4111-8111-111111111111';
  const qcode=compile((await loadText('../services/v2-retirement-witness/src/quarantine.ts')).replace("'../../shared/migration-inventory-schema'",`'${schemaUrl}'`));
- const {captureQuarantinedRetirement:capture,readQuarantinedRetirement:read}=await import(url(qcode));
+ const {captureQuarantinedRetirement:capture,readQuarantinedRetirement:read,readQuarantinedInventory:readInventory}=await import(url(qcode));
  const targetStorage=storage('target'),targetArchive=archive(),journal=archive();
  try {
   const legacyIds=['normal-00','\uFEFFleading-id','bad space','z','z\0tail','é','e\u0301','\uE000','🧪','x'.repeat(256),'alpha\tbeta','案'];
@@ -477,6 +477,9 @@ test('held target lease imports thirteen authenticated quarantine tombstones, re
   const keys=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
   const qconfig={sourceNamespace:names.sourceOpsNamespace,privateKey:Buffer.from(await crypto.subtle.exportKey('pkcs8',keys.privateKey)).toString('base64'),publicKey:Buffer.from(await crypto.subtle.exportKey('spki',keys.publicKey)).toString('base64'),commitKey:Buffer.alloc(32,51).toString('base64'),encryptionKey:Buffer.alloc(32,52).toString('base64')};
   await capture({retirementId},source,journal,qconfig);
+  const retained=await readInventory({retirementId},journal,qconfig);
+  assert.deepEqual(retained.capture,await read({retirementId},journal,qconfig));
+  assert.deepEqual(retained.observation,await source.observe({id:retirementId}));
   const targetConfig={controlId:'quarantine-control',targetNamespace:names.targetLedgerNamespace,historyKey:Buffer.alloc(32,31).toString('base64'),admissionKey:Buffer.alloc(32,32).toString('base64'),indexKey:Buffer.alloc(32,33).toString('base64')};
   const history={async current(){return {revision:1,digest:'hmac-sha256:v2:'+'e'.repeat(64),anchorId:'anchor',restoreAuthorized:false};}};
   const qproof={sourceNamespace:names.sourceOpsNamespace,read:x=>read(x,journal,qconfig)};
@@ -486,6 +489,7 @@ test('held target lease imports thirteen authenticated quarantine tombstones, re
   await gate.acquireMigration(lease);await gate.bindMigrationEvidence(lease);
   const request={lease,retirementId,offset:0},saved=journal.map.get('v1-quarantine-provisional/'+retirementId+'.json');
   journal.map.set('v1-quarantine-provisional/'+retirementId+'.json',saved.replace(/.$/,' '));await assert.rejects(gate.importQuarantinedAdmissions(request));
+  await assert.rejects(readInventory({retirementId},journal,qconfig));
   assert.equal(targetStorage.db.prepare('SELECT count(*) n FROM v2_control_admissions').get().n,0);
   journal.map.set('v1-quarantine-provisional/'+retirementId+'.json',saved);
   // Ill-formed UTF-16 cannot round-trip through SQLite's UTF-8 text storage.

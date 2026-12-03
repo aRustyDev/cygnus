@@ -1,10 +1,13 @@
 import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
-import { V2OperationsControl, type LocalStopProof, type VaultStopProof, type GenerationSealProof, type GuardedGenerationSealProof, type DrainedGenerationSealProof, type SchedulerAdmission, type QuarantineInput, type RetiredExportStart, type SeedIdentity, type MultiQuarantineObservation } from '../../shared/v2-operations-control';
+import { V2OperationsControl, LegacyOperationsInventory, type LocalStopProof, type VaultStopProof, type GenerationSealProof, type GuardedGenerationSealProof, type DrainedGenerationSealProof, type SchedulerAdmission, type QuarantineInput, type RetiredExportStart, type SeedIdentity, type MultiQuarantineObservation } from '../../shared/v2-operations-control';
 import type { SignedMigrationBundle } from '../../ledger-v2/src/migration-signer';
 import type { Candidate } from '../../v2-generation-verified-target/src/closure';
 type LegacyInput={lease:{id:string;epoch:number;capability:string};bundle:SignedMigrationBundle;retirementId:string;offset:number};
 
 interface Env {
+  LEGACY_INVENTORY_ENABLED:string; LEGACY_INVENTORY_KEY:string; LEGACY_INVENTORY_JOURNAL:R2Bucket;
+  LEGACY_INVENTORY_CAPTURE:ConstructorParameters<typeof LegacyOperationsInventory>[2];
+  LEGACY_INVENTORY_SOURCE:ConstructorParameters<typeof LegacyOperationsInventory>[3];
   DRAINED_CLAIMS_SEAL_UPGRADE_ENABLED:string; DRAINED_BRIDGE_OBJECT_ID:string; DRAINED_VAULT_ID:string; DRAINED_STAGE_KEY_ID:string; DRAINED_BRIDGE_RECEIPT_KEY_ID:string;
   SOURCE_ADMISSION_INVENTORY_ENABLED:string; DRAINED_SOURCE_ADMISSION_INVENTORY_ENABLED:string;
   SOURCE_ADMISSION_CLOSURE:{observe(input:Candidate):Promise<{retained:true;sourceCurrentVerified:false;quiescenceVerified:false;activationAuthorized:false}>};
@@ -38,6 +41,28 @@ export class ControlState extends DurableObject<Env> {
       {readV2:()=>env.MULTI_INVENTORY.readV2()});
   }
   bootstrap() { return this.#control.bootstrap(); }
+  private legacyInventory() {
+    if (this.env.LEGACY_INVENTORY_ENABLED !== 'true' || [this.env.HISTORY_KEY,this.env.ADMISSION_KEY,this.env.ADMISSION_INDEX_KEY].includes(this.env.LEGACY_INVENTORY_KEY)) throw Error('retired Operations inventory disabled');
+    return new LegacyOperationsInventory(this.ctx.storage,this.env.LEGACY_INVENTORY_JOURNAL,this.env.LEGACY_INVENTORY_CAPTURE,this.env.LEGACY_INVENTORY_SOURCE,this.#control,{controlId:this.env.CONTROL_ID,sourceNamespace:this.env.QUARANTINE_SOURCE_NAMESPACE,targetNamespace:this.env.TARGET_NAMESPACE,key:this.env.LEGACY_INVENTORY_KEY});
+  }
+  async importLegacyInventory(input:Parameters<LegacyOperationsInventory['import']>[0]) {
+    try { return await this.legacyInventory().import(input); }
+    catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      const reason = /^conflict: retired Operations inventory (capture differs|quarantine proof differs|source differs|local state missing|local state differs|journal or source differs|unavailable)$/.test(message) ? message : 'operation failed';
+      console.error(JSON.stringify({ event: 'legacy_operations_inventory_import_failed', reason }));
+      throw error;
+    }
+  }
+  async importLegacyInventoryWithStatus(input:Parameters<LegacyOperationsInventory['import']>[0]) {
+    try { return await this.importLegacyInventory(input); }
+    catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      const known = /^conflict: retired Operations inventory (capture differs|quarantine proof differs|source differs|local state missing|local state differs|journal or source differs|unavailable)$/.test(message);
+      return { imported: false as const, reason: known ? message : 'operation failed', activationAuthorized: false as const, restoreAuthorized: false as const };
+    }
+  }
+  verifyLegacyInventory(input:Parameters<LegacyOperationsInventory['verify']>[0]) { return this.legacyInventory().verify(input); }
   enableAdmissionIndex(){if(this.env.ADMISSION_COMPACTION_ENABLED!=='true')throw Error('admission compaction disabled');return this.#control.enableAdmissionIndex();}
   compactAdmission(input:{id:string}){if(this.env.ADMISSION_COMPACTION_ENABLED!=='true')throw Error('admission compaction disabled');return this.#control.compactAdmission(input);}
   runningEpoch() { return this.#control.runningEpoch(); }
@@ -176,6 +201,12 @@ export class V2DrainedSourceAdmissionInventory extends WorkerEntrypoint<Env> {
 export class V2QuarantineImport extends WorkerEntrypoint<Env>{
   import(input:QuarantineInput){return this.env.CONTROL.getByName('control').importQuarantinedAdmissions(input);}
   assertImported(input:Parameters<V2OperationsControl['assertQuarantineImported']>[0]){return this.env.CONTROL.getByName('control').assertQuarantineImported(input);}
+}
+/** Private historical inventory import; it grants no release or restore. */
+export class V2LegacyOperationsInventory extends WorkerEntrypoint<Env>{
+  import(input:Parameters<LegacyOperationsInventory['import']>[0]){return this.env.CONTROL.getByName('control').importLegacyInventory(input);}
+  importWithStatus(input:Parameters<LegacyOperationsInventory['import']>[0]){return this.env.CONTROL.getByName('control').importLegacyInventoryWithStatus(input);}
+  verify(input:Parameters<LegacyOperationsInventory['verify']>[0]){return this.env.CONTROL.getByName('control').verifyLegacyInventory(input);}
 }
 /** Private maintenance-only v2 source import; no admission or activation. */
 export class V2MultiQuarantineImport extends WorkerEntrypoint<Env>{

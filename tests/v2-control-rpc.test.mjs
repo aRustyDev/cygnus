@@ -143,3 +143,40 @@ test('real v2 control stages legacy tombstones through a reentrant gate proof ov
   for(const method of ['activate','release','resolve'])assert.equal((await call('IMPORT',method,request)).ok,false);
  } finally {await mf.dispose();}
 });
+
+test('closed control imports the full retired Operations inventory through private RPC',async()=>{
+ const opts={compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}},load=async file=>ts.transpileModule(await readFile(new URL(file,import.meta.url),'utf8'),opts).outputText;
+ const main=(await load('../services/v2-control/src/index.ts')).replace("'../../shared/v2-operations-control'","'../../shared/v2-operations-control.js'");
+ const sourceNamespace='sha256:'+'a'.repeat(64),targetNamespace='sha256:'+'b'.repeat(64),commitment='hmac-sha256:v2:'+'c'.repeat(64),retirementId='33333333-3333-4333-8333-333333333333';
+ const rows=Array.from({length:13},(_,i)=>({id:'legacy-'+String(i).padStart(2,'0'),epoch:1,kind:'gateway'}));
+ const capture={retained:true,provisional:true,sourceNamespace,retirementId,commitment,unresolvedAdmissions:rows,quiescenceVerified:false,externalWriterFenceVerified:false,credentialFenceVerified:false,currentSourceVerified:false,restoreAuthorized:false,importAuthorized:false,activationAuthorized:false};
+ const observation={bookmark:'bookmark',epoch:2,maintenance:true,outstanding:13,snapshot:JSON.stringify(['metadata',rows]),retirementArchive:'private archive'};
+ const fake=`import {WorkerEntrypoint} from 'cloudflare:workers';export class History extends WorkerEntrypoint{current(){return {revision:1,digest:'hmac-sha256:v2:'+'e'.repeat(64),anchorId:'anchor',restoreAuthorized:false};}} export class Witness extends WorkerEntrypoint{read(){return JSON.parse(this.env.CAPTURE)}} export class Inventory extends WorkerEntrypoint{read(){return {capture:JSON.parse(this.env.CAPTURE),observation:JSON.parse(this.env.OBSERVATION)}}} export class Source extends WorkerEntrypoint{sourceIdentity(){return this.env.SOURCE} observe(){return JSON.parse(this.env.OBSERVATION)}} export default {fetch(){return new Response(null,{status:404})}};`;
+ const client=`export default {async fetch(req,env){const x=await req.json();try{return Response.json({ok:true,result:await env[x.binding][x.method](x.input)});}catch{return Response.json({ok:false});}}};`;
+ const mf=new Miniflare(convertV4MiniflareOptions({unsafeInspectDurableObjects:true,workers:[
+  {name:'fake',compatibilityDate:'2026-11-30',modules:true,script:fake,bindings:{CAPTURE:JSON.stringify(capture),OBSERVATION:JSON.stringify(observation),SOURCE:sourceNamespace}},
+  {name:'control',compatibilityDate:'2026-11-30',modules:[{type:'ESModule',path:'services/v2-control/src/index.js',contents:main},{type:'ESModule',path:'services/shared/v2-operations-control.js',contents:await load('../services/shared/v2-operations-control.ts')}],durableObjects:{CONTROL:{className:'ControlState',useSQLite:true}},r2Buckets:{CONTROL_ARCHIVE:'control',LEGACY_INVENTORY_JOURNAL:'inventory'},bindings:{CONTROL_ID:'control',TARGET_NAMESPACE:targetNamespace,HISTORY_KEY:Buffer.alloc(32,11).toString('base64'),ADMISSION_KEY:Buffer.alloc(32,12).toString('base64'),ADMISSION_INDEX_KEY:Buffer.alloc(32,13).toString('base64'),QUARANTINE_IMPORT_ENABLED:'true',QUARANTINE_SOURCE_NAMESPACE:sourceNamespace,LEGACY_INVENTORY_ENABLED:'true',LEGACY_INVENTORY_KEY:Buffer.alloc(32,14).toString('base64')},serviceBindings:{HISTORY:{name:'fake',entrypoint:'History'},QUARANTINE_WITNESS:{name:'fake',entrypoint:'Witness'},LEGACY_INVENTORY_CAPTURE:{name:'fake',entrypoint:'Inventory'},LEGACY_INVENTORY_SOURCE:{name:'fake',entrypoint:'Source'}}},
+  {name:'client',compatibilityDate:'2026-11-30',modules:true,script:client,serviceBindings:{BOOT:{name:'control',entrypoint:'V2OperationsBootstrap'},GATE:{name:'control',entrypoint:'V2MigrationGate'},QUARANTINE:{name:'control',entrypoint:'V2QuarantineImport'},INVENTORY:{name:'control',entrypoint:'V2LegacyOperationsInventory'},STATUS:{name:'control',entrypoint:'V2OperationsRestore'}}},
+ ]}));
+ try{
+  const worker=await mf.getWorker('client'),call=async(binding,method,input)=>await(await worker.fetch('http://local/',{method:'POST',body:JSON.stringify({binding,method,input})})).json();
+  const lease={id:'lease',epoch:1,capability:'cap:v1:'+'d'.repeat(64),contextDigest:commitment,evidenceDigest:commitment};
+  assert.equal((await call('BOOT','bootstrap',{})).ok,true);
+  assert.equal((await call('GATE','acquire',lease)).ok,true);
+  assert.equal((await call('GATE','bindEvidence',lease)).ok,true);
+  assert.equal((await call('INVENTORY','import',{lease,retirementId})).ok,false);
+  const unavailable=await call('INVENTORY','importWithStatus',{lease,retirementId});
+  assert.equal(unavailable.result.imported,false);assert.equal(unavailable.result.activationAuthorized,false);
+  for(const offset of [0,8])assert.equal((await call('QUARANTINE','import',{lease,retirementId,offset})).ok,true);
+  assert.equal((await call('INVENTORY','import',{lease,retirementId})).result.imported,true);
+  await mf.unsafeEvictDurableObject('control','ControlState',{name:'control'});
+  assert.equal((await call('INVENTORY','verify',{lease,retirementId})).result.matched,true);
+  assert.equal((await call('INVENTORY','verify',{lease:{...lease,capability:'cap:v1:'+'f'.repeat(64)},retirementId})).ok,false);
+  const storage=await mf.unsafeGetDurableObjectStorage('control','ControlState',{name:'control'});
+  await storage.exec('UPDATE v2_control_admissions SET kind=? WHERE id=?','changed',rows[0].id);
+  assert.equal((await call('INVENTORY','verify',{lease,retirementId})).ok,false);
+  await storage.exec('UPDATE v2_control_admissions SET kind=? WHERE id=?',rows[0].kind,rows[0].id);
+  assert.equal((await call('INVENTORY','verify',{lease,retirementId})).result.matched,true);
+  const status=await call('STATUS','status',{});assert.equal(status.result.maintenance,true);assert.equal(status.result.legacyUnresolved,13);
+ }finally{await mf.dispose();}
+});

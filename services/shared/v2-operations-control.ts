@@ -1328,3 +1328,115 @@ export class V2OperationsControl {
     this.sameRows(state,admissions); return state.lease;
   }
 }
+
+/** A closed target's authenticated copy of the retired Operations inventory. */
+type LegacyInventoryAdmission = { id: string; epoch: number; kind: string };
+type LegacyInventoryLease = { id: string; epoch: number; capability: string; contextDigest: string; evidenceDigest: string };
+type LegacyInventoryObservation = { bookmark: string; epoch: number; maintenance: true; outstanding: number; snapshot: string; retirementArchive: string };
+type LegacyInventoryCapture = {
+  retained: true; provisional: true; sourceNamespace: string; retirementId: string; commitment: string;
+  unresolvedAdmissions: LegacyInventoryAdmission[]; quiescenceVerified: false; externalWriterFenceVerified: false;
+  credentialFenceVerified: false; currentSourceVerified: false; restoreAuthorized: false;
+  importAuthorized: false; activationAuthorized: false;
+};
+type LegacyInventoryCaptureResult = { capture: LegacyInventoryCapture; observation: LegacyInventoryObservation };
+type LegacyInventoryConfig = { controlId: string; sourceNamespace: string; targetNamespace: string; key: string };
+type LegacyInventoryStored = { phase: 'pending' | 'committed'; retirementId: string; commitment: string; observation: LegacyInventoryObservation; leaseDigest: string; digest: string };
+type LegacyInventoryJournal = { get(key: string): Promise<{ text(): Promise<string> } | null>; put(key: string, value: string, options: { onlyIf: Headers }): Promise<unknown> };
+type LegacyInventoryReader = { read(input: { retirementId: string }): Promise<LegacyInventoryCaptureResult> };
+type LegacyInventorySource = { sourceIdentity(): Promise<string>; observe(input: { id: string }): Promise<LegacyInventoryObservation> };
+type LegacyInventoryGate = { assertQuarantineImported(input: { lease: LegacyInventoryLease; retirementId: string; sourceNamespace: string; targetNamespace: string; commitment: string; unresolvedAdmissions: LegacyInventoryAdmission[] }): Promise<{ matched: true; quiescenceVerified: false; activationAuthorized: false }> };
+
+const legacyInventoryEncoder = new TextEncoder();
+const legacyInventoryTag = /^hmac-sha256:v2:[0-9a-f]{64}$/;
+const legacyInventoryNamespace = /^sha256:[0-9a-f]{64}$/;
+const legacyInventoryIdent = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const legacyInventoryRetirement = /^[0-9a-f-]{36}$/i;
+function legacyInventoryFail(stage = 'unavailable'): never { throw new Error(`conflict: retired Operations inventory ${stage}`); }
+function legacyInventoryKeyBytes(value: string): Uint8Array<ArrayBuffer> {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(value)) legacyInventoryFail();
+  let raw: string;
+  try { raw = atob(value); } catch { return legacyInventoryFail(); }
+  if (raw.length !== 32 || btoa(raw) !== value) legacyInventoryFail();
+  return Uint8Array.from(raw, character => character.charCodeAt(0));
+}
+
+export class LegacyOperationsInventory {
+  constructor(
+    private readonly storage: DurableObjectStorage,
+    private readonly journal: LegacyInventoryJournal,
+    private readonly inventory: LegacyInventoryReader,
+    private readonly source: LegacyInventorySource,
+    private readonly gate: LegacyInventoryGate,
+    private readonly config: LegacyInventoryConfig,
+  ) {
+    if (!legacyInventoryIdent.test(config.controlId) || !legacyInventoryNamespace.test(config.sourceNamespace) || !legacyInventoryNamespace.test(config.targetNamespace) || config.sourceNamespace === config.targetNamespace) legacyInventoryFail();
+    legacyInventoryKeyBytes(config.key);
+    storage.sql.exec('CREATE TABLE IF NOT EXISTS v2_legacy_operations_inventory (id INTEGER PRIMARY KEY CHECK(id=1), state TEXT NOT NULL)');
+  }
+
+  private path(): string { return `v2-legacy-operations/${this.config.controlId}/inventory.json`; }
+  private read(): { raw: string; value: LegacyInventoryStored } | null {
+    const row = this.storage.sql.exec<{ state: string }>('SELECT state FROM v2_legacy_operations_inventory WHERE id=1').toArray()[0];
+    if (!row) return null;
+    try {
+      const value = JSON.parse(row.state) as LegacyInventoryStored;
+      if (!value || JSON.stringify(value) !== row.state || Object.keys(value).sort().join(',') !== 'commitment,digest,leaseDigest,observation,phase,retirementId' || !['pending','committed'].includes(value.phase) || !legacyInventoryRetirement.test(value.retirementId) || !legacyInventoryTag.test(value.commitment) || !legacyInventoryTag.test(value.leaseDigest) || !legacyInventoryTag.test(value.digest) || !value.observation) legacyInventoryFail();
+      return { raw: row.state, value };
+    } catch { return legacyInventoryFail(); }
+  }
+
+  private async mac(fields: unknown[]): Promise<string> {
+    const key = await crypto.subtle.importKey('raw', legacyInventoryKeyBytes(this.config.key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const bytes = await crypto.subtle.sign('HMAC', key, legacyInventoryEncoder.encode(JSON.stringify(fields)));
+    return 'hmac-sha256:v2:' + Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('');
+  }
+
+  private async evidence(input: { lease: LegacyInventoryLease; retirementId: string }): Promise<LegacyInventoryStored> {
+    if (!input || !legacyInventoryRetirement.test(input.retirementId)) legacyInventoryFail();
+    const actual = structuredClone(await this.inventory.read({ retirementId: input.retirementId }));
+    const capture = actual?.capture, observation = actual?.observation;
+    if (!capture || capture.retained !== true || capture.provisional !== true || capture.sourceNamespace !== this.config.sourceNamespace || capture.retirementId !== input.retirementId || !legacyInventoryTag.test(capture.commitment) || !Array.isArray(capture.unresolvedAdmissions) || capture.quiescenceVerified !== false || capture.externalWriterFenceVerified !== false || capture.credentialFenceVerified !== false || capture.currentSourceVerified !== false || capture.restoreAuthorized !== false || capture.importAuthorized !== false || capture.activationAuthorized !== false || !observation || observation.maintenance !== true || observation.outstanding !== capture.unresolvedAdmissions.length || typeof observation.snapshot !== 'string' || legacyInventoryEncoder.encode(observation.snapshot).length > 2_000_000) legacyInventoryFail('capture differs');
+    const proof = await this.gate.assertQuarantineImported({ lease: input.lease, retirementId: input.retirementId, sourceNamespace: this.config.sourceNamespace, targetNamespace: this.config.targetNamespace, commitment: capture.commitment, unresolvedAdmissions: capture.unresolvedAdmissions });
+    if (!proof || proof.matched !== true || proof.quiescenceVerified !== false || proof.activationAuthorized !== false) legacyInventoryFail('quarantine proof differs');
+    const current = await this.source.observe({ id: input.retirementId });
+    if (await this.source.sourceIdentity() !== this.config.sourceNamespace || !current || typeof current.bookmark !== 'string' || !current.bookmark || current.bookmark.length > 1024 || current.epoch !== observation.epoch || current.maintenance !== observation.maintenance || current.outstanding !== observation.outstanding || current.snapshot !== observation.snapshot || current.retirementArchive !== observation.retirementArchive) legacyInventoryFail('source differs');
+    const leaseDigest = await this.mac(['cygnus.v2-legacy-operations.lease.v1', this.config.controlId, this.config.targetNamespace, input.lease.id, input.lease.epoch, input.lease.capability, input.lease.contextDigest, input.lease.evidenceDigest]);
+    const digest = await this.mac(['cygnus.v2-legacy-operations.inventory.v1', this.config.controlId, this.config.sourceNamespace, this.config.targetNamespace, input.retirementId, capture.commitment, leaseDigest, observation]);
+    return { phase: 'pending', retirementId: input.retirementId, commitment: capture.commitment, observation, leaseDigest, digest };
+  }
+
+  private manifest(value: LegacyInventoryStored): string {
+    return JSON.stringify(['cygnus.v2-legacy-operations.record.v1', this.config.controlId, this.config.sourceNamespace, this.config.targetNamespace, value.retirementId, value.commitment, value.leaseDigest, value.digest]);
+  }
+
+  async import(input: { lease: LegacyInventoryLease; retirementId: string }): Promise<{ imported: true; currentSourceVerified: false; activationAuthorized: false; restoreAuthorized: false; quiescenceVerified: false }> {
+    input = structuredClone(input);
+    const expected = await this.evidence(input), record = this.manifest(expected);
+    const prior = this.read(), archived = await this.journal.get(this.path());
+    if (!prior && archived) legacyInventoryFail('local state missing');
+    if (prior && JSON.stringify({ ...prior.value, phase: 'pending' }) !== JSON.stringify(expected)) legacyInventoryFail('local state differs');
+    if (!prior) this.storage.transactionSync(() => {
+      if (this.read()) legacyInventoryFail();
+      this.storage.sql.exec('INSERT INTO v2_legacy_operations_inventory VALUES (1, ?)', JSON.stringify(expected));
+    });
+    try { await this.journal.put(this.path(), record, { onlyIf: new Headers({ 'If-None-Match': '*' }) }); } catch { /* An exact readback resolves a lost response. */ }
+    const written = await this.journal.get(this.path());
+    if (!written || await written.text() !== record || JSON.stringify(await this.evidence(input)) !== JSON.stringify(expected)) legacyInventoryFail('journal or source differs');
+    this.storage.transactionSync(() => {
+      const current = this.read();
+      if (!current || JSON.stringify({ ...current.value, phase: 'pending' }) !== JSON.stringify(expected)) legacyInventoryFail();
+      if (current.value.phase === 'pending') this.storage.sql.exec('UPDATE v2_legacy_operations_inventory SET state=? WHERE id=1', JSON.stringify({ ...expected, phase: 'committed' }));
+    });
+    return { imported: true, currentSourceVerified: false, activationAuthorized: false, restoreAuthorized: false, quiescenceVerified: false };
+  }
+
+  async verify(input: { lease: LegacyInventoryLease; retirementId: string }): Promise<{ matched: true; currentSourceVerified: false; activationAuthorized: false; restoreAuthorized: false; quiescenceVerified: false }> {
+    input = structuredClone(input);
+    const before = this.read();
+    if (!before || before.value.phase !== 'committed') legacyInventoryFail();
+    const expected = await this.evidence(input), archived = await this.journal.get(this.path());
+    if (JSON.stringify({ ...before.value, phase: 'pending' }) !== JSON.stringify(expected) || !archived || await archived.text() !== this.manifest(expected) || this.read()?.raw !== before.raw) legacyInventoryFail();
+    return { matched: true, currentSourceVerified: false, activationAuthorized: false, restoreAuthorized: false, quiescenceVerified: false };
+  }
+}

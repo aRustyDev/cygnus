@@ -1,6 +1,6 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { observeRetirement } from './witness';
-import { captureQuarantinedRetirement, readQuarantinedRetirement, verifyQuarantineExportBinding } from './quarantine';
+import { captureQuarantinedRetirement, readQuarantinedRetirement, readQuarantinedInventory, verifyQuarantineExportBinding } from './quarantine';
 import type { SignedMigrationBundle, SignerConfig } from '../../ledger-v2/src/migration-signer';
 
 type Env={SOURCE:{sourceIdentity():Promise<string>;observe(input:{id:string}):Promise<{bookmark:string;epoch:number;maintenance:true;outstanding:number;snapshot:string;retirementArchive:string}>};PRE_ANCHORS:{readAnchor(input:{migrationId:string}):Promise<string>};WITNESS_JOURNAL:R2Bucket;
@@ -18,6 +18,13 @@ export class QuarantineReader extends WorkerEntrypoint<Env> {
  read(input:{retirementId:string}) {
    if(this.env.QUARANTINE_READ_ENABLED!=='true')throw new Error('quarantine observation unavailable');
    return readQuarantinedRetirement(input,this.env.WITNESS_JOURNAL,{sourceNamespace:this.env.QUARANTINE_SOURCE_NAMESPACE,publicKey:this.env.QUARANTINE_PUBLIC_KEY,commitKey:this.env.QUARANTINE_COMMIT_KEY,encryptionKey:this.env.QUARANTINE_ENCRYPTION_KEY});
+ }
+}
+/** Sensitive, authenticated source inventory for a private maintenance importer. */
+export class QuarantineInventory extends WorkerEntrypoint<Env> {
+ read(input:{retirementId:string}) {
+   if(this.env.QUARANTINE_READ_ENABLED!=='true')throw new Error('quarantine observation unavailable');
+   return readQuarantinedInventory(input,this.env.WITNESS_JOURNAL,{sourceNamespace:this.env.QUARANTINE_SOURCE_NAMESPACE,publicKey:this.env.QUARANTINE_PUBLIC_KEY,commitKey:this.env.QUARANTINE_COMMIT_KEY,encryptionKey:this.env.QUARANTINE_ENCRYPTION_KEY});
  }
 }
 /** Exact historical binding for a separate exporter; never grants import or release. */

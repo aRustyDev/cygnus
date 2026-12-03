@@ -8,7 +8,7 @@ import ts from 'typescript';
 test('v19 inventory rejects a feature, identity or closure binding change during observation',async()=>{
  const data=s=>'data:text/javascript;base64,'+Buffer.from(s).toString('base64');
  const runtime=data('export class WorkerEntrypoint {constructor(ctx,env){this.ctx=ctx;this.env=env}} export class DurableObject {constructor(ctx,env){this.ctx=ctx;this.env=env}}');
- const core=data("export class V2OperationsControl {async historicalDrainedAdmissionInventory(){return {controlId:'control',targetNamespace:'sha256:'+'b'.repeat(64),epoch:3}}}");
+ const core=data("export class LegacyOperationsInventory {} export class V2OperationsControl {async historicalDrainedAdmissionInventory(){return {controlId:'control',targetNamespace:'sha256:'+'b'.repeat(64),epoch:3}}}");
  const original=await readFile(new URL('../services/v2-control/src/index.ts',import.meta.url),'utf8');
  const js=ts.transpileModule(original,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText.replace("'cloudflare:workers'",JSON.stringify(runtime)).replace("'../../shared/v2-operations-control'",JSON.stringify(core));
  const {ControlState,V2DrainedSourceAdmissionInventory}=await import(data(js));

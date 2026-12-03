@@ -78,7 +78,7 @@ export async function captureQuarantinedRetirement(input:{retirementId:string},s
 }
 
 /** Authenticate and decrypt retained provisional inventory for quarantine only. */
-export async function readQuarantinedRetirement(input:{retirementId:string},journal:Bucket,config:{sourceNamespace:string;publicKey:string;commitKey:string;encryptionKey:string}):Promise<{retained:true;provisional:true;sourceNamespace:string;retirementId:string;commitment:string;unresolvedAdmissions:Admission[];quiescenceVerified:false;externalWriterFenceVerified:false;credentialFenceVerified:false;currentSourceVerified:false;restoreAuthorized:false;importAuthorized:false;activationAuthorized:false}> {
+async function readRetainedQuarantine(input:{retirementId:string},journal:Bucket,config:{sourceNamespace:string;publicKey:string;commitKey:string;encryptionKey:string}) {
  input=structuredClone(input);config=structuredClone(config);
  if(!input||typeof input.retirementId!=='string'||!/^[0-9a-f-]{36}$/i.test(input.retirementId)||!config||typeof config.sourceNamespace!=='string'||!/^sha256:[0-9a-f]{64}$/.test(config.sourceNamespace))fail();
  const commitRaw=raw(config.commitKey),encryptionRaw=raw(config.encryptionKey);if(commitRaw.length!==32||encryptionRaw.length!==32||commitRaw.every((v,i)=>v===encryptionRaw[i]))fail();
@@ -100,7 +100,17 @@ export async function readQuarantinedRetirement(input:{retirementId:string},jour
  const observed=contents[3] as Observation,unresolved=validateObservation(observed,input.retirementId);
  if(observed.bookmark!==data[3]||observed.epoch!==data[4]||unresolved.length!==data[5])fail();
  const again=await journal.get(key);if(!again||again.size!==object.size||await again.text()!==body)fail();
- return {retained:true,provisional:true,sourceNamespace:config.sourceNamespace,retirementId:input.retirementId,commitment:data[6],unresolvedAdmissions:unresolved,quiescenceVerified:false,externalWriterFenceVerified:false,credentialFenceVerified:false,currentSourceVerified:false,restoreAuthorized:false,importAuthorized:false,activationAuthorized:false};
+ const capture={retained:true as const,provisional:true as const,sourceNamespace:config.sourceNamespace,retirementId:input.retirementId,commitment:data[6] as string,unresolvedAdmissions:unresolved,quiescenceVerified:false as const,externalWriterFenceVerified:false as const,credentialFenceVerified:false as const,currentSourceVerified:false as const,restoreAuthorized:false as const,importAuthorized:false as const,activationAuthorized:false as const};
+ return {capture,observation:observed};
+}
+
+export async function readQuarantinedRetirement(input:{retirementId:string},journal:Bucket,config:{sourceNamespace:string;publicKey:string;commitKey:string;encryptionKey:string}) {
+ return (await readRetainedQuarantine(input,journal,config)).capture;
+}
+
+/** Full sensitive inventory for a private, maintenance-only importer. */
+export async function readQuarantinedInventory(input:{retirementId:string},journal:Bucket,config:{sourceNamespace:string;publicKey:string;commitKey:string;encryptionKey:string}) {
+ return readRetainedQuarantine(input,journal,config);
 }
 
 /** Bind a caller's exact source observation to the encrypted retained capture. */
