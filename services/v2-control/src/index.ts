@@ -1,10 +1,11 @@
 import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
-import { V2OperationsControl, type LocalStopProof, type VaultStopProof, type GenerationSealProof, type GuardedGenerationSealProof, type SchedulerAdmission, type QuarantineInput, type RetiredExportStart, type SeedIdentity, type MultiQuarantineObservation } from '../../shared/v2-operations-control';
+import { V2OperationsControl, type LocalStopProof, type VaultStopProof, type GenerationSealProof, type GuardedGenerationSealProof, type DrainedGenerationSealProof, type SchedulerAdmission, type QuarantineInput, type RetiredExportStart, type SeedIdentity, type MultiQuarantineObservation } from '../../shared/v2-operations-control';
 import type { SignedMigrationBundle } from '../../ledger-v2/src/migration-signer';
 import type { Candidate } from '../../v2-generation-verified-target/src/closure';
 type LegacyInput={lease:{id:string;epoch:number;capability:string};bundle:SignedMigrationBundle;retirementId:string;offset:number};
 
 interface Env {
+  DRAINED_CLAIMS_SEAL_UPGRADE_ENABLED:string; DRAINED_BRIDGE_OBJECT_ID:string; DRAINED_VAULT_ID:string; DRAINED_STAGE_KEY_ID:string; DRAINED_BRIDGE_RECEIPT_KEY_ID:string;
   SOURCE_ADMISSION_INVENTORY_ENABLED:string;
   SOURCE_ADMISSION_CLOSURE:{observe(input:Candidate):Promise<{retained:true;sourceCurrentVerified:false;quiescenceVerified:false;activationAuthorized:false}>};
   VAULT_LOCAL_FENCE:{stop(input:{epoch:number}):Promise<VaultStopProof>};
@@ -29,7 +30,7 @@ export class ControlState extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.#control = new V2OperationsControl(ctx.storage, env.CONTROL_ARCHIVE, env.HISTORY,
-      { vaultStopPublicKey:env.VAULT_STOP_PUBLIC_KEY,vaultStopObjectId:env.VAULT_STOP_OBJECT_ID,generationSealPublicKey:env.GENERATION_SEAL_PUBLIC_KEY,generationAuthorityId:env.GENERATION_AUTHORITY_ID,generationSourceRoot:env.GENERATION_SOURCE_ROOT,generation:Number(env.GENERATION),schedulerStopPublicKey:env.SCHEDULER_STOP_PUBLIC_KEY,schedulerStopTriggerPublicKey:env.SCHEDULER_TRIGGER_STOP_PUBLIC_KEY,schedulerStopObjectId:env.SCHEDULER_STOP_OBJECT_ID,controlId: env.CONTROL_ID, targetNamespace: env.TARGET_NAMESPACE, historyKey: env.HISTORY_KEY, admissionKey: env.ADMISSION_KEY, indexKey: env.ADMISSION_INDEX_KEY,...(env.QUARANTINE_SEED_ENABLED==='true'?{quarantineSeed:{sourceNamespace:env.QUARANTINE_SOURCE_NAMESPACE,retirementId:env.QUARANTINE_SEED_RETIREMENT_ID,...(env.MULTI_SEED_ENABLED==='true'?{v2:{controlId:env.MULTI_SOURCE_CONTROL_ID,targetNamespace:env.MULTI_SOURCE_NAMESPACE,objectId:env.MULTI_SOURCE_OBJECT_ID,pauseSequence:Number(env.MULTI_PAUSE_SEQUENCE),pauseHead:env.MULTI_PAUSE_HEAD}}:{})},...(env.MULTI_SEED_ENABLED==='true'?{multiRowsKey:env.MULTI_ROWS_KEY}:{})}:{}) },
+      { drainedClaimsEnabled:env.DRAINED_CLAIMS_SEAL_UPGRADE_ENABLED==='true',drainedBridgeObjectId:env.DRAINED_BRIDGE_OBJECT_ID,drainedVaultId:env.DRAINED_VAULT_ID,drainedStageKeyId:env.DRAINED_STAGE_KEY_ID,drainedBridgeReceiptKeyId:env.DRAINED_BRIDGE_RECEIPT_KEY_ID,vaultStopPublicKey:env.VAULT_STOP_PUBLIC_KEY,vaultStopObjectId:env.VAULT_STOP_OBJECT_ID,generationSealPublicKey:env.GENERATION_SEAL_PUBLIC_KEY,generationAuthorityId:env.GENERATION_AUTHORITY_ID,generationSourceRoot:env.GENERATION_SOURCE_ROOT,generation:Number(env.GENERATION),schedulerStopPublicKey:env.SCHEDULER_STOP_PUBLIC_KEY,schedulerStopTriggerPublicKey:env.SCHEDULER_TRIGGER_STOP_PUBLIC_KEY,schedulerStopObjectId:env.SCHEDULER_STOP_OBJECT_ID,controlId: env.CONTROL_ID, targetNamespace: env.TARGET_NAMESPACE, historyKey: env.HISTORY_KEY, admissionKey: env.ADMISSION_KEY, indexKey: env.ADMISSION_INDEX_KEY,...(env.QUARANTINE_SEED_ENABLED==='true'?{quarantineSeed:{sourceNamespace:env.QUARANTINE_SOURCE_NAMESPACE,retirementId:env.QUARANTINE_SEED_RETIREMENT_ID,...(env.MULTI_SEED_ENABLED==='true'?{v2:{controlId:env.MULTI_SOURCE_CONTROL_ID,targetNamespace:env.MULTI_SOURCE_NAMESPACE,objectId:env.MULTI_SOURCE_OBJECT_ID,pauseSequence:Number(env.MULTI_PAUSE_SEQUENCE),pauseHead:env.MULTI_PAUSE_HEAD}}:{})},...(env.MULTI_SEED_ENABLED==='true'?{multiRowsKey:env.MULTI_ROWS_KEY}:{})}:{}) },
       {assertRetiredBound:input=>env.RETIRED_PROOF.assertRetiredBound(input),observe:input=>env.RETIREMENT_WITNESS.observe(input)},
       {sourceNamespace:env.QUARANTINE_SOURCE_NAMESPACE,read:input=>env.QUARANTINE_WITNESS.read(input)},
       {schedulerObjectId:()=>env.RETIRED_CHECKPOINT_SCHEDULER_ID,readStart:input=>env.RETIRED_CHECKPOINT_EXPORT.readStart(input),publicKey:()=>env.RETIRED_CHECKPOINT_PUBLIC_KEY,observe:input=>env.RETIRED_CHECKPOINT_SEAL.observe(input),...(env.RETIRED_MULTI_CHECKPOINT_SEAL?{observeMulti:(input:{exportId:string})=>env.RETIRED_MULTI_CHECKPOINT_SEAL!.observe(input)}:{})},
@@ -95,6 +96,8 @@ export class ControlState extends DurableObject<Env> {
   enableVaultStop() { if(this.env.VAULT_STOP_UPGRADE_ENABLED!=='true')throw new Error('vault stop upgrade disabled');return this.#control.enableVaultStop(); }
   pauseAfterVaultAndGuardedGeneration(vault:VaultStopProof,stop:LocalStopProof,seal:GuardedGenerationSealProof) { return this.#control.pauseAfterVaultAndGuardedGeneration(vault,stop,seal); }
   pauseAfterVaultAndGeneration(vault:VaultStopProof,stop:LocalStopProof,seal:GenerationSealProof) { return this.#control.pauseAfterVaultAndGeneration(vault,stop,seal); }
+  enableDrainedClaimsSeal() { if(this.env.DRAINED_CLAIMS_SEAL_UPGRADE_ENABLED!=='true')throw new Error('drained claims seal upgrade disabled');return this.#control.enableDrainedClaimsSeal(); }
+  pauseAfterDrainedGeneration(vault:VaultStopProof,stop:LocalStopProof,seal:DrainedGenerationSealProof) { if(this.env.DRAINED_CLAIMS_SEAL_UPGRADE_ENABLED!=='true')throw new Error('drained claims seal upgrade disabled');return this.#control.pauseAfterDrainedGeneration(vault,stop,seal); }
   enableCompletedClaimsSeal() { if(this.env.COMPLETED_CLAIMS_SEAL_UPGRADE_ENABLED!=='true')throw new Error('completed claims seal upgrade disabled');return this.#control.enableCompletedClaimsSeal(); }
   enableGenerationSeal() { if(this.env.GENERATION_SEAL_UPGRADE_ENABLED!=='true')throw new Error('generation seal upgrade disabled');if(!/^[1-9][0-9]*$/.test(this.env.GENERATION)||!Number.isSafeInteger(Number(this.env.GENERATION)))throw new Error('generation unavailable');return this.#control.enableGenerationSeal(); }
   pauseAfterGenerationSeal(stop:LocalStopProof,seal:GenerationSealProof) { return this.#control.pauseAfterGenerationSeal(stop,seal); }
@@ -307,6 +310,11 @@ export class V2GenerationSealUpgrade extends WorkerEntrypoint<Env> {
 }
 export class V2CompletedClaimsSealUpgrade extends WorkerEntrypoint<Env> {
   enable(){if(this.env.COMPLETED_CLAIMS_SEAL_UPGRADE_ENABLED!=='true')throw new Error('completed claims seal upgrade disabled');return this.env.CONTROL.getByName('control').enableCompletedClaimsSeal();}
+}
+/** No configured caller; evidence is historical and grants no activation. */
+export class V2DrainedClaimsSeal extends WorkerEntrypoint<Env> {
+  enable(){if(this.env.DRAINED_CLAIMS_SEAL_UPGRADE_ENABLED!=='true')throw Error('drained claims seal upgrade disabled');return this.env.CONTROL.getByName('control').enableDrainedClaimsSeal();}
+  pause(input:{vault:VaultStopProof;stop:LocalStopProof;seal:DrainedGenerationSealProof}){if(this.env.DRAINED_CLAIMS_SEAL_UPGRADE_ENABLED!=='true')throw Error('drained claims seal upgrade disabled');if(!input||Object.keys(input).sort().join(',')!=='seal,stop,vault')throw Error('drained claims input unavailable');return this.env.CONTROL.getByName('control').pauseAfterDrainedGeneration(input.vault,input.stop,input.seal);}
 }
 /** Disabled v14 upgrade; grants neither activation nor quiescence. */
 export class V2GuardedSealUpgrade extends WorkerEntrypoint<Env> {

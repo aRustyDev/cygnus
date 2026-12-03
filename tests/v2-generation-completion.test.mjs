@@ -232,11 +232,34 @@ test('claim and drain compete for the same retained slot, in both orders',async(
  }
 });
 
-test('committed claim acknowledgement may arrive after drain and blocks terminal until completion',async()=>{
+test('drain before the final claim read suppresses a grant and leaves the claim unresolved',async()=>{
  const f=await fixture({v3:true,reserve:true}),p=await proof(f),identity=drainIdentity(f),put=f.a.put.bind(f.a);let entered,release;
  const ready=new Promise(r=>entered=r),hold=new Promise(r=>release=r);
  f.a.put=async(k,v,o)=>{const out=await put(k,v,o);if(v.includes('"kind":"claim"')){entered();await hold;}return out;};
- const pending=f.make().claim(p);try{await ready;assert.equal((await f.make().drain(identity)).pendingClaims,1);await assert.rejects(f.make().sealDrained({...identity,vaultStop:await signedVaultStop(f)}),/unavailable/);release();assert.equal((await pending).dispatchAuthorized,true);await f.make().complete(await observed(f,p));await f.make().sealDrained({...identity,vaultStop:await signedVaultStop(f)});}finally{release();await pending.catch(()=>{});}
+ const pending=f.make().claim(p);try{await ready;assert.equal((await f.make().drain(identity)).pendingClaims,1);await assert.rejects(f.make().sealDrained({...identity,vaultStop:await signedVaultStop(f)}),/unavailable/);release();await assert.rejects(pending,/unavailable/);assert.equal((await f.make().drain(identity)).pendingClaims,1);await assert.rejects(f.make().claim(p),/unavailable/);}finally{release();await pending.catch(()=>{});}
+});
+
+test('ambiguous final claim read suppresses the grant without cancelling the retained claim',async()=>{
+ const f=await fixture({v3:true,reserve:true}),p=await proof(f),list=f.a.list.bind(f.a);let calls=0;
+ f.a.list=async options=>{calls++;if(calls===2)throw Error('unavailable read');return list(options);};
+ await assert.rejects(f.make().claim(p),/unavailable read/);f.a.list=list;
+ assert.equal((await f.make().status()).claims,1);assert.equal((await f.make().drain(drainIdentity(f))).pendingClaims,1);await assert.rejects(f.make().claim(p),/unavailable/);
+});
+
+test('completion observed before the final claim read suppresses a duplicate grant',async()=>{
+ const f=await fixture({v3:true,reserve:true}),p=await proof(f),put=f.a.put.bind(f.a);let entered,release;
+ const ready=new Promise(r=>entered=r),hold=new Promise(r=>release=r);
+ f.a.put=async(k,v,o)=>{const out=await put(k,v,o);if(v.includes('"kind":"claim"')){entered();await hold;}return out;};
+ const pending=f.make().claim(p);
+ try{await ready;const completion=await f.make().complete(await observed(f,p));assert.equal(completion.publicationAuthorized,false);release();await assert.rejects(pending,/unavailable/);assert.equal((await f.make().drain(drainIdentity(f))).pendingClaims,0);await assert.rejects(f.make().claim(p),/unavailable/);}finally{release();await pending.catch(()=>{});}
+});
+
+test('non-opted-in writer still returns a claim grant after the drain marker',async()=>{
+ const f=await fixture({v3:true,reserve:false}),p=await proof(f),put=f.a.put.bind(f.a);let entered,release;
+ const ready=new Promise(r=>entered=r),hold=new Promise(r=>release=r);
+ f.a.put=async(k,v,o)=>{const out=await put(k,v,o);if(v.includes('"kind":"claim"')){entered();await hold;}return out;};
+ const pending=f.make().claim(p),drainer=new GenerationAuthority(f.a,f.v,authority,sourceRoot,key,f.sealKey,128,true);
+ try{await ready;assert.equal((await drainer.drain(drainIdentity(f))).pendingClaims,1);release();assert.equal((await pending).dispatchAuthorized,true);assert.equal((await drainer.drain(drainIdentity(f))).pendingClaims,1);}finally{release();await pending.catch(()=>{});}
 });
 
 test('lost drain and completion acknowledgements reconcile exact retained events during drain',async()=>{

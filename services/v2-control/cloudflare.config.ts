@@ -4,6 +4,7 @@ export default defineConfig({ worker: {
   workersDev: false, previewUrls: false, observability: { enabled: true, redactQueryString: true, traces: { enabled: true } },
   exports: {
     ControlState: exports.durableObject({ storage: 'sqlite' }),
+    V2DrainedClaimsSeal: exports.worker(),
     V2VaultStopUpgrade: exports.worker(), V2VaultRunningFinishUpgrade: exports.worker(), V2VaultRunningAdmissions: exports.worker(), V2GuardedSealUpgrade: exports.worker(), V2CompletedClaimsSealUpgrade: exports.worker(), V2GenerationSealUpgrade: exports.worker(), V2SchedulerAdmissions: exports.worker(), V2SchedulerRunningAdmissions: exports.worker(), V2SchedulerFinishUpgrade: exports.worker(), V2SchedulerStopUpgrade: exports.worker(), V2SchedulerTriggerStopUpgrade: exports.worker(), V2SchedulerProof: exports.worker(),
     V2IssuerAdmissions: exports.worker(), V2IssuerProof: exports.worker(),
     V2VaultAdmissions: exports.worker(), V2VaultProof: exports.worker(), V2IdentityAdmissions: exports.worker(), V2IdentityProof: exports.worker(),
@@ -13,6 +14,7 @@ export default defineConfig({ worker: {
   env: {
     SOURCE_ADMISSION_INVENTORY_ENABLED:bindings.text('false'), SOURCE_ADMISSION_CLOSURE:bindings.worker({worker:'cygnus-v2-generation-source-closure-unconfigured',exportName:'GenerationSourceClosureReader'}),
     RUNNING_FINISH_UPGRADE_ENABLED:bindings.text('false'),
+    DRAINED_CLAIMS_SEAL_UPGRADE_ENABLED:bindings.text('false'), DRAINED_BRIDGE_OBJECT_ID:bindings.text(''), DRAINED_VAULT_ID:bindings.text(''), DRAINED_STAGE_KEY_ID:bindings.text(''), DRAINED_BRIDGE_RECEIPT_KEY_ID:bindings.text(''),
     COMPLETED_CLAIMS_SEAL_UPGRADE_ENABLED:bindings.text('false'), GUARDED_SEAL_UPGRADE_ENABLED:bindings.text('false'),VAULT_RUNNING_FINISH_UPGRADE_ENABLED:bindings.text('false'),VAULT_STOP_UPGRADE_ENABLED:bindings.text('false'),VAULT_STOP_PUBLIC_KEY:bindings.text(''),VAULT_STOP_OBJECT_ID:bindings.text(''),VAULT_LOCAL_FENCE:bindings.worker({worker:'cygnus-v2-vault-unconfigured',exportName:'VaultV2LocalFence'}),
     GENERATION_SEAL_UPGRADE_ENABLED:bindings.text('false'),GENERATION_SEAL_PUBLIC_KEY:bindings.text(''),GENERATION_AUTHORITY_ID:bindings.text(''),GENERATION_SOURCE_ROOT:bindings.text(''),GENERATION:bindings.text(''),GENERATION_SEAL:bindings.worker({worker:'cygnus-v2-generation-unconfigured',exportName:'GenerationSeal'}),
     SCHEDULER_STOP_UPGRADE_ENABLED:bindings.text('false'),SCHEDULER_STOP_PUBLIC_KEY:bindings.text(''),SCHEDULER_STOP_OBJECT_ID:bindings.text(''),

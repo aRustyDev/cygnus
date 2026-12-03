@@ -1924,3 +1924,83 @@ test('v17 completed-claims seal fences the prior v16 control and a restored pred
   assert.deepEqual(await f.instance.enableCompletedClaimsSeal(),{enabled:true,quiescenceVerified:false,activationAuthorized:false});
  }finally{f.storage.db.close();}
 });
+
+async function v19ControlFixture(){
+ const x=await v14Fixture(),{f}=x,trigger=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+ f.config.schedulerStopTriggerPublicKey=Buffer.from(await crypto.subtle.exportKey('spki',trigger.publicKey)).toString('base64');
+ const v14=await v14PauseProofs(x);await f.instance.pauseAfterVaultAndGuardedGeneration(v14.vaultProof,v14.schedulerProof,v14.sealProof);
+ await f.instance.enableSchedulerTriggerStop();await f.instance.enableCompletedClaimsSeal();
+ Object.assign(f.config,{drainedClaimsEnabled:true,drainedBridgeObjectId:'e'.repeat(64),drainedVaultId:'a'.repeat(26),drainedStageKeyId:'sha256:'+'8'.repeat(64),drainedBridgeReceiptKeyId:'sha256:'+'9'.repeat(64)});
+ return {...x,trigger};
+}
+async function v19SyntheticRunning(f){
+ const s=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state),fields=['cygnus.v2-operations.control-event.v19-drained-claims-seal',f.config.controlId,f.config.targetNamespace,s.seq+1,s.head,'test-activation',{},[s.epoch,false,0,s.totalAdmissions,null,s.admissionSet,1,s.schedulerStopProtocol,s.generationSealProtocol,s.vaultStopProtocol,1,1,s.schedulerTriggerStopKey,1,s.drainedClaimsProtocol]],key=await crypto.subtle.importKey('raw',Buffer.from(historyKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+ const digest='hmac-sha256:v2:'+hex(await crypto.subtle.sign('HMAC',key,enc.encode(JSON.stringify(fields)))),body=JSON.stringify([...fields,digest]);f.archive.objects.set(`v2-control/control-one/${String(s.seq+1).padStart(16,'0')}.json`,body);f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',JSON.stringify({...s,seq:s.seq+1,maintenance:false,head:digest,lastBody:body}));
+}
+function v19SignatureFields(p){return ['cygnus.generation.seal-proof.v5-drained-claims',p.authorityId,p.sourceRoot,p.generation,p.bridgeObjectId,p.vaultObjectId,p.vaultId,p.controlId,p.targetNamespace,p.controlEpoch,p.stageKeyId,p.bridgeReceiptKeyId,p.vaultStopKeyId,p.drainSequence,p.drainHead,p.sealSequence,p.sealHead,p.vaultStopSignature,p.recordedClaimsCompleted,p.quiescenceVerified,p.activationAuthorized];}
+async function v19Proofs(x){
+ const {f,trigger,vault,seal}=x,s=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state),sign=async(pair,fields)=>'ecdsa-p256-sha256:'+hex(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},pair.privateKey,enc.encode(JSON.stringify(fields))));
+ const v={controlId:f.config.controlId,targetNamespace:f.config.targetNamespace,vaultObjectId:f.config.vaultStopObjectId,epoch:s.epoch};v.signature=await sign(vault,['cygnus.v2-vault.local-stop.v1',v.controlId,v.targetNamespace,v.vaultObjectId,v.epoch]);
+ const t={controlId:v.controlId,targetNamespace:v.targetNamespace,schedulerObjectId:f.config.schedulerStopObjectId,epoch:s.epoch};t.signature=await sign(trigger,['cygnus.v2-scheduler.local-stop.v2-triggers',t.controlId,t.targetNamespace,t.schedulerObjectId,t.epoch]);
+ const pin=s.drainedClaimsProtocol,p={authorityId:f.config.generationAuthorityId,sourceRoot:f.config.generationSourceRoot,generation:f.config.generation,bridgeObjectId:pin.bridgeObjectId,vaultObjectId:pin.vaultObjectId,vaultId:pin.vaultId,controlId:v.controlId,targetNamespace:v.targetNamespace,controlEpoch:v.epoch,stageKeyId:pin.stageKeyId,bridgeReceiptKeyId:pin.bridgeReceiptKeyId,vaultStopKeyId:pin.vaultStopKeyId,drainSequence:3,drainHead:'hmac-sha256:v2:'+'a'.repeat(64),sealSequence:5,sealHead:'hmac-sha256:v2:'+'b'.repeat(64),vaultStopSignature:v.signature,recordedClaimsCompleted:true,quiescenceVerified:false,activationAuthorized:false};
+ p.signature=await sign(seal,v19SignatureFields(p));return {v,t,p};
+}
+
+test('v19 upgrade is gated, persists exact pins, and rejects the prior reader and a restored predecessor',async()=>{
+ const x=await v19ControlFixture(),{f}=x;try{
+  const before=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state;f.config.drainedClaimsEnabled=false;await assert.rejects(f.instance.enableDrainedClaimsSeal(),/unavailable/);f.config.drainedClaimsEnabled=true;
+  assert.deepEqual(await f.instance.enableDrainedClaimsSeal(),{enabled:true,quiescenceVerified:false,activationAuthorized:false});
+  const after=f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state,state=JSON.parse(after);assert.equal(JSON.parse(state.lastBody)[0],'cygnus.v2-operations.control-event.v19-drained-claims-seal');
+  assert.equal(state.drainedClaimsProtocol.bridgeObjectId,f.config.drainedBridgeObjectId);assert.equal(state.drainedClaimsProtocol.vaultId,f.config.drainedVaultId);assert.equal(state.drainedClaimsProtocol.stageKeyId,f.config.drainedStageKeyId);assert.equal(state.drainedClaimsProtocol.bridgeReceiptKeyId,f.config.drainedBridgeReceiptKeyId);
+  const source=await readFile(new URL('./fixtures/v2-operations-control-before-drained-claims.ts',import.meta.url),'utf8'),js=ts.transpileModule(source,options).outputText,{V2OperationsControl:Old}=await import('data:text/javascript;base64,'+Buffer.from(js).toString('base64')),old=new Old(f.storage,f.archive,f.history,f.config);
+  await assert.rejects(old.status(),/current event differs/);f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',before);await assert.rejects(old.status(),/rollback|missing event/);await assert.rejects(f.instance.status(),/rollback|missing event/);f.storage.sql.exec('UPDATE v2_control SET state=? WHERE id=1',after);
+  f.config.drainedStageKeyId='sha256:'+'7'.repeat(64);await assert.rejects(f.instance.status(),/invalid state/);f.config.drainedStageKeyId=state.drainedClaimsProtocol.stageKeyId;
+  assert.deepEqual(await f.instance.enableDrainedClaimsSeal(),{enabled:true,quiescenceVerified:false,activationAuthorized:false});
+ }finally{f.storage.db.close();}
+});
+
+test('v19 pause requires all pinned v5 fields, exact Vault stop and trigger signature and never accepts v4',async()=>{
+ const x=await v19ControlFixture(),{f}=x;try{
+  const beforeUpgrade=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state);
+  await f.instance.enableDrainedClaimsSeal();await v19SyntheticRunning(f);const {v,t,p}=await v19Proofs(x);
+  const v4={authorityId:p.authorityId,sourceRoot:p.sourceRoot,controlId:p.controlId,targetNamespace:p.targetNamespace,controlEpoch:p.controlEpoch,generation:p.generation,sealSequence:p.sealSequence,sealHead:p.sealHead,vaultObjectId:p.vaultObjectId,vaultStopKeyId:p.vaultStopKeyId};
+  const v4Fields=['cygnus.generation.seal-proof.v4-completed-claims',v4.authorityId,v4.sourceRoot,v4.controlId,v4.targetNamespace,v4.controlEpoch,v4.generation,v4.sealSequence,v4.sealHead,v4.vaultObjectId,v4.vaultStopKeyId];v4.signature='ecdsa-p256-sha256:'+hex(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},x.seal.privateKey,enc.encode(JSON.stringify(v4Fields))));
+  // The exact same current-epoch proofs succeed against a separate synthetic
+  // v17 control, establishing that v19, not malformed evidence, denies them.
+  const oldSource=await readFile(new URL('./fixtures/v2-operations-control-before-drained-claims.ts',import.meta.url),'utf8'),oldCode=ts.transpileModule(oldSource,options).outputText,{V2OperationsControl:Old}=await import('data:text/javascript;base64,'+Buffer.from(oldCode).toString('base64')),oldStorage=fixtureStorage(),oldArchive=fixtureArchive([...f.archive.objects]);
+  try{
+   const summary=JSON.parse(beforeUpgrade.lastBody)[7];summary[1]=false;const oldEvent=['cygnus.v2-operations.control-event.v17-completed-claims-seal',f.config.controlId,f.config.targetNamespace,beforeUpgrade.seq+1,beforeUpgrade.head,'test-activation',{},summary],key=await crypto.subtle.importKey('raw',Buffer.from(historyKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']),head='hmac-sha256:v2:'+hex(await crypto.subtle.sign('HMAC',key,enc.encode(JSON.stringify(oldEvent))));oldEvent.push(head);
+   for(const name of [...oldArchive.objects.keys()])if(name.startsWith('v2-control/control-one/')&&Number(name.split('/').at(-1).slice(0,-5))>beforeUpgrade.seq)oldArchive.objects.delete(name);
+   oldArchive.objects.set(`v2-control/control-one/${String(beforeUpgrade.seq+1).padStart(16,'0')}.json`,JSON.stringify(oldEvent));const old=new Old(oldStorage,oldArchive,f.history,f.config);oldStorage.sql.exec('INSERT INTO v2_control (id,state) VALUES (1,?)',JSON.stringify({...beforeUpgrade,seq:beforeUpgrade.seq+1,maintenance:false,head,lastBody:JSON.stringify(oldEvent)}));
+   const accepted=await old.pauseAfterVaultAndGuardedGeneration(v,t,v4);assert.equal(accepted.maintenance,true);
+  }finally{oldStorage.db.close();}
+  await assert.rejects(f.instance.pauseAfterVaultAndGuardedGeneration(v,t,v4),/unavailable/);
+  for(const change of [{authorityId:'other'},{sourceRoot:'sha256:'+'f'.repeat(64)},{generation:p.generation+1},{bridgeObjectId:'f'.repeat(64)},{vaultObjectId:'f'.repeat(64)},{vaultId:'b'.repeat(26)},{controlEpoch:p.controlEpoch+1},{stageKeyId:'sha256:'+'7'.repeat(64)},{bridgeReceiptKeyId:'sha256:'+'7'.repeat(64)},{vaultStopKeyId:'sha256:'+'7'.repeat(64)},{drainSequence:5},{drainHead:p.sealHead},{vaultStopSignature:'ecdsa-p256-sha256:'+'0'.repeat(128)},{recordedClaimsCompleted:false},{quiescenceVerified:true},{activationAuthorized:true},{signature:'ecdsa-p256-sha256:'+'0'.repeat(128)}])await assert.rejects(f.instance.pauseAfterDrainedGeneration(v,t,{...p,...change}),/unavailable/);
+  // Re-sign altered evidence with the authority key to exercise pins and shape,
+  // rather than merely exercising signature failure.
+  for(const change of [{bridgeObjectId:'f'.repeat(64)},{vaultObjectId:'f'.repeat(64)},{vaultId:'b'.repeat(26)},{stageKeyId:'sha256:'+'7'.repeat(64)},{bridgeReceiptKeyId:'sha256:'+'7'.repeat(64)},{vaultStopKeyId:'sha256:'+'7'.repeat(64)},{drainSequence:p.sealSequence},{recordedClaimsCompleted:false},{quiescenceVerified:true},{activationAuthorized:true}]){
+   const altered={...p,...change};altered.signature='ecdsa-p256-sha256:'+hex(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},x.seal.privateKey,enc.encode(JSON.stringify(v19SignatureFields(altered)))));await assert.rejects(f.instance.pauseAfterDrainedGeneration(v,t,altered),/unavailable/);
+  }
+  const otherStop={...t,schedulerObjectId:'f'.repeat(64)};otherStop.signature='ecdsa-p256-sha256:'+hex(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},x.trigger.privateKey,enc.encode(JSON.stringify(['cygnus.v2-scheduler.local-stop.v2-triggers',otherStop.controlId,otherStop.targetNamespace,otherStop.schedulerObjectId,otherStop.epoch]))));await assert.rejects(f.instance.pauseAfterDrainedGeneration(v,otherStop,p),/unavailable/);
+  const otherVault={...v,vaultObjectId:'f'.repeat(64)};otherVault.signature='ecdsa-p256-sha256:'+hex(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},x.vault.privateKey,enc.encode(JSON.stringify(['cygnus.v2-vault.local-stop.v1',otherVault.controlId,otherVault.targetNamespace,otherVault.vaultObjectId,otherVault.epoch]))));const otherVaultSeal={...p,vaultObjectId:otherVault.vaultObjectId,vaultStopSignature:otherVault.signature};otherVaultSeal.signature='ecdsa-p256-sha256:'+hex(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},x.seal.privateKey,enc.encode(JSON.stringify(v19SignatureFields(otherVaultSeal)))));await assert.rejects(f.instance.pauseAfterDrainedGeneration(otherVault,t,otherVaultSeal),/unavailable/);
+  await assert.rejects(f.instance.pauseAfterDrainedGeneration({...v,signature:'ecdsa-p256-sha256:'+'0'.repeat(128)},t,p),/unavailable/);await assert.rejects(f.instance.pauseAfterDrainedGeneration(v,{...t,signature:'ecdsa-p256-sha256:'+'0'.repeat(128)},p),/unavailable/);await assert.rejects(f.instance.pauseAfterDrainedGeneration(v,{...t,extra:true},p),/unavailable/);
+  f.config.drainedClaimsEnabled=false;await assert.rejects(f.instance.pauseAfterDrainedGeneration(v,t,p),/unavailable/);f.config.drainedClaimsEnabled=true;
+  const result=await f.instance.pauseAfterDrainedGeneration(v,t,p);assert.equal(result.maintenance,true);assert.equal(result.activationAuthorized,false);assert.equal(result.quiescenceVerified,false);
+  const state=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state),event=JSON.parse(state.lastBody);assert.equal(event[0],'cygnus.v2-operations.control-event.v19-drained-claims-seal');assert.deepEqual(event[6].drainedSealProof,p);assert.equal(event[6].vaultStopProof.signature,p.vaultStopSignature);
+  assert.deepEqual(await f.instance.pauseAfterDrainedGeneration(v,t,p),result);await assert.rejects(f.instance.pauseAfterDrainedGeneration(v,t,{...p,sealHead:'hmac-sha256:v2:'+'f'.repeat(64)}),/unavailable/);const key=`v2-control/control-one/${String(state.seq).padStart(16,'0')}.json`,body=f.archive.objects.get(key);f.archive.objects.delete(key);await assert.rejects(f.instance.pauseAfterDrainedGeneration(v,t,p),/rollback|missing event/);f.archive.objects.set(key,body);
+  await assert.rejects(f.instance.acquireRestore({id:'restore',expectedRevision:12,expectedDigest:'hmac-sha256:v2:'+'e'.repeat(64)}),/unavailable/);
+ }finally{f.storage.db.close();}
+});
+
+test('v19 pause reconciles only the retained terminal and exact Vault signature after a lost acknowledgement',async()=>{
+ const x=await v19ControlFixture(),{f}=x;try{
+  await f.instance.enableDrainedClaimsSeal();await v19SyntheticRunning(f);const {v,t,p}=await v19Proofs(x),put=f.archive.put,get=f.archive.get;let unreadable=false;
+  f.archive.put=async(k,b,o)=>{const result=await put(k,b,o);if(JSON.parse(b)[5]==='pause'){unreadable=true;throw Error('lost acknowledgement');}return result;};f.archive.get=async k=>{if(unreadable)throw Error('journal read unavailable');return get(k);};
+  await assert.rejects(f.instance.pauseAfterDrainedGeneration(v,t,p),/journal read unavailable/);unreadable=false;f.archive.put=put;
+  const alternateVault={...v,signature:'ecdsa-p256-sha256:'+hex(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},x.vault.privateKey,enc.encode(JSON.stringify(['cygnus.v2-vault.local-stop.v1',v.controlId,v.targetNamespace,v.vaultObjectId,v.epoch]))))};
+  assert.notEqual(alternateVault.signature,v.signature);await assert.rejects(f.instance.pauseAfterDrainedGeneration(alternateVault,t,p),/unavailable/);
+  const fields=['cygnus.generation.seal-proof.v5-drained-claims',p.authorityId,p.sourceRoot,p.generation,p.bridgeObjectId,p.vaultObjectId,p.vaultId,p.controlId,p.targetNamespace,p.controlEpoch,p.stageKeyId,p.bridgeReceiptKeyId,p.vaultStopKeyId,p.drainSequence,p.drainHead,p.sealSequence,p.sealHead,p.vaultStopSignature,p.recordedClaimsCompleted,p.quiescenceVerified,p.activationAuthorized],again={...p,signature:'ecdsa-p256-sha256:'+hex(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},x.seal.privateKey,enc.encode(JSON.stringify(fields))))};
+  const result=await f.instance.pauseAfterDrainedGeneration(v,t,again);assert.equal(result.maintenance,true);assert.equal(result.activationAuthorized,false);
+  const state=JSON.parse(f.storage.sql.exec('SELECT state FROM v2_control WHERE id=1').toArray()[0].state);assert.equal(JSON.parse(state.lastBody)[6].drainedSealProof.signature,p.signature);
+ }finally{f.storage.db.close();}
+});
