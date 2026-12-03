@@ -22,7 +22,7 @@ export class Fixture extends DurableObject{
   const source=JSON.parse(env.OBSERVATION),retired={sourceNamespace:source.sourceNamespace,controlNamespace:source.controlNamespace,async actualTargetIdentity(){return ns},async read(input,target){if(target!==ns||JSON.stringify(input.lease)!==JSON.stringify(expected))throw Error('lease');return JSON.parse(env.OBSERVATION)},async assertBound(input,observation,target){if(target!==ns||JSON.stringify(input.lease)!==JSON.stringify(expected)||JSON.stringify(observation)!==env.OBSERVATION)throw Error('binding');return {matched:true,targetNamespace:target,sourceNamespace:source.sourceNamespace,controlNamespace:source.controlNamespace,retirementId:source.retirementId,captureCommitment:source.captureCommitment,currentSourceVerified:false,quiescenceVerified:false,importAuthorized:false,restoreAuthorized:false,activationAuthorized:false}}};
   this.ledger=new V2Ledger(ctx.storage,gate,history,archive,ns,env.STATE_KEY,env.PRIVATE_KEY,undefined,retired);
  }
- async run(action,input){if(action==='inject'){this.inject=true;return this.ledger.commitRetired(input)}if(action==='prepare')return this.ledger.prepareRetired(input);if(action==='stage')return this.ledger.commitRetired(input);if(action==='verify')return this.ledger.verifyRetiredStage(input);if(action==='bootstrap')return this.ledger.bootstrapEmpty(admission);if(action==='rollback'){this.ctx.storage.sql.exec('DELETE FROM ledger_publications;DELETE FROM ledger_attempts;DELETE FROM ledger_migration_intent');return true}if(action==='inspect'){const sql=this.ctx.storage.sql;return {marker:sql.exec('SELECT phase FROM ledger_migration_intent').toArray()[0]?.phase??null,head:sql.exec('SELECT COUNT(*) n FROM ledger_head').one().n,pubs:sql.exec('SELECT COUNT(*) n FROM ledger_publications').one().n,attempts:sql.exec('SELECT COUNT(*) n FROM ledger_attempts').one().n,retained:!!await this.env.ARCHIVE.head('v2-ledger-retired-staging/'+this.ns+'/stage.json')}}throw Error('unknown')}
+ async run(action,input){if(action==='inject'){this.inject=true;return this.ledger.commitRetired(input)}if(action==='prepare')return this.ledger.prepareRetired(input);if(action==='stage')return this.ledger.commitRetired(input);if(action==='verify')return this.ledger.verifyRetiredStage(input);if(action==='recoverInspect')return this.ledger.inspectRetiredStage(input);if(action==='bootstrap')return this.ledger.bootstrapEmpty(admission);if(action==='rollback'){this.ctx.storage.sql.exec('DELETE FROM ledger_publications;DELETE FROM ledger_attempts;DELETE FROM ledger_migration_intent');return true}if(action==='inspect'){const sql=this.ctx.storage.sql;return {marker:sql.exec('SELECT phase FROM ledger_migration_intent').toArray()[0]?.phase??null,head:sql.exec('SELECT COUNT(*) n FROM ledger_head').one().n,pubs:sql.exec('SELECT COUNT(*) n FROM ledger_publications').one().n,attempts:sql.exec('SELECT COUNT(*) n FROM ledger_attempts').one().n,retained:!!await this.env.ARCHIVE.head('v2-ledger-retired-staging/'+this.ns+'/stage.json')}}throw Error('unknown')}
 }
 export default {async fetch(req,env){const x=await req.json();try{return Response.json({ok:true,result:(await env.FIXTURE.getByName('test').run(x.action,x.input))??null})}catch(e){return Response.json({ok:false,error:String(e)})}}};`;
 
@@ -32,15 +32,16 @@ test('Workerd preserves retired native Ledger rows across lost acknowledgements 
   const w=await mf.getWorker('fixture'),input={lease,retirementId};
   const call=async(action,value=input)=>(await w.fetch('http://local/',{method:'POST',body:JSON.stringify({action,input:value})})).json();
   assert.equal((await call('prepare',{...input,lease:{...lease,capability:'cap:v1:'+'f'.repeat(64)}})).ok,false);
-  assert.equal((await call('prepare')).result.prepared,true);
+  assert.equal((await call('recoverInspect')).result.phase,'empty');
+  assert.equal((await call('prepare')).result.prepared,true);assert.equal((await call('recoverInspect')).result.phase,'pending');
   const lost=await call('inject');assert.equal(lost.ok,false);assert.match(lost.error,/outcome unknown/);
-  assert.deepEqual((await call('inspect')).result,{marker:'retired_pending',head:0,pubs:1,attempts:1,retained:true});assert.equal((await call('verify')).ok,false);
+  assert.deepEqual((await call('inspect')).result,{marker:'retired_pending',head:0,pubs:1,attempts:1,retained:true});assert.equal((await call('verify')).ok,false);assert.equal((await call('recoverInspect')).result.phase,'pending_with_stage');
   await mf.unsafeEvictDurableObject('fixture','Fixture',{name:'test'});
   const resumed=await call('stage');assert.equal(resumed.ok,true);assert.equal(resumed.result.staged,true);assert.equal(resumed.result.activationAuthorized,false);
-  assert.deepEqual((await call('inspect')).result,{marker:'retired_staged',head:0,pubs:1,attempts:1,retained:true});assert.equal((await call('verify')).result.matched,true);
+  assert.deepEqual((await call('inspect')).result,{marker:'retired_staged',head:0,pubs:1,attempts:1,retained:true});assert.equal((await call('verify')).result.matched,true);assert.equal((await call('recoverInspect')).result.phase,'staged');
   assert.equal((await call('bootstrap')).ok,false);
   assert.equal((await call('rollback')).ok,true);
-  assert.equal((await call('prepare')).ok,false);assert.equal((await call('bootstrap')).ok,false);
+  assert.equal((await call('prepare')).ok,false);assert.equal((await call('bootstrap')).ok,false);assert.equal((await call('recoverInspect')).result.phase,'local_missing');
   assert.deepEqual((await call('inspect')).result,{marker:null,head:0,pubs:0,attempts:0,retained:true});
  }finally{await mf.dispose()}
 });

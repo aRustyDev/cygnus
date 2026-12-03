@@ -14,8 +14,8 @@ test('genesis workers are private, unconfigured, and independently named', () =>
     assert.equal(worker.workersDev, false);
     assert.equal(worker.previewUrls, false);
     assert.equal(worker.triggers, undefined);
-    for (const binding of Object.values(worker.env)) {
-      if (binding.type === 'text') assert.equal(binding.value, '');
+    for (const [name, binding] of Object.entries(worker.env)) {
+      if (binding.type === 'text') assert.equal(binding.value, name === 'RETIRED_STAGE_ENABLED' ? 'false' : '');
       if (binding.type === 'worker' || binding.type === 'durableObject') assert.match(binding.worker, /-unconfigured$/);
       if (binding.type === 'r2') assert.match(binding.name, /-unconfigured$/);
     }

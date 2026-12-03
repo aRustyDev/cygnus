@@ -28,6 +28,38 @@ function fixture(){
 }
 const input={lease,retirementId};
 const vaultAdmission={id:'vault',kind:'vault-v2-mutation',epoch:1,capability:'cap:v1:'+'e'.repeat(64)};
+test('read-only inspection distinguishes interrupted and restored states without authorizing retry',async()=>{
+ const f=fixture(),put=f.archive.put;
+ try{
+  const empty=await f.ledger.inspectRetiredStage(input);assert.equal(empty.phase,'empty');assert.equal(empty.safeToRetry,false);assert.equal(f.s.db.prepare("SELECT COUNT(*) n FROM sqlite_schema WHERE type='table'").get().n,0);
+  await f.ledger.prepareRetired(input);assert.equal((await f.ledger.inspectRetiredStage(input)).phase,'pending');
+  f.archive.put=async(...args)=>{await put(...args);throw Error('lost acknowledgement')};await assert.rejects(f.ledger.commitRetired(input),/outcome unknown/);
+  assert.equal((await f.ledger.inspectRetiredStage(input)).phase,'pending_with_stage');f.archive.put=put;
+  await f.ledger.commitRetired(input);const matched=await f.ledger.inspectRetiredStage(input);assert.equal(matched.phase,'staged');assert.equal(matched.safeToRetry,false);assert.equal(matched.restoreAuthorized,false);assert.equal(matched.activationAuthorized,false);
+  f.s.db.exec('DELETE FROM ledger_publications; DELETE FROM ledger_attempts; DELETE FROM ledger_migration_intent');
+  assert.equal((await f.ledger.inspectRetiredStage(input)).phase,'local_missing');
+  await assert.rejects(f.ledger.bootstrapEmpty(vaultAdmission),/retired staging exists/);
+ }finally{f.s.db.close()}
+});
+test('inspection detects intent-only state and rejects changed evidence or journal',async()=>{
+ const f=fixture(),put=f.archive.put;
+ try{
+  f.archive.put=async(...args)=>{await put(...args);throw Error('lost acknowledgement')};await assert.rejects(f.ledger.prepareRetired(input),/intent write outcome unknown/);f.archive.put=put;
+  assert.equal((await f.ledger.inspectRetiredStage(input)).phase,'intent_only');
+  f.archive.objects.set(`v2-ledger-retired-staging/${namespace}/intent.json`,'tampered');await assert.rejects(f.ledger.inspectRetiredStage(input),/differs/);
+  f.deny();await assert.rejects(f.ledger.inspectRetiredStage(input));
+ }finally{f.s.db.close()}
+});
+test('inspection remains read-only and rejects a journal change during the bound check',async()=>{
+ const f=fixture();try{
+  await f.ledger.prepareRetired(input);await f.ledger.commitRetired(input);
+  const changes=f.s.db.prepare('SELECT total_changes() n').get().n,before=[...f.archive.objects.entries()];
+  assert.equal((await f.ledger.inspectRetiredStage(input)).phase,'staged');
+  assert.equal(f.s.db.prepare('SELECT total_changes() n').get().n,changes);assert.deepEqual([...f.archive.objects.entries()],before);
+  const proof=f.retired.assertBound;f.retired.assertBound=async(...args)=>{const result=await proof(...args);f.archive.objects.delete(`v2-ledger-retired-staging/${namespace}/stage.json`);return result};
+  await assert.rejects(f.ledger.inspectRetiredStage(input));
+ }finally{f.s.db.close()}
+});
 test('retired ledger stages native rows but cannot create a live head or bootstrap',async()=>{
  const f=fixture();
  try{

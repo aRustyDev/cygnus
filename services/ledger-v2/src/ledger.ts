@@ -261,6 +261,47 @@ export class V2Ledger {
   async commitRetired(input:RetiredLedgerInput) { return {staged:true as const,...await this.#retiredStage(input,'commit')}; }
   /** Verify an already committed retired stage; never create or resume one. */
   async verifyRetiredStage(input:RetiredLedgerInput) { return {matched:true as const,...await this.#retiredStage(input,'verify')}; }
+  /** Diagnose a retired stage without writing, retrying, or authorizing a restore. */
+  async inspectRetiredStage(input:RetiredLedgerInput):Promise<{phase:'empty'|'intent_only'|'local_missing'|'pending'|'pending_with_stage'|'staged';sourceAuthenticated:false;currentSourceVerified:false;quiescenceVerified:false;identityImported:false;safeToRetry:false;restoreAuthorized:false;activationAuthorized:false}> {
+    input=structuredClone(input);
+    if(this.#busy)fail('operation in flight');this.#busy=true;
+    try {
+      const dep=this.retiredMigration,lease=input?.lease;
+      if(!dep || !/^sha256:[0-9a-f]{64}$/.test(dep.sourceNamespace) || !/^sha256:[0-9a-f]{64}$/.test(dep.controlNamespace) || new Set([dep.sourceNamespace,dep.controlNamespace,this.namespace]).size!==3 || !lease || typeof input.retirementId!=='string' || !/^[0-9a-f-]{36}$/i.test(input.retirementId) || !name(lease.id) || !Number.isSafeInteger(lease.epoch) || lease.epoch<1 || !/^cap:v1:[0-9a-f]{64}$/.test(lease.capability) || !tag.test(lease.contextDigest) || !tag.test(lease.evidenceDigest) || await dep.actualTargetIdentity()!==this.namespace)fail('retired inspection unavailable');
+      const observation=structuredClone(await dep.read(input,this.namespace));
+      if(!observation || observation.retirementId!==input.retirementId || observation.sourceNamespace!==dep.sourceNamespace || observation.controlNamespace!==dep.controlNamespace || !tag.test(observation.captureCommitment) || observation.sourceAuthenticated!==false || observation.currentSourceVerified!==false || observation.quiescenceVerified!==false || observation.importAuthorized!==false || observation.restoreAuthorized!==false || observation.activationAuthorized!==false)fail('retired observation differs');
+      const projection=planRetiredLedgerProjection(observation);
+      if(projection.sourceAuthenticated!==false || projection.importAuthorized!==false || projection.activationAuthorized!==false || projection.projection.quarantines.length || projection.projection.attempts.some(row=>row.settled!==1))fail('retired projection unavailable');
+      const bundleDigest=await this.#retiredMac(['cygnus.v2-ledger-retired-bundle.v1',this.namespace,observation]);
+      const verifier=await this.#retiredMac(['cygnus.v2-ledger-retired-lease.v1',this.namespace,lease.id,lease.epoch,lease.capability,lease.contextDigest,lease.evidenceDigest,bundleDigest]);
+      const fields=['cygnus.v2-ledger-retired-intent.v1',this.namespace,bundleDigest,verifier],expectedIntent=JSON.stringify([...fields,await this.#retiredMac(fields)]);
+      const read=async(key:string)=>{const object=await this.archive.get(key);if(!object)return null;if(!Number.isSafeInteger(object.size)||object.size<1||object.size>4096)fail('retired archive differs');const body=await object.text();if(enc.encode(body).byteLength!==object.size)fail('retired archive differs');return body;};
+      const inspect=async()=>{
+        const intent=await read(this.#retiredIntentKey()),stage=await read(this.#retiredArchiveKey());
+        if((intent!==null && intent!==expectedIntent) || (stage!==null && intent===null))fail('retired inspection differs');
+        let stageDigest:string|null=null;
+        if(stage!==null){let value:unknown;try{value=JSON.parse(stage);}catch{return fail('retired archive differs');}
+          if(!Array.isArray(value)||value.length!==6||JSON.stringify(value)!==stage||value[0]!=='cygnus.v2-ledger-retired-stage.v1'||value[1]!==this.namespace||value[2]!==bundleDigest||value[3]!==verifier||typeof value[4]!=='string'||!tag.test(value[4])||value[5]!==await this.#retiredMac(value.slice(0,5)))fail('retired archive differs');stageDigest=value[4];}
+        await assertGenesisPrefix(this.archive,`v2-ledger-snapshots/${this.namespace}/`,null,true);
+        if(await this.storage.getAlarm()!==null || (await this.storage.list({limit:1})).size!==0)fail('retired inspection unavailable');
+        const sql=this.storage.sql,objects=sql.exec<{type:string;name:string;sql:string}>("SELECT type,name,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' AND NOT (type='table' AND name='_cf_KV') ORDER BY type,name").toArray();
+        if(!objects.length)return {phase:intent===null?'empty':stage===null?'intent_only':'local_missing',intent,stage,marker:null,digest:null,objects:JSON.stringify(objects)} as const;
+        const expected=[...this.#schema()].sort((a,b)=>a[0].localeCompare(b[0])||a[1].localeCompare(b[1]));
+        if(objects.length!==expected.length || objects.some((row,index)=>row.type!==expected[index][0]||row.name!==expected[index][1]||row.sql!==expected[index][2]))fail('retired inspection unavailable');
+        const identities=sql.exec<{namespace:string}>('SELECT namespace FROM ledger_identity WHERE id=1').toArray();
+        if(identities.length!==1 || identities[0].namespace!==this.namespace || this.#head() || ['ledger_genesis_intent','ledger_dirty_admission','ledger_completed_receipts'].some(table=>sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).toArray().length))fail('retired inspection unavailable');
+        const markers=sql.exec<{lease_id:string;lease_epoch:number;verifier:string;bundle_digest:string;phase:string;state_digest:string|null;authority_digest:string|null}>('SELECT lease_id,lease_epoch,verifier,bundle_digest,phase,state_digest,authority_digest FROM ledger_migration_intent WHERE id=1').toArray();
+        if(markers.length>1)fail('retired inspection unavailable');const marker=markers[0]??null;
+        if(!marker){const empty=(JSON.parse(this.#snapshot()) as [string,Array<[string,unknown[]]>])[1].every(([,rows])=>rows.length===0);if(!empty)fail('retired inspection unavailable');return {phase:intent===null?'empty':stage===null?'intent_only':'local_missing',intent,stage,marker,digest:null,objects:JSON.stringify(objects)} as const;}
+        if(intent!==expectedIntent || marker.lease_id!==lease.id || marker.lease_epoch!==lease.epoch || marker.verifier!==verifier || marker.bundle_digest!==bundleDigest || !['retired_pending','retired_staged'].includes(marker.phase) || marker.authority_digest!==null || !this.#retiredRowsMatch(projection.projection))fail('retired inspection differs');
+        const digest=await this.#digest();if((marker.state_digest!==null && marker.state_digest!==digest)||(stageDigest!==null && stageDigest!==digest)||(stage!==null && marker.state_digest===null)||(marker.phase==='retired_staged' && (stage===null||marker.state_digest===null)))fail('retired inspection differs');
+        return {phase:marker.phase==='retired_staged'?'staged':stage===null?'pending':'pending_with_stage',intent,stage,marker,digest,objects:JSON.stringify(objects)} as const;
+      };
+      const before=await inspect(),proof=await dep.assertBound(input,observation,this.namespace),after=await inspect();
+      if(!proof || proof.matched!==true || proof.targetNamespace!==this.namespace || proof.sourceNamespace!==dep.sourceNamespace || proof.controlNamespace!==dep.controlNamespace || proof.retirementId!==input.retirementId || proof.captureCommitment!==observation.captureCommitment || proof.currentSourceVerified!==false || proof.quiescenceVerified!==false || proof.importAuthorized!==false || proof.restoreAuthorized!==false || proof.activationAuthorized!==false || await dep.actualTargetIdentity()!==this.namespace || JSON.stringify(after)!==JSON.stringify(before))fail('retired inspection changed');
+      return {phase:before.phase,sourceAuthenticated:false,currentSourceVerified:false,quiescenceVerified:false,identityImported:false,safeToRetry:false,restoreAuthorized:false,activationAuthorized:false};
+    } finally {this.#busy=false;}
+  }
   async #stable(admission: Admission): Promise<Head> {
     await this.#assert(admission);
     const h = this.#head(); if (!h || h.dirty || this.storage.sql.exec('SELECT id FROM ledger_dirty_admission LIMIT 1').toArray().length || this.storage.sql.exec('SELECT id FROM ledger_genesis_intent LIMIT 1').toArray().length) fail('history requires reconciliation');

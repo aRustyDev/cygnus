@@ -11,7 +11,7 @@ globalThis.LedgerGuardRpc={ledgerRpcPayload,LEDGER_RPC_MAX_BYTES};
 let source=await readFile(new URL('../services/ledger-v2/src/index.ts',import.meta.url),'utf8');
 for(const [from,to] of [
  ["import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';",'const DurableObject=globalThis.LedgerGuardBase,WorkerEntrypoint=globalThis.LedgerGuardBase;'],
- ["import { V2Ledger, type Admission } from './ledger';",'const V2Ledger=globalThis.LedgerGuardStub;'],
+ ["import { V2Ledger, type Admission, type RetiredLedgerInput, type RetiredLedgerObservation } from './ledger';",'const V2Ledger=globalThis.LedgerGuardStub;'],
  ["import { V2LedgerAuthority } from './history-authority';",'const V2LedgerAuthority=class {};'],
  ["import { targetIdentity, type BoundMigrationProof, type MigrationInput } from '../../shared/v2-migration-target';",'const targetIdentity=()=>"test";'],
  ["import { ledgerRpcPayload, LEDGER_RPC_MAX_BYTES } from '../../shared/v2-migration-rpc';",'const {ledgerRpcPayload,LEDGER_RPC_MAX_BYTES}=globalThis.LedgerGuardRpc;']
