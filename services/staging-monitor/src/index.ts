@@ -1,17 +1,19 @@
 import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
 
 type OperationsMetrics = { registryCountLowerBound: number; registryCountCapped: boolean; tokenWritersLowerBound: number; tokenWritersCapped: boolean; admissionsCountLowerBound: number; admissionsCountCapped: boolean; admissionsOutstandingLowerBound: number; admissionsOutstandingCapped: boolean; databaseBytes: number };
-type AuditMetrics = { eventCountLowerBound: number; eventCountCapped: boolean; pendingCountLowerBound: number; pendingCountCapped: boolean; oldestPendingAt: string | null; databaseBytes: number };
+type AuditMetrics = { eventCountLowerBound: number; eventCountCapped: boolean; compactedCountLowerBound?: number; compactedCountCapped?: boolean; pendingCountLowerBound: number; pendingCountCapped: boolean; oldestPendingAt: string | null; oldestExportedAt?: string | null; databaseBytes: number };
+type SchedulerCapacity = { jobsLowerBound: number; scanCapped: boolean; estimatedSnapshotBytes: number; maxJobs: number; maxSnapshotBytes: number };
 interface Env {
   WATCHDOG: DurableObjectNamespace<Watchdog>;
   OPERATIONS_METRICS: { retentionMetrics(): Promise<OperationsMetrics> };
   AUDIT_METRICS: { retentionMetrics(): Promise<AuditMetrics> };
+  SCHEDULER_METRICS: { historyCapacity(): Promise<SchedulerCapacity> };
   EXPECTED_RELEASE_ID: string; EXPECTED_SECRET_PATH: string;
   HEARTBEAT_MAX_AGE_SECONDS: string; BOOTSTRAP_GRACE_SECONDS: string;
   ACCESS_TOKEN_EXPIRES_AT: string; ACCESS_TOKEN_WARN_SECONDS: string;
   REGISTRY_WARN_COUNT: string; OPERATIONS_WARN_BYTES: string;
   UNSETTLED_WARN_SECONDS: string; UNSETTLED_MAX_GAP_SECONDS: string;
-  AUDIT_WARN_BYTES: string; AUDIT_PENDING_WARN_SECONDS: string;
+  AUDIT_WARN_BYTES: string; AUDIT_PENDING_WARN_SECONDS: string; AUDIT_COMPACTION_WARN_SECONDS?: string;
 }
 
 type Heartbeat = { releaseId: string; path: string; version: number };
@@ -47,6 +49,7 @@ export class Watchdog extends DurableObject<Env> {
         last_success_at INTEGER, version INTEGER, PRIMARY KEY (release_id, path)
       )`);
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS unsettled (id INTEGER PRIMARY KEY, since_at INTEGER NOT NULL, last_at INTEGER NOT NULL)');
+      ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS scheduler_signal (id INTEGER PRIMARY KEY, status TEXT NOT NULL, emitted_at INTEGER NOT NULL)');
     });
   }
   async record(input: Heartbeat): Promise<void> {
@@ -72,6 +75,15 @@ export class Watchdog extends DurableObject<Env> {
     const since = !row || now < row.last_at || now - row.last_at > input.maxGapMs ? now : row.since_at;
     sql.exec('INSERT INTO unsettled(id,since_at,last_at) VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET since_at=excluded.since_at,last_at=excluded.last_at', since, now);
     return now - since >= input.warnAfterMs;
+  }
+  async schedulerSignal(status: 'healthy' | 'threshold' | 'failed'): Promise<boolean> {
+    if (!['healthy', 'threshold', 'failed'].includes(status)) throw new Error('invalid scheduler signal');
+    const sql = this.ctx.storage.sql, now = Date.now();
+    const row = sql.exec<{ status: string; emitted_at: number }>('SELECT status, emitted_at FROM scheduler_signal WHERE id=1').toArray()[0];
+    // Emit transitions and hourly reminders only. Clock rollback also permits a reminder.
+    const emit = status !== 'healthy' && (!row || row.status !== status || now < row.emitted_at || now - row.emitted_at >= 3600000);
+    if (!row || row.status !== status || emit) sql.exec('INSERT INTO scheduler_signal(id,status,emitted_at) VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,emitted_at=excluded.emitted_at', status, now);
+    return emit;
   }
   async inspect(input: { releaseId: string; path: string; maxAgeMs: number; bootstrapMs: number }): Promise<{ stale: boolean; lastSuccessAt: number | null; version: number | null }> {
     if (!validHeartbeat({ releaseId: input.releaseId, path: input.path, version: 1 }) ||
@@ -117,7 +129,10 @@ export async function check(env: Env, now = Date.now()): Promise<void> {
     const m = await env.OPERATIONS_METRICS.retentionMetrics();
     if (!m || !validCount(m.registryCountLowerBound, m.registryCountCapped) || !validCount(m.tokenWritersLowerBound, m.tokenWritersCapped) ||
         !validCount(m.admissionsCountLowerBound, m.admissionsCountCapped) || !validCount(m.admissionsOutstandingLowerBound, m.admissionsOutstandingCapped) || !validBytes(m.databaseBytes)) throw new Error('invalid operations metrics');
-    console.log(JSON.stringify({ event: 'staging_operations_retention_metrics', ...m }));
+    console.log(JSON.stringify({ event: 'staging_operations_retention_metrics', registryCountLowerBound: m.registryCountLowerBound,
+      registryCountCapped: m.registryCountCapped, tokenWritersLowerBound: m.tokenWritersLowerBound, tokenWritersCapped: m.tokenWritersCapped,
+      admissionsCountLowerBound: m.admissionsCountLowerBound, admissionsCountCapped: m.admissionsCountCapped,
+      admissionsOutstandingLowerBound: m.admissionsOutstandingLowerBound, admissionsOutstandingCapped: m.admissionsOutstandingCapped, databaseBytes: m.databaseBytes }));
     // Completed admission history is expected to exceed the count cap. Track its
     // database bytes instead of permanently alerting on normal count saturation.
     if (m.registryCountLowerBound >= countLimit(env.REGISTRY_WARN_COUNT) || m.databaseBytes >= limit(env.OPERATIONS_WARN_BYTES)) log('staging_operations_retention_threshold');
@@ -131,11 +146,47 @@ export async function check(env: Env, now = Date.now()): Promise<void> {
     if (!m || !validCount(m.eventCountLowerBound, m.eventCountCapped) || !validCount(m.pendingCountLowerBound, m.pendingCountCapped) ||
         !validBytes(m.databaseBytes) || (m.pendingCountLowerBound === 0) !== (m.oldestPendingAt === null) ||
         (m.oldestPendingAt !== null && typeof m.oldestPendingAt !== 'string')) throw new Error('invalid audit metrics');
-    console.log(JSON.stringify({ event: 'staging_audit_retention_metrics', ...m }));
     const oldest = m.oldestPendingAt === null ? null : Date.parse(m.oldestPendingAt);
     if (oldest !== null && !Number.isFinite(oldest)) throw new Error('invalid pending timestamp');
+    if ((m.compactedCountLowerBound !== undefined || m.compactedCountCapped !== undefined) && !validCount(m.compactedCountLowerBound, m.compactedCountCapped)) throw new Error('invalid compacted count');
+    const validExported = m.oldestExportedAt === null || (typeof m.oldestExportedAt === 'string' && Number.isFinite(Date.parse(m.oldestExportedAt)));
+    console.log(JSON.stringify({ event: 'staging_audit_retention_metrics', eventCountLowerBound: m.eventCountLowerBound,
+      eventCountCapped: m.eventCountCapped, pendingCountLowerBound: m.pendingCountLowerBound, pendingCountCapped: m.pendingCountCapped,
+      compactedCountLowerBound: m.compactedCountLowerBound, compactedCountCapped: m.compactedCountCapped,
+      oldestPendingAt: oldest === null ? null : new Date(oldest).toISOString(),
+      oldestExportedAt: validExported ? (m.oldestExportedAt === null ? null : new Date(Date.parse(m.oldestExportedAt as string)).toISOString()) : undefined, databaseBytes: m.databaseBytes }));
     if (m.databaseBytes >= limit(env.AUDIT_WARN_BYTES) || (oldest !== null && now - oldest >= seconds(env.AUDIT_PENDING_WARN_SECONDS) * 1000)) log('staging_audit_retention_threshold');
+    if (env.AUDIT_COMPACTION_WARN_SECONDS !== undefined) {
+      try {
+        const threshold = seconds(env.AUDIT_COMPACTION_WARN_SECONDS) * 1000;
+        if (!validExported) throw new Error('invalid oldest exported timestamp');
+        // A non-capped pending count is exact. A larger lower bound on all
+        // events proves at least one exported row even if the total is capped.
+        const hasExported = !m.pendingCountCapped && m.eventCountLowerBound > m.pendingCountLowerBound;
+        const hasNoExported = !m.eventCountCapped && m.eventCountLowerBound === m.pendingCountLowerBound;
+        if (m.pendingCountLowerBound > m.eventCountLowerBound || (hasExported && m.oldestExportedAt === null) ||
+            (hasNoExported && m.oldestExportedAt !== null)) throw new Error('inconsistent oldest exported timestamp');
+        const exported = m.oldestExportedAt === null ? null : Date.parse(m.oldestExportedAt as string);
+        if (exported !== null && (!Number.isFinite(exported) || exported > now)) throw new Error('invalid oldest exported timestamp');
+        if (exported !== null && now - exported >= threshold) log('staging_audit_compaction_backlog');
+      } catch { log('staging_audit_compaction_check_failed'); }
+    }
   } catch { log('staging_audit_retention_check_failed'); }
+  try {
+    const m = await env.SCHEDULER_METRICS.historyCapacity();
+    if (!m || !validBytes(m.jobsLowerBound) || m.jobsLowerBound > 100001 || typeof m.scanCapped !== 'boolean' ||
+        (m.jobsLowerBound === 100001 && !m.scanCapped) || !validBytes(m.estimatedSnapshotBytes) || m.estimatedSnapshotBytes < 256 + 256 * m.jobsLowerBound ||
+        !Number.isSafeInteger(m.maxJobs) || m.maxJobs < 1 || m.maxJobs > 100000 ||
+        !Number.isSafeInteger(m.maxSnapshotBytes) || m.maxSnapshotBytes < 1024 || m.maxSnapshotBytes > 16777216) throw new Error('invalid scheduler metrics');
+    // Whitelist fields; RPC error strings and unexpected fields can contain sensitive data.
+    console.log(JSON.stringify({ event: 'staging_scheduler_capacity_metrics', jobsLowerBound: m.jobsLowerBound, scanCapped: m.scanCapped,
+      estimatedSnapshotBytes: m.estimatedSnapshotBytes, maxJobs: m.maxJobs, maxSnapshotBytes: m.maxSnapshotBytes }));
+    const threshold = m.scanCapped || m.jobsLowerBound >= Math.ceil(m.maxJobs * 0.8) || m.estimatedSnapshotBytes >= Math.ceil(m.maxSnapshotBytes * 0.8);
+    if (await env.WATCHDOG.getByName('staging-consumer').schedulerSignal(threshold ? 'threshold' : 'healthy')) log('staging_scheduler_capacity_threshold');
+  } catch {
+    try { if (await env.WATCHDOG.getByName('staging-consumer').schedulerSignal('failed')) log('staging_scheduler_capacity_check_failed'); }
+    catch { log('staging_scheduler_capacity_check_failed'); }
+  }
   console.log(JSON.stringify({ event: 'staging_monitor_heartbeat' }));
 }
 

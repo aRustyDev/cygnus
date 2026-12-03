@@ -1,0 +1,4 @@
+import {bindings,defineConfig,exports} from 'cf/config';
+// Separate archive and keys are mandatory; the export is historical evidence only.
+export default defineConfig({worker:{name:'cygnus-retired-history-export-unconfigured',entrypoint:'./src/index.ts',compatibilityDate:'2026-11-30',workersDev:false,previewUrls:false,
+ exports:{RetiredHistoryExport:exports.worker()},env:{EXPORT_ENABLED:bindings.text('false'),SOURCE_NAMESPACE:bindings.text(''),EXPORT_KEY:bindings.secret(),EXPORT_ENCRYPTION_KEY:bindings.secret(),EXPORT_ARCHIVE:bindings.r2({name:'cygnus-retired-history-export-unconfigured'}),SOURCE:bindings.worker({worker:'cygnus-v1-source-ops-unconfigured',exportName:'OperationsRetiredMigration'}),QUARANTINE:bindings.worker({worker:'cygnus-v2-retirement-witness-unconfigured',exportName:'QuarantineExportProof'})}}});

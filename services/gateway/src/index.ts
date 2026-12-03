@@ -50,6 +50,8 @@ interface OperationsAdmin {
   status(): Promise<{ epoch: number; maintenance: boolean; outstanding: number }>;
   quarantinePage(input: { after?: string; limit: number }): Promise<Array<{ path: string; accountId: string; serviceTokenId: string; jobId: string }>>;
   schedulerHistoryStatus(): Promise<{ revision: number; snapshot: string | null; complete: boolean }>;
+  schedulerHistoryHighWater(): Promise<number>;
+  inspectSchedulerHistoryArchive(input: { revision: number }): Promise<{ revision: number; match: boolean }>;
   pause(): Promise<unknown>;
   beginBootstrap(input: { id: string; path: string; evidence: string; reason: string; operator: string; requestId: string }): Promise<void>;
   bootstrapStatus(input: { id?: string }): Promise<{ id: string; path: string; state: string; evidence: string; reason: string; snapshot: string | null } | null>;
@@ -337,7 +339,7 @@ async function handle(request: Request, env: Env, requestId: string): Promise<Re
 async function operatorRequest(request: Request, env: Env): Promise<Response> {
   const path = new URL(request.url).pathname;
   const operation = path.slice('/v1/operations/'.length);
-  if (!((['status', 'retirement-status', 'bridge-cutover-status', 'reconcile', 'readiness', 'inventory-paths', 'inventory-versions', 'reconcile-versions', 'reconcile-scheduler', 'quarantines', 'admissions', 'restore-status', 'bootstrap-status', 'recovery-manifest-status'].includes(operation) && request.method === 'GET') || (['pause', 'retire', 'bridge-cutover-prepare', 'bridge-cutover-commit', 'bridge-cutover-cancel', 'restore-preview', 'restore-retry', 'restore-apply', 'restore-cancel', 'restore-verify', 'restore-undo-preview', 'quarantine-reapply', 'reconcile-scheduler-drain', 'reconcile-scheduler-rebase', 'inventory-paths', 'inventory-versions', 'bootstrap-preview', 'bootstrap-retry', 'bootstrap-commit', 'bootstrap-cancel', 'recovery-manifest', 'recovery-manifest-retry', 'recovery-manifest-cancel', 'verify-replacement'].includes(operation) && request.method === 'POST'))) return error(404, 'unsupported path');
+  if (!((['status', 'retirement-status', 'bridge-cutover-status', 'reconcile', 'readiness', 'inventory-paths', 'inventory-versions', 'reconcile-versions', 'reconcile-scheduler', 'inspect-scheduler-archive', 'inventory-scheduler-archives', 'quarantines', 'admissions', 'restore-status', 'bootstrap-status', 'recovery-manifest-status'].includes(operation) && request.method === 'GET') || (['pause', 'retire', 'bridge-cutover-prepare', 'bridge-cutover-commit', 'bridge-cutover-cancel', 'restore-preview', 'restore-retry', 'restore-apply', 'restore-cancel', 'restore-verify', 'restore-undo-preview', 'quarantine-reapply', 'reconcile-scheduler-drain', 'reconcile-scheduler-rebase', 'inventory-paths', 'inventory-versions', 'bootstrap-preview', 'bootstrap-retry', 'bootstrap-commit', 'bootstrap-cancel', 'recovery-manifest', 'recovery-manifest-retry', 'recovery-manifest-cancel', 'verify-replacement'].includes(operation) && request.method === 'POST'))) return error(404, 'unsupported path');
   const role = request.headers.get('x-cygnus-operator-role');
   const auth = request.headers.get('authorization');
   if (!role || !auth?.startsWith('Bearer ')) {
@@ -705,6 +707,69 @@ async function operatorRequest(request: Request, env: Env): Promise<Response> {
         return error(409, 'maintenance state changed');
       }
       result = { path: key, epoch: before.epoch, versions, restoreAuthorized: false };
+    }
+    else if (operation === 'inventory-scheduler-archives') {
+      const params = new URL(request.url).searchParams;
+      const parse = (value: string | null): number => value !== null && /^(0|[1-9][0-9]*)$/.test(value) ? Number(value) : NaN;
+      const after = params.has('after') ? parse(params.get('after')) : 0;
+      const limit = params.has('limit') ? parse(params.get('limit')) : 10;
+      const expectedEnd = params.has('end') ? parse(params.get('end')) : null;
+      const expectedEpoch = params.has('epoch') ? parse(params.get('epoch')) : null;
+      const expectedBookmark = params.get('bookmark');
+      if (!Number.isSafeInteger(after) || !Number.isSafeInteger(limit) || limit < 1 || limit > 10 ||
+          (after === 0 && (expectedEnd !== null || expectedEpoch !== null || expectedBookmark !== null)) ||
+          (after > 0 && (!Number.isSafeInteger(expectedEnd) || !Number.isSafeInteger(expectedEpoch) || !expectedBookmark || expectedBookmark.length > 1024))) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 400 });
+        return error(400, 'invalid scheduler archive page');
+      }
+      const before = await env.OPERATIONS_ADMIN.status();
+      if (!before.maintenance || before.outstanding !== 0) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 409 });
+        return error(409, 'maintenance must be active and admissions drained');
+      }
+      const bookmark = await env.OPERATIONS_ADMIN.currentBookmark();
+      const end = await env.OPERATIONS_ADMIN.schedulerHistoryHighWater();
+      if (!Number.isSafeInteger(end) || end < 0 || after > end ||
+          (after > 0 && (expectedEnd !== end || expectedEpoch !== before.epoch || expectedBookmark !== bookmark))) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 409 });
+        return error(409, 'scheduler inventory state changed');
+      }
+      let checkedThrough = after, firstMismatch: number | null = null;
+      for (let n = 0; n < limit && checkedThrough < end; n++) {
+        const revision = checkedThrough + 1;
+        const observation = await env.OPERATIONS_ADMIN.inspectSchedulerHistoryArchive({ revision });
+        if (observation.revision !== revision || observation.match !== true) { firstMismatch = revision; break; }
+        checkedThrough = revision;
+      }
+      const [afterStatus, bookmarkAfter, endAfter] = await Promise.all([env.OPERATIONS_ADMIN.status(), env.OPERATIONS_ADMIN.currentBookmark(), env.OPERATIONS_ADMIN.schedulerHistoryHighWater()]);
+      if (!afterStatus.maintenance || afterStatus.outstanding !== 0 || afterStatus.epoch !== before.epoch || bookmarkAfter !== bookmark || endAfter !== end) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 409 });
+        return error(409, 'recovery state changed during observation');
+      }
+      result = { after, checkedThrough, end, firstMismatch, nextAfter: firstMismatch === null && checkedThrough < end ? checkedThrough : null,
+        epoch: before.epoch, operationsBookmark: bookmark, coverage: 'page_only', restoreAuthorized: false };
+    }
+    else if (operation === 'inspect-scheduler-archive') {
+      const raw = new URL(request.url).searchParams.get('revision');
+      const revision = raw && /^[1-9][0-9]*$/.test(raw) ? Number(raw) : NaN;
+      if (!Number.isSafeInteger(revision)) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 400 });
+        return error(400, 'invalid scheduler history revision');
+      }
+      const before = await env.OPERATIONS_ADMIN.status();
+      if (!before.maintenance || before.outstanding !== 0) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 409 });
+        return error(409, 'maintenance must be active and admissions drained');
+      }
+      const bookmark = await env.OPERATIONS_ADMIN.currentBookmark();
+      const observation = await env.OPERATIONS_ADMIN.inspectSchedulerHistoryArchive({ revision });
+      const [after, bookmarkAfter] = await Promise.all([env.OPERATIONS_ADMIN.status(), env.OPERATIONS_ADMIN.currentBookmark()]);
+      if (!after.maintenance || after.outstanding !== 0 || after.epoch !== before.epoch || bookmarkAfter !== bookmark) {
+        await env.AUDIT_OPERATOR.record({ ...event, phase: 'failure', status: 409 });
+        return error(409, 'recovery state changed during observation');
+      }
+      result = { ...observation, epoch: before.epoch, operationsBookmark: bookmark,
+        coverage: 'single_revision', restoreAuthorized: false };
     }
     else if (operation === 'reconcile-scheduler') {
       const before = await env.OPERATIONS_ADMIN.status();

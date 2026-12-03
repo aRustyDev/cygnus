@@ -1,0 +1,48 @@
+import {verifySchedulerHistorySegment} from './scheduler-history-v2';
+import {parseSnapshot,type Snapshot} from './scheduler-history-target';
+import type {VerifiedMigrationEvidence} from './scheduler-history-receipt';
+const encoder=new TextEncoder(),digest=/^hmac-sha256:v2:[0-9a-f]{64}$/;
+function fail():never{throw new Error('conflict: index poststate invalid');}
+async function mac(secret:string,fields:unknown[]):Promise<string>{if(typeof secret!=='string'||!/^[A-Za-z0-9+/]{43}=$/.test(secret))fail();const raw=atob(secret);if(raw.length!==32||btoa(raw)!==secret)fail();const key=await crypto.subtle.importKey('raw',Uint8Array.from(raw,c=>c.charCodeAt(0)),{name:'HMAC',hash:'SHA-256'},false,['sign']);return 'hmac-sha256:v2:'+Array.from(new Uint8Array(await crypto.subtle.sign('HMAC',key,encoder.encode(JSON.stringify(fields)))),x=>x.toString(16).padStart(2,'0')).join('');}
+type Job={id:string;path:string;state:string;job:string};
+type Row={job_id:string;revision:number;ordinal:number;identity_tag:string;payload_tag:string;segment_commitment:string;previous_commitment:string|null};
+type Target={config:VerifiedMigrationEvidence;phase:'segments'|'indexing'|'indexed';revision:number;previous:string|null;pending:string|null;jobCount:number;cursor:number};
+type Candidate={row:Job;revision:number;ordinal:number;commitment:string;previous:string|null;identity:string;payload:string};
+type Lookup={config:VerifiedMigrationEvidence;id:string;jobId:string;revision:number;previous:string|null;candidate:Candidate|null;phase:'walking'|'complete'};
+async function tags(secret:string,row:Job):Promise<{identity:string;payload:string}>{const job=JSON.parse(row.job);return {identity:(await mac(secret,['cygnus.scheduler-target.job-identity.v1',row.id,row.path,job.accountId.toLowerCase(),job.serviceTokenId.toLowerCase()])).slice(15),payload:(await mac(secret,['cygnus.scheduler-target.job-payload.v1',row.id,row.path,row.state,row.job])).slice(15)};}
+/**
+ * Calculate the exact application projection after one verified index action.
+ * The caller must independently verify the complete prestate and signed archive
+ * history first; this function does not authorize mutation or attest topology.
+ */
+export async function expectedIndexPoststate(preBody:string,secret:string,segmentBody:string|null):Promise<string>{
+ if(typeof preBody!=='string'||encoder.encode(preBody).length>2*1024*1024)fail();let pre:unknown;try{pre=JSON.parse(preBody);}catch{return fail();}
+ if(!Array.isArray(pre)||pre.length!==8||JSON.stringify(pre)!==preBody||pre[0]!=='cygnus.scheduler.index-observation.v1'||!pre[3]||!Array.isArray(pre[4])||!Array.isArray(pre[5])||!Array.isArray(pre[6])||!Array.isArray(pre[7]))fail();
+ const b=pre[3],guard=b.historyGuard,evidence=b.evidence as VerifiedMigrationEvidence,action=guard?.action;if(!guard||!evidence||!action||!['history-begin','history-next','lookup-begin','lookup-next'].includes(guard.operation))fail();
+ let schema=structuredClone(pre[4]) as Array<{type:string;name:string;tbl_name:string;sql:string|null}>,imports=structuredClone(pre[5]) as Array<{id:number;state:string}>,rows=structuredClone(pre[6]) as Row[],lookups=structuredClone(pre[7]) as Array<{id:number;state:string;mac:string}>;
+ let target:Target|null=null;if(imports.length){if(imports.length!==1||imports[0].id!==1)fail();try{target=JSON.parse(imports[0].state);}catch{return fail();}if(!target||JSON.stringify(target)!==imports[0].state||JSON.stringify(target.config)!==JSON.stringify(evidence))fail();}
+ let lookup:Lookup|null=null;if(lookups.length){if(lookups.length!==1||lookups[0].id!==1)fail();try{lookup=JSON.parse(lookups[0].state);}catch{return fail();}if(!lookup||JSON.stringify(lookup)!==lookups[0].state||JSON.stringify(lookup.config)!==JSON.stringify(evidence)||(await mac(secret,['cygnus.scheduler-target.lookup-cursor.v1',lookup])).slice(15)!==lookups[0].mac)fail();}
+ const segment=async(revision:number,previous:string|null):Promise<{commitment:string;snapshot:Snapshot}>=>{if(typeof segmentBody!=='string'||encoder.encode(segmentBody).length>8*1024*1024)fail();const result=await verifySchedulerHistorySegment(segmentBody,{sourceNamespace:evidence.sourceNamespace,targetNamespace:evidence.targetNamespace,migrationId:evidence.migrationId,keyId:evidence.keyId,epoch:evidence.epoch,firstRevision:revision,previousCommitment:previous},secret);if(result.records.length!==1||result.records[0].revision!==revision)fail();return {commitment:result.commitment,snapshot:parseSnapshot(result.records[0].snapshot)};};
+ if(guard.operation==='history-begin'){
+  if(JSON.stringify(action)!==JSON.stringify({kind:'history-begin'})||target!==null||lookup!==null||rows.length||segmentBody!==null)fail();
+  const ddl:Record<string,string>={scheduler_target_import:'CREATE TABLE scheduler_target_import (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL)',scheduler_target_jobs:'CREATE TABLE scheduler_target_jobs (job_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, ordinal INTEGER NOT NULL, identity_tag TEXT NOT NULL, payload_tag TEXT NOT NULL, segment_commitment TEXT NOT NULL, previous_commitment TEXT)',scheduler_target_lookup:'CREATE TABLE scheduler_target_lookup (id INTEGER PRIMARY KEY CHECK (id=1), state TEXT NOT NULL, mac TEXT NOT NULL)'};
+  const names=schema.filter(x=>Object.hasOwn(ddl,x.name));if(names.length===0){schema.push(...Object.entries(ddl).map(([name,sql])=>({type:'table',name,tbl_name:name,sql})));schema.sort((x,y)=>x.type<y.type?-1:x.type>y.type?1:x.name<y.name?-1:x.name>y.name?1:0);}else if(names.length!==3||names.some(x=>x.type!=='table'||x.tbl_name!==x.name||x.sql!==ddl[x.name]))fail();
+  target={config:evidence,phase:'segments',revision:1,previous:null,pending:null,jobCount:0,cursor:0};imports=[{id:1,state:JSON.stringify(target)}];
+ }else if(guard.operation==='history-next'){
+  if(!target||lookup!==null)fail();
+  if(target.phase==='segments'){
+   if(JSON.stringify(action)!==JSON.stringify({kind:'segment',revision:target.revision})||target.pending!==null||target.cursor!==0||target.jobCount!==0)fail();const current=await segment(target.revision,target.previous);if(target.revision===evidence.end&&current.commitment!==evidence.finalCommitment)fail();target={...target,phase:'indexing',pending:current.commitment,jobCount:current.snapshot.jobs.length,cursor:0};
+  }else if(target.phase==='indexing'){
+   if(JSON.stringify(action)!==JSON.stringify({kind:'index',revision:target.revision,cursor:target.cursor,limit:50})||target.cursor%50!==0||target.cursor<0||(target.cursor>0&&target.cursor>=target.jobCount))fail();const current=await segment(target.revision,target.previous);if(current.commitment!==target.pending||current.snapshot.jobs.length!==target.jobCount)fail();const end=Math.min(target.cursor+50,target.jobCount),map=new Map(rows.map(row=>[row.job_id,row]));if(map.size!==rows.length)fail();
+   for(let i=target.cursor;i<end;i++){const row=current.snapshot.jobs[i],t=await tags(secret,row),old=map.get(row.id);if(old&&old.identity_tag!==t.identity)fail();map.set(row.id,{job_id:row.id,revision:target.revision,ordinal:i,identity_tag:t.identity,payload_tag:t.payload,segment_commitment:current.commitment,previous_commitment:target.previous});}
+   rows=[...map.values()].sort((x,y)=>x.job_id<y.job_id?-1:x.job_id>y.job_id?1:0);if(rows.length>512||encoder.encode(JSON.stringify(rows)).length>512*1024)fail();const done=end===target.jobCount,last=target.revision===evidence.end;target=done?{...target,phase:last?'indexed':'segments',revision:last?target.revision:target.revision+1,previous:last?target.previous:current.commitment,pending:last?current.commitment:null,jobCount:0,cursor:0}:{...target,cursor:end};
+  }else fail();imports=[{id:1,state:JSON.stringify(target)}];
+ }else if(guard.operation==='lookup-begin'){
+  if(!target||target.phase!=='indexed'||!action||Object.keys(action).join(',')!=='kind,id,jobId'||action.kind!=='lookup-begin'||typeof action.id!=='string'||!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(action.id)||typeof action.jobId!=='string'||!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(action.jobId)||(lookup!==null&&(lookup.phase!=='complete'||lookup.id===action.id))||segmentBody!==null)fail();lookup={config:evidence,id:action.id,jobId:action.jobId,revision:1,previous:null,candidate:null,phase:'walking'};const encoded=JSON.stringify(lookup);if(encoder.encode(encoded).length>32768)fail();lookups=[{id:1,state:encoded,mac:(await mac(secret,['cygnus.scheduler-target.lookup-cursor.v1',lookup])).slice(15)}];
+ }else{
+  if(!target||target.phase!=='indexed'||!lookup||lookup.phase!=='walking'||JSON.stringify(action)!==JSON.stringify({kind:'lookup-next',id:lookup.id,jobId:lookup.jobId,expectedRevision:lookup.revision}))fail();const current=await segment(lookup.revision,lookup.previous),ordinal=current.snapshot.jobs.findIndex(row=>row.id===lookup!.jobId);let candidate=lookup.candidate;
+  if(ordinal!==-1){const row=current.snapshot.jobs[ordinal],t=await tags(secret,row);if(candidate&&candidate.identity!==t.identity)fail();candidate={row,revision:lookup.revision,ordinal,commitment:current.commitment,previous:lookup.previous,...t};}
+  const last=lookup.revision===evidence.end;if(last&&current.commitment!==evidence.finalCommitment)fail();lookup={...lookup,revision:lookup.revision+1,previous:current.commitment,candidate,phase:last?'complete':'walking'};const encoded=JSON.stringify(lookup);if(encoder.encode(encoded).length>32768)fail();lookups=[{id:1,state:encoded,mac:(await mac(secret,['cygnus.scheduler-target.lookup-cursor.v1',lookup])).slice(15)}];
+ }
+ const out=JSON.stringify([pre[0],pre[1],pre[2],b,schema,imports,rows,lookups]);if(encoder.encode(out).length>2*1024*1024)fail();return out;
+}

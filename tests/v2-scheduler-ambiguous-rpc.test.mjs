@@ -1,0 +1,88 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
+import ts from 'typescript';
+
+// Test-only signed bootstrap and activation; production activation is absent.
+test('ambiguous authority response remains fenced against real Operations and history authority', async () => {
+  const opts={compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}};
+  const load=async file=>ts.transpileModule(await readFile(new URL(file,import.meta.url),'utf8'),opts).outputText;
+  const receiptSource=await load('../services/shared/scheduler-history-receipt.ts');
+  const {verifyMigrationEvidence}=await import('data:text/javascript;base64,'+Buffer.from(receiptSource).toString('base64'));
+  const historyKey=Buffer.alloc(32,11).toString('base64'),admissionKey=Buffer.alloc(32,12).toString('base64');
+  const base={sourceNamespace:'sha256:'+'a'.repeat(64),targetNamespace:'sha256:'+'b'.repeat(64),migrationId:'migration-one',epoch:3,keyId:'key-one'};
+  const enc=new TextEncoder(), hex=data=>Buffer.from(data).toString('hex');
+  const hkey=await crypto.subtle.importKey('raw',Buffer.from(historyKey,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+  const mac=async fields=>'hmac-sha256:v2:'+hex(await crypto.subtle.sign('HMAC',hkey,enc.encode(JSON.stringify(fields))));
+  const akey=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+  const rkey=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+  const sign=async(key,fields)=>'ecdsa-p256-sha256:'+hex(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},key.privateKey,enc.encode(JSON.stringify(fields))));
+  const keyCommitment=await mac(['cygnus.scheduler-migration.history-key-commitment.v1',base.sourceNamespace,base.targetNamespace,base.migrationId,base.keyId]);
+  const anchorFields=['cygnus.scheduler-migration.high-water-anchor.v2','anchor-one','anchor-key',base.sourceNamespace,base.targetNamespace,base.migrationId,base.epoch,base.keyId,keyCommitment,2,'ops-bookmark','scheduler-bookmark','admission','sha256:'+'f'.repeat(64)];
+  const anchorSig=await sign(akey,anchorFields), finalCommitment='hmac-sha256:v2:'+'d'.repeat(64);
+  const receiptFields=['cygnus.scheduler-migration.completion-receipt.v1','anchor-one',base.sourceNamespace,base.targetNamespace,base.migrationId,base.epoch,base.keyId,2,finalCommitment,anchorSig,'receipt-key'];
+  const anchor=JSON.stringify([...anchorFields,anchorSig]),receipt=JSON.stringify([...receiptFields,await sign(rkey,receiptFields)]);
+  const genesis=await mac(['cygnus.scheduler-history.authority-event.v1','genesis',base.sourceNamespace,base.targetNamespace,base.migrationId,'anchor-one',2,finalCommitment,anchor,receipt]);
+  const anchorPublic=Buffer.from(await crypto.subtle.exportKey('spki',akey.publicKey)).toString('base64'),receiptPublic=Buffer.from(await crypto.subtle.exportKey('spki',rkey.publicKey)).toString('base64');
+  const evidence=await verifyMigrationEvidence(anchor,receipt,{...base,anchorId:'anchor-one',anchorKeyId:'anchor-key',anchorPublicKey:anchorPublic,receiptKeyId:'receipt-key',receiptPublicKey:receiptPublic,historyKey});
+  const state={phase:'imported',anchor,receipt,evidence,authorityDigest:genesis,revision:2,previous:finalCommitment,snapshot:'{}',cursor:0};
+  const proxy=`import {WorkerEntrypoint} from 'cloudflare:workers'; let calls=0, lostRecovery=false; export class Proxy extends WorkerEntrypoint { current(){return this.env.REAL.current();} async reconcileSchedulerDelta(input){const result=await this.env.REAL.reconcileSchedulerDelta(input); if(!lostRecovery){lostRecovery=true;throw Error('injected lost recovery acknowledgement');} return result;} async recordSchedulerDelta(input){calls++; await this.env.REAL.recordSchedulerDelta(input); throw Error('injected lost acknowledgement');} } export default {fetch(){return Response.json({calls});}};`;
+  const authority=(await load('../services/v2-history-authority/src/index.ts')).replace("'../../shared/v2-history-authority'","'../../shared/v2-history-authority.js'").replace("'../../shared/v2-authority-config'","'../../shared/v2-authority-config.js'");
+  const authorityLib=(await load('../services/shared/v2-history-authority.ts')).replace("'./scheduler-history-receipt'","'./scheduler-history-receipt.js'").replaceAll("'./scheduler-history-v2'","'./scheduler-history-v2.js'");
+  const authorityConfig=await load('../services/shared/v2-authority-config.ts');
+  const fakeHead=`import {WorkerEntrypoint} from 'cloudflare:workers'; export class Head extends WorkerEntrypoint {current(){return {revision:2,digest:${JSON.stringify(genesis)},anchorId:'anchor-one',restoreAuthorized:false};}} export default {fetch(){return new Response('test')}};`;
+  const fakeKV=`import {WorkerEntrypoint} from 'cloudflare:workers'; export class KV extends WorkerEntrypoint {markManaged(){}} export default {fetch(){return new Response('test')}};`;
+  const client=`export default {async fetch(req,env){const {binding,method,input}=await req.json();try{return Response.json({value:(await env[binding][method](input))??null});}catch(e){return Response.json({error:String(e)},{status:409});}}}`;
+  const control=(await load('../services/v2-control/src/index.ts')).replace("'../../shared/v2-operations-control'","'../../shared/v2-operations-control.js'");
+  let scheduler=(await load('../services/rotation-v2/src/index.ts')).replace("'../../rotation/src/index'","'../../rotation/src/index.js'").replace("'../../shared/scheduler-history-receipt'","'../../shared/scheduler-history-receipt.js'").replace("'../../shared/scheduler-history-v2'","'../../shared/scheduler-history-v2.js'").replace("\'../../shared/v2-replay-receipt\'","\'../../shared/v2-replay-receipt.js\'").replace("'../../shared/scheduler-history-target'","'../../shared/scheduler-history-target.js'").replace("'../../shared/scheduler-index-proof'","'../../shared/scheduler-index-proof.js'");
+  scheduler += "\nexport { default as TestRotationFacade } from '../../rotation/src/index.js';";
+  const target=(await load('../services/shared/scheduler-history-target.ts')).replace("'./scheduler-history-v2'","'./scheduler-history-v2.js'").replace("'./scheduler-history-receipt'","'./scheduler-history-receipt.js'");
+  const mf=new Miniflare(convertV4MiniflareOptions({unsafeInspectDurableObjects:true,workers:[
+    {name:'history',compatibilityDate:'2026-11-30',modules:[{type:'ESModule',path:'services/v2-history-authority/src/index.js',contents:authority},{type:'ESModule',path:'services/shared/v2-history-authority.js',contents:authorityLib},{type:'ESModule',path:'services/shared/v2-replay-receipt.js',contents:(await load('../services/shared/v2-replay-receipt.ts')).replace("'./scheduler-history-v2'","'./scheduler-history-v2.js'")},{type:'ESModule',path:'services/shared/scheduler-history-v2.js',contents:await load('../services/shared/scheduler-history-v2.ts')},{type:'ESModule',path:'services/shared/v2-authority-config.js',contents:authorityConfig},{type:'ESModule',path:'services/shared/scheduler-history-receipt.js',contents:receiptSource}],durableObjects:{AUTHORITY:{className:'AuthorityState',useSQLite:true}},r2Buckets:{HISTORY_ARCHIVE:'history-archive'},bindings:{SOURCE_NAMESPACE:base.sourceNamespace,TARGET_NAMESPACE:base.targetNamespace,MIGRATION_ID:base.migrationId,SOURCE_EPOCH:'3',HISTORY_KEY_ID:base.keyId,HISTORY_KEY:historyKey,ANCHOR_ID:'anchor-one',ANCHOR_KEY_ID:'anchor-key',ANCHOR_PUBLIC_KEY:anchorPublic,RECEIPT_KEY_ID:'receipt-key',RECEIPT_PUBLIC_KEY:receiptPublic},serviceBindings:{CONTROL:{name:'control',entrypoint:'V2SchedulerProof'}}},
+    {name:'fake-head',modules:true,script:fakeHead,compatibilityDate:'2026-11-30'},
+    {name:'proxy',modules:true,script:proxy,compatibilityDate:'2026-11-30',serviceBindings:{REAL:{name:'history',entrypoint:'V2HistoryRecorder'}}},
+    {name:'kv',modules:true,script:fakeKV,compatibilityDate:'2026-11-30'},
+    {name:'control',compatibilityDate:'2026-11-30',modules:[{type:'ESModule',path:'services/v2-control/src/index.js',contents:control},{type:'ESModule',path:'services/shared/v2-operations-control.js',contents:await load('../services/shared/v2-operations-control.ts')}],durableObjects:{CONTROL:{className:'ControlState',useSQLite:true}},r2Buckets:{CONTROL_ARCHIVE:'archive'},bindings:{CONTROL_ID:'control-one',TARGET_NAMESPACE:base.targetNamespace,HISTORY_KEY:historyKey,ADMISSION_KEY:admissionKey},serviceBindings:{HISTORY:{name:'fake-head',entrypoint:'Head'}}},
+    {name:'scheduler',compatibilityDate:'2026-11-30',modules:[{type:'ESModule',path:'services/rotation-v2/src/index.js',contents:scheduler},{type:'ESModule',path:'services/shared/scheduler-index-proof.js',contents:await load('../services/shared/scheduler-index-proof.ts')},{type:'ESModule',path:'services/rotation/src/index.js',contents:await load('../services/rotation/src/index.ts')},{type:'ESModule',path:'services/shared/v2-replay-receipt.js',contents:(await load('../services/shared/v2-replay-receipt.ts')).replace("'./scheduler-history-v2'","'./scheduler-history-v2.js'")},{type:'ESModule',path:'services/shared/scheduler-history-v2.js',contents:await load('../services/shared/scheduler-history-v2.ts')},{type:'ESModule',path:'services/shared/scheduler-history-receipt.js',contents:receiptSource},{type:'ESModule',path:'services/shared/scheduler-history-target.js',contents:target}],durableObjects:{SCHEDULER_V2:{className:'RotationSchedulerV2',useSQLite:true},SCHEDULER:{className:'RotationSchedulerV2',useSQLite:true}},bindings:{ALLOWED_PROBE_HOSTS:'probe.example.com',MIGRATION_SOURCE:base.sourceNamespace,MIGRATION_TARGET:base.targetNamespace,MIGRATION_ID:base.migrationId,MIGRATION_EPOCH:'3',MIGRATION_KEY_ID:base.keyId,MIGRATION_ANCHOR_ID:'anchor-one',MIGRATION_ANCHOR_KEY_ID:'anchor-key',MIGRATION_ANCHOR_PUBLIC_KEY:anchorPublic,MIGRATION_RECEIPT_KEY_ID:'receipt-key',MIGRATION_RECEIPT_PUBLIC_KEY:receiptPublic,MIGRATION_HISTORY_KEY:historyKey},serviceBindings:{V2_OPERATIONS:{name:'control',entrypoint:'V2SchedulerAdmissions'},DELTA_AUTHORITY:{name:'proxy',entrypoint:'Proxy'},KV:{name:'kv',entrypoint:'KV'}}},
+    {name:'client',modules:true,script:client,compatibilityDate:'2026-11-30',serviceBindings:{ADMIN:{name:'control',entrypoint:'V2OperationsBootstrap'},AUTHORITY_ADMIN:{name:'history',entrypoint:'V2HistoryAuthorityAdmin'},RECOVERY:{name:'scheduler',entrypoint:'SchedulerV2Recovery'},RESTORE:{name:'control',entrypoint:'V2OperationsRestore'},FACADE:{name:'scheduler',entrypoint:'TestRotationFacade'}}}
+  ]}));
+  const call=async(binding,method,input)=>{const res=await(await mf.getWorker('client')).fetch('http://localhost/',{method:'POST',body:JSON.stringify({binding,method,input})}); return {status:res.status,body:await res.json()};};
+  try {
+    assert.equal((await call('AUTHORITY_ADMIN','bootstrap',{anchor,receipt})).status,200);
+    assert.equal((await call('ADMIN','bootstrap',{})).status,200);
+    const controlStorage=await mf.unsafeGetDurableObjectStorage('control','ControlState',{name:'control'});
+    const before=JSON.parse((await controlStorage.exec('SELECT state FROM v2_control WHERE id=1'))[0].state);
+    const fields=['cygnus.v2-operations.control-event.v2','control-one',base.targetNamespace,1,before.head,'test-activation',{},[2,false,0,0,null,before.admissionSet]], tag=await mac(fields), body=JSON.stringify([...fields,tag]);
+    await(await mf.getR2Bucket('CONTROL_ARCHIVE','control')).put('v2-control/control-one/0000000000000001.json',body);
+    await controlStorage.exec('UPDATE v2_control SET state=? WHERE id=1',JSON.stringify({...before,seq:1,epoch:2,maintenance:false,head:tag,lastBody:body}));
+    await mf.unsafeEvictDurableObject('control','ControlState',{name:'control'});
+    const sql=await mf.unsafeGetDurableObjectStorage('scheduler','RotationSchedulerV2',{name:'rotation-scheduler'});
+    await sql.exec('UPDATE history_revision SET revision=2 WHERE id=1');
+    await sql.exec('UPDATE v2_scheduler_control SET ready=1,acknowledged_revision=2,acknowledged_digest=? WHERE id=1',genesis);
+    await sql.exec('INSERT INTO v2_scheduler_bootstrap VALUES (1,?)',JSON.stringify(state));
+    const config={path:'access/test',accountId:'a'.repeat(32),serviceTokenId:'b'.repeat(36),probeUrl:'https://probe.example.com',intervalSeconds:8000,graceSeconds:4000,refreshSeconds:600,consumers:[{role:'reader',subject:'consumer'}]};
+    const configured=await call('FACADE','configure',config); assert.equal(configured.status,409); assert.match(configured.body.error,/lost acknowledgement/);
+    assert.equal((await sql.exec('SELECT COUNT(*) AS n FROM v2_scheduler_outbox'))[0].n,1);
+    assert.equal((await sql.exec('SELECT COUNT(*) AS n FROM v2_scheduler_dispatch'))[0].n,1);
+    const observation=await call('RECOVERY','historyRecoveryStatus',{}); assert.equal(observation.status,200,JSON.stringify(observation.body));
+    assert.equal(observation.body.value.state,'ambiguous'); assert.equal(observation.body.value.dispatchRecorded,true); assert.equal(observation.body.value.recoveryAuthorized,false);
+    assert.match(observation.body.value.commitment,/^hmac-sha256:v2:[0-9a-f]{64}$/);
+    const admissionRow=(await sql.exec('SELECT capability FROM v2_scheduler_admission'))[0];
+    assert.ok(!JSON.stringify(observation.body).includes(admissionRow.capability));
+    const reconcile=await call('RECOVERY','reconcileAdmission',{}); assert.equal(reconcile.status,409); assert.match(reconcile.body.error,/independent quiescence/);
+    const retry=await call('FACADE','configure',config); assert.equal(retry.status,409);
+    const proxyState=await (await (await mf.getWorker('proxy')).fetch('http://localhost/')).json(); assert.equal(proxyState.calls,1);
+    const authorityState=await call('AUTHORITY_ADMIN','current',{}); assert.equal(authorityState.status,200); assert.equal(authorityState.body.value.revision,3);
+    assert.equal((await sql.exec('SELECT COUNT(*) AS n FROM v2_scheduler_outbox'))[0].n,1);
+    const beforePause=await call('RECOVERY','reconcileHistoryDispatch',{}); assert.equal(beforePause.status,409);
+    assert.equal((await call('RESTORE','pause',{})).status,200);
+    const lostRecovery=await call('RECOVERY','reconcileHistoryDispatch',{}); assert.equal(lostRecovery.status,409); assert.match(lostRecovery.body.error,/independent quiescence/);
+    assert.equal((await sql.exec('SELECT COUNT(*) AS n FROM v2_scheduler_dispatch'))[0].n,1);
+    const recovered=await call('RECOVERY','reconcileHistoryDispatch',{}); assert.equal(recovered.status,409,JSON.stringify(recovered.body)); assert.match(recovered.body.error,/independent quiescence/);
+    assert.equal((await sql.exec('SELECT COUNT(*) AS n FROM v2_scheduler_outbox'))[0].n,1);
+    assert.equal((await sql.exec('SELECT COUNT(*) AS n FROM v2_scheduler_dispatch'))[0].n,1);
+    assert.equal((await sql.exec('SELECT COUNT(*) AS n FROM v2_scheduler_admission'))[0].n,1); assert.equal((await call('RESTORE','status',{})).body.value.outstanding,1);
+    assert.equal((await (await (await mf.getWorker('proxy')).fetch('http://localhost/')).json()).calls,1);
+  } finally { await mf.dispose(); }
+});

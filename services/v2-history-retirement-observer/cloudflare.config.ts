@@ -1,0 +1,2 @@
+import {bindings,defineConfig,exports} from 'cf/config';
+export default defineConfig({worker:{name:'cygnus-v2-history-retirement-observer',entrypoint:'./src/index.ts',compatibilityDate:'2026-11-30',workersDev:false,previewUrls:false,exports:{HistoryRetirementProof:exports.worker()},env:{ENABLED:bindings.text('false'),SOURCE_NAMESPACE:bindings.text(''),TARGET_NAMESPACE:bindings.text(''),MIGRATION_ID:bindings.text(''),SEQUENCE:bindings.text(''),HISTORY_KEY:bindings.secret(),HISTORY_ARCHIVE:bindings.r2({name:'cygnus-history-unconfigured'})}}});

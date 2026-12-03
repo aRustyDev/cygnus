@@ -1,0 +1,5 @@
+import { bindings, defineConfig, exports } from 'cf/config';
+// Isolated signer: placeholders intentionally prevent live evidence issuance.
+export default defineConfig({worker:{name:'cygnus-v2-history-observer',entrypoint:'./src/index.ts',compatibilityDate:'2026-11-30',workersDev:false,previewUrls:false,
+  exports:{HistoryObservationSigner:exports.worker()},env:{TARGET_NAMESPACE:bindings.text(''),HISTORY_KEY_ID:bindings.text(''),HISTORY_PUBLIC_KEY:bindings.text(''),HISTORY_PRIVATE_KEY:bindings.secret(),
+    RESTORE_EVIDENCE:bindings.worker({worker:'cygnus-v2-restore-unconfigured',exportName:'RestoreEvidence'}),GATE_ADMIN:bindings.worker({worker:'cygnus-v2-gate-unconfigured',exportName:'IssuanceGateAdmin'}),GATE_RESTORE:bindings.worker({worker:'cygnus-v2-gate-unconfigured',exportName:'IssuanceGateRestore'}),OPERATIONS_CONTROL:bindings.worker({worker:'cygnus-v2-control-unconfigured',exportName:'V2OperationsRestore'}),OPERATIONS_AUTHORITY:bindings.worker({worker:'cygnus-v2-history-unconfigured',exportName:'V2HistoryRecorder'}),SCHEDULER:bindings.worker({worker:'cygnus-v2-scheduler-unconfigured',exportName:'SchedulerV2Recovery'})}}});

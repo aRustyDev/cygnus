@@ -6,12 +6,15 @@ import ts from 'typescript';
 
 globalThis.OperationsBase = class { constructor(ctx, env) { this.ctx = ctx; this.env = env; } };
 const source = (await readFile(new URL('../services/operations/src/index.ts', import.meta.url), 'utf8'))
-  .replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.OperationsBase, WorkerEntrypoint = globalThis.OperationsBase;');
+  .replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.OperationsBase, WorkerEntrypoint = globalThis.OperationsBase;').replace("'../../shared/migration-inventory-schema'", JSON.stringify(new URL('../services/shared/migration-inventory-schema.ts', import.meta.url).href));
 const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
 const { OperationsState, OperationsRecovery, OperationsAdmin, OperationsMetrics, default: Operations } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 
 function fixture(db = new DatabaseSync(':memory:')) {
   const storage = {
+    kv: new Map(), alarm: null,
+    async list() { return new Map(this.kv); },
+    async getAlarm() { return this.alarm; },
     sql: { databaseSize: 32768, exec(query, ...params) {
       const statement = db.prepare(query);
       const rows = statement.columns().length ? statement.all(...params) : (statement.run(...params), []);
@@ -29,11 +32,20 @@ function fixture(db = new DatabaseSync(':memory:')) {
   const archived = new Map();
   const OPERATIONS_ARCHIVE = {
     async put(key, value) { if (archived.has(key)) return null; archived.set(key, value); return {}; },
-    async get(key) { const value = archived.get(key); return value === undefined ? null : { text: async () => value }; },
+    async get(key) { const value = archived.get(key); return value === undefined ? null : { size: Buffer.byteLength(value), text: async () => value }; },
     async head(key) { return archived.has(key) ? {} : null; },
+    async list({prefix,limit}) { const keys=[...archived.keys()].filter(key=>key.startsWith(prefix)).sort(); return {objects:keys.slice(0,limit).map(key=>({key,size:Buffer.byteLength(archived.get(key))})),truncated:keys.length>limit}; },
   };
   return new OperationsState({ storage, blockConcurrencyWhile: (fn) => fn() }, { OPERATIONS_ARCHIVE });
 }
+
+test('Operations entrypoints do not expose their underlying control capability', () => {
+  for (const Entrypoint of [Operations, OperationsRecovery, OperationsAdmin]) {
+    const worker = new Entrypoint({}, { OPERATIONS: { getByName: () => ({}) } });
+    assert.equal(worker.state, undefined);
+    assert.equal(Object.getOwnPropertyDescriptor(Entrypoint.prototype, 'state'), undefined);
+  }
+});
 
 test('retention metrics bound observations and do not remove token or admission history', () => {
   const state = fixture(), sql = state.ctx.storage.sql;
@@ -892,26 +904,100 @@ test('scheduler history is immutable and reports gaps before reconciliation', as
   await assert.rejects(state.recordSchedulerHistory({ revision: 2, snapshot: '{"jobs":[1]}' }), /history differs/);
 });
 
-test('scheduler history reconciles lost acknowledgements when the archive locks existing objects', async () => {
+test('scheduler archive inspection verifies one exact revision and fails closed on missing or changing data', async () => {
   const state = fixture();
-  const archive = state.env.OPERATIONS_ARCHIVE;
-  const originalPut = archive.put;
-  let first = true, visible = false;
-  archive.head = async key => visible ? archive.get(key) : null;
-  archive.put = async (key, value, options) => {
-    if (first) {
-      first = false;
-      await originalPut(key, value, options);
-      throw Error('lost acknowledgement');
-    }
-    throw Error('ObjectLockedByBucketPolicy');
+  assert.equal(state.schedulerHistoryHighWater(), 0);
+  await state.recordSchedulerHistory({ revision: 1, snapshot: '{"jobs":[]}' });
+  assert.equal(state.schedulerHistoryHighWater(), 1);
+  assert.deepEqual(await state.inspectSchedulerHistoryArchive({ revision: 1 }), { revision: 1, match: true });
+  assert.deepEqual(await state.inspectSchedulerHistoryArchive({ revision: 2 }), { revision: 2, match: false });
+  await assert.rejects(state.inspectSchedulerHistoryArchive({ revision: 0 }), /invalid/);
+  const get = state.env.OPERATIONS_ARCHIVE.get;
+  state.env.OPERATIONS_ARCHIVE.get = async () => null;
+  assert.equal((await state.inspectSchedulerHistoryArchive({ revision: 1 })).match, false);
+  state.env.OPERATIONS_ARCHIVE.get = async () => ({ text: async () => '{}' });
+  assert.equal((await state.inspectSchedulerHistoryArchive({ revision: 1 })).match, false);
+  state.env.OPERATIONS_ARCHIVE.get = async key => {
+    const object = await get(key);
+    state.ctx.storage.sql.exec('UPDATE scheduler_history SET snapshot = ? WHERE revision = 1', '{}');
+    return object;
   };
-  const snapshot = { revision: 1, snapshot: '{"jobs":[]}' };
-  await assert.rejects(state.recordSchedulerHistory(snapshot), /lost acknowledgement/);
-  visible = true;
-  await state.recordSchedulerHistory(snapshot);
-  assert.deepEqual(state.schedulerHistoryStatus(), { revision: 1, snapshot: snapshot.snapshot, complete: true });
-  await assert.rejects(state.recordSchedulerHistory({ ...snapshot, snapshot: '{}' }), /history differs/);
+  assert.equal((await state.inspectSchedulerHistoryArchive({ revision: 1 })).match, false);
+});
+
+test('scheduler high-water preserves a missing middle revision for inventory', async () => {
+  const state = fixture();
+  await state.recordSchedulerHistory({ revision: 1, snapshot: '{}' });
+  await state.recordSchedulerHistory({ revision: 2, snapshot: '{}' });
+  await state.recordSchedulerHistory({ revision: 3, snapshot: '{}' });
+  state.ctx.storage.sql.exec('DELETE FROM scheduler_history WHERE revision = 2');
+  assert.equal(state.schedulerHistoryHighWater(), 3);
+  assert.equal((await state.inspectSchedulerHistoryArchive({ revision: 1 })).match, true);
+  assert.equal((await state.inspectSchedulerHistoryArchive({ revision: 2 })).match, false);
+  assert.equal((await state.inspectSchedulerHistoryArchive({ revision: 3 })).match, true);
+  assert.equal(state.schedulerHistoryStatus().complete, false);
+});
+
+test('scheduler migration exports only contiguous archive-verified pages under its sole recovery admission', async () => {
+  const state = fixture();
+  await state.recordSchedulerHistory({ revision: 1, snapshot: '{"jobs":[]}' });
+  await state.recordSchedulerHistory({ revision: 2, snapshot: '{"jobs":[1]}' });
+  state.pause();
+  const admission = state.beginSchedulerHistoryRecovery({ id: 'migration' });
+  state.currentBookmark = async () => 'bookmark';
+  const input = { id: admission.id, epoch: admission.epoch, after: 0, limit: 1, end: 2, bookmark: 'bookmark' };
+  assert.deepEqual(await state.schedulerMigrationState(admission), { epoch: admission.epoch, bookmark: 'bookmark', end: 2, maintenance: true, outstanding: 1 });
+  const combined=await state.schedulerMigrationStateWithLatest(admission);
+  assert.equal(combined.state.end,2);assert.deepEqual(combined.latest.records,[{revision:2,snapshot:'{\"jobs\":[1]}'}]);
+  const otherAdmission = state.beginSchedulerHistoryRecovery({ id: 'other-recovery' });
+  await assert.rejects(state.schedulerMigrationState(admission), /fence changed/);
+  state.finishRecovery(otherAdmission);
+  assert.deepEqual(await state.schedulerMigrationPage(input), { records: [{ revision: 1, snapshot: '{"jobs":[]}' }], nextAfter: 1, end: 2, epoch: admission.epoch, bookmark: 'bookmark' });
+  assert.deepEqual((await state.schedulerMigrationPage({ ...input, after: 1 })).records, [{ revision: 2, snapshot: '{"jobs":[1]}' }]);
+  await assert.rejects(state.schedulerMigrationPage({ ...input, limit: 9 }), /invalid/);
+  await assert.rejects(state.schedulerMigrationPage({ ...input, end: 3 }), /fence changed/);
+  await assert.rejects(state.schedulerMigrationPage({ ...input, bookmark: 'old' }), /bookmark changed/);
+  const get = state.env.OPERATIONS_ARCHIVE.get;
+  state.env.OPERATIONS_ARCHIVE.get = async () => null;
+  await assert.rejects(state.schedulerMigrationPage(input), /archive missing/);
+  state.env.OPERATIONS_ARCHIVE.get = async () => ({ size: 1, text: async () => '{}' });
+  await assert.rejects(state.schedulerMigrationPage(input), /archive differs/);
+  state.env.OPERATIONS_ARCHIVE.get = async () => ({ size: 4 * 1024 * 1024 + 1, text: async () => { throw new Error('must not read oversized'); } });
+  await assert.rejects(state.schedulerMigrationPage(input), /oversized/);
+  state.env.OPERATIONS_ARCHIVE.get = async key => { const value = await get(key); state.finishRecovery(admission); return value; };
+  await assert.rejects(state.schedulerMigrationStateWithLatest(admission), /fence changed/);
+  await assert.rejects(state.schedulerMigrationPage(input), /fence changed/);
+  await assert.rejects(state.schedulerMigrationState(admission), /fence changed/);
+});
+
+test('scheduler migration rejects bookmark drift and gaps across archive I/O', async () => {
+  const state = fixture();
+  await state.recordSchedulerHistory({ revision: 1, snapshot: '{}' });
+  await state.recordSchedulerHistory({ revision: 2, snapshot: '{}' });
+  state.pause();
+  const admission = state.beginSchedulerHistoryRecovery({ id: 'migration' });
+  let bookmark = 'before'; state.currentBookmark = async () => bookmark;
+  const input = { id: admission.id, epoch: admission.epoch, after: 0, limit: 2, end: 2, bookmark };
+  const get = state.env.OPERATIONS_ARCHIVE.get;
+  state.env.OPERATIONS_ARCHIVE.get = async key => { const value = await get(key); bookmark = 'after'; return value; };
+  await assert.rejects(state.schedulerMigrationPage(input), /bookmark changed/);
+  bookmark = 'before'; state.env.OPERATIONS_ARCHIVE.get = get;
+  state.ctx.storage.sql.exec('DELETE FROM scheduler_history WHERE revision = 1');
+  await assert.rejects(state.schedulerMigrationPage(input), /source missing/);
+});
+
+test('scheduler history keeps lost R2 acknowledgements fenced even after exact readback', async () => {
+  const state=fixture(),archive=state.env.OPERATIONS_ARCHIVE,originalPut=archive.put;
+  archive.put=async(key,value,options)=>{await originalPut(key,value,options);throw Error('lost acknowledgement');};
+  const request={revision:1,snapshot:'{\"jobs\":[]}'};
+  await assert.rejects(state.recordSchedulerHistory(request),/lost acknowledgement/);
+  const admission=state.outstandingAdmissions({limit:10})[0];
+  assert.equal(admission.kind,'scheduler-history-archive');
+  assert.deepEqual(await state.schedulerHistoryDispatchStatus({...request,id:admission.id,epoch:admission.epoch}),{state:'inflight',archive:'matched',quiescenceProven:false,retryAuthorized:false,abandonAuthorized:false});
+  await assert.rejects(state.schedulerHistoryDispatchStatus({...request,id:admission.id,epoch:admission.epoch,snapshot:'different'}),/dispatch differs/);
+  await assert.rejects(state.recordSchedulerHistory(request),/requires reconciliation/);
+  assert.throws(()=>state.finish({id:admission.id}),/requires reconciliation/);
+  assert.equal(state.schedulerHistoryStatus().revision,0);
 });
 
 test('reconciliation evidence reports latest publication and unresolved issuance', async () => {
@@ -1034,10 +1120,15 @@ test('token registry pages without skipping and idle cleanup is fenced by writer
   assert.equal(state.removeTokenIfIdle({ id: ids[0], generation: 1 }), false);
   state.endTokenWrite({ id: ids[0], admissionId: writer.id });
   const newer = state.begin({ id: 'new-writer', kind: 'identity-revoke' });
-  state.registerToken({ id: ids[0], admissionId: newer.id });
+  assert.equal(state.registerExistingToken({ id: ids[0], admissionId: newer.id }), true);
+  assert.equal(state.removeTokenIfIdle({ id: ids[0], generation: 103 }), false, 'a registered revoke keeps the object indexed');
   state.endTokenWrite({ id: ids[0], admissionId: newer.id });
   assert.equal(state.removeTokenIfIdle({ id: ids[0], generation: 1 }), false);
   assert.equal(state.removeTokenIfIdle({ id: ids[0], generation: 103 }), true);
+  const lateRevoke = state.begin({ id: 'late-revoke', kind: 'identity-revoke' });
+  assert.equal(state.registerExistingToken({ id: ids[0], admissionId: lateRevoke.id }), false);
+  assert.equal(state.hasRegisteredToken({ id: ids[0] }), false, 'a stale revoke cannot resurrect a pruned registry entry');
+  state.finish({ id: lateRevoke.id });
   const replacement = state.begin({ id: 'replacement-writer', kind: 'identity-issue' });
   state.registerToken({ id: ids[0], admissionId: replacement.id });
   state.endTokenWrite({ id: ids[0], admissionId: replacement.id });
@@ -1160,4 +1251,201 @@ test('recovery inventory includes issuer, quarantine, and bootstrap-only paths a
   assert.deepEqual(state.recoveryPathState({ path: 'quarantine-only' }), { unresolvedIssuance: 0, quarantined: true, quarantineJobId: 'job', pendingBootstraps: 0 });
   assert.deepEqual(state.recoveryPathState({ path: 'bootstrap-only' }), { unresolvedIssuance: 0, quarantined: false, quarantineJobId: null, pendingBootstraps: 1 });
   await assert.rejects(state.recoveryVersions({ path: 'issue-only', limit: 9 }), /invalid/);
+});
+
+test('ledger migration inventory is bounded and requires an unchanged exclusive maintenance fence', async () => {
+  const state=fixture(); state.ctx.storage.getCurrentBookmark=async()=> 'ops-bookmark';
+  state.ctx.storage.sql.exec("INSERT INTO vault_publications VALUES ('op','path',1,'item','tag',1)");
+  state.pause(); const admission=state.beginSchedulerHistoryRecovery({id:'migration'});
+  const args={...admission,bookmark:'ops-bookmark'};
+  const result=JSON.parse(await state.vaultLedgerMigrationSnapshot(args));
+  const tables=Object.fromEntries(result[1]);
+  assert.equal(tables.vault_publications.length,1);assert.equal(tables.admissions[0].id,'migration');
+  await state.env.OPERATIONS_ARCHIVE.put('issuance/job/receipt.json',JSON.stringify({jobId:'job',digest:'tag'}));
+  const archive=JSON.parse(await state.vaultLedgerMigrationArchive(args));
+  assert.equal(archive[1].length,1);
+  await assert.rejects(state.vaultLedgerMigrationSnapshot({...args,bookmark:'wrong'}),/bookmark changed/);
+  state.beginSchedulerHistoryRecovery({id:'other'});
+  await assert.rejects(state.vaultLedgerMigrationSnapshot(args),/fence changed/);
+});
+
+test('Operations migration capture rejects an extra plaintext column before producing an inventory',async()=>{
+  const state=fixture();state.ctx.storage.getCurrentBookmark=async()=> 'ops-bookmark';
+  state.ctx.storage.sql.exec("INSERT INTO vault_publications VALUES ('op','path',1,'item','tag',1)");
+  state.ctx.storage.sql.exec('ALTER TABLE vault_publications ADD COLUMN exposed_secret TEXT');
+  state.ctx.storage.sql.exec('UPDATE vault_publications SET exposed_secret=?','private-should-not-escape');
+  state.pause();const admission=state.beginSchedulerHistoryRecovery({id:'migration'});
+  await assert.rejects(state.vaultLedgerMigrationSnapshot({...admission,bookmark:'ops-bookmark'}),error=>/schema differs/.test(String(error)) && !String(error).includes('private-should-not-escape'));
+});
+
+test('retirement refuses in-flight history dispatch rather than omit its payload',async()=>{
+ for(const recovery of [false,true]) {
+  const state=fixture(),archive=state.env.OPERATIONS_ARCHIVE,put=archive.put;
+  let release,entered;const wait=new Promise(resolve=>{release=resolve;}),started=new Promise(resolve=>{entered=resolve;});
+  archive.put=async(key,...args)=>{if(key==='scheduler-history/1.json'){entered();await wait;}return put(key,...args);};
+  let pending,id;
+  if(recovery){state.pause();const admission=state.beginSchedulerHistoryRecovery({id:'recovery'});id=admission.id;pending=state.recordSchedulerHistoryRecovery({...admission,revision:1,snapshot:'{}'});}
+  else{pending=state.recordSchedulerHistory({revision:1,snapshot:'{}'});id=state.outstandingAdmissions({limit:10})[0].id;state.pause();}
+  await started;
+  await assert.rejects(state.retire({id:crypto.randomUUID(),expectedAdmissionIds:[id],reason:'test',operator:'op',requestId:'retire',confirm:true}),/requires reconciliation/);
+  release();
+  if(recovery){await pending;state.finishRecovery({id});assert.equal(state.schedulerHistoryStatus().revision,1);}
+  else {await assert.rejects(pending,/retired|admission|maintenance/);assert.ok(await archive.get('scheduler-history/1.json'));assert.equal(state.ctx.storage.sql.exec('SELECT COUNT(*) AS n FROM scheduler_history').one().n,0);assert.equal(state.status().outstanding,1);assert.throws(()=>state.finish({id}),/requires reconciliation/);}
+ }
+});
+
+test('pause fences late scheduler-history SQLite commit and preserves its outstanding admission',async()=>{
+ const state=fixture(),archive=state.env.OPERATIONS_ARCHIVE,put=archive.put;
+ let release,entered;const wait=new Promise(resolve=>{release=resolve;}),started=new Promise(resolve=>{entered=resolve;});
+ archive.put=async(key,...args)=>{if(key==='scheduler-history/1.json'){entered();await wait;}return put(key,...args);};
+ const input={revision:1,snapshot:'original'},pending=state.recordSchedulerHistory(input);
+ await started;input.revision=2;input.snapshot='changed';state.pause();release();
+ await assert.rejects(pending,/maintenance|admission/);
+ assert.deepEqual(JSON.parse(await (await archive.get('scheduler-history/1.json')).text()),{revision:1,snapshot:'original'});
+ assert.equal(await archive.get('scheduler-history/2.json'),null);
+ assert.equal(state.ctx.storage.sql.exec('SELECT COUNT(*) AS n FROM scheduler_history').one().n,0);
+ assert.equal(state.status().outstanding,1);
+});
+
+test('recovery dispatch remains fenced while a pending R2 history write is in flight',async()=>{
+ const db=new DatabaseSync(':memory:'),state=fixture(db),archive=state.env.OPERATIONS_ARCHIVE,put=archive.put;
+ state.pause();const admission=state.beginSchedulerHistoryRecovery({id:'recovery'});
+ let release,entered;const wait=new Promise(resolve=>{release=resolve;}),started=new Promise(resolve=>{entered=resolve;});
+ archive.put=async(key,...args)=>{if(key==='scheduler-history/1.json'){entered();await wait;}return put(key,...args);};
+ const request={...admission,revision:1,snapshot:'{}'},pending=state.recordSchedulerHistoryRecovery(request);
+ await started;
+ assert.throws(()=>state.finishRecovery({id:admission.id}),/requires reconciliation/);
+ assert.throws(()=>state.beginSchedulerHistoryRecovery({id:'other-recovery'}),/requires reconciliation/);
+ assert.throws(()=>state.beginQuarantineReapply({id:'other',target:'vault',path:'p',jobId:'j'}),/requires reconciliation/);
+ assert.throws(()=>state.authorizeQuarantineReapply({id:'other',target:'vault',path:'p',jobId:'j',epoch:admission.epoch}),/requires reconciliation/);
+ state.ctx.storage.sql.exec('UPDATE scheduler_history_dispatch SET epoch=epoch+1 WHERE id=?',admission.id);
+ assert.throws(()=>state.outstandingAdmissions({limit:10}),/requires reconciliation/);
+ state.ctx.storage.sql.exec('UPDATE scheduler_history_dispatch SET epoch=epoch-1 WHERE id=?',admission.id);
+ const reopened=fixture(db);reopened.env.OPERATIONS_ARCHIVE=archive;
+ assert.throws(()=>reopened.finishRecovery({id:admission.id}),/requires reconciliation/);
+ assert.deepEqual(await reopened.schedulerHistoryDispatchStatus(request),{state:'inflight',archive:'not_observed',quiescenceProven:false,retryAuthorized:false,abandonAuthorized:false});
+ await assert.rejects(reopened.recordSchedulerHistoryRecovery(request),/requires reconciliation/);
+ assert.equal(reopened.status().outstanding,1);release();await pending;
+ reopened.finishRecovery({id:admission.id});assert.equal(reopened.status().outstanding,0);
+ assert.equal(reopened.schedulerHistoryStatus().revision,1);db.close();
+});
+
+test('retired migration observations reject an unaccounted history dispatch even when its ID is already outstanding',async()=>{
+ const db=new DatabaseSync(':memory:'),state=fixture(db);state.currentBookmark=async()=> 'bookmark';
+ const admission=state.begin({id:'gateway-pending',kind:'gateway'}),id=crypto.randomUUID();
+ await state.retire({id,expectedAdmissionIds:[admission.id],reason:'test',operator:'op',requestId:'r',confirm:true});
+ assert.equal((await state.retiredMigrationObservation({id})).outstanding,1);
+ assert.equal((await state.retiredSchedulerHistoryState({id})).end,0);
+ for(const table of ['extra_migration_state','_cf_unrecognized','__cf_unrecognized']){
+  state.ctx.storage.sql.exec(`CREATE TABLE ${table} (id TEXT)`);
+  await assert.rejects(state.retiredMigrationObservation({id}),/migration schema unavailable/);
+  await assert.rejects(state.retiredSchedulerHistoryState({id}),/migration schema unavailable/);
+  state.ctx.storage.sql.exec(`DROP TABLE ${table}`);
+ }
+ state.ctx.storage.sql.exec('CREATE VIEW extra_migration_view AS SELECT id FROM admissions');
+ await assert.rejects(state.retiredMigrationObservation({id}),/migration schema unavailable/);
+ await assert.rejects(state.retiredSchedulerHistoryState({id}),/migration schema unavailable/);
+ state.ctx.storage.sql.exec('DROP VIEW extra_migration_view');
+ state.ctx.storage.sql.exec('CREATE TRIGGER extra_migration_trigger AFTER INSERT ON admissions BEGIN SELECT 1; END');
+ await assert.rejects(state.retiredMigrationObservation({id}),/migration schema unavailable/);
+ await assert.rejects(state.retiredSchedulerHistoryState({id}),/migration schema unavailable/);
+ state.ctx.storage.sql.exec('DROP TRIGGER extra_migration_trigger');
+ state.ctx.storage.kv.set('unaccounted','value');
+ await assert.rejects(state.retiredMigrationObservation({id}),/non-SQL state requires reconciliation/);
+ await assert.rejects(state.retiredSchedulerHistoryState({id}),/non-SQL state requires reconciliation/);
+ state.ctx.storage.kv.clear();state.ctx.storage.alarm=Date.now()+60_000;
+ await assert.rejects(state.retiredMigrationObservation({id}),/non-SQL state requires reconciliation/);
+ await assert.rejects(state.retiredSchedulerHistoryState({id}),/non-SQL state requires reconciliation/);
+ state.ctx.storage.alarm=null;
+ for(const table of ['scheduler_history','scheduler_history_dispatch']){
+  state.ctx.storage.sql.exec(`ALTER TABLE ${table} ADD COLUMN extra_state TEXT`);
+  await assert.rejects(state.retiredMigrationObservation({id}),/migration schema unavailable/);
+  await assert.rejects(state.retiredSchedulerHistoryState({id}),/migration schema unavailable/);
+  state.ctx.storage.sql.exec(`ALTER TABLE ${table} DROP COLUMN extra_state`);
+ }
+ state.currentBookmark=async()=>{state.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS extra_migration_state (id TEXT)');return 'bookmark';};
+ await assert.rejects(state.retiredMigrationObservation({id}),/migration schema unavailable/);
+ state.ctx.storage.sql.exec('DROP TABLE extra_migration_state');state.currentBookmark=async()=> 'bookmark';
+ state.currentBookmark=async()=>{state.ctx.storage.sql.exec('ALTER TABLE scheduler_history ADD COLUMN late_state TEXT');return 'bookmark';};
+ await assert.rejects(state.retiredSchedulerHistoryState({id}),/migration schema unavailable/);
+ state.ctx.storage.sql.exec('ALTER TABLE scheduler_history DROP COLUMN late_state');state.currentBookmark=async()=> 'bookmark';
+ state.currentBookmark=async()=>{state.ctx.storage.kv.set('late','value');return 'bookmark';};
+ await assert.rejects(state.retiredMigrationObservation({id}),/non-SQL state requires reconciliation/);
+ state.ctx.storage.kv.clear();state.currentBookmark=async()=> 'bookmark';
+ // The union count is still one, but this additional dispatch is not in the
+ // 15-table inventory or the retained Scheduler history.
+ state.ctx.storage.sql.exec("INSERT INTO scheduler_history_dispatch VALUES (?,?,NULL,NULL,'legacy')",admission.id,admission.epoch);
+ assert.equal(state.status().outstanding,1);
+ await assert.rejects(state.retiredMigrationObservation({id}),/dispatch requires reconciliation/);
+ await assert.rejects(state.retiredSchedulerHistoryState({id}),/dispatch requires reconciliation/);
+ state.ctx.storage.sql.exec('DELETE FROM scheduler_history_dispatch');const get=state.env.OPERATIONS_ARCHIVE.get;
+ state.env.OPERATIONS_ARCHIVE.get=async key=>{const value=await get(key);if(key.startsWith('retirements/'))state.ctx.storage.sql.exec("INSERT INTO scheduler_history_dispatch VALUES (?,?,NULL,NULL,'legacy')",admission.id,admission.epoch);return value;};
+ await assert.rejects(state.retiredMigrationObservation({id}),/dispatch requires reconciliation/);
+ state.ctx.storage.sql.exec('DELETE FROM scheduler_history_dispatch');state.currentBookmark=async()=>{state.ctx.storage.sql.exec("INSERT OR IGNORE INTO scheduler_history_dispatch VALUES (?,?,NULL,NULL,'legacy')",admission.id,admission.epoch);return 'bookmark';};
+ await assert.rejects(state.retiredSchedulerHistoryState({id}),/dispatch requires reconciliation/);
+ db.close();
+});
+
+test('an unmarked recovery admission is conservatively fenced on object startup',async()=>{
+ for(const dropTable of [false,true]) {
+  const db=new DatabaseSync(':memory:'),state=fixture(db);state.pause();
+  const admission=state.beginSchedulerHistoryRecovery({id:'legacy-recovery'});
+  if(dropTable)db.exec('DROP TABLE scheduler_history_dispatch');
+  const upgraded=fixture(db);
+  assert.throws(()=>upgraded.finishRecovery({id:admission.id}),/requires reconciliation/);
+  assert.deepEqual(await upgraded.schedulerHistoryDispatchStatus({...admission,revision:1,snapshot:'{}'}),{state:'legacy',archive:'unknown',quiescenceProven:false,retryAuthorized:false,abandonAuthorized:false});
+  assert.equal(upgraded.status().outstanding,1);db.close();
+ }
+});
+
+test('a rejected history PUT can still write later and neither readback nor absence releases it',async()=>{
+ const state=fixture(),archive=state.env.OPERATIONS_ARCHIVE,put=archive.put;state.pause();
+ const admission=state.beginSchedulerHistoryRecovery({id:'unknown-recovery'}),request={...admission,revision:3,snapshot:'{}'};
+ let later;archive.put=async(key,value,options)=>{later=()=>put(key,value,options);throw Error('transport rejected');};
+ await assert.rejects(state.recordSchedulerHistoryRecovery(request),/transport rejected/);
+ assert.equal((await state.schedulerHistoryDispatchStatus(request)).archive,'not_observed');
+ await assert.rejects(state.schedulerMigrationState(admission),/migration fence/);
+ assert.throws(()=>state.finishRecovery(admission),/requires reconciliation/);
+ await later();
+ assert.equal((await state.schedulerHistoryDispatchStatus(request)).archive,'matched');
+ assert.throws(()=>state.finishRecovery(admission),/requires reconciliation/);
+ await assert.rejects(state.recordSchedulerHistoryRecovery(request),/requires reconciliation/);
+ assert.equal(state.status().outstanding,1);
+});
+
+test('a definitive conditional rejection reconciles only exact immutable archive content',async()=>{
+ const state=fixture(),archive=state.env.OPERATIONS_ARCHIVE;state.pause();
+ const admission=state.beginSchedulerHistoryRecovery({id:'conditional'}),request={...admission,revision:4,snapshot:'{}'};
+ await archive.put('scheduler-history/4.json',JSON.stringify({revision:4,snapshot:'{}'}));
+ await state.recordSchedulerHistoryRecovery(request);
+ state.finishRecovery(admission);assert.equal(state.status().outstanding,0);
+ assert.equal(state.schedulerHistoryStatus().revision,4);
+});
+
+test('previous Operations binary can bypass the new dispatch fence, so rollout and restore require independent controls',async()=>{
+ const db=new DatabaseSync(':memory:'),state=fixture(db),archive=state.env.OPERATIONS_ARCHIVE,put=archive.put;state.pause();
+ const admission=state.beginSchedulerHistoryRecovery({id:'old-binary'}),request={...admission,revision:5,snapshot:'{}'};
+ let release,entered;const wait=new Promise(resolve=>{release=resolve;}),started=new Promise(resolve=>{entered=resolve;});
+ archive.put=async(key,...args)=>{if(key==='scheduler-history/5.json'){entered();await wait;}return put(key,...args);};
+ const pending=state.recordSchedulerHistoryRecovery(request);await started;
+ let oldSource=await readFile(new URL('./fixtures/operations-before-history-dispatch.ts',import.meta.url),'utf8');
+ oldSource=oldSource.replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';",'const DurableObject = globalThis.OperationsBase, WorkerEntrypoint = globalThis.OperationsBase;').replace("'../../shared/migration-inventory-schema'",JSON.stringify(new URL('../services/shared/migration-inventory-schema.ts',import.meta.url).href));
+ const oldJs=ts.transpileModule(oldSource,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;
+ const {OperationsState:OldOperations}=await import(`data:text/javascript;base64,${Buffer.from(oldJs).toString('base64')}`);
+ const old=new OldOperations({storage:state.ctx.storage,blockConcurrencyWhile:fn=>fn()},{OPERATIONS_ARCHIVE:archive});
+ old.finishRecovery({id:admission.id});
+ assert.equal(old.status().outstanding,0);assert.equal(state.status().outstanding,1);
+ assert.deepEqual(state.outstandingAdmissions({limit:10}).map(x=>x.id),[admission.id]);
+ assert.throws(()=>state.beginSchedulerHistoryRecovery({id:'other-recovery'}),/requires reconciliation/);
+ assert.throws(()=>state.beginQuarantineReapply({id:'other',target:'vault',path:'p',jobId:'j'}),/requires reconciliation/);
+ await assert.rejects(state.retire({id:crypto.randomUUID(),expectedAdmissionIds:[admission.id],reason:'test',operator:'op',requestId:'r',confirm:true}),/requires reconciliation/);
+ assert.throws(()=>state.resume(),/not drained/);release();
+ await assert.rejects(pending,/admission unavailable/);assert.equal(state.status().outstanding,1);
+ state.ctx.storage.sql.exec('DELETE FROM admissions WHERE id=?',admission.id);
+ assert.throws(()=>state.outstandingAdmissions({limit:10}),/requires reconciliation/);
+ await assert.rejects(state.retire({id:crypto.randomUUID(),expectedAdmissionIds:[admission.id],reason:'test',operator:'op',requestId:'r',confirm:true}),/requires reconciliation/);
+ // A restore that removes the marker cannot be distinguished locally; this is
+ // why independently fenced PITR and old versions are production prerequisites.
+ state.ctx.storage.sql.exec('DELETE FROM scheduler_history_dispatch WHERE id=?',admission.id);
+ assert.equal(state.status().outstanding,0);db.close();
 });

@@ -40,7 +40,7 @@ function sqliteContext() {
 
 async function load(file, transform) {
   const source = await readFile(new URL(file, import.meta.url), 'utf8');
-  const js = ts.transpileModule(transform(source), {
+  const js = ts.transpileModule(transform(source).replace("'../../shared/migration-inventory-schema'", JSON.stringify(new URL('../services/shared/migration-inventory-schema.ts', import.meta.url).href)), {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   }).outputText;
   return import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
@@ -154,6 +154,7 @@ test('live staging validates 1Password-backed KV and optionally Access rotation'
   const scheduler = new RotationScheduler(sqliteContext(), {});
   const state = new Map();
   const workflowEnv = { SCHEDULER: { getByName: () => scheduler }, KV: rotationKV, ADAPTER: adapter, OPERATIONS: operations, RECOVERY_OPERATIONS: operations,
+    SCHEDULER_AUDIT_KEY: randomBytes(32).toString('base64'),
     ISSUER: issuer, ALLOWED_PROBE_HOSTS: probe.hostname,
     ROTATION_WORKFLOW: {
       async create({ id }) { state.set(id, 'running'); },
