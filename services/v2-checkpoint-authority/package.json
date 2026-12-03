@@ -1,0 +1,1 @@
+{"name":"@cygnus/v2-checkpoint-authority","private":true,"type":"module","scripts":{"build":"cf build"}}

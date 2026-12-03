@@ -1,0 +1,78 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import ts from 'typescript';
+
+const source = await readFile(new URL('../services/v2-generation-authority/src/checkpoint.ts', import.meta.url), 'utf8');
+const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
+const { RetainedCheckpoint } = await import('data:text/javascript;base64,' + Buffer.from(js).toString('base64'));
+const root = 'sha256:' + 'a'.repeat(64);
+const journal = n => 'sha256:' + String(n).repeat(64);
+
+async function fixture() {
+  const keys = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const store = {
+    value: null,
+    read() { return this.value; },
+    compareAndSet(previous, next) {
+      if (this.value !== previous) return false;
+      this.value = next;
+      return true;
+    },
+  };
+  const archive = {
+    objects: new Map(),
+    async get(key) {
+      const value = this.objects.get(key);
+      return value === undefined ? null : { async text() { return value; } };
+    },
+    async put(key, value, options) {
+      assert.equal(options.onlyIf.get('if-none-match'), '*');
+      if (!this.objects.has(key)) this.objects.set(key, value);
+    },
+  };
+  const make = () => new RetainedCheckpoint(store, archive, 'authority', root, keys.privateKey, keys.publicKey);
+  return { store, archive, make };
+}
+
+test('reconstruction retains the committed head and detects removal or modification', async () => {
+  const f = await fixture();
+  const first = await f.make().commit(null, journal(1));
+  const second = await f.make().commit(first.head, journal(2));
+  assert.deepEqual((await f.make().observe()).head, second.head);
+  const key = [...f.archive.objects.keys()][1];
+  const value = f.archive.objects.get(key);
+  f.archive.objects.delete(key);
+  await assert.rejects(f.make().observe(), /unavailable/);
+  await assert.rejects(f.make().commit(second.head, journal(3)), /unavailable/);
+  f.archive.objects.set(key, value.replace('authority', 'attacker'));
+  await assert.rejects(f.make().observe(), /unavailable/);
+});
+
+test('a lost archive response can only reconcile the identical pending record', async () => {
+  const f = await fixture();
+  const put = f.archive.put.bind(f.archive);
+  f.archive.put = async (...args) => { await put(...args); throw new Error('lost response'); };
+  const first = await f.make().commit(null, journal(1));
+  assert.equal(first.activationAuthorized, false);
+  assert.deepEqual((await f.make().observe()).head, first.head);
+});
+
+test('a failed write holds the pending transition across reconstruction', async () => {
+  const f = await fixture();
+  const put = f.archive.put.bind(f.archive);
+  f.archive.put = async () => { throw new Error('unavailable'); };
+  await assert.rejects(f.make().commit(null, journal(1)), /unavailable/);
+  assert.equal((await f.make().observe()).pending, true);
+  await assert.rejects(f.make().commit(null, journal(2)), /unavailable/);
+  f.archive.put = put;
+  const result = await f.make().commit(null, journal(1));
+  assert.equal(result.head.sequence, 1);
+});
+
+test('different concurrent transitions cannot both commit', async () => {
+  const f = await fixture();
+  const results = await Promise.allSettled([f.make().commit(null, journal(1)), f.make().commit(null, journal(2))]);
+  assert.deepEqual(results.map(result => result.status).sort(), ['fulfilled', 'rejected']);
+  assert.equal((await f.make().observe()).head.sequence, 1);
+});
