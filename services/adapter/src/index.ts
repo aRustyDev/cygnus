@@ -66,9 +66,21 @@ export class PasswordBridge extends DurableObject<Env> {
     this.#generationProtected = generationProtected;
   }
 
+  // This DO RPC is distinct from the container's HTTP health response. It
+  // checks the local stop both before and after the asynchronous health call.
+  // It is a readiness observation, not a fence on later provider requests.
+  async writeReadiness(): Promise<{writable:true}> {
+    if (this.env.OP_BRIDGE_READ_ONLY) throw new Error("bridge writes unavailable");
+    const response = await this.fetch(new Request("http://container/health"));
+    const healthy = response.ok;
+    await response.body?.cancel();
+    if (!healthy || this.env.OP_BRIDGE_READ_ONLY) throw new Error("bridge writes unavailable");
+    return {writable:true};
+  }
+
   async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
     if (this.env.OP_BRIDGE_READ_ONLY) {
-      const url = new URL(request.url);
       const readOnly = url.search === "" && (
         (request.method === "GET" && url.pathname === "/health") ||
         (request.method === "POST" && ["/find", "/find-after-local-stage", "/read", "/read-staged"].includes(url.pathname))
@@ -81,7 +93,6 @@ export class PasswordBridge extends DurableObject<Env> {
     await this.starting;
     const container = this.ctx.container;
     if (!container) throw new Error("1Password container is unavailable");
-    const url = new URL(request.url);
     url.protocol = "http:";
     url.host = "container";
     const forwarded = new Request(url, request);
@@ -157,6 +168,9 @@ async function payloadMatches(keyText: string, proof: GenerationStageProof, data
 /** Protected raw Durable Object boundary. Disabled until bound to a real authority. */
 export class GenerationPasswordBridge extends PasswordBridge {
   constructor(ctx: DurableObjectState, env: Env) { super(ctx, env, false, true); }
+  // This bridge accepts only the separate generation-stage contract; its
+  // healthy container must never authorize the legacy issuer's /stage call.
+  override async writeReadiness(): Promise<{writable:true}> { throw new Error("legacy stage unavailable"); }
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     // Read routes need an action-bound authorization protocol before exposure
@@ -218,18 +232,23 @@ export class DurablePasswordBridge extends PasswordBridge {
   }
 }
 
-export default class PasswordAdapter extends WorkerEntrypoint<Env> {
-  // This request contains no secret and is never forwarded to a mutating
-  // endpoint. Retry only the platform's explicit pre-dispatch capacity error.
-  async ensureReady(): Promise<void> {
+// The bridge DO, not the calling Worker's configuration, decides whether a
+// write-readiness probe is allowed. This is only a point-in-time check.
+async function ensureBridgeReady(env: Env, writable: boolean): Promise<void> {
     const delays = [250, 500, 1000, 2000, 4000, 4000];
     for (let attempt = 0; ; attempt++) {
       try {
         // Obtain a fresh stub after each failed call: a Durable Object stub can
         // become unusable when its previous request throws.
-        const response = await this.env.BRIDGE.getByName("vault").fetch("http://container/health");
-        await response.body?.cancel();
-        if (!response.ok) throw new Error("1Password bridge readiness failed");
+        const bridge = env.BRIDGE.getByName("vault");
+        if (writable) {
+          const result = await bridge.writeReadiness();
+          if (!result || result.writable !== true || Object.keys(result).join(",") !== "writable") throw new Error("1Password bridge readiness failed");
+        } else {
+          const response = await bridge.fetch("http://container/health");
+          await response.body?.cancel();
+          if (!response.ok) throw new Error("1Password bridge readiness failed");
+        }
         return;
       } catch (cause) {
         if (!capacityUnavailable(cause) || attempt >= delays.length) {
@@ -238,12 +257,16 @@ export default class PasswordAdapter extends WorkerEntrypoint<Env> {
         await scheduler.wait(delays[attempt]);
       }
     }
-  }
+}
+
+export default class PasswordAdapter extends WorkerEntrypoint<Env> {
+  // Issuer preflight must check write readiness before contacting the provider.
+  ensureReady(): Promise<void> { return ensureBridgeReady(this.env, true); }
 
   private async call<T>(method: string, data: unknown): Promise<T> {
     // Keep capacity retries separate from the secret-bearing request. If that
     // POST fails, its outcome is uncertain and must not be repeated here.
-    await this.ensureReady();
+    await ensureBridgeReady(this.env, method === "stage");
     const response = await this.env.BRIDGE.getByName("vault").fetch("http://container/" + method, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -278,7 +301,7 @@ export default class PasswordAdapter extends WorkerEntrypoint<Env> {
 /** Read-only v2 binding: no public create or mutation RPCs. */
 export class PasswordReadAdapter extends WorkerEntrypoint<Env> {
   #adapter() { return new PasswordAdapter(this.ctx, this.env); }
-  ensureReady() { return this.#adapter().ensureReady(); }
+  ensureReady() { return ensureBridgeReady(this.env, false); }
   findStagedVersion(input: {operationId:string}) { return this.#adapter().findStagedVersion(input); }
   findAfterLocalStage(input: {operationId:string}) { return this.#adapter().findAfterLocalStage(input); }
   readVersion(input: {itemId:string}) { return this.#adapter().readVersion(input); }
