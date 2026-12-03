@@ -15,7 +15,7 @@ test('genesis workers are private, unconfigured, and independently named', () =>
     assert.equal(worker.previewUrls, false);
     assert.equal(worker.triggers, undefined);
     for (const [name, binding] of Object.entries(worker.env)) {
-      if (binding.type === 'text') assert.equal(binding.value, name === 'RETIRED_STAGE_ENABLED' ? 'false' : '');
+      if (binding.type === 'text') assert.equal(binding.value, ['RETIRED_STAGE_ENABLED', 'RETIRED_INSPECTION_ENABLED'].includes(name) ? 'false' : '');
       if (binding.type === 'worker' || binding.type === 'durableObject') assert.match(binding.worker, /-unconfigured$/);
       if (binding.type === 'r2') assert.match(binding.name, /-unconfigured$/);
     }
@@ -27,6 +27,9 @@ test('target and history named exports match their narrow bindings', () => {
   assert.equal(vault.worker.exports.VaultIdentityV2.type, 'worker');
   assert.equal(ledger.worker.exports.LedgerMigrationTargetV2.type, 'worker');
   assert.equal(ledger.worker.exports.LedgerIdentityV2.type, 'worker');
+  assert.equal(ledger.worker.exports.LedgerRetiredInspectionV2.type, 'worker');
+  assert.equal(ledger.worker.env.RETIRED_INSPECTION_ENABLED.value, 'false');
+  assert.equal(ledger.worker.env.RETIRED_INSPECT_RPC_KEY.type, 'secret');
   assert.equal(vault.worker.env.V2_VAULT_HISTORY.exportName, 'VaultHistoryWriter');
   assert.equal(vaultHistory.worker.exports.VaultHistoryWriter.type, 'worker');
   assert.equal(ledgerHistory.worker.exports.LedgerHistoryWriterV2.type, 'worker');
