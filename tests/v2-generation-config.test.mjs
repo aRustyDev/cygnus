@@ -52,3 +52,16 @@ test('retired Vault startup uses the narrow generation retirement observer', asy
   assert.ok(vault.includes(`V2_VAULT_RETIREMENT_OBSERVER:bindings.worker({worker:'${name}',exportName:'GenerationVaultRetirement'})`));
   assert.ok(vault.includes("V2_VAULT_RETIREMENT_REPAIR_ENABLED:bindings.text('')"));
 });
+
+test('generation drain is exported privately, disabled, and has no configured callers',async()=>{
+  const authority=await readFile(new URL('../services/v2-generation-authority/cloudflare.config.ts',import.meta.url),'utf8');
+  assert.match(authority,/GenerationDrain:exports\.worker\(\)/);
+  assert.match(authority,/GENERATION_DRAIN_ENABLED:bindings\.text\('false'\)/);
+  assert.match(authority,/workersDev:false/);assert.match(authority,/previewUrls:false/);
+  const {readdir}=await import('node:fs/promises'),services=new URL('../services/',import.meta.url);
+  for(const entry of await readdir(services,{withFileTypes:true})){
+    if(!entry.isDirectory())continue;
+    let config;try{config=await readFile(new URL(`${entry.name}/cloudflare.config.ts`,services),'utf8');}catch(e){if(e.code==='ENOENT')continue;throw e;}
+    assert.doesNotMatch(config,/exportName:\s*['"]GenerationDrain['"]/);
+  }
+});

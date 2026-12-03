@@ -10,7 +10,7 @@ const keys=()=>crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,
 const pub=async k=>Buffer.from(await crypto.subtle.exportKey('spki',k.publicKey)).toString('base64'),priv=async k=>Buffer.from(await crypto.subtle.exportKey('pkcs8',k.privateKey)).toString('base64');
 const sign=async(k,v)=>'ecdsa-p256-sha256:'+Buffer.from(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},k.privateKey,e.encode(JSON.stringify(v)))).toString('hex');
 function archive(){const objects=new Map();return {objects,async get(k){const v=objects.get(k);return v===undefined?null:{size:Buffer.byteLength(v),async text(){return v;}}},async put(k,v,o){assert.equal(o.onlyIf.get('if-none-match'),'*');if(objects.has(k))return null;objects.set(k,v);return {};},async list({prefix,limit}){const ks=[...objects.keys()].filter(k=>k.startsWith(prefix)).sort();return {objects:ks.slice(0,limit).map(key=>({key})),truncated:ks.length>limit};}}}
-async function fixture({v2=true,v3=false,max=128}={}){const a=archive(),stage=await keys(),bridge=await keys(),stop=await keys(),seal=await keys(),sealKey=await priv(seal),v={async assertTarget(x){return {...x,verified:true,sourceCurrentVerified:true,topologyVerified:true,vaultIsolationVerified:true,quarantineVerified:true,unknownPathsVerifiedAbsent:true};}},make=()=>new GenerationAuthority(a,v,authority,sourceRoot,key,sealKey,max),target={generation:1,bridgeObjectId:'1'.repeat(64),vaultObjectId:'2'.repeat(64),vaultId:'a'.repeat(26),stagePublicKey:await pub(stage),...(v2?{bridgeReceiptPublicKey:await pub(bridge)}:{}),...(v3?{vaultStopPublicKey:await pub(stop)}:{}),controlId:'control',targetNamespace:ns,controlEpoch:7},control={controlId:'control',targetNamespace:ns,controlEpoch:7};await make().activate({target,evidence,pauseEvidence:null,quarantinedOperationIds:[],quarantinedPaths:[]});return {a,stage,bridge,stop,seal,sealKey,v,make,target,control};}
+async function fixture({v2=true,v3=false,max=128,reserve=false}={}){const a=archive(),stage=await keys(),bridge=await keys(),stop=await keys(),seal=await keys(),sealKey=await priv(seal),v={async assertTarget(x){return {...x,verified:true,sourceCurrentVerified:true,topologyVerified:true,vaultIsolationVerified:true,quarantineVerified:true,unknownPathsVerifiedAbsent:true};}},make=()=>new GenerationAuthority(a,v,authority,sourceRoot,key,sealKey,max,reserve),target={generation:1,bridgeObjectId:'1'.repeat(64),vaultObjectId:'2'.repeat(64),vaultId:'a'.repeat(26),stagePublicKey:await pub(stage),...(v2?{bridgeReceiptPublicKey:await pub(bridge)}:{}),...(v3?{vaultStopPublicKey:await pub(stop)}:{}),controlId:'control',targetNamespace:ns,controlEpoch:7},control={controlId:'control',targetNamespace:ns,controlEpoch:7};await make().activate({target,evidence,pauseEvidence:null,quarantinedOperationIds:[],quarantinedPaths:[]});return {a,stage,bridge,stop,seal,sealKey,v,make,target,control};}
 async function proof(f){const p={authorityId:authority,generation:1,bridgeObjectId:f.target.bridgeObjectId,vaultObjectId:f.target.vaultObjectId,vaultId:f.target.vaultId,operationId:'job-one',path:'secret/path',version:1,commitment:'hmac-sha256:v2:'+'d'.repeat(64),admission:{id:'admission-one',kind:'vault-v2-mutation',epoch:7}};const fields=['cygnus.generation.stage-proof.v1',p.authorityId,p.generation,p.bridgeObjectId,p.vaultObjectId,p.vaultId,p.operationId,p.path,p.version,p.commitment,p.admission.id,p.admission.kind,p.admission.epoch];return {...p,signature:await sign(f.stage,fields)};}
 async function observed(f,p,id='item-id'){return {proof:p,itemId:id,signature:await sign(f.bridge,observationFields(p,id))};}
 test('completion authenticates exact readback, retains a keyed event, and never grants publication',async()=>{const f=await fixture(),p=await proof(f);await f.make().claim(p);const x=await observed(f,p),r=await f.make().complete(x);assert.equal(r.publicationAuthorized,false);assert.equal(r.itemId,'item-id');assert.deepEqual(r.admission,p.admission);assert.equal(r.bridgeObjectId,p.bridgeObjectId);assert.equal(r.vaultObjectId,p.vaultObjectId);assert.equal(r.vaultId,p.vaultId);assert.equal(await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},f.seal.publicKey,Buffer.from(r.signature.slice(18),'hex'),e.encode(JSON.stringify(completionFields(r)))),true);assert.equal((await f.make().complete(x)).head,r.head);for(const body of f.a.objects.values()){assert.equal(body.includes('secret/path'),false);assert.equal(body.includes('item-id'),false);}await f.make().seal(f.control);await assert.rejects(f.make().complete(x),/unavailable/);});
@@ -196,4 +196,83 @@ test('v4 seal covers only current claims after an earlier permissive generation'
  const next={...old,generation:2,bridgeObjectId:t.bridgeObjectId,vaultObjectId:t.vaultObjectId,vaultId:t.vaultId,operationId:'next-job',admission:{...old.admission,epoch:8}};next.signature=await sign(stage,['cygnus.generation.stage-proof.v1',next.authorityId,next.generation,next.bridgeObjectId,next.vaultObjectId,next.vaultId,next.operationId,next.path,next.version,next.commitment,next.admission.id,next.admission.kind,next.admission.epoch]);
  await assert.rejects(f.make().claim(next),/unavailable/);const stopProof={controlId:t.controlId,targetNamespace:t.targetNamespace,vaultObjectId:t.vaultObjectId,epoch:t.controlEpoch};stopProof.signature=await sign(stop,['cygnus.v2-vault.local-stop.v1',stopProof.controlId,stopProof.targetNamespace,stopProof.vaultObjectId,stopProof.epoch]);
  assert.equal((await f.make().sealGuardedCompletedClaims({controlId:t.controlId,targetNamespace:t.targetNamespace,controlEpoch:t.controlEpoch,vaultStop:stopProof})).generation,2);
+});
+
+function drainIdentity(f){return {authorityId:authority,sourceRoot,generation:f.target.generation,bridgeObjectId:f.target.bridgeObjectId,vaultObjectId:f.target.vaultObjectId,vaultId:f.target.vaultId,...f.control};}
+
+test('opt-in retained drain rejects new work and legacy seals, while pending authenticated completion remains possible',async()=>{
+ const f=await fixture({v3:true,reserve:true}),p=await proof(f),identity=drainIdentity(f),observation=await observed(f,p),old=await transpile('./fixtures/v2-generation-before-drain.ts');
+ await f.make().claim(p);const recorded=await f.make().drain(identity);assert.equal(recorded.pendingClaims,1);assert.equal(recorded.quiescenceVerified,false);assert.equal(recorded.activationAuthorized,false);
+ await assert.rejects(new old.GenerationAuthority(f.a,f.v,authority,sourceRoot,key,f.sealKey).status(),/unavailable/);
+ await assert.rejects(f.make().claim(await newProof(f,'new-operation','different/path')),/unavailable/);
+ await assert.rejects(f.make().cancel(await abort(f,await newProof(f,'other-operation','different/path'))),/unavailable/);
+ const input={...identity,vaultStop:await signedVaultStop(f)};
+ for(const seal of [()=>f.make().seal(f.control),()=>f.make().sealGuarded({...f.control,vaultStop:input.vaultStop}),()=>f.make().sealGuardedCompletedClaims({...f.control,vaultStop:input.vaultStop}),()=>f.make().sealDrained(input)])await assert.rejects(seal(),/unavailable/);
+ const completion=await f.make().complete(observation);assert.equal(completion.publicationAuthorized,false);await assert.rejects(f.make().assertCompletion(completion),/unavailable/);
+ const resumed=await f.make().drain(identity);assert.equal(resumed.sequence,recorded.sequence);assert.equal(resumed.head,recorded.head);assert.equal(resumed.pendingClaims,0);
+ const terminal=await f.make().sealDrained(input);assert.equal(terminal.quiescenceVerified,false);assert.equal(terminal.activationAuthorized,false);await assert.rejects(f.make().observeSealed(),/unavailable/);await assert.rejects(f.make().observeVaultRetirement({authorityId:authority,sourceRoot,generation:1,vaultObjectId:f.target.vaultObjectId,controlId:f.control.controlId,targetNamespace:ns}),/unavailable/);
+ const retry=await f.make().drain(identity);assert.equal(retry.sealed,true);assert.deepEqual(await f.make().sealDrained(input),terminal);
+ const next={...f.target,generation:2,bridgeObjectId:'4'.repeat(64),vaultObjectId:'5'.repeat(64),vaultId:'b'.repeat(26),targetNamespace:'sha256:'+'d'.repeat(64),controlEpoch:8};
+ await assert.rejects(f.make().activate({target:next,evidence,pauseEvidence:evidence,quarantinedOperationIds:[],quarantinedPaths:[]}),/unavailable/);
+});
+
+test('drain requires exact current target identity and is disabled without explicit capacity reservation',async()=>{
+ const f=await fixture({v3:true,reserve:true}),identity=drainIdentity(f);
+ for(const changed of [{authorityId:'other'},{sourceRoot:'sha256:'+'f'.repeat(64)},{generation:2},{bridgeObjectId:'8'.repeat(64)},{vaultObjectId:'9'.repeat(64)},{vaultId:'b'.repeat(26)},{controlId:'other'},{targetNamespace:'sha256:'+'e'.repeat(64)},{controlEpoch:8},{extra:true}])await assert.rejects(f.make().drain({...identity,...changed}),/unavailable/);
+ assert.equal(f.a.objects.size,1);const legacy=await fixture({v3:true});await assert.rejects(legacy.make().drain(drainIdentity(legacy)),/unavailable/);
+});
+
+test('claim and drain compete for the same retained slot, in both orders',async()=>{
+ for(const winner of ['drain','claim']){
+  const f=await fixture({v3:true,reserve:true}),p=await proof(f),identity=drainIdentity(f),put=f.a.put.bind(f.a);let release,entered;
+  const ready=new Promise(r=>entered=r),hold=new Promise(r=>release=r),delayed=winner==='drain'?'claim':'drain';
+  f.a.put=async(k,v,o)=>{if(v.includes(`"kind":"${delayed}"`)){entered();await hold;}return put(k,v,o);};
+  const pending=winner==='drain'?f.make().claim(p):f.make().drain(identity);
+  try{await ready;if(winner==='drain'){assert.equal((await f.make().drain(identity)).pendingClaims,0);release();await assert.rejects(pending,/unavailable/);await assert.rejects(f.make().claim(p),/unavailable/);}else{await f.make().claim(p);release();await assert.rejects(pending,/unavailable/);assert.equal((await f.make().drain(identity)).pendingClaims,1);await assert.rejects(f.make().sealDrained({...identity,vaultStop:await signedVaultStop(f)}),/unavailable/);await f.make().complete(await observed(f,p));await f.make().sealDrained({...identity,vaultStop:await signedVaultStop(f)});}}finally{release();await pending.catch(()=>{});}
+ }
+});
+
+test('committed claim acknowledgement may arrive after drain and blocks terminal until completion',async()=>{
+ const f=await fixture({v3:true,reserve:true}),p=await proof(f),identity=drainIdentity(f),put=f.a.put.bind(f.a);let entered,release;
+ const ready=new Promise(r=>entered=r),hold=new Promise(r=>release=r);
+ f.a.put=async(k,v,o)=>{const out=await put(k,v,o);if(v.includes('"kind":"claim"')){entered();await hold;}return out;};
+ const pending=f.make().claim(p);try{await ready;assert.equal((await f.make().drain(identity)).pendingClaims,1);await assert.rejects(f.make().sealDrained({...identity,vaultStop:await signedVaultStop(f)}),/unavailable/);release();assert.equal((await pending).dispatchAuthorized,true);await f.make().complete(await observed(f,p));await f.make().sealDrained({...identity,vaultStop:await signedVaultStop(f)});}finally{release();await pending.catch(()=>{});}
+});
+
+test('lost drain and completion acknowledgements reconcile exact retained events during drain',async()=>{
+ const f=await fixture({v3:true,reserve:true}),p=await proof(f),identity=drainIdentity(f),put=f.a.put.bind(f.a);await f.make().claim(p);let lostDrain=false,lostCompletion=false;
+ f.a.put=async(k,v,o)=>{const out=await put(k,v,o);if(!lostDrain&&v.includes('"kind":"drain"')){lostDrain=true;throw Error('lost');}if(!lostCompletion&&v.includes('"kind":"complete"')){lostCompletion=true;throw Error('lost');}return out;};
+ await assert.rejects(f.make().drain(identity),/unavailable/);const drain=await f.make().drain(identity);assert.equal(drain.pendingClaims,1);const x=await observed(f,p);await assert.rejects(f.make().complete(x),/unavailable/);
+ const done=await f.make().complete(x);assert.equal(done.publicationAuthorized,false);assert.equal((await f.make().drain(identity)).head,drain.head);await f.make().sealDrained({...identity,vaultStop:await signedVaultStop(f)});
+});
+
+test('opt-in reserves drain capacity and rejects overcommitted older histories',async()=>{
+ const f=await fixture({v3:true,reserve:true,max:7}),p=await proof(f),q=await newProof(f,'second','other/path');await f.make().claim(p);await assert.rejects(f.make().claim(q),/unavailable/);
+ await f.make().drain(drainIdentity(f));await f.make().complete(await observed(f,p));await f.make().sealDrained({...drainIdentity(f),vaultStop:await signedVaultStop(f)});
+ const g=await fixture({v3:true,reserve:true,max:6}),old=await transpile('./fixtures/v2-generation-before-completed-claims.ts'),prior=new old.GenerationAuthority(g.a,g.v,authority,sourceRoot,key,g.sealKey,6);await prior.claim(await proof(g));await prior.claim(await newProof(g,'second','other/path'));await prior.claim(await newProof(g,'third','third/path'));await assert.rejects(g.make().drain(drainIdentity(g)),/unavailable/);assert.equal((await g.make().status()).sealed,false);
+});
+
+test('a pre-drain binary cannot append a delayed claim or legacy seal after v5 wins',async()=>{
+ const Previous=await transpile('./fixtures/v2-generation-before-drain.ts');
+ for(const kind of ['claim','seal']){
+  const f=await fixture({v3:true,reserve:true}),identity=drainIdentity(f),p=await proof(f),old=new Previous.GenerationAuthority(f.a,f.v,authority,sourceRoot,key,f.sealKey),put=f.a.put.bind(f.a);let entered,release;
+  const ready=new Promise(r=>entered=r),hold=new Promise(r=>release=r),needle=kind==='seal'?'completed-claims-seal':'claim';
+  f.a.put=async(k,v,o)=>{if(v.includes(`"kind":"${needle}"`)){entered();await hold;}return put(k,v,o);};
+  const pending=kind==='claim'?old.claim(p):old.sealGuardedCompletedClaims({...f.control,vaultStop:await signedVaultStop(f)});
+  try{await ready;await f.make().drain(identity);release();await assert.rejects(pending,/unavailable/);await assert.rejects(old.status(),/unavailable/);}finally{release();await pending.catch(()=>{});}
+ }
+ const f=await fixture({v3:true,reserve:true}),identity=drainIdentity(f),old=new Previous.GenerationAuthority(f.a,f.v,authority,sourceRoot,key,f.sealKey);await old.sealGuardedCompletedClaims({...f.control,vaultStop:await signedVaultStop(f)});await assert.rejects(f.make().drain(identity),/unavailable/);
+});
+
+test('drained terminal retry requires the identical previously recorded stop proof',async()=>{
+ const f=await fixture({v3:true,reserve:true}),identity=drainIdentity(f),stop=await signedVaultStop(f),input={...identity,vaultStop:stop};await f.make().drain(identity);
+ const put=f.a.put.bind(f.a);let lost=false;f.a.put=async(k,v,o)=>{const out=await put(k,v,o);if(!lost&&v.includes('"kind":"drained-seal"')){lost=true;throw Error('lost');}return out;};
+ await assert.rejects(f.make().sealDrained(input),/unavailable/);f.a.put=put;const result=await f.make().sealDrained(input);assert.equal(result.activationAuthorized,false);
+ const equivalent=await signedVaultStop(f);assert.notEqual(equivalent.signature,stop.signature);await assert.rejects(f.make().sealDrained({...identity,vaultStop:equivalent}),/unavailable/);
+});
+
+test('a completion observation in progress rejects when drain wins before its final check',async()=>{
+ const f=await fixture({v3:true,reserve:true}),p=await proof(f);await f.make().claim(p);const receipt=await f.make().complete(await observed(f,p)),get=f.a.get.bind(f.a);let release,entered,calls=0;
+ const ready=new Promise(r=>entered=r),hold=new Promise(r=>release=r);f.a.get=async key=>{const result=await get(key);if(++calls===1){entered();await hold;}return result;};
+ const pending=f.make().assertCompletion(receipt);try{await ready;await f.make().drain(drainIdentity(f));release();await assert.rejects(pending,/unavailable/);}finally{release();await pending.catch(()=>{});}
 });
