@@ -174,6 +174,9 @@ test('closed control imports the full retired Operations inventory through priva
   assert.equal((await call('INVENTORY','import',{lease,retirementId})).result.imported,true);
   await mf.unsafeEvictDurableObject('control','ControlState',{name:'control'});
   assert.equal((await call('INVENTORY','verify',{lease,retirementId})).result.matched,true);
+  const context=await call('INVENTORY','context',{lease,retirementId});
+  assert.equal(context.ok,true);assert.equal(context.result.sourceNamespace,sourceNamespace);assert.equal(context.result.controlNamespace,targetNamespace);assert.equal(context.result.captureCommitment,commitment);assert.deepEqual(context.result.capture,capture);assert.deepEqual(context.result.observation,observation);assert.equal(context.result.activationAuthorized,false);
+  assert.equal((await call('INVENTORY','context',{lease:{...lease,capability:'cap:v1:'+'f'.repeat(64)},retirementId})).ok,false);
   const identity=await call('INVENTORY','identityRegistry',{lease,retirementId,after:'',limit:1});
   assert.equal(identity.ok,true);assert.deepEqual(identity.result.entries,[registry[0]]);assert.equal(identity.result.nextAfter,registry[0].id);assert.equal(identity.result.legacyCredentialsUsable,false);
   assert.equal((await call('INVENTORY','identityRegistry',{lease:{...lease,capability:'cap:v1:'+'f'.repeat(64)},retirementId,after:'',limit:1})).ok,false);

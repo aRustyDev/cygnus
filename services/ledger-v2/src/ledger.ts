@@ -172,7 +172,8 @@ export class V2Ledger {
     if (!await this.#exact(revision,body)) fail('snapshot archive unavailable or differs');
   }
   #retiredArchiveKey():string { return `v2-ledger-retired-staging/${this.namespace}/stage.json`; }
-  async #assertNoRetiredArchive():Promise<void> { if(await this.archive.head(this.#retiredArchiveKey()))fail('retired staging exists'); }
+  #retiredIntentKey():string { return `v2-ledger-retired-staging/${this.namespace}/intent.json`; }
+  async #assertNoRetiredArchive():Promise<void> { if(await this.archive.head(this.#retiredIntentKey()) || await this.archive.head(this.#retiredArchiveKey()))fail('retired staging exists'); }
   async #retiredMac(fields:unknown[]):Promise<string> {
     const key=await crypto.subtle.importKey('raw',Uint8Array.from(atob(this.key),c=>c.charCodeAt(0)),{name:'HMAC',hash:'SHA-256'},false,['sign']);
     const mac=await crypto.subtle.sign('HMAC',key,enc.encode(JSON.stringify(fields)));
@@ -188,7 +189,7 @@ export class V2Ledger {
    * Install only an inert historical projection. There is no Ledger head or
    * authority genesis; the ordinary Ledger APIs and bootstrap remain closed.
    */
-  async stageRetired(input:RetiredLedgerInput):Promise<{staged:true;sourceAuthenticated:false;currentSourceVerified:false;quiescenceVerified:false;identityImported:false;importAuthorized:false;restoreAuthorized:false;activationAuthorized:false}> {
+  async #retiredStage(input:RetiredLedgerInput,mode:'prepare'|'commit'|'verify'):Promise<{sourceAuthenticated:false;currentSourceVerified:false;quiescenceVerified:false;identityImported:false;importAuthorized:false;restoreAuthorized:false;activationAuthorized:false}> {
     input=structuredClone(input);
     if(this.#busy)fail('operation in flight');this.#busy=true;
     try {
@@ -197,23 +198,28 @@ export class V2Ledger {
       const observation=structuredClone(await dep.read(input,this.namespace));
       if(!observation || observation.retirementId!==input.retirementId || observation.sourceNamespace!==dep.sourceNamespace || observation.controlNamespace!==dep.controlNamespace || !tag.test(observation.captureCommitment) || observation.sourceAuthenticated!==false || observation.currentSourceVerified!==false || observation.quiescenceVerified!==false || observation.importAuthorized!==false || observation.restoreAuthorized!==false || observation.activationAuthorized!==false) fail('retired observation differs');
       const assertBound=async()=>{const proof=await dep.assertBound(input,observation,this.namespace);if(!proof || proof.matched!==true || proof.targetNamespace!==this.namespace || proof.sourceNamespace!==dep.sourceNamespace || proof.controlNamespace!==dep.controlNamespace || proof.retirementId!==input.retirementId || proof.captureCommitment!==observation.captureCommitment || proof.currentSourceVerified!==false || proof.quiescenceVerified!==false || proof.importAuthorized!==false || proof.restoreAuthorized!==false || proof.activationAuthorized!==false)fail('retired proof unavailable');};
-      await assertBound();
+      if(mode==='prepare')await assertBound();
       const result=planRetiredLedgerProjection(observation), plan=result.projection;
       if(result.sourceAuthenticated!==false || result.importAuthorized!==false || result.activationAuthorized!==false || plan.quarantines.length || plan.attempts.some(row=>row.settled!==1)) fail('retired projection unavailable');
       const bundleDigest=await this.#retiredMac(['cygnus.v2-ledger-retired-bundle.v1',this.namespace,observation]);
       const verifier=await this.#retiredMac(['cygnus.v2-ledger-retired-lease.v1',this.namespace,lease.id,lease.epoch,lease.capability,lease.contextDigest,lease.evidenceDigest,bundleDigest]);
-      const readArchive=async()=>{const object=await this.archive.get(this.#retiredArchiveKey());if(!object)return null;if(!Number.isSafeInteger(object.size)||object.size<1||object.size>4096)fail('retired archive differs');const body=await object.text();if(enc.encode(body).byteLength!==object.size)fail('retired archive differs');return body;};
-      const archived=await readArchive();
+      const readArchive=async(key=this.#retiredArchiveKey())=>{const object=await this.archive.get(key);if(!object)return null;if(!Number.isSafeInteger(object.size)||object.size<1||object.size>4096)fail('retired archive differs');const body=await object.text();if(enc.encode(body).byteLength!==object.size)fail('retired archive differs');return body;};
+      const archived=await readArchive(), intent=await readArchive(this.#retiredIntentKey());
+      const intentFields=['cygnus.v2-ledger-retired-intent.v1',this.namespace,bundleDigest,verifier], intentBody=JSON.stringify([...intentFields,await this.#retiredMac(intentFields)]);
+      if(intent!==null && intent!==intentBody)fail('retired intent differs');
       await assertGenesisPrefix(this.archive,`v2-ledger-snapshots/${this.namespace}/`,null,true);
+      if(mode!=='prepare' && !this.storage.sql.exec("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ledger_migration_intent'").toArray().length)fail('retired staging unavailable');
       await this.#ensureInitialized();
       const sql=this.storage.sql, marker=()=>sql.exec<{lease_id:string;lease_epoch:number;verifier:string;bundle_digest:string;phase:string;state_digest:string|null;authority_digest:string|null}>('SELECT lease_id,lease_epoch,verifier,bundle_digest,phase,state_digest,authority_digest FROM ledger_migration_intent WHERE id=1').toArray()[0];
       const noOtherState=()=>!this.#head() && ['ledger_genesis_intent','ledger_dirty_admission','ledger_completed_receipts'].every(table=>!sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).toArray().length);
       let current=marker();
       if(!current){
-        if(archived || !noOtherState())fail('retired target not fresh');
+        if(mode!=='prepare')fail('retired staging unavailable');
+        if(archived || intent || !noOtherState())fail('retired target not fresh');
         const initial=JSON.parse(this.#snapshot()) as [string,Array<[string,unknown[]]>];
         if(initial[1].some(([,rows])=>rows.length))fail('retired target not fresh');
-        await assertBound();
+        try{await this.archive.put(this.#retiredIntentKey(),intentBody,{onlyIf:new Headers({'If-None-Match':'*'})});}catch{fail('retired intent write outcome unknown');}
+        if(await readArchive(this.#retiredIntentKey())!==intentBody || await dep.actualTargetIdentity()!==this.namespace)fail('retired intent differs');
         this.storage.transactionSync(()=>{
           if(marker() || !noOtherState() || (JSON.parse(this.#snapshot()) as [string,Array<[string,unknown[]]>])[1].some(([,rows])=>rows.length))fail('retired target changed');
           const insert=(table:string,columns:string[],rows:Array<Record<string,unknown>>)=>{for(const row of rows)sql.exec(`INSERT INTO ${table} (${columns.join(',')}) VALUES (${columns.map(()=>'?').join(',')})`,...columns.map(column=>row[column] as SqlStorageValue));};
@@ -226,31 +232,35 @@ export class V2Ledger {
         });
         current=marker();
       }
+      if(await readArchive(this.#retiredIntentKey())!==intentBody)fail('retired intent missing or differs');
       if(!current || current.lease_id!==lease.id || current.lease_epoch!==lease.epoch || current.verifier!==verifier || current.bundle_digest!==bundleDigest || !['retired_pending','retired_staged'].includes(current.phase) || current.authority_digest!==null || !noOtherState() || !this.#retiredRowsMatch(plan)) fail('retired staging differs');
+      if(mode==='verify' && current.phase!=='retired_staged')fail('retired staging unavailable');
       if(current.phase==='retired_staged' && current.state_digest===null)fail('retired staging differs');
       if(current.phase==='retired_staged' && archived===null)fail('retired archive missing');
       const stateDigest=await this.#digest();
       if(current.state_digest!==null && current.state_digest!==stateDigest)fail('retired staging differs');
-      if(current.state_digest===null){sql.exec("UPDATE ledger_migration_intent SET state_digest=? WHERE id=1 AND phase='retired_pending' AND state_digest IS NULL",stateDigest);current=marker();if(!current || current.state_digest!==stateDigest)fail('retired staging changed');}
+      if(current.state_digest===null){if(mode!=='prepare')fail('retired staging unavailable');sql.exec("UPDATE ledger_migration_intent SET state_digest=? WHERE id=1 AND phase='retired_pending' AND state_digest IS NULL",stateDigest);current=marker();if(!current || current.state_digest!==stateDigest)fail('retired staging changed');}
       const fields=['cygnus.v2-ledger-retired-stage.v1',this.namespace,bundleDigest,verifier,stateDigest], body=JSON.stringify([...fields,await this.#retiredMac(fields)]);
       if(archived!==null && archived!==body)fail('retired archive differs');
-      if(archived===null){try{await this.archive.put(this.#retiredArchiveKey(),body,{onlyIf:new Headers({'If-None-Match':'*'})});}catch{fail('retired archive write outcome unknown');}}
+      if(mode==='prepare'){
+        if(await dep.actualTargetIdentity()!==this.namespace || !noOtherState() || !this.#retiredRowsMatch(plan) || await this.#digest()!==stateDigest || JSON.stringify(marker())!==JSON.stringify(current))fail('retired staging changed');
+        return {sourceAuthenticated:false,currentSourceVerified:false,quiescenceVerified:false,identityImported:false,importAuthorized:false,restoreAuthorized:false,activationAuthorized:false};
+      }
+      if(archived===null){if(mode==='verify')fail('retired archive missing');try{await this.archive.put(this.#retiredArchiveKey(),body,{onlyIf:new Headers({'If-None-Match':'*'})});}catch{fail('retired archive write outcome unknown');}}
       if(await readArchive()!==body)fail('retired archive differs');
       await assertBound();
       if(await dep.actualTargetIdentity()!==this.namespace || !noOtherState() || !this.#retiredRowsMatch(plan) || await this.#digest()!==stateDigest || JSON.stringify(marker())!==JSON.stringify(current))fail('retired staging changed');
       this.storage.transactionSync(()=>{
         if(JSON.stringify(marker())!==JSON.stringify(current) || !noOtherState() || !this.#retiredRowsMatch(plan))fail('retired staging changed');
-        if(current!.phase==='retired_pending')sql.exec("UPDATE ledger_migration_intent SET phase='retired_staged' WHERE id=1 AND phase='retired_pending'");
+        if(mode==='commit' && current!.phase==='retired_pending')sql.exec("UPDATE ledger_migration_intent SET phase='retired_staged' WHERE id=1 AND phase='retired_pending'");
       });
-      return {staged:true,sourceAuthenticated:false,currentSourceVerified:false,quiescenceVerified:false,identityImported:false,importAuthorized:false,restoreAuthorized:false,activationAuthorized:false};
+      return {sourceAuthenticated:false,currentSourceVerified:false,quiescenceVerified:false,identityImported:false,importAuthorized:false,restoreAuthorized:false,activationAuthorized:false};
     } finally {this.#busy=false;}
   }
+  async prepareRetired(input:RetiredLedgerInput) { return {prepared:true as const,...await this.#retiredStage(input,'prepare')}; }
+  async commitRetired(input:RetiredLedgerInput) { return {staged:true as const,...await this.#retiredStage(input,'commit')}; }
   /** Verify an already committed retired stage; never create or resume one. */
-  async verifyRetiredStage(input:RetiredLedgerInput):Promise<{matched:true;sourceAuthenticated:false;currentSourceVerified:false;quiescenceVerified:false;identityImported:false;importAuthorized:false;restoreAuthorized:false;activationAuthorized:false}> {
-    if(!this.storage.sql.exec("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ledger_migration_intent'").toArray().length || this.storage.sql.exec<{phase:string}>('SELECT phase FROM ledger_migration_intent WHERE id=1').toArray()[0]?.phase!=='retired_staged')fail('retired staging unavailable');
-    const result=await this.stageRetired(input);
-    return {matched:true,sourceAuthenticated:result.sourceAuthenticated,currentSourceVerified:result.currentSourceVerified,quiescenceVerified:result.quiescenceVerified,identityImported:result.identityImported,importAuthorized:result.importAuthorized,restoreAuthorized:result.restoreAuthorized,activationAuthorized:result.activationAuthorized};
-  }
+  async verifyRetiredStage(input:RetiredLedgerInput) { return {matched:true as const,...await this.#retiredStage(input,'verify')}; }
   async #stable(admission: Admission): Promise<Head> {
     await this.#assert(admission);
     const h = this.#head(); if (!h || h.dirty || this.storage.sql.exec('SELECT id FROM ledger_dirty_admission LIMIT 1').toArray().length || this.storage.sql.exec('SELECT id FROM ledger_genesis_intent LIMIT 1').toArray().length) fail('history requires reconciliation');

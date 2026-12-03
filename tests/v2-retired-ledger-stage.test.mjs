@@ -32,31 +32,75 @@ test('retired ledger stages native rows but cannot create a live head or bootstr
  const f=fixture();
  try{
   await assert.rejects(f.ledger.verifyRetiredStage(input),/unavailable/);
-  const result=await f.ledger.stageRetired(input);
+  await f.ledger.prepareRetired(input);
+  const result=await f.ledger.commitRetired(input);
   assert.deepEqual(result,{staged:true,sourceAuthenticated:false,currentSourceVerified:false,quiescenceVerified:false,identityImported:false,importAuthorized:false,restoreAuthorized:false,activationAuthorized:false});
   assert.equal(f.s.db.prepare('SELECT COUNT(*) n FROM ledger_publications').get().n,1);
   assert.equal(f.s.db.prepare('SELECT COUNT(*) n FROM ledger_attempts WHERE settled=1').get().n,1);
   assert.equal(f.s.db.prepare('SELECT COUNT(*) n FROM ledger_head').get().n,0);
   assert.equal(f.s.db.prepare('SELECT phase FROM ledger_migration_intent').get().phase,'retired_staged');
-  const body=[...f.archive.objects.values()][0];assert.equal(body.includes(lease.capability),false);assert.equal(body.includes('item'),false);
+  const body=f.archive.objects.get(`v2-ledger-retired-staging/${namespace}/stage.json`);assert.equal(body.includes(lease.capability),false);assert.equal(body.includes('item'),false);
   const checked=await f.ledger.verifyRetiredStage(input);assert.equal(checked.matched,true);assert.equal(checked.activationAuthorized,false);
-  assert.equal([...f.archive.objects.values()][0],body);
+  assert.equal(f.archive.objects.get(`v2-ledger-retired-staging/${namespace}/stage.json`),body);
   await assert.rejects(f.ledger.bootstrapEmpty(vaultAdmission),/retired staging exists/);
-  assert.deepEqual(await f.ledger.stageRetired(input),result);
-  f.deny();await assert.rejects(f.ledger.stageRetired(input));
+  assert.deepEqual(await f.ledger.commitRetired(input),result);
+  f.deny();await assert.rejects(f.ledger.commitRetired(input));
+ }finally{f.s.db.close()}
+});
+test('preparation is resumable without committing or authorizing a Ledger head',async()=>{
+ const f=fixture();
+ try{
+  await assert.rejects(f.ledger.commitRetired(input),/unavailable/);
+  const prepared=await f.ledger.prepareRetired(input);
+  assert.equal(prepared.prepared,true);assert.equal(prepared.activationAuthorized,false);
+  assert.equal(f.archive.objects.size,1);
+  assert.equal(f.s.db.prepare('SELECT phase FROM ledger_migration_intent').get().phase,'retired_pending');
+  assert.equal(f.s.db.prepare('SELECT COUNT(*) n FROM ledger_head').get().n,0);
+  await assert.rejects(f.ledger.verifyRetiredStage(input),/unavailable/);
+  assert.deepEqual(await f.ledger.prepareRetired(input),prepared);
+  assert.equal((await f.ledger.commitRetired(input)).staged,true);
+ }finally{f.s.db.close()}
+});
+test('a lost intent acknowledgement before local preparation stops instead of reinitializing',async()=>{
+ const f=fixture(),put=f.archive.put;try{
+  f.archive.put=async(...args)=>{await put(...args);throw Error('lost acknowledgement')};
+  await assert.rejects(f.ledger.prepareRetired(input),/intent write outcome unknown/);
+  f.archive.put=put;
+  assert.equal(f.s.db.prepare('SELECT COUNT(*) n FROM ledger_migration_intent').get().n,0);
+  await assert.rejects(f.ledger.prepareRetired(input),/not fresh/);
+  await assert.rejects(f.ledger.bootstrapEmpty(vaultAdmission),/retired staging exists/);
+ }finally{f.s.db.close()}
+});
+test('a rollback after preparation remains fenced by the independent intent',async()=>{
+ const f=fixture();try{
+  await f.ledger.prepareRetired(input);
+  f.s.db.exec('DELETE FROM ledger_publications; DELETE FROM ledger_attempts; DELETE FROM ledger_migration_intent');
+  await assert.rejects(f.ledger.prepareRetired(input),/not fresh/);
+  await assert.rejects(f.ledger.bootstrapEmpty(vaultAdmission),/retired staging exists/);
+ }finally{f.s.db.close()}
+});
+test('each Ledger phase performs one observation and one binding check',async()=>{
+ const f=fixture();let reads=0,proofs=0;const read=f.retired.read,proof=f.retired.assertBound;
+ f.retired.read=async(...args)=>{reads++;return read(...args)};
+ f.retired.assertBound=async(...args)=>{proofs++;return proof(...args)};
+ try{
+  for(const method of ['prepareRetired','commitRetired','verifyRetiredStage']){
+   reads=proofs=0;await f.ledger[method](input);assert.equal(reads,1);assert.equal(proofs,1);
+  }
  }finally{f.s.db.close()}
 });
 test('lost archive acknowledgement resumes exactly, while a restored empty target stays stopped',async()=>{
  const f=fixture(),put=f.archive.put;
  try{
+  await f.ledger.prepareRetired(input);
   f.archive.put=async(...args)=>{await put(...args);throw Error('lost acknowledgement')};
-  await assert.rejects(f.ledger.stageRetired(input),/outcome unknown/);
+  await assert.rejects(f.ledger.commitRetired(input),/outcome unknown/);
   assert.equal(f.s.db.prepare('SELECT phase FROM ledger_migration_intent').get().phase,'retired_pending');
   await assert.rejects(f.ledger.verifyRetiredStage(input),/unavailable/);
-  assert.equal(f.archive.objects.size,1);
-  f.archive.put=put;assert.equal((await f.ledger.stageRetired(input)).staged,true);
+  assert.equal(f.archive.objects.size,2);
+  f.archive.put=put;assert.equal((await f.ledger.commitRetired(input)).staged,true);
   f.s.db.exec('DELETE FROM ledger_publications; DELETE FROM ledger_attempts; DELETE FROM ledger_migration_intent');
-  await assert.rejects(f.ledger.stageRetired(input),/not fresh/);
+  await assert.rejects(f.ledger.prepareRetired(input),/not fresh/);
   await assert.rejects(f.ledger.bootstrapEmpty(vaultAdmission),/retired staging exists/);
  }finally{f.s.db.close()}
 });
@@ -68,9 +112,9 @@ test('retired staging rejects changed lease, local rows, source evidence and a m
   f=>{f.retired.controlNamespace='sha256:'+'f'.repeat(64)},
   f=>{f.archive.objects.clear()},
  ]){
-  const f=fixture();try{await f.ledger.stageRetired(input);mutate(f);await assert.rejects(f.ledger.stageRetired(input));}finally{f.s.db.close()}
+  const f=fixture();try{await f.ledger.prepareRetired(input);await f.ledger.commitRetired(input);mutate(f);await assert.rejects(f.ledger.commitRetired(input));}finally{f.s.db.close()}
  }
- const f=fixture();try{await f.ledger.stageRetired(input);await assert.rejects(f.ledger.stageRetired({...input,lease:{...lease,capability:'cap:v1:'+'f'.repeat(64)}}));}finally{f.s.db.close()}
+ const f=fixture();try{await f.ledger.prepareRetired(input);await f.ledger.commitRetired(input);await assert.rejects(f.ledger.commitRetired({...input,lease:{...lease,capability:'cap:v1:'+'f'.repeat(64)}}));}finally{f.s.db.close()}
 });
 test('an uncertain issuer attempt is never installed into the native Ledger',async()=>{
  const f=fixture();
@@ -78,7 +122,7 @@ test('an uncertain issuer attempt is never installed into the native Ledger',asy
   const snapshot=JSON.parse(f.current.operationsSnapshot),tables=new Map(snapshot[1]);
   tables.get('issuer_attempts')[0].settled=0;
   f.current.operationsSnapshot=JSON.stringify(snapshot);
-  await assert.rejects(f.ledger.stageRetired(input),/retired projection unavailable/);
+  await assert.rejects(f.ledger.prepareRetired(input),/retired projection unavailable/);
   assert.equal(f.s.db.prepare("SELECT COUNT(*) n FROM sqlite_schema WHERE type='table'").get().n,0);
   assert.equal(f.archive.objects.size,0);
  }finally{f.s.db.close()}
@@ -87,7 +131,7 @@ test('retired staging rejects a proof for a different target before writing',asy
  const f=fixture(),assertBound=f.retired.assertBound;
  try{
   f.retired.assertBound=async(...args)=>({...await assertBound(...args),targetNamespace:'sha256:'+'f'.repeat(64)});
-  await assert.rejects(f.ledger.stageRetired(input),/retired proof unavailable/);
+  await assert.rejects(f.ledger.prepareRetired(input),/retired proof unavailable/);
   assert.equal(f.s.db.prepare("SELECT COUNT(*) n FROM sqlite_schema WHERE type='table'").get().n,0);
   assert.equal(f.archive.objects.size,0);
  }finally{f.s.db.close()}

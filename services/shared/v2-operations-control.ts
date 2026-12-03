@@ -1392,7 +1392,7 @@ export class LegacyOperationsInventory {
     return 'hmac-sha256:v2:' + Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('');
   }
 
-  private async evidence(input: { lease: LegacyInventoryLease; retirementId: string }): Promise<LegacyInventoryStored> {
+  private async evidence(input: { lease: LegacyInventoryLease; retirementId: string }, onCapture?: (capture:LegacyInventoryCapture)=>void): Promise<LegacyInventoryStored> {
     if (!input || !legacyInventoryRetirement.test(input.retirementId)) legacyInventoryFail();
     const actual = structuredClone(await this.inventory.read({ retirementId: input.retirementId }));
     const capture = actual?.capture, observation = actual?.observation;
@@ -1403,6 +1403,7 @@ export class LegacyOperationsInventory {
     if (await this.source.sourceIdentity() !== this.config.sourceNamespace || !current || typeof current.bookmark !== 'string' || !current.bookmark || current.bookmark.length > 1024 || current.epoch !== observation.epoch || current.maintenance !== observation.maintenance || current.outstanding !== observation.outstanding || current.snapshot !== observation.snapshot || current.retirementArchive !== observation.retirementArchive) legacyInventoryFail('source differs');
     const leaseDigest = await this.mac(['cygnus.v2-legacy-operations.lease.v1', this.config.controlId, this.config.targetNamespace, input.lease.id, input.lease.epoch, input.lease.capability, input.lease.contextDigest, input.lease.evidenceDigest]);
     const digest = await this.mac(['cygnus.v2-legacy-operations.inventory.v1', this.config.controlId, this.config.sourceNamespace, this.config.targetNamespace, input.retirementId, capture.commitment, leaseDigest, observation]);
+    onCapture?.(structuredClone(capture));
     return { phase: 'pending', retirementId: input.retirementId, commitment: capture.commitment, observation, leaseDigest, digest };
   }
 
@@ -1431,13 +1432,22 @@ export class LegacyOperationsInventory {
     return { imported: true, currentSourceVerified: false, activationAuthorized: false, restoreAuthorized: false, quiescenceVerified: false };
   }
 
+  private async verifiedCapture(input:{lease:LegacyInventoryLease;retirementId:string}):Promise<LegacyInventoryCaptureResult> {
+    input=structuredClone(input);const before=this.read();
+    if(!before || before.value.phase!=='committed')legacyInventoryFail();
+    let capture:LegacyInventoryCapture|undefined;
+    const expected=await this.evidence(input,value=>{capture=value;}),archived=await this.journal.get(this.path());
+    if(!capture || JSON.stringify({...before.value,phase:'pending'})!==JSON.stringify(expected) || !archived || await archived.text()!==this.manifest(expected) || this.read()?.raw!==before.raw)legacyInventoryFail();
+    return {capture,observation:structuredClone(before.value.observation)};
+  }
   async verify(input: { lease: LegacyInventoryLease; retirementId: string }): Promise<{ matched: true; currentSourceVerified: false; activationAuthorized: false; restoreAuthorized: false; quiescenceVerified: false }> {
-    input = structuredClone(input);
-    const before = this.read();
-    if (!before || before.value.phase !== 'committed') legacyInventoryFail();
-    const expected = await this.evidence(input), archived = await this.journal.get(this.path());
-    if (JSON.stringify({ ...before.value, phase: 'pending' }) !== JSON.stringify(expected) || !archived || await archived.text() !== this.manifest(expected) || this.read()?.raw !== before.raw) legacyInventoryFail();
+    await this.verifiedCapture(input);
     return { matched: true, currentSourceVerified: false, activationAuthorized: false, restoreAuthorized: false, quiescenceVerified: false };
+  }
+  /** Private, lease-bound provisional context, including the verified witness. */
+  async context(input:{lease:LegacyInventoryLease;retirementId:string}) {
+    input=structuredClone(input);const item=await this.verifiedCapture(input);
+    return {matched:true as const,controlId:this.config.controlId,sourceNamespace:this.config.sourceNamespace,controlNamespace:this.config.targetNamespace,retirementId:input.retirementId,captureCommitment:item.capture.commitment,currentSourceVerified:false as const,quiescenceVerified:false as const,importAuthorized:false as const,restoreAuthorized:false as const,activationAuthorized:false as const,...item};
   }
 
   /** Read legacy identity bookkeeping for reconciliation, never for authentication. */

@@ -1,0 +1,1 @@
+{"name":"@cygnus/retired-ledger-evidence","private":true,"type":"module","scripts":{"build":"vite build --configLoader runner"}}

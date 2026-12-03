@@ -1,28 +1,28 @@
 import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
-import { V2Ledger, type Admission } from './ledger';
+import { V2Ledger, type Admission, type RetiredLedgerInput, type RetiredLedgerObservation } from './ledger';
 import { V2LedgerAuthority } from './history-authority';
 import { targetIdentity, type BoundMigrationProof, type MigrationInput } from '../../shared/v2-migration-target';
 import { ledgerRpcPayload, LEDGER_RPC_MAX_BYTES } from '../../shared/v2-migration-rpc';
 
 type Gate = {assertEpoch(input:Admission):Promise<void>;assertReconcile(input:Admission):Promise<void>};
 type Proof = {assertEpoch(input:Admission):Promise<void>;assertReconcile(input:Admission):Promise<void>};
-type Role = 'vault'|'issuer'|'vaultRecovery'|'issuerRecovery'|'migration'|'history';
+type Role = 'vault'|'issuer'|'vaultRecovery'|'issuerRecovery'|'migration'|'retired'|'history';
 type Rpc = {role:Role;method:string;input:unknown;mac:string};
-type Keys = {VAULT_RPC_KEY:string;ISSUER_RPC_KEY:string;VAULT_RECOVERY_RPC_KEY:string;ISSUER_RECOVERY_RPC_KEY:string;MIGRATION_RPC_KEY:string;HISTORY_RPC_KEY:string};
-const roleKeys:Record<Role,keyof Keys>={vault:'VAULT_RPC_KEY',issuer:'ISSUER_RPC_KEY',vaultRecovery:'VAULT_RECOVERY_RPC_KEY',issuerRecovery:'ISSUER_RECOVERY_RPC_KEY',migration:'MIGRATION_RPC_KEY',history:'HISTORY_RPC_KEY'};
-const roles:Record<Role,readonly string[]>={vault:['bootstrapEmpty','nextRevision','publicationHighWater','publicationRecord','preparePublication','completePublication','deletionStatus','deletionStatuses','prepareDeletion','completeDeletion','assertNeverIssued','fenceNeverIssued'],issuer:['nextRevision','publicationHighWater','reserveIssuerCapacity','claimIssue','assertIssuerClaim','assertSuccessorPublication','recordReceipt','completeIssue'],vaultRecovery:['reconcileGenesis','reconcile','fenceAbsent','verifyCommittedBatch'],issuerRecovery:['reconcile','fenceAbsent','assertIssuerClaimReconcile'],migration:['bootstrapMigration','observeMigrationGenesis'],history:['current','assertBootstrapReady','assertMigrationReady','bootstrapMigration','bootstrap','bootstrapReconcile','record','recordReconcile']};
-function validKey(key:string):boolean {try{return /^[A-Za-z0-9+/]{43}=$/.test(key) && atob(key).length===32 && btoa(atob(key))===key;}catch{return false;}}
+type Keys = {VAULT_RPC_KEY:string;ISSUER_RPC_KEY:string;VAULT_RECOVERY_RPC_KEY:string;ISSUER_RECOVERY_RPC_KEY:string;MIGRATION_RPC_KEY:string;HISTORY_RPC_KEY:string;RETIRED_RPC_KEY?:string};
+const roleKeys:Record<Role,keyof Keys>={vault:'VAULT_RPC_KEY',issuer:'ISSUER_RPC_KEY',vaultRecovery:'VAULT_RECOVERY_RPC_KEY',issuerRecovery:'ISSUER_RECOVERY_RPC_KEY',migration:'MIGRATION_RPC_KEY',retired:'RETIRED_RPC_KEY',history:'HISTORY_RPC_KEY'};
+const roles:Record<Role,readonly string[]>={vault:['bootstrapEmpty','nextRevision','publicationHighWater','publicationRecord','preparePublication','completePublication','deletionStatus','deletionStatuses','prepareDeletion','completeDeletion','assertNeverIssued','fenceNeverIssued'],issuer:['nextRevision','publicationHighWater','reserveIssuerCapacity','claimIssue','assertIssuerClaim','assertSuccessorPublication','recordReceipt','completeIssue'],vaultRecovery:['reconcileGenesis','reconcile','fenceAbsent','verifyCommittedBatch'],issuerRecovery:['reconcile','fenceAbsent','assertIssuerClaimReconcile'],migration:['bootstrapMigration','observeMigrationGenesis'],retired:['prepareRetired','commitRetired','verifyRetiredStage'],history:['current','assertBootstrapReady','assertMigrationReady','bootstrapMigration','bootstrap','bootstrapReconcile','record','recordReconcile']};
+function validKey(key:unknown):key is string {try{return typeof key==='string' && /^[A-Za-z0-9+/]{43}=$/.test(key) && atob(key).length===32 && btoa(atob(key))===key;}catch{return false;}}
 function gate(vault:Proof,issuer:Proof):Gate {
   const select=(a:Admission)=>a?.kind==='vault-v2-mutation'?vault:a?.kind==='issuer-v2-dispatch'?issuer:null;
   return {assertEpoch(a){const p=select(a);return p?p.assertEpoch(a):Promise.reject(new Error('invalid ledger admission'));},assertReconcile(a){const p=select(a);return p?p.assertReconcile(a):Promise.reject(new Error('invalid ledger admission'));}};
 }
-async function mac(key:string,role:Role,method:string,input:unknown):Promise<string>{
+async function mac(key:unknown,role:Role,method:string,input:unknown):Promise<string>{
   if(!validKey(key))throw Error('ledger RPC key unavailable');
   const data=ledgerRpcPayload(role,method,input);if(data.byteLength>LEDGER_RPC_MAX_BYTES)throw Error('ledger RPC input too large');
   const k=await crypto.subtle.importKey('raw',Uint8Array.from(atob(key),c=>c.charCodeAt(0)),{name:'HMAC',hash:'SHA-256'},false,['sign']);
   return Array.from(new Uint8Array(await crypto.subtle.sign('HMAC',k,data)),x=>x.toString(16).padStart(2,'0')).join('');
 }
-async function verifyMac(key:string,rpc:Rpc):Promise<boolean>{
+async function verifyMac(key:unknown,rpc:Rpc):Promise<boolean>{
   if(!validKey(key)||typeof rpc.mac!=='string'|| !/^[0-9a-f]{64}$/.test(rpc.mac))return false;
   let data:Uint8Array<ArrayBuffer>;try{data=ledgerRpcPayload(rpc.role,rpc.method,rpc.input);}catch{return false;}if(data.byteLength>LEDGER_RPC_MAX_BYTES)return false;
   const k=await crypto.subtle.importKey('raw',Uint8Array.from(atob(key),c=>c.charCodeAt(0)),{name:'HMAC',hash:'SHA-256'},false,['verify']);
@@ -36,6 +36,8 @@ type LedgerEnv = Keys & {
   LEDGER:DurableObjectNamespace<LedgerStateV2>; LEDGER_HISTORY:{invoke(input:Rpc):Promise<unknown>};
   NAMESPACE:string; STATE_KEY:string; PROOF_PRIVATE_KEY:string; ARCHIVE:R2Bucket; VAULT_PROOF:Proof; ISSUER_PROOF:Proof; MIGRATION_PROOF:BoundMigrationProof;
   ISSUER_WRITER_FENCE:{begin(input:{admission:Admission;writerId:string;writerCapability:string;method:string}):Promise<void>;complete(input:{admission:Admission;writerId:string;writerCapability:string;method:string}):Promise<void>};
+  RETIRED_STAGE_ENABLED?:string; RETIRED_SOURCE_NAMESPACE?:string; RETIRED_CONTROL_NAMESPACE?:string;
+  RETIRED_EVIDENCE?:{read(input:RetiredLedgerInput,targetNamespace:string):Promise<RetiredLedgerObservation>;assertBound(input:RetiredLedgerInput,observation:RetiredLedgerObservation,targetNamespace:string):Promise<{matched:true;targetNamespace:string;sourceNamespace:string;controlNamespace:string;retirementId:string;captureCommitment:string;currentSourceVerified:false;quiescenceVerified:false;importAuthorized:false;restoreAuthorized:false;activationAuthorized:false}>};
 };
 
 /** Independently deployed, separately administered history and archive. */
@@ -73,14 +75,16 @@ export class LedgerStateV2 extends DurableObject<LedgerEnv> {
   #ledger:V2Ledger;
   constructor(ctx:DurableObjectState,env:LedgerEnv){
     super(ctx,env);
-    this.#ledger=new V2Ledger(ctx.storage,gate(env.VAULT_PROOF,env.ISSUER_PROOF),historyClient(env),env.ARCHIVE,env.NAMESPACE,env.STATE_KEY,env.PROOF_PRIVATE_KEY,{proof:env.MIGRATION_PROOF,actualTargetIdentity:()=>targetIdentity('ledger',ctx.id.toString())});
+    const retired=env.RETIRED_STAGE_ENABLED==='true' && env.RETIRED_EVIDENCE && env.RETIRED_SOURCE_NAMESPACE && env.RETIRED_CONTROL_NAMESPACE ? {sourceNamespace:env.RETIRED_SOURCE_NAMESPACE,controlNamespace:env.RETIRED_CONTROL_NAMESPACE,actualTargetIdentity:()=>targetIdentity('ledger',ctx.id.toString()),read:(input:RetiredLedgerInput,target:string)=>env.RETIRED_EVIDENCE!.read(input,target),assertBound:(input:RetiredLedgerInput,observation:RetiredLedgerObservation,target:string)=>env.RETIRED_EVIDENCE!.assertBound(input,observation,target)} : undefined;
+    this.#ledger=new V2Ledger(ctx.storage,gate(env.VAULT_PROOF,env.ISSUER_PROOF),historyClient(env),env.ARCHIVE,env.NAMESPACE,env.STATE_KEY,env.PROOF_PRIVATE_KEY,{proof:env.MIGRATION_PROOF,actualTargetIdentity:()=>targetIdentity('ledger',ctx.id.toString())},retired);
   }
   async invoke(rpc:Rpc):Promise<unknown>{
     rpc=structuredClone(rpc);
     if (!rpc || rpc.role==='history' || !(rpc.role in roles) || !roles[rpc.role].includes(rpc.method)) throw Error('ledger RPC unavailable');
-    const keys=Object.values(roleKeys).map(name=>this.env[name]);
+    if(rpc.role==='retired' && this.env.RETIRED_STAGE_ENABLED!=='true')throw Error('retired staging disabled');
+    const keys=Object.entries(roleKeys).filter(([role])=>role!=='retired'||this.env.RETIRED_STAGE_ENABLED==='true').map(([,name])=>this.env[name]);
     if (keys.some(key=>!validKey(key) || key===this.env.STATE_KEY) || new Set(keys).size!==keys.length || !await verifyMac(this.env[roleKeys[rpc.role]],rpc)) throw Error('ledger RPC authentication failed');
-    if (rpc.role!=='migration') {
+    if (rpc.role!=='migration' && rpc.role!=='retired') {
       const value=rpc.input as {admission?:Admission;jobId?:string}, admission=(rpc.method==='bootstrapEmpty' || rpc.method==='reconcileGenesis') ? rpc.input as Admission : value?.admission;
       const issuer=rpc.role==='issuer'||rpc.role==='issuerRecovery';
       if (!admission || admission.kind!==(issuer?'issuer-v2-dispatch':'vault-v2-mutation') || (issuer && (!admission.id.startsWith('issuer:') || (value?.jobId!==undefined && admission.id!==`issuer:${value.jobId}`)))) throw Error('ledger RPC admission differs');
@@ -109,6 +113,12 @@ async function invoke(env:LedgerEnv,role:Role,method:string,input:unknown):Promi
 export class LedgerMigrationTargetV2 extends WorkerEntrypoint<LedgerEnv> {
   bootstrapMigration(input:MigrationInput){return invoke(this.env,'migration','bootstrapMigration',input);}
   observeMigrationGenesis(input:MigrationInput & {nonce:string}) {return invoke(this.env,'migration','observeMigrationGenesis',input);}
+}
+/** Private and default-disabled; it cannot create an authority head or release. */
+export class LedgerRetiredStageV2 extends WorkerEntrypoint<LedgerEnv> {
+  prepare(input:RetiredLedgerInput){if(this.env.RETIRED_STAGE_ENABLED!=='true')throw Error('retired staging disabled');return invoke(this.env,'retired','prepareRetired',input);}
+  commit(input:RetiredLedgerInput){if(this.env.RETIRED_STAGE_ENABLED!=='true')throw Error('retired staging disabled');return invoke(this.env,'retired','commitRetired',input);}
+  verify(input:RetiredLedgerInput){if(this.env.RETIRED_STAGE_ENABLED!=='true')throw Error('retired staging disabled');return invoke(this.env,'retired','verifyRetiredStage',input);}
 }
 
 /** Private read-only authority cursor for migration observation. */
