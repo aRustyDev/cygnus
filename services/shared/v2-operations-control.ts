@@ -1439,4 +1439,37 @@ export class LegacyOperationsInventory {
     if (JSON.stringify({ ...before.value, phase: 'pending' }) !== JSON.stringify(expected) || !archived || await archived.text() !== this.manifest(expected) || this.read()?.raw !== before.raw) legacyInventoryFail();
     return { matched: true, currentSourceVerified: false, activationAuthorized: false, restoreAuthorized: false, quiescenceVerified: false };
   }
+
+  /** Read legacy identity bookkeeping for reconciliation, never for authentication. */
+  async identityRegistry(input: { lease: LegacyInventoryLease; retirementId: string; after: string; limit: number }): Promise<{
+    entries: Array<{ id: string; generation: number }>; nextAfter: string | null; total: number;
+    sweepCursor: string; generationHighWater: number; legacyCredentialsUsable: false;
+    currentSourceVerified: false; quiescenceVerified: false; restoreAuthorized: false; activationAuthorized: false;
+  }> {
+    input = structuredClone(input);
+    if (!input || typeof input.after !== 'string' || !/^(?:|[0-9a-f]{64})$/.test(input.after) || !Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 64) legacyInventoryFail('unavailable');
+    const before = this.read();
+    await this.verify({ lease: input.lease, retirementId: input.retirementId });
+    if (!before || this.read()?.raw !== before.raw) legacyInventoryFail('unavailable');
+    let inventory: unknown;
+    try { inventory = JSON.parse(before.value.observation.snapshot); } catch { return legacyInventoryFail('unavailable'); }
+    if (!Array.isArray(inventory) || inventory.length !== 2 || inventory[0] !== 'cygnus.v1-ledger-inventory.v2' || !Array.isArray(inventory[1]) || JSON.stringify(inventory) !== before.value.observation.snapshot) legacyInventoryFail('unavailable');
+    const names = ['vault_publications','vault_deletions','issuer_attempts','quarantined_targets','bootstrap_sessions','admissions','retirement','retirement_admissions','bridge_cutovers','restore_previews','recovery_manifests','control','token_registry','token_writers','token_replay'];
+    if (inventory[1].length !== names.length || inventory[1].some((row: unknown, i: number) => !Array.isArray(row) || row.length !== 2 || row[0] !== names[i] || !Array.isArray(row[1]))) legacyInventoryFail('unavailable');
+    const registry = inventory[1][12][1] as unknown[], writers = inventory[1][13][1] as unknown[], replay = inventory[1][14][1] as unknown[];
+    if (registry.length > 1000 || writers.length !== 0 || replay.length !== 1 || !replay[0] || typeof replay[0] !== 'object' || Array.isArray(replay[0])) legacyInventoryFail('unavailable');
+    const state = replay[0] as Record<string, unknown>;
+    if (Object.keys(state).join(',') !== 'id,cursor,next_generation' || state.id !== 1 || typeof state.cursor !== 'string' || !/^(?:|[0-9a-f]{64})$/.test(state.cursor) || !Number.isSafeInteger(state.next_generation) || (state.next_generation as number) < 0) legacyInventoryFail('unavailable');
+    const highWater = state.next_generation as number, entries: Array<{id: string; generation: number}> = [];
+    for (const value of registry) {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) legacyInventoryFail('unavailable');
+      const row = value as Record<string, unknown>;
+      if (Object.keys(row).join(',') !== 'id,generation' || typeof row.id !== 'string' || !/^[0-9a-f]{64}$/.test(row.id) || !Number.isSafeInteger(row.generation) || (row.generation as number) < 0 || (row.generation as number) > highWater || (entries.length > 0 && entries[entries.length - 1].id >= row.id)) legacyInventoryFail('unavailable');
+      entries.push({ id: row.id, generation: row.generation as number });
+    }
+    const remaining = entries.filter(row => row.id > input.after), page = remaining.slice(0, input.limit);
+    return { entries: page, nextAfter: remaining.length > page.length ? page[page.length - 1].id : null, total: entries.length,
+      sweepCursor: state.cursor, generationHighWater: highWater, legacyCredentialsUsable: false,
+      currentSourceVerified: false, quiescenceVerified: false, restoreAuthorized: false, activationAuthorized: false };
+  }
 }

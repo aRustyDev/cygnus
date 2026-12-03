@@ -63,6 +63,7 @@ export class ControlState extends DurableObject<Env> {
     }
   }
   verifyLegacyInventory(input:Parameters<LegacyOperationsInventory['verify']>[0]) { return this.legacyInventory().verify(input); }
+  legacyIdentityRegistry(input:Parameters<LegacyOperationsInventory['identityRegistry']>[0]) { return this.legacyInventory().identityRegistry(input); }
   enableAdmissionIndex(){if(this.env.ADMISSION_COMPACTION_ENABLED!=='true')throw Error('admission compaction disabled');return this.#control.enableAdmissionIndex();}
   compactAdmission(input:{id:string}){if(this.env.ADMISSION_COMPACTION_ENABLED!=='true')throw Error('admission compaction disabled');return this.#control.compactAdmission(input);}
   runningEpoch() { return this.#control.runningEpoch(); }
@@ -207,6 +208,7 @@ export class V2LegacyOperationsInventory extends WorkerEntrypoint<Env>{
   import(input:Parameters<LegacyOperationsInventory['import']>[0]){return this.env.CONTROL.getByName('control').importLegacyInventory(input);}
   importWithStatus(input:Parameters<LegacyOperationsInventory['import']>[0]){return this.env.CONTROL.getByName('control').importLegacyInventoryWithStatus(input);}
   verify(input:Parameters<LegacyOperationsInventory['verify']>[0]){return this.env.CONTROL.getByName('control').verifyLegacyInventory(input);}
+  identityRegistry(input:Parameters<LegacyOperationsInventory['identityRegistry']>[0]){return this.env.CONTROL.getByName('control').legacyIdentityRegistry(input);}
 }
 /** Private maintenance-only v2 source import; no admission or activation. */
 export class V2MultiQuarantineImport extends WorkerEntrypoint<Env>{

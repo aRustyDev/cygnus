@@ -91,3 +91,45 @@ test('a lost readback after journal creation remains pending and resumes with th
   assert.equal((await f.importer.verify(input)).matched, true);
   f.db.close();
 });
+
+function identitySnapshot(registry, writers = [], replay = { id: 1, cursor: '', next_generation: 20 }) {
+  const names = ['vault_publications','vault_deletions','issuer_attempts','quarantined_targets','bootstrap_sessions','admissions','retirement','retirement_admissions','bridge_cutovers','restore_previews','recovery_manifests','control','token_registry','token_writers','token_replay'];
+  return JSON.stringify(['cygnus.v1-ledger-inventory.v2', names.map(name => [name, name === 'token_registry' ? registry : name === 'token_writers' ? writers : name === 'token_replay' ? [replay] : []])]);
+}
+
+test('held lease exposes bounded legacy identity bookkeeping for reconciliation without authorizing credentials', async () => {
+  const f = fixture(), input = { lease, retirementId };
+  const registry = ['1','2','3'].map((digit, i) => ({ id: digit.repeat(64), generation: i + 4 }));
+  f.observation.snapshot = identitySnapshot(registry, [], { id: 1, cursor: registry[0].id, next_generation: 20 });
+  f.setSource(f.observation);
+  await f.importer.import(input);
+  const first = await f.importer.identityRegistry({ ...input, after: '', limit: 2 });
+  assert.deepEqual(first.entries, registry.slice(0, 2));
+  assert.equal(first.nextAfter, registry[1].id);
+  assert.equal(first.total, 3);
+  assert.equal(first.sweepCursor, registry[0].id);
+  assert.equal(first.generationHighWater, 20);
+  for (const key of ['legacyCredentialsUsable','currentSourceVerified','quiescenceVerified','restoreAuthorized','activationAuthorized']) assert.equal(first[key], false);
+  const last = await f.importer.identityRegistry({ ...input, after: first.nextAfter, limit: 2 });
+  assert.deepEqual(last.entries, registry.slice(2));
+  assert.equal(last.nextAfter, null);
+  await assert.rejects(f.importer.identityRegistry({ ...input, lease: { ...lease, capability: 'cap:v1:' + 'e'.repeat(64) }, after: '', limit: 2 }));
+  await assert.rejects(f.importer.identityRegistry({ ...input, after: '', limit: 65 }));
+  f.setSource({ ...f.observation, snapshot: identitySnapshot([]) });
+  await assert.rejects(f.importer.identityRegistry({ ...input, after: '', limit: 2 }));
+  f.db.close();
+});
+
+test('legacy identity bookkeeping refuses active writers and invalid generation history', async () => {
+  for (const snapshot of [
+    identitySnapshot([{ id: '1'.repeat(64), generation: 1 }], [{ token_id: '1'.repeat(64), admission_id: 'unresolved' }]),
+    identitySnapshot([{ id: '1'.repeat(64), generation: 21 }]),
+    identitySnapshot([{ id: '2'.repeat(64), generation: 2 }, { id: '1'.repeat(64), generation: 1 }]),
+  ]) {
+    const f = fixture(), input = { lease, retirementId };
+    f.observation.snapshot = snapshot; f.setSource(f.observation);
+    await f.importer.import(input);
+    await assert.rejects(f.importer.identityRegistry({ ...input, after: '', limit: 64 }));
+    f.db.close();
+  }
+});

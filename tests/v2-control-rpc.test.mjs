@@ -150,7 +150,10 @@ test('closed control imports the full retired Operations inventory through priva
  const sourceNamespace='sha256:'+'a'.repeat(64),targetNamespace='sha256:'+'b'.repeat(64),commitment='hmac-sha256:v2:'+'c'.repeat(64),retirementId='33333333-3333-4333-8333-333333333333';
  const rows=Array.from({length:13},(_,i)=>({id:'legacy-'+String(i).padStart(2,'0'),epoch:1,kind:'gateway'}));
  const capture={retained:true,provisional:true,sourceNamespace,retirementId,commitment,unresolvedAdmissions:rows,quiescenceVerified:false,externalWriterFenceVerified:false,credentialFenceVerified:false,currentSourceVerified:false,restoreAuthorized:false,importAuthorized:false,activationAuthorized:false};
- const observation={bookmark:'bookmark',epoch:2,maintenance:true,outstanding:13,snapshot:JSON.stringify(['metadata',rows]),retirementArchive:'private archive'};
+ const inventoryNames=['vault_publications','vault_deletions','issuer_attempts','quarantined_targets','bootstrap_sessions','admissions','retirement','retirement_admissions','bridge_cutovers','restore_previews','recovery_manifests','control','token_registry','token_writers','token_replay'];
+ const registry=[{id:'1'.repeat(64),generation:3},{id:'2'.repeat(64),generation:5}];
+ const inventory=inventoryNames.map(name=>[name,name==='token_registry'?registry:name==='token_replay'?[{id:1,cursor:'',next_generation:5}]:[]]);
+ const observation={bookmark:'bookmark',epoch:2,maintenance:true,outstanding:13,snapshot:JSON.stringify(['cygnus.v1-ledger-inventory.v2',inventory]),retirementArchive:'private archive'};
  const fake=`import {WorkerEntrypoint} from 'cloudflare:workers';export class History extends WorkerEntrypoint{current(){return {revision:1,digest:'hmac-sha256:v2:'+'e'.repeat(64),anchorId:'anchor',restoreAuthorized:false};}} export class Witness extends WorkerEntrypoint{read(){return JSON.parse(this.env.CAPTURE)}} export class Inventory extends WorkerEntrypoint{read(){return {capture:JSON.parse(this.env.CAPTURE),observation:JSON.parse(this.env.OBSERVATION)}}} export class Source extends WorkerEntrypoint{sourceIdentity(){return this.env.SOURCE} observe(){return JSON.parse(this.env.OBSERVATION)}} export default {fetch(){return new Response(null,{status:404})}};`;
  const client=`export default {async fetch(req,env){const x=await req.json();try{return Response.json({ok:true,result:await env[x.binding][x.method](x.input)});}catch{return Response.json({ok:false});}}};`;
  const mf=new Miniflare(convertV4MiniflareOptions({unsafeInspectDurableObjects:true,workers:[
@@ -171,6 +174,9 @@ test('closed control imports the full retired Operations inventory through priva
   assert.equal((await call('INVENTORY','import',{lease,retirementId})).result.imported,true);
   await mf.unsafeEvictDurableObject('control','ControlState',{name:'control'});
   assert.equal((await call('INVENTORY','verify',{lease,retirementId})).result.matched,true);
+  const identity=await call('INVENTORY','identityRegistry',{lease,retirementId,after:'',limit:1});
+  assert.equal(identity.ok,true);assert.deepEqual(identity.result.entries,[registry[0]]);assert.equal(identity.result.nextAfter,registry[0].id);assert.equal(identity.result.legacyCredentialsUsable,false);
+  assert.equal((await call('INVENTORY','identityRegistry',{lease:{...lease,capability:'cap:v1:'+'f'.repeat(64)},retirementId,after:'',limit:1})).ok,false);
   assert.equal((await call('INVENTORY','verify',{lease:{...lease,capability:'cap:v1:'+'f'.repeat(64)},retirementId})).ok,false);
   const storage=await mf.unsafeGetDurableObjectStorage('control','ControlState',{name:'control'});
   await storage.exec('UPDATE v2_control_admissions SET kind=? WHERE id=?','changed',rows[0].id);
