@@ -75,15 +75,15 @@ export class LedgerStateV2 extends DurableObject<LedgerEnv> {
   #ledger:V2Ledger;
   constructor(ctx:DurableObjectState,env:LedgerEnv){
     super(ctx,env);
-    const retired=env.RETIRED_STAGE_ENABLED==='true' && env.RETIRED_EVIDENCE && env.RETIRED_SOURCE_NAMESPACE && env.RETIRED_CONTROL_NAMESPACE ? {sourceNamespace:env.RETIRED_SOURCE_NAMESPACE,controlNamespace:env.RETIRED_CONTROL_NAMESPACE,actualTargetIdentity:()=>targetIdentity('ledger',ctx.id.toString()),read:(input:RetiredLedgerInput,target:string)=>env.RETIRED_EVIDENCE!.read(input,target),assertBound:(input:RetiredLedgerInput,observation:RetiredLedgerObservation,target:string)=>env.RETIRED_EVIDENCE!.assertBound(input,observation,target)} : undefined;
+    const retired=(env.RETIRED_STAGE_ENABLED==='true' || env.RETIRED_INSPECTION_ENABLED==='true') && env.RETIRED_EVIDENCE && env.RETIRED_SOURCE_NAMESPACE && env.RETIRED_CONTROL_NAMESPACE ? {sourceNamespace:env.RETIRED_SOURCE_NAMESPACE,controlNamespace:env.RETIRED_CONTROL_NAMESPACE,actualTargetIdentity:()=>targetIdentity('ledger',ctx.id.toString()),read:(input:RetiredLedgerInput,target:string)=>env.RETIRED_EVIDENCE!.read(input,target),assertBound:(input:RetiredLedgerInput,observation:RetiredLedgerObservation,target:string)=>env.RETIRED_EVIDENCE!.assertBound(input,observation,target)} : undefined;
     this.#ledger=new V2Ledger(ctx.storage,gate(env.VAULT_PROOF,env.ISSUER_PROOF),historyClient(env),env.ARCHIVE,env.NAMESPACE,env.STATE_KEY,env.PROOF_PRIVATE_KEY,{proof:env.MIGRATION_PROOF,actualTargetIdentity:()=>targetIdentity('ledger',ctx.id.toString())},retired);
   }
   async invoke(rpc:Rpc):Promise<unknown>{
     rpc=structuredClone(rpc);
     if (!rpc || rpc.role==='history' || !(rpc.role in roles) || !roles[rpc.role].includes(rpc.method)) throw Error('ledger RPC unavailable');
-    if((rpc.role==='retired'||rpc.role==='retiredInspect') && this.env.RETIRED_STAGE_ENABLED!=='true')throw Error('retired staging disabled');
+    if(rpc.role==='retired' && this.env.RETIRED_STAGE_ENABLED!=='true')throw Error('retired staging disabled');
     if(rpc.role==='retiredInspect' && this.env.RETIRED_INSPECTION_ENABLED!=='true')throw Error('retired inspection disabled');
-    const keys=Object.entries(roleKeys).filter(([role])=>role==='retired'?this.env.RETIRED_STAGE_ENABLED==='true':role==='retiredInspect'?this.env.RETIRED_INSPECTION_ENABLED==='true':true).map(([,name])=>this.env[name]);
+    const keys=Object.entries(roleKeys).filter(([role,name])=>role==='retired'?(this.env.RETIRED_STAGE_ENABLED==='true'||this.env[name]!==undefined):role==='retiredInspect'?(this.env.RETIRED_INSPECTION_ENABLED==='true'||this.env[name]!==undefined):true).map(([,name])=>this.env[name]);
     if (keys.some(key=>!validKey(key) || key===this.env.STATE_KEY) || new Set(keys).size!==keys.length || !await verifyMac(this.env[roleKeys[rpc.role]],rpc)) throw Error('ledger RPC authentication failed');
     if (rpc.role!=='migration' && rpc.role!=='retired' && rpc.role!=='retiredInspect') {
       const value=rpc.input as {admission?:Admission;jobId?:string}, admission=(rpc.method==='bootstrapEmpty' || rpc.method==='reconcileGenesis') ? rpc.input as Admission : value?.admission;
@@ -123,7 +123,7 @@ export class LedgerRetiredStageV2 extends WorkerEntrypoint<LedgerEnv> {
 }
 /** Separately bound, read-only recovery inspection. */
 export class LedgerRetiredInspectionV2 extends WorkerEntrypoint<LedgerEnv> {
-  inspect(input:RetiredLedgerInput){if(this.env.RETIRED_STAGE_ENABLED!=='true'||this.env.RETIRED_INSPECTION_ENABLED!=='true')throw Error('retired inspection disabled');return invoke(this.env,'retiredInspect','inspectRetiredStage',input);}
+  inspect(input:RetiredLedgerInput){if(this.env.RETIRED_INSPECTION_ENABLED!=='true')throw Error('retired inspection disabled');return invoke(this.env,'retiredInspect','inspectRetiredStage',input);}
 }
 
 /** Private read-only authority cursor for migration observation. */

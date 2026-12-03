@@ -5,8 +5,8 @@ import ts from 'typescript';
 import {ledgerRpcPayload,LEDGER_RPC_MAX_BYTES} from '../services/shared/v2-migration-rpc.ts';
 
 globalThis.LedgerGuardBase=class{constructor(ctx,env){this.ctx=ctx;this.env=env;}};
-let delivered;
-globalThis.LedgerGuardStub=class{async claimIssue(input){delivered=structuredClone(input);return true;}async inspectRetiredStage(input){delivered=structuredClone(input);return {phase:'staged',activationAuthorized:false};}async prepareRetired(){throw Error('unexpected mutation');}};
+let delivered,retiredDependency;
+globalThis.LedgerGuardStub=class{constructor(...args){retiredDependency=args[8];}async claimIssue(input){delivered=structuredClone(input);return true;}async inspectRetiredStage(input){delivered=structuredClone(input);return {phase:'staged',activationAuthorized:false};}async prepareRetired(){throw Error('unexpected mutation');}};
 globalThis.LedgerGuardRpc={ledgerRpcPayload,LEDGER_RPC_MAX_BYTES};
 let source=await readFile(new URL('../services/ledger-v2/src/index.ts',import.meta.url),'utf8');
 for(const [from,to] of [
@@ -42,4 +42,18 @@ test('retired inspection uses a separate key and cannot invoke staging mutations
  await assert.rejects(rpc('retired','inspectRetiredStage',keys.RETIRED_RPC_KEY),/RPC unavailable/);
  env.RETIRED_INSPECT_RPC_KEY=env.RETIRED_RPC_KEY;await assert.rejects(entry.inspect(input),/authentication failed/);
  env.RETIRED_INSPECT_RPC_KEY=keys.RETIRED_INSPECT_RPC_KEY;env.RETIRED_INSPECTION_ENABLED='false';assert.throws(()=>entry.inspect(input),/inspection disabled/);
+});
+
+test('retired inspection remains available when staging mutations are disabled',async()=>{
+ const names=['VAULT_RPC_KEY','ISSUER_RPC_KEY','VAULT_RECOVERY_RPC_KEY','ISSUER_RECOVERY_RPC_KEY','MIGRATION_RPC_KEY','HISTORY_RPC_KEY','RETIRED_RPC_KEY','RETIRED_INSPECT_RPC_KEY'];
+ const keys=Object.fromEntries(names.map((name,n)=>[name,Buffer.alloc(32,n+1).toString('base64')]));
+ const env={...keys,STATE_KEY:Buffer.alloc(32,20).toString('base64'),NAMESPACE:'sha256:'+'a'.repeat(64),RETIRED_STAGE_ENABLED:'false',RETIRED_INSPECTION_ENABLED:'true',RETIRED_SOURCE_NAMESPACE:'source',RETIRED_CONTROL_NAMESPACE:'control',RETIRED_EVIDENCE:{}};
+ const ledger=new LedgerStateV2({storage:{},id:{toString:()=> 'id'}},env);env.LEDGER={getByName(){return ledger}};
+ assert.ok(retiredDependency);const input={lease:{id:'held'},retirementId:'fixture'},inspection=new LedgerRetiredInspectionV2({},env),stage=new LedgerRetiredStageV2({},env);
+ assert.deepEqual(await inspection.inspect(input),{phase:'staged',activationAuthorized:false});
+ for(const method of ['prepare','commit','verify'])assert.throws(()=>stage[method](input),/staging disabled/);
+ const k=await crypto.subtle.importKey('raw',Buffer.from(keys.RETIRED_RPC_KEY,'base64'),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+ const mac=Buffer.from(await crypto.subtle.sign('HMAC',k,ledgerRpcPayload('retired','prepareRetired',input))).toString('hex');
+ await assert.rejects(ledger.invoke({role:'retired',method:'prepareRetired',input,mac}),/staging disabled/);
+ env.RETIRED_RPC_KEY=env.RETIRED_INSPECT_RPC_KEY;await assert.rejects(inspection.inspect(input),/authentication failed/);
 });
