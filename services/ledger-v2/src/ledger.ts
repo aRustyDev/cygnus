@@ -1,4 +1,4 @@
-import { planLegacyLedgerImport, validateTargetIdentifiers } from './reconcile-source';
+import { planLegacyLedgerImport, planRetiredLedgerProjection, validateTargetIdentifiers } from './reconcile-source';
 import { migrationBundleDigest, assertGenesisPrefix, type BoundMigrationProof, type MigrationInput } from '../../shared/v2-migration-target';
 
 /** Isolated publication/issuer metadata; user-controlled text remains sensitive. */
@@ -21,6 +21,20 @@ interface Authority {
   bootstrapMigration?(input:MigrationInput & {stateDigest:string;proof:string}):Promise<{revision:number;digest:string;stateDigest:string}>;
 }
 interface MigrationDeps {proof:BoundMigrationProof;actualTargetIdentity():Promise<string>}
+export type RetiredLedgerLease = {id:string;epoch:number;capability:string;contextDigest:string;evidenceDigest:string};
+export type RetiredLedgerInput = {lease:RetiredLedgerLease;retirementId:string};
+export type RetiredLedgerObservation = {
+  operationsSnapshot:string;operationsArchive:string;vaultSnapshot:string;retirementId:string;
+  sourceNamespace:string;controlNamespace:string;captureCommitment:string;
+  unresolvedAdmissions:Array<{id:string;epoch:number;kind:string}>;
+  sourceAuthenticated:false;currentSourceVerified:false;quiescenceVerified:false;importAuthorized:false;restoreAuthorized:false;activationAuthorized:false;
+};
+interface RetiredMigrationDeps {
+  sourceNamespace:string;controlNamespace:string;
+  actualTargetIdentity():Promise<string>;
+  read(input:RetiredLedgerInput,targetNamespace:string):Promise<RetiredLedgerObservation>;
+  assertBound(input:RetiredLedgerInput, observation:RetiredLedgerObservation,targetNamespace:string):Promise<{matched:true;targetNamespace:string;sourceNamespace:string;controlNamespace:string;retirementId:string;captureCommitment:string;currentSourceVerified:false;quiescenceVerified:false;importAuthorized:false;restoreAuthorized:false;activationAuthorized:false}>;
+}
 interface Gate { assertEpoch(admission: Admission): Promise<void>; assertReconcile(admission: Admission): Promise<void> }
 interface Archive {
   put(key: string, body: string, options: {onlyIf: Headers}): Promise<unknown | null>;
@@ -39,7 +53,7 @@ function validateDeletion(x: Deletion): void { if (!x || !name(x.operationId) ||
 /** This class is not an RPC entrypoint. Only expose narrow wrapper methods. */
 export class V2Ledger {
   #busy = false;
-  constructor(private storage: Storage, private gate: Gate, private history: Authority, private archive: Archive, private namespace: string, private key: string, private proofPrivateKey: string, private migration?: MigrationDeps) {
+  constructor(private storage: Storage, private gate: Gate, private history: Authority, private archive: Archive, private namespace: string, private key: string, private proofPrivateKey: string, private migration?: MigrationDeps, private retiredMigration?: RetiredMigrationDeps) {
     if (!/^[A-Za-z0-9+/]{43}=$/.test(key) || atob(key).length !== 32 || btoa(atob(key)) !== key) fail('invalid state key');
     if (!/^sha256:[0-9a-f]{64}$/.test(namespace)) fail('invalid namespace');
     try { if (typeof proofPrivateKey !== 'string' || proofPrivateKey.length > 4096 || !atob(proofPrivateKey) || btoa(atob(proofPrivateKey)) !== proofPrivateKey) fail('invalid private proof key'); } catch { fail('invalid private proof key'); }
@@ -157,6 +171,86 @@ export class V2Ledger {
     try { await this.archive.put(this.#archiveKey(revision),body,{onlyIf:new Headers({'If-None-Match':'*'})}); } catch { fail('snapshot archive write outcome unknown'); }
     if (!await this.#exact(revision,body)) fail('snapshot archive unavailable or differs');
   }
+  #retiredArchiveKey():string { return `v2-ledger-retired-staging/${this.namespace}/stage.json`; }
+  async #assertNoRetiredArchive():Promise<void> { if(await this.archive.head(this.#retiredArchiveKey()))fail('retired staging exists'); }
+  async #retiredMac(fields:unknown[]):Promise<string> {
+    const key=await crypto.subtle.importKey('raw',Uint8Array.from(atob(this.key),c=>c.charCodeAt(0)),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+    const mac=await crypto.subtle.sign('HMAC',key,enc.encode(JSON.stringify(fields)));
+    return 'hmac-sha256:v2:'+Array.from(new Uint8Array(mac),x=>x.toString(16).padStart(2,'0')).join('');
+  }
+  #retiredRowsMatch(plan:ReturnType<typeof planRetiredLedgerProjection>['projection']):boolean {
+    const snapshot=JSON.parse(this.#snapshot()) as [string,Array<[string,Array<Record<string,unknown>>]>];
+    const expected:Record<string,Array<Record<string,unknown>>>={ledger_publications:plan.publications,ledger_deletions:plan.deletions,ledger_attempts:plan.attempts,ledger_quarantines:plan.quarantines,ledger_issuance_fences:[],ledger_capacity_reservations:[],ledger_operation_intents:[],ledger_absence_fences:[]};
+    const sorted=(values:Array<Record<string,unknown>>)=>values.map(value=>JSON.stringify(value)).sort();
+    return snapshot[1].length===Object.keys(expected).length && snapshot[1].every(([table,rows])=>Object.hasOwn(expected,table) && JSON.stringify(sorted(rows))===JSON.stringify(sorted(expected[table])));
+  }
+  /**
+   * Install only an inert historical projection. There is no Ledger head or
+   * authority genesis; the ordinary Ledger APIs and bootstrap remain closed.
+   */
+  async stageRetired(input:RetiredLedgerInput):Promise<{staged:true;sourceAuthenticated:false;currentSourceVerified:false;quiescenceVerified:false;identityImported:false;importAuthorized:false;restoreAuthorized:false;activationAuthorized:false}> {
+    input=structuredClone(input);
+    if(this.#busy)fail('operation in flight');this.#busy=true;
+    try {
+      const dep=this.retiredMigration, lease=input?.lease;
+      if(!dep || !/^sha256:[0-9a-f]{64}$/.test(dep.sourceNamespace) || !/^sha256:[0-9a-f]{64}$/.test(dep.controlNamespace) || new Set([dep.sourceNamespace,dep.controlNamespace,this.namespace]).size!==3 || !lease || typeof input.retirementId!=='string' || !/^[0-9a-f-]{36}$/i.test(input.retirementId) || !name(lease.id) || !Number.isSafeInteger(lease.epoch) || lease.epoch<1 || !/^cap:v1:[0-9a-f]{64}$/.test(lease.capability) || !tag.test(lease.contextDigest) || !tag.test(lease.evidenceDigest) || await dep.actualTargetIdentity()!==this.namespace) fail('retired staging unavailable');
+      const observation=structuredClone(await dep.read(input,this.namespace));
+      if(!observation || observation.retirementId!==input.retirementId || observation.sourceNamespace!==dep.sourceNamespace || observation.controlNamespace!==dep.controlNamespace || !tag.test(observation.captureCommitment) || observation.sourceAuthenticated!==false || observation.currentSourceVerified!==false || observation.quiescenceVerified!==false || observation.importAuthorized!==false || observation.restoreAuthorized!==false || observation.activationAuthorized!==false) fail('retired observation differs');
+      const assertBound=async()=>{const proof=await dep.assertBound(input,observation,this.namespace);if(!proof || proof.matched!==true || proof.targetNamespace!==this.namespace || proof.sourceNamespace!==dep.sourceNamespace || proof.controlNamespace!==dep.controlNamespace || proof.retirementId!==input.retirementId || proof.captureCommitment!==observation.captureCommitment || proof.currentSourceVerified!==false || proof.quiescenceVerified!==false || proof.importAuthorized!==false || proof.restoreAuthorized!==false || proof.activationAuthorized!==false)fail('retired proof unavailable');};
+      await assertBound();
+      const result=planRetiredLedgerProjection(observation), plan=result.projection;
+      if(result.sourceAuthenticated!==false || result.importAuthorized!==false || result.activationAuthorized!==false || plan.quarantines.length || plan.attempts.some(row=>row.settled!==1)) fail('retired projection unavailable');
+      const bundleDigest=await this.#retiredMac(['cygnus.v2-ledger-retired-bundle.v1',this.namespace,observation]);
+      const verifier=await this.#retiredMac(['cygnus.v2-ledger-retired-lease.v1',this.namespace,lease.id,lease.epoch,lease.capability,lease.contextDigest,lease.evidenceDigest,bundleDigest]);
+      const readArchive=async()=>{const object=await this.archive.get(this.#retiredArchiveKey());if(!object)return null;if(!Number.isSafeInteger(object.size)||object.size<1||object.size>4096)fail('retired archive differs');const body=await object.text();if(enc.encode(body).byteLength!==object.size)fail('retired archive differs');return body;};
+      const archived=await readArchive();
+      await assertGenesisPrefix(this.archive,`v2-ledger-snapshots/${this.namespace}/`,null,true);
+      await this.#ensureInitialized();
+      const sql=this.storage.sql, marker=()=>sql.exec<{lease_id:string;lease_epoch:number;verifier:string;bundle_digest:string;phase:string;state_digest:string|null;authority_digest:string|null}>('SELECT lease_id,lease_epoch,verifier,bundle_digest,phase,state_digest,authority_digest FROM ledger_migration_intent WHERE id=1').toArray()[0];
+      const noOtherState=()=>!this.#head() && ['ledger_genesis_intent','ledger_dirty_admission','ledger_completed_receipts'].every(table=>!sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).toArray().length);
+      let current=marker();
+      if(!current){
+        if(archived || !noOtherState())fail('retired target not fresh');
+        const initial=JSON.parse(this.#snapshot()) as [string,Array<[string,unknown[]]>];
+        if(initial[1].some(([,rows])=>rows.length))fail('retired target not fresh');
+        await assertBound();
+        this.storage.transactionSync(()=>{
+          if(marker() || !noOtherState() || (JSON.parse(this.#snapshot()) as [string,Array<[string,unknown[]]>])[1].some(([,rows])=>rows.length))fail('retired target changed');
+          const insert=(table:string,columns:string[],rows:Array<Record<string,unknown>>)=>{for(const row of rows)sql.exec(`INSERT INTO ${table} (${columns.join(',')}) VALUES (${columns.map(()=>'?').join(',')})`,...columns.map(column=>row[column] as SqlStorageValue));};
+          insert('ledger_publications',['operation_id','path','version','item_id','digest','completed'],plan.publications);
+          insert('ledger_deletions',['operation_id','path','version','deleted_at','completed'],plan.deletions);
+          insert('ledger_attempts',['job_id','path','version','account_id','token_id','admission_id','receipt','settled'],plan.attempts);
+          insert('ledger_quarantines',['path','job_id','account_id','token_id'],plan.quarantines);
+          this.#checkCapacity(0);
+          sql.exec("INSERT INTO ledger_migration_intent VALUES (1,?,?,?,?, 'retired_pending',NULL,NULL)",lease.id,lease.epoch,verifier,bundleDigest);
+        });
+        current=marker();
+      }
+      if(!current || current.lease_id!==lease.id || current.lease_epoch!==lease.epoch || current.verifier!==verifier || current.bundle_digest!==bundleDigest || !['retired_pending','retired_staged'].includes(current.phase) || current.authority_digest!==null || !noOtherState() || !this.#retiredRowsMatch(plan)) fail('retired staging differs');
+      if(current.phase==='retired_staged' && current.state_digest===null)fail('retired staging differs');
+      if(current.phase==='retired_staged' && archived===null)fail('retired archive missing');
+      const stateDigest=await this.#digest();
+      if(current.state_digest!==null && current.state_digest!==stateDigest)fail('retired staging differs');
+      if(current.state_digest===null){sql.exec("UPDATE ledger_migration_intent SET state_digest=? WHERE id=1 AND phase='retired_pending' AND state_digest IS NULL",stateDigest);current=marker();if(!current || current.state_digest!==stateDigest)fail('retired staging changed');}
+      const fields=['cygnus.v2-ledger-retired-stage.v1',this.namespace,bundleDigest,verifier,stateDigest], body=JSON.stringify([...fields,await this.#retiredMac(fields)]);
+      if(archived!==null && archived!==body)fail('retired archive differs');
+      if(archived===null){try{await this.archive.put(this.#retiredArchiveKey(),body,{onlyIf:new Headers({'If-None-Match':'*'})});}catch{fail('retired archive write outcome unknown');}}
+      if(await readArchive()!==body)fail('retired archive differs');
+      await assertBound();
+      if(await dep.actualTargetIdentity()!==this.namespace || !noOtherState() || !this.#retiredRowsMatch(plan) || await this.#digest()!==stateDigest || JSON.stringify(marker())!==JSON.stringify(current))fail('retired staging changed');
+      this.storage.transactionSync(()=>{
+        if(JSON.stringify(marker())!==JSON.stringify(current) || !noOtherState() || !this.#retiredRowsMatch(plan))fail('retired staging changed');
+        if(current!.phase==='retired_pending')sql.exec("UPDATE ledger_migration_intent SET phase='retired_staged' WHERE id=1 AND phase='retired_pending'");
+      });
+      return {staged:true,sourceAuthenticated:false,currentSourceVerified:false,quiescenceVerified:false,identityImported:false,importAuthorized:false,restoreAuthorized:false,activationAuthorized:false};
+    } finally {this.#busy=false;}
+  }
+  /** Verify an already committed retired stage; never create or resume one. */
+  async verifyRetiredStage(input:RetiredLedgerInput):Promise<{matched:true;sourceAuthenticated:false;currentSourceVerified:false;quiescenceVerified:false;identityImported:false;importAuthorized:false;restoreAuthorized:false;activationAuthorized:false}> {
+    if(!this.storage.sql.exec("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ledger_migration_intent'").toArray().length || this.storage.sql.exec<{phase:string}>('SELECT phase FROM ledger_migration_intent WHERE id=1').toArray()[0]?.phase!=='retired_staged')fail('retired staging unavailable');
+    const result=await this.stageRetired(input);
+    return {matched:true,sourceAuthenticated:result.sourceAuthenticated,currentSourceVerified:result.currentSourceVerified,quiescenceVerified:result.quiescenceVerified,identityImported:result.identityImported,importAuthorized:result.importAuthorized,restoreAuthorized:result.restoreAuthorized,activationAuthorized:result.activationAuthorized};
+  }
   async #stable(admission: Admission): Promise<Head> {
     await this.#assert(admission);
     const h = this.#head(); if (!h || h.dirty || this.storage.sql.exec('SELECT id FROM ledger_dirty_admission LIMIT 1').toArray().length || this.storage.sql.exec('SELECT id FROM ledger_genesis_intent LIMIT 1').toArray().length) fail('history requires reconciliation');
@@ -173,6 +267,7 @@ export class V2Ledger {
     if (this.#busy) fail('operation in flight');this.#busy=true;
     try {
       if (!this.migration || !this.history.assertMigrationReady || !this.history.bootstrapMigration || !input?.lease || !input.bundle || input.bundle.fields?.names?.targetLedgerNamespace!==this.namespace || await this.migration.actualTargetIdentity()!==this.namespace) fail('migration unavailable');
+      await this.#assertNoRetiredArchive();
       const proofService=this.migration.proof,bundleDigest=await migrationBundleDigest(input.bundle), lease=input.lease;
       await proofService.assertBound(input);
       const plan=planLegacyLedgerImport(input.bundle);
@@ -194,6 +289,7 @@ export class V2Ledger {
       await assertGenesisPrefix(this.archive,prefix,expectedDigest?{key:this.#archiveKey(0),body:this.#archiveBody(0,expectedDigest)}:null,true);
       const ready=await this.#proof(['cygnus.v2-ledger-migration-ready.v1',this.namespace,lease.id,lease.epoch,lease.capability,bundleDigest,expectedDigest]);
       await this.history.assertMigrationReady({...input,proof:ready,stateDigest:expectedDigest});
+      await this.#assertNoRetiredArchive();
       await this.#ensureInitialized();
       if (!current) {
         const snapshot=JSON.parse(this.#snapshot()) as [string,Array<[string,unknown[]]>];
@@ -423,6 +519,7 @@ export class V2Ledger {
     if (this.#busy) fail('operation in flight'); this.#busy = true;
     try {
       await this.#assert(admission);
+      await this.#assertNoRetiredArchive();
       if (admission.kind !== 'vault-v2-mutation') fail('bootstrap unavailable');
       // Inspect independent archive history before initializing the namespace.
       // Interrupted or completed genesis must use reconcileGenesis instead.
@@ -432,6 +529,7 @@ export class V2Ledger {
       await this.history.assertBootstrapReady({admission,proof});
       await this.#assert(admission);
       await assertGenesisPrefix(this.archive,`v2-ledger-snapshots/${this.namespace}/`,null,true);
+      await this.#assertNoRetiredArchive();
       await this.#ensureInitialized();
       await this.#assert(admission); if (admission.kind !== 'vault-v2-mutation' || this.#head() || this.storage.sql.exec('SELECT id FROM ledger_migration_intent LIMIT 1').toArray().length) fail('bootstrap unavailable');
       const data = JSON.parse(this.#snapshot()) as [string, Array<[string, unknown[]]>];
