@@ -1,0 +1,31 @@
+  async stopLocalWrites(input:{epoch:number}):Promise<LocalStopProof> {
+    return this.#stopLocalWrites(input,false);
+  }
+  async stopLocalWritesGuarded(input:{epoch:number}):Promise<LocalStopProof> {
+    return this.#stopLocalWrites(input,true);
+  }
+  async #stopLocalWrites(input:{epoch:number},guarded:boolean):Promise<LocalStopProof> {
+    input=structuredClone(input);
+    const env=this.env as V2Env, controlId=env.SCHEDULER_STOP_CONTROL_ID,targetNamespace=env.SCHEDULER_STOP_TARGET_NAMESPACE,objectId=this.ctx.id.toString(),keyText=guarded?env.SCHEDULER_TRIGGER_STOP_PRIVATE_KEY:env.SCHEDULER_STOP_PRIVATE_KEY;
+    const identity={controlId,targetNamespace,schedulerObjectId:objectId,epoch:input?.epoch};
+    if(!input||Object.keys(input).sort().join(',')!=='epoch'||!valid(identity))throw new Error('invalid Scheduler stop identity');
+    let key:CryptoKey;try{key=await crypto.subtle.importKey('pkcs8',decode(keyText),{name:'ECDSA',namedCurve:'P-256'},false,['sign']);}catch{throw new Error('conflict: Scheduler stop signing key unavailable');}
+    if((await this.ctx.storage.list({limit:1})).size || await this.ctx.storage.getAlarm()!==null)throw new Error('conflict: Scheduler stop unsupported KV or alarm');
+    this.ctx.storage.transactionSync(()=>{
+      const sql=this.ctx.storage.sql,stopped=this.#localStopped();
+      const tables=assertSchedulerStopSchema(sql,stopped);
+      if(!stopped){sql.exec(SCHEDULER_STOP_MARKER);sql.exec('INSERT INTO v2_scheduler_local_stop VALUES(1)');for(const ddl of Object.values(schedulerStopTriggers([...tables,'v2_scheduler_local_stop'])))sql.exec(ddl);}
+      assertSchedulerStopSchema(sql,true);
+    });
+    const proof=await signLocalStop(identity,key,guarded?triggerStopDomain:stopDomain);
+    if((await this.ctx.storage.list({limit:1})).size || await this.ctx.storage.getAlarm()!==null)throw new Error('conflict: Scheduler stop unsupported KV or alarm');
+    assertSchedulerStopSchema(this.ctx.storage.sql,true);
+    if(!this.#localStopped()||env.SCHEDULER_STOP_CONTROL_ID!==controlId||env.SCHEDULER_STOP_TARGET_NAMESPACE!==targetNamespace||(guarded?env.SCHEDULER_TRIGGER_STOP_PRIVATE_KEY:env.SCHEDULER_STOP_PRIVATE_KEY)!==keyText||this.ctx.id.toString()!==objectId)throw new Error('conflict: Scheduler local stop changed');
+    return proof;
+  }
+  #localStopped():boolean {
+    const sql=this.ctx.storage.sql;
+    // Even an empty or malformed marker is fenced; only a never-created
+    // marker permits execution. PITR/external removal still requires fencing.
+    return sql.exec("SELECT name FROM sqlite_master WHERE name='v2_scheduler_local_stop'").toArray().length!==0;
+  }

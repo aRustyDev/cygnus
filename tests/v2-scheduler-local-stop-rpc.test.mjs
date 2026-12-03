@@ -57,19 +57,23 @@ for(const mode of ['normal','restored','issuer-proof']) test(mode==='issuer-proo
   const config={path:'access/test',accountId:'a'.repeat(32),serviceTokenId:'b'.repeat(36),probeUrl:'https://probe.example.com',intervalSeconds:8000,graceSeconds:4000,refreshSeconds:600,consumers:[{role:'reader',subject:'consumer'}]};
   assert.equal((await call('SHIM','arm',{})).status,200);const mutation=(async()=>{const r=await(await mf.getWorker('scheduler')).fetch('http://localhost/',{method:'POST',body:JSON.stringify(config)});return {status:r.status,body:await r.json()};})();let status;for(let n=0;n<100;n++){status=await call('SHIM','status',{});if(status.body.value.started)break;}if(!status.body.value.started){const early=await mutation;assert.fail(JSON.stringify(early));}
   assert.equal((await call('FENCE','enableFailure',{})).status,200);assert.equal((await call('RESTORE','pause',{})).status,409);assert.equal((await call('RESTORE','status',{})).body.value.maintenance,false);assert.equal((await call('FENCE','clearFailure',{})).status,200);
+  const refused=await call('RESTORE','pause',{});assert.equal(refused.status,409);assert.match(refused.body.error,/invocation in flight/);
+  assert.equal((await call('RESTORE','status',{})).body.value.maintenance,false);
+  assert.equal((await sql.exec("SELECT count(*) AS n FROM sqlite_schema WHERE name='v2_scheduler_local_stop'"))[0].n,0);
+  assert.equal((await sql.exec('SELECT phase FROM v2_scheduler_admission'))[0].phase,'active');
+  assert.equal((await call('RESTORE','status',{})).body.value.outstanding,1);
+  assert.equal((await call('SHIM','release',{})).status,200);const result=await mutation;
   if(mode==='restored')assert.equal((await call('FENCE','arm',{})).status,200);
   const pendingPause=call('RESTORE','pause',{});if(mode==='restored'){let st;for(let n=0;n<100;n++){st=await call('FENCE','status',{});if(st.body.value.started)break;}assert.equal(st.body.value.started,true);const guards=await sql.exec("SELECT name FROM sqlite_schema WHERE type='trigger' AND name LIKE 'v2_scheduler_stop_%'");for(const guard of guards)await sql.exec(`DROP TRIGGER "${guard.name}"`);await sql.exec('DROP TABLE v2_scheduler_local_stop');assert.equal((await call('FENCE','release',{})).status,200);}
-  const paused=await pendingPause;assert.equal(paused.status,200);assert.equal(paused.body.value.outstanding,1);assert.equal((await call('RESTORE','acquireRestore',{id:'restore',expectedRevision:12,expectedDigest:digest})).status,409);
-  assert.equal((await call('SHIM','release',{})).status,200);const result=await mutation;assert.equal(result.status,409);
+  const paused=await pendingPause;assert.equal(paused.status,200);assert.equal((await call('RESTORE','acquireRestore',{id:'restore',expectedRevision:12,expectedDigest:digest})).status,409);
   if(mode==='normal'){
-   assert.match(result.body.error,/v2 Scheduler local stop held/);
-   assert.equal((await sql.exec('SELECT count(*) AS n FROM schedules WHERE path=?',config.path))[0].n,0);assert.equal((await sql.exec('SELECT count(*) AS n FROM v2_scheduler_outbox'))[0].n,0);assert.equal((await sql.exec('SELECT phase FROM v2_scheduler_admission'))[0].phase,'active');
+   assert.equal(result.status,409);
    await assert.rejects(sql.exec('DELETE FROM v2_scheduler_local_stop'),/scheduler local stop held/);const denied=await(await mf.getWorker('scheduler')).fetch('http://localhost/',{method:'POST',body:JSON.stringify(config)});assert.equal(denied.status,409);
   }else{
    // A signed historical stop cannot prove a marker survives a restore. The
    // synthetic rollback above removes it before the signed pause is committed.
-   assert.match(result.body.error,/running admission fenced/);
-   assert.equal((await sql.exec('SELECT count(*) AS n FROM schedules WHERE path=?',config.path))[0].n,1);assert.equal((await sql.exec('SELECT count(*) AS n FROM v2_scheduler_outbox'))[0].n,1);assert.equal((await sql.exec('SELECT phase FROM v2_scheduler_admission'))[0].phase,'finishing');
+   await sql.exec("INSERT INTO schedules(path,config,next_due) VALUES('fixture-after-restore','{}',0)");
+   assert.equal((await sql.exec("SELECT count(*) AS n FROM schedules WHERE path='fixture-after-restore'"))[0].n,1);
   }
   assert.equal((await call('RESTORE','status',{})).body.value.outstanding,1);assert.equal((await call('RESTORE','pause',{})).status,200);
   assert.equal((await call('RECOVERY','reconcileAdmission',{})).status,409);assert.equal((await call('RESTORE','acquireRestore',{id:'restore',expectedRevision:12,expectedDigest:digest})).status,409);

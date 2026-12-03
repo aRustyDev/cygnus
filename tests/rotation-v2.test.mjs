@@ -440,6 +440,100 @@ test('late begin acknowledgement cannot continue after local intent changed', as
   assert.equal(f.calls.filter(call=>call[0]==='finish').length,0);assert.ok(request);
  } finally {release?.();f.db.close();}
 });
+async function configureLocalStop(f) {
+ const pair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+ Object.assign(f.env,{SCHEDULER_STOP_CONTROL_ID:'control-one',SCHEDULER_STOP_TARGET_NAMESPACE:'sha256:'+'a'.repeat(64),SCHEDULER_STOP_PRIVATE_KEY:Buffer.from(await crypto.subtle.exportKey('pkcs8',pair.privateKey)).toString('base64')});
+}
+
+test('stopped Scheduler refuses reconciliation before Operations side effects',async()=>{
+ const f=await readyFixture();try{
+  await configureLocalStop(f);
+  f.storage.sql.exec("INSERT INTO v2_scheduler_admission VALUES(1,?,?,?,?,?)",'stopped','scheduler-configure','cap:v1:'+'a'.repeat(64),1,'beginning');
+  let calls=0;f.env.V2_OPERATIONS.reconcile=async()=>{calls++;return {state:'absent'};};f.env.V2_OPERATIONS.cancel=async()=>{calls++;return {state:'cancelled',epoch:2};};
+  await f.scheduler.stopLocalWrites({epoch:1});
+  await assert.rejects(f.scheduler.reconcileAdmission(),/local stop held/);
+  assert.throws(()=>f.scheduler.retiredBegin({exportId:'fixture',lease:{}}),/local stop held/);
+  await assert.rejects(f.scheduler.prepareFencedRestore({id:'11111111-1111-4111-8111-111111111111'}),/local stop held/);
+  await assert.rejects(f.scheduler.verifyFencedRestore({id:'11111111-1111-4111-8111-111111111111'}),/local stop held/);
+  assert.equal(calls,0);assert.equal(f.db.prepare('SELECT phase FROM v2_scheduler_admission').get().phase,'beginning');
+ }finally{f.db.close();}
+});
+
+test('Scheduler stop waits for an in-flight reconciliation before installing its marker',async()=>{
+ const f=await readyFixture();let release;try{
+  await configureLocalStop(f);
+  f.storage.sql.exec("INSERT INTO v2_scheduler_admission VALUES(1,?,?,?,?,?)",'pending','scheduler-configure','cap:v1:'+'a'.repeat(64),1,'beginning');
+  let entered;const started=new Promise(r=>entered=r),held=new Promise(r=>release=r);
+  f.env.V2_OPERATIONS.reconcile=async()=>{entered();await held;return {state:'absent'};};
+  f.env.V2_OPERATIONS.cancel=async()=>({state:'cancelled',epoch:2});
+  const pending=f.scheduler.reconcileAdmission();await started;
+  await assert.rejects(f.scheduler.stopLocalWrites({epoch:1}),/invocation in flight/);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM sqlite_schema WHERE name='v2_scheduler_local_stop'").get().n,0);
+  release();await pending;await f.scheduler.stopLocalWrites({epoch:1});
+  assert.equal(f.db.prepare("SELECT count(*) n FROM sqlite_schema WHERE name='v2_scheduler_local_stop'").get().n,1);
+ }finally{release?.();f.db.close();}
+});
+
+test('Scheduler stop waits for a restore control request in flight',async()=>{
+ const f=await readyFixture();let release;try{
+  await configureLocalStop(f);let entered;const started=new Promise(r=>entered=r),held=new Promise(r=>release=r);
+  f.env.RESTORE_CONTROL.consumeRestore=async()=>{entered();await held;throw Error('fixture restore refused');};
+  const pending=f.scheduler.prepareFencedRestore({id:'11111111-1111-4111-8111-111111111111'});await started;
+  await assert.rejects(f.scheduler.stopLocalWrites({epoch:1}),/invocation in flight/);
+  await assert.rejects(f.scheduler.configure(config,'blocked-during-restore'),/admission in flight/);
+  await assert.rejects(f.scheduler.reconcileAdmission(),/admission in flight/);
+  await assert.rejects(f.scheduler.prepareIndexGuard({operation:'history-begin'}),/history page in flight/);
+  assert.equal(f.calls.filter(call=>call[0]==='begin').length,0);
+  release();await assert.rejects(pending,/fixture restore refused/);await f.scheduler.stopLocalWrites({epoch:1});
+ }finally{release?.();f.db.close();}
+});
+
+test('restore control refuses while a Scheduler admission is in flight',async()=>{
+ const f=await readyFixture();let release;try{
+  let entered,restoreCalls=0;const started=new Promise(r=>entered=r),held=new Promise(r=>release=r);
+  f.env.V2_OPERATIONS.begin=async input=>{entered();await held;throw Error('fixture begin refused');};
+  f.env.V2_OPERATIONS.cancel=async()=>({state:'cancelled',epoch:1});
+  f.env.RESTORE_CONTROL.consumeRestore=async()=>{restoreCalls++;throw Error('unexpected restore');};
+  const pending=f.scheduler.configure(config,'held-admission');await started;
+  await assert.rejects(f.scheduler.prepareFencedRestore({id:'11111111-1111-4111-8111-111111111111'}),/invocation in flight/);
+  assert.equal(restoreCalls,0);release();await assert.rejects(pending,/fixture begin refused/);
+ }finally{release?.();f.db.close();}
+});
+
+test('Scheduler stop and restore refuse while bootstrap evidence is in flight',async()=>{
+ const f=await bootstrapFixture();let release;try{
+  await configureLocalStop(f);let entered,restoreCalls=0;const started=new Promise(r=>entered=r),held=new Promise(r=>release=r),observe=f.env.MIGRATION_SOURCE_EVIDENCE.observe;
+  f.env.MIGRATION_SOURCE_EVIDENCE.observe=async()=>{entered();await held;return observe();};
+  f.env.RESTORE_CONTROL.consumeRestore=async()=>{restoreCalls++;throw Error('unexpected restore');};
+  const pending=f.scheduler.bootstrapBegin(f.evidence);await started;
+  await assert.rejects(f.scheduler.stopLocalWrites({epoch:1}),/invocation in flight/);
+  await assert.rejects(f.scheduler.prepareFencedRestore({id:'11111111-1111-4111-8111-111111111111'}),/invocation in flight/);
+  assert.equal(restoreCalls,0);release();await pending;await f.scheduler.stopLocalWrites({epoch:1});
+ }finally{release?.();f.db.close();}
+});
+
+test('Scheduler stop refuses while a retired import source call is in flight',async()=>{
+ const f=await sqlFixture();let release;try{
+  await configureLocalStop(f);let entered;const started=new Promise(r=>entered=r),held=new Promise(r=>release=r);
+  Object.assign(f.env,{RETIRED_IMPORT_ENABLED:'true',RETIRED_TARGET_OBJECT_ID:'c'.repeat(64),RETIRED_IMPORT_KEY:Buffer.alloc(32,42).toString('base64'),RETIRED_IMPORT_JOURNAL:{},RETIRED_EXPORT:{async readStart(){entered();await held;throw Error('fixture export refused');}},RETIRED_GATE:{}});
+  const pending=f.scheduler.retiredBegin({exportId:'11111111-1111-4111-8111-111111111111',lease:{}});await started;
+  await assert.rejects(f.scheduler.stopLocalWrites({epoch:1}),/invocation in flight/);
+  await assert.rejects(f.scheduler.prepareFencedRestore({id:'22222222-2222-4222-8222-222222222222'}),/invocation in flight/);
+  release();await assert.rejects(pending,/fixture export refused/);await f.scheduler.stopLocalWrites({epoch:1});
+ }finally{release?.();f.db.close();}
+});
+
+test('Scheduler stop waits for in-flight restore verification before any remote record',async()=>{
+ const f=await readyFixture();let release;try{
+  await configureLocalStop(f);let entered,records=0;const started=new Promise(r=>entered=r),held=new Promise(r=>release=r);
+  f.env.RESTORE_CONTROL.authorizeRestoreVerification=async()=>{entered();await held;throw Error('fixture verification refused');};
+  f.env.RESTORE_CONTROL.recordRestoreVerified=async()=>{records++;};
+  const pending=f.scheduler.verifyFencedRestore({id:'11111111-1111-4111-8111-111111111111'});await started;
+  await assert.rejects(f.scheduler.stopLocalWrites({epoch:1}),/invocation in flight/);
+  release();await assert.rejects(pending,/fixture verification refused/);assert.equal(records,0);await f.scheduler.stopLocalWrites({epoch:1});
+ }finally{release?.();f.db.close();}
+});
+
 test('an admission finish acknowledgement cannot erase a changed local intent', async () => {
  const f=await readyFixture();
  try {

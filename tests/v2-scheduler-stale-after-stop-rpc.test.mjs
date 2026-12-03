@@ -8,11 +8,13 @@ for(const guarded of [false,true]) test(`old Scheduler after ${guarded?'trigger'
  const opts={compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}},load=async file=>{
   let source=await readFile(new URL(file,import.meta.url),'utf8');
   if(guarded&&file==='./fixtures/rotation-v2-before-local-stop.ts'){
-   // Old mutation methods remain unchanged; only the real new stop implementation is added.
+   // Old mutation methods remain unchanged. The exact pre-flight stop methods
+   // from 88cf7cc are transplanted to model the historical trigger behavior;
+   // the current stop additionally refuses tracked in-flight work.
    const current=await readFile(new URL('../services/rotation-v2/src/index.ts',import.meta.url),'utf8');
    const pre=current.slice(0,current.indexOf("import { WorkerEntrypoint }"));
    const schema=current.slice(current.indexOf('const SCHEDULER_STOP_MARKER'),current.indexOf('// Check the actual storage'));
-   const methods=current.slice(current.indexOf('  async stopLocalWrites('),current.indexOf('  // Audit delivery is disabled'));
+   const methods=await readFile(new URL('./fixtures/scheduler-stop-before-flight.txt',import.meta.url),'utf8');
    assert.ok(pre&&schema&&methods&&methods.includes('#localStopped'));source=pre+source.replace('export class RotationSchedulerV2 extends RotationScheduler {',schema+'\nexport class RotationSchedulerV2 extends RotationScheduler {'+methods);
   }
   return ts.transpileModule(source,opts).outputText;

@@ -347,15 +347,22 @@ export class RotationSchedulerV2 extends RotationScheduler {
     if(env.RETIRED_CHECKPOINT_ENABLED==='true' && [env.MIGRATION_ANCHOR_PUBLIC_KEY,env.MIGRATION_RECEIPT_PUBLIC_KEY].some(key=>key && key===env.RETIRED_CHECKPOINT_PUBLIC_KEY)) throw new Error('conflict: checkpoint public key must be separate');
     return new RetiredSchedulerImport(this.ctx.storage,env.RETIRED_IMPORT_JOURNAL,env.RETIRED_EXPORT,env.RETIRED_GATE,env.RETIRED_IMPORT_KEY,id,env.RETIRED_IMPORT_ENABLED,env.RETIRED_SOURCE_NAMESPACE,env.RETIRED_CONTROL_TARGET,{enabled:env.RETIRED_CHECKPOINT_ENABLED,publicKey:env.RETIRED_CHECKPOINT_PUBLIC_KEY,prepared:env.RETIRED_CHECKPOINT_PREPARED},env.RETIRED_MULTI_IMPORT_ENABLED==='true'?env.RETIRED_MULTI_GATE:undefined);
   }
-  retiredBegin(input:{exportId:string;lease:Lease}) {return this.#retiredImport().begin(input);}
-  retiredNext(input:{lease:Lease}) {return this.#retiredImport().next(input);}
-  retiredCommit(input:{lease:Lease}) {return this.#retiredImport().commit(input);}
+  #retiredMutation<T>(run:(importer:RetiredSchedulerImport)=>Promise<T>):Promise<T> {
+    if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
+    if(this.#historyPageInFlight||this.#admissionInFlight||this.#restoreReplayInFlight||this.#restoreControlInFlight)throw new Error('conflict: Scheduler invocation in flight');
+    this.#historyPageInFlight=true;
+    try {return run(this.#retiredImport()).finally(()=>{this.#historyPageInFlight=false;});}
+    catch(error){this.#historyPageInFlight=false;throw error;}
+  }
+  retiredBegin(input:{exportId:string;lease:Lease}) {return this.#retiredMutation(importer=>importer.begin(input));}
+  retiredNext(input:{lease:Lease}) {return this.#retiredMutation(importer=>importer.next(input));}
+  retiredCommit(input:{lease:Lease}) {return this.#retiredMutation(importer=>importer.commit(input));}
   retiredStatus(input:{lease:Lease}) {return this.#retiredImport().status(input);}
   retiredProjection(input:{lease:Lease}) {return this.#retiredImport().observeProjection(input);}
-  retiredSeal(input:{lease:Lease;proof:string}) {return this.#retiredImport().seal(input);}
+  retiredSeal(input:{lease:Lease;proof:string}) {return this.#retiredMutation(importer=>importer.seal(input));}
   retiredSealObservation(input:{exportId:string}) {return this.#retiredImport().observeSeal(input);}
   retiredMultiProjection(input:{lease:Lease}) {return this.#retiredImport().observeProjection(input,true);}
-  retiredMultiSeal(input:{lease:Lease;proof:string}) {return this.#retiredImport().seal(input,true);}
+  retiredMultiSeal(input:{lease:Lease;proof:string}) {return this.#retiredMutation(importer=>importer.seal(input,true));}
   retiredMultiSealObservation(input:{exportId:string}) {return this.#retiredImport().observeSeal(input,true);}
   retiredHistoricalJob(input:{lease:Lease;jobId:string}) {return this.#retiredImport().historicalJob(input);}
 
@@ -431,7 +438,15 @@ export class RotationSchedulerV2 extends RotationScheduler {
   }
 
   /** Prepare a bounded verified import; this never opens the Scheduler. */
+  async #runBootstrapMutation<T>(run:()=>Promise<T>):Promise<T> {
+    if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
+    if(this.#historyPageInFlight||this.#admissionInFlight||this.#restoreReplayInFlight||this.#restoreControlInFlight)throw new Error('conflict: Scheduler invocation in flight');
+    this.#historyPageInFlight=true;
+    try{return await run();}finally{this.#historyPageInFlight=false;}
+  }
+
   async bootstrapBegin(input: { anchor: string; receipt: string }): Promise<void> {
+    return this.#runBootstrapMutation(async()=>{
     if (input) input = structuredClone(input);
     if (!input || typeof input.anchor !== 'string' || typeof input.receipt !== 'string') throw new Error('invalid v2 bootstrap');
     const evidence = await verifyMigrationEvidence(input.anchor, input.receipt, this.#evidenceConfig());
@@ -452,10 +467,12 @@ export class RotationSchedulerV2 extends RotationScheduler {
           [...tables,...auditTables].some(table => sql.exec(`SELECT 1 FROM ${table.name} LIMIT 1`).toArray().length)) throw new Error('conflict: v2 bootstrap target is not empty');
       sql.exec('INSERT INTO v2_scheduler_bootstrap (id, state) VALUES (1, ?)', JSON.stringify(state));
     });
+    });
   }
 
   /** Verify one ordered archive segment and retain only the final snapshot. */
   async bootstrapVerifyNext(): Promise<void> {
+    return this.#runBootstrapMutation(async()=>{
     const state = this.#bootstrapState();
     if (!state || state.phase !== 'verifying') throw new Error('conflict: v2 bootstrap verification unavailable');
     await this.#checkBootstrap(state);
@@ -480,10 +497,12 @@ export class RotationSchedulerV2 extends RotationScheduler {
         previous: segment.commitment, snapshot: last ? segment.records[0].snapshot : null, cursor: 0 };
       this.ctx.storage.sql.exec('UPDATE v2_scheduler_bootstrap SET state = ? WHERE id = 1', JSON.stringify(after));
     });
+    });
   }
 
   /** Import at most 16 rows transactionally; a completed import stays fenced. */
   async bootstrapImportBatch(): Promise<void> {
+    return this.#runBootstrapMutation(async()=>{
     const state = this.#bootstrapState();
     if (!state || state.phase !== 'importing' || typeof state.snapshot !== 'string') throw new Error('conflict: v2 bootstrap import unavailable');
     await this.#checkBootstrap(state);
@@ -511,6 +530,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
       }
       sql.exec('UPDATE v2_scheduler_bootstrap SET state = ? WHERE id = 1', JSON.stringify({ ...state, phase: done ? 'imported' : 'importing', cursor: end }));
     });
+    });
   }
 
   async bootstrapStatus(): Promise<{ phase: Bootstrap['phase']; revision: number; cursor: number; activationAuthorized: false }> {
@@ -531,6 +551,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
 
   #historyPageInFlight=false;
   #restoreReplayInFlight=false;
+  #restoreControlInFlight=false;
   // No independent final index-completion checkpoint exists yet.
   #replayIndexClosureVerified():boolean{return false;}
 
@@ -577,7 +598,8 @@ export class RotationSchedulerV2 extends RotationScheduler {
   }
 
   async #prepareHistoryPage(operation:string, prepare:(target:SchedulerHistoryTarget)=>Promise<{action:IndexAction;run:(check:()=>void)=>Promise<void>}|null>,execute:boolean):Promise<string|null> {
-    if(this.#historyPageInFlight) throw new Error('conflict: v2 history page in flight');
+    if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
+    if(this.#historyPageInFlight||this.#restoreControlInFlight) throw new Error('conflict: v2 history page in flight');
     this.#historyPageInFlight=true;
     try {
       const state=this.#bootstrapState(); if(!state || state.phase!=='imported') throw new Error('conflict: v2 snapshot import incomplete');
@@ -650,7 +672,8 @@ export class RotationSchedulerV2 extends RotationScheduler {
     let input:typeof source;try{input=structuredClone(source);}catch{throw new Error('conflict: index apply unavailable');}
     const env=this.env as V2Env;
     if(env.INDEX_APPLY_ENABLED!=='true'||!input||!RESTORE_ID.test(input.id)||!input.lease||!input.bundle||new TextEncoder().encode(JSON.stringify(input)).length>65536)throw new Error('conflict: index apply unavailable');
-    if(this.#historyPageInFlight)throw new Error('conflict: v2 history page in flight');this.#historyPageInFlight=true;
+    if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
+    if(this.#historyPageInFlight||this.#restoreControlInFlight)throw new Error('conflict: v2 history page in flight');this.#historyPageInFlight=true;
     try{
       const state=this.#bootstrapState(),guard=state?.historyGuard,objectId=this.ctx.id.toString();
       if(!state||!guard||guard.id!==input.id)throw new Error('conflict: index guard unavailable');
@@ -682,7 +705,8 @@ export class RotationSchedulerV2 extends RotationScheduler {
     let input:typeof source;try{input=structuredClone(source);}catch{throw new Error('conflict: index completion unavailable');}
     const env=this.env as V2Env;
     if(env.INDEX_COMPLETION_ENABLED!=='true'||!input||!RESTORE_ID.test(input.id)||!input.lease||!input.bundle||new TextEncoder().encode(JSON.stringify(input)).length>65536)throw new Error('conflict: index completion unavailable');
-    if(this.#historyPageInFlight)throw new Error('conflict: v2 history page in flight');this.#historyPageInFlight=true;
+    if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
+    if(this.#historyPageInFlight||this.#restoreControlInFlight)throw new Error('conflict: v2 history page in flight');this.#historyPageInFlight=true;
     try{
       const state=this.#bootstrapState(),guard=state?.historyGuard,objectId=this.ctx.id.toString();
       if(!state||!guard||guard.id!==input.id)throw new Error('conflict: index guard unavailable');
@@ -734,6 +758,9 @@ export class RotationSchedulerV2 extends RotationScheduler {
     let key:CryptoKey;try{key=await crypto.subtle.importKey('pkcs8',decode(keyText),{name:'ECDSA',namedCurve:'P-256'},false,['sign']);}catch{throw new Error('conflict: Scheduler stop signing key unavailable');}
     if((await this.ctx.storage.list({limit:1})).size || await this.ctx.storage.getAlarm()!==null)throw new Error('conflict: Scheduler stop unsupported KV or alarm');
     this.ctx.storage.transactionSync(()=>{
+      // This only coordinates work tracked by this live instance. It cannot
+      // fence old binaries, another incarnation, PITR or dispatched effects.
+      if(this.#admissionInFlight||this.#historyPageInFlight||this.#restoreReplayInFlight||this.#restoreControlInFlight)throw new Error('conflict: Scheduler invocation in flight');
       const sql=this.ctx.storage.sql,stopped=this.#localStopped();
       const tables=assertSchedulerStopSchema(sql,stopped);
       if(!stopped){sql.exec(SCHEDULER_STOP_MARKER);sql.exec('INSERT INTO v2_scheduler_local_stop VALUES(1)');for(const ddl of Object.values(schedulerStopTriggers([...tables,'v2_scheduler_local_stop'])))sql.exec(ddl);}
@@ -811,7 +838,8 @@ export class RotationSchedulerV2 extends RotationScheduler {
   // stays fenced until an independent quiescence proof exists.
   async reconcileAdmission(restore?: { restoreId: string; restoreEpoch: number }): Promise<void> {
     if (restore) restore = structuredClone(restore);
-    if (this.#admissionInFlight) throw new Error('conflict: v2 scheduler admission in flight');
+    if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
+    if (this.#admissionInFlight||this.#restoreControlInFlight) throw new Error('conflict: v2 scheduler admission in flight');
     this.#admissionInFlight = true;
     try { await this.#reconcileAdmission(restore); }
     finally { this.#admissionInFlight = false; }
@@ -893,7 +921,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
 
   protected override admitMutation = async <T>(kind: string, operation: () => Promise<T>): Promise<T> => {
     this.#requireReady();
-    if (this.#admissionInFlight) throw new Error('conflict: v2 scheduler admission in flight');
+    if (this.#admissionInFlight||this.#restoreControlInFlight) throw new Error('conflict: v2 scheduler admission in flight');
     this.#admissionInFlight = true;
     try {
       if (this.#historyPending()) await this.#drainHistoryOnce();
@@ -980,7 +1008,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
 
   async #readCurrent<T>(read: (admission:SchedulerAdmission) => T | Promise<T>): Promise<T> {
     this.#requireReady();
-    if (this.#admissionInFlight) throw new Error('conflict: v2 scheduler admission in flight');
+    if (this.#admissionInFlight||this.#restoreControlInFlight) throw new Error('conflict: v2 scheduler admission in flight');
     this.#admissionInFlight = true;
     let admission: SchedulerAdmission | undefined;
     try {
@@ -1136,7 +1164,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
   override async drainHistory(): Promise<void> {
     this.#requireReady();
     if (!this.#historyPending()) return;
-    if (this.#admissionInFlight) throw new Error('conflict: v2 scheduler admission in flight');
+    if (this.#admissionInFlight||this.#restoreControlInFlight) throw new Error('conflict: v2 scheduler admission in flight');
     this.#admissionInFlight = true;
     try { await this.#drainHistoryOnce(); }
     finally { this.#admissionInFlight = false; }
@@ -1227,7 +1255,8 @@ export class RotationSchedulerV2 extends RotationScheduler {
     // A valid event receipt does not prove a previously dispatched writer has
     // stopped. Keep this maintenance release closed pending independent proof.
     if (!this.#independentHistoryReleaseAvailable()) throw new Error('conflict: v2 history release requires independent quiescence');
-    if (this.#admissionInFlight) throw new Error('conflict: v2 scheduler admission in flight');
+    if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
+    if (this.#admissionInFlight||this.#restoreControlInFlight) throw new Error('conflict: v2 scheduler admission in flight');
     this.#admissionInFlight = true;
     try {
       const sql=this.ctx.storage.sql, env=this.env as V2Env;
@@ -1270,6 +1299,12 @@ export class RotationSchedulerV2 extends RotationScheduler {
 
   // The legacy nested call is kept closed; separate requests carry each stage.
   #legacyNestedRestoreAllowed():boolean{return false;}
+  async #runRestoreControl<T>(run:()=>Promise<T>):Promise<T> {
+    if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
+    if(this.#restoreControlInFlight||this.#restoreReplayInFlight||this.#historyPageInFlight||this.#admissionInFlight)throw new Error('conflict: Scheduler invocation in flight');
+    this.#restoreControlInFlight=true;
+    try{return await run();}finally{this.#restoreControlInFlight=false;}
+  }
   async applyFencedRestore(input: { id: string }): Promise<void> {
     if (input) input = structuredClone(input);
     if (!input || !RESTORE_ID.test(input.id)) throw new Error('invalid v2 restore id');
@@ -1290,6 +1325,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
 
   /** Prepare marker and baseline in a request separate from PITR scheduling. */
   async prepareFencedRestore(input:{id:string}):Promise<{prepared:true;activationAuthorized:false}> {
+    return this.#runRestoreControl(async()=>{
     input=structuredClone(input);if(!input||!RESTORE_ID.test(input.id))throw new Error('invalid v2 restore id');
     if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
     const schedulerObjectId=this.ctx.id.toString(),control=(this.env as V2Env).RESTORE_CONTROL,permit=await control.consumeRestore({id:input.id,schedulerObjectId});
@@ -1299,10 +1335,12 @@ export class RotationSchedulerV2 extends RotationScheduler {
     if(!permit||typeof permit.bookmark!=='string'||!permit.bookmark||permit.bookmark>=baseline||!this.ctx.storage.sql.exec('SELECT id FROM cygnus_v2_restore_markers WHERE id=?',input.id).toArray().length)throw new Error('conflict: invalid v2 restore bookmark');
     if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
     await control.recordRestoreBaseline({id:input.id,bookmark:baseline});
-    return {prepared:true,activationAuthorized:false};
+    return {prepared:true as const,activationAuthorized:false as const};
+    });
   }
   /** Consume the independent scheduling permit once, then always abort after a PITR attempt. */
   async scheduleFencedRestore(input:{id:string}):Promise<void> {
+    return this.#runRestoreControl(async()=>{
     input=structuredClone(input);if(!input||!RESTORE_ID.test(input.id))throw new Error('invalid v2 restore id');
     if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
     const schedulerObjectId=this.ctx.id.toString(),control=(this.env as V2Env).RESTORE_CONTROL,permit=await control.consumeScheduling({id:input.id,schedulerObjectId});
@@ -1311,6 +1349,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
     if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
     try {const undo=await this.ctx.storage.onNextSessionRestoreBookmark(permit.bookmark);await control.recordScheduledUndo({id:input.id,bookmark:undo});}
     finally {this.ctx.abort('V2 Scheduler restore scheduled or uncertain; independent fence remains held');}
+    });
   }
 
   #readRestoreLocal(includeMarkers:boolean) {
@@ -1466,10 +1505,11 @@ export class RotationSchedulerV2 extends RotationScheduler {
   /** One authorized retained delta. Permit is consumed before mutation; unknown results never retry. */
   async replayRestoreReceipt(input:{id:string;receipt:string}):Promise<{revision:number;digest:string;restoreAuthorized:false;activationAuthorized:false}> {
     input=structuredClone(input);const env=this.env as V2Env;
+    if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
     if(env.V2_RESTORE_REPLAY_ENABLED!=='true') throw new Error('conflict: restore replay disabled');
     if(!this.#replayIndexClosureVerified()) throw new Error('conflict: independent index closure unavailable');
     if(!input || !RESTORE_ID.test(input.id) || typeof input.receipt!=='string') throw new Error('invalid restore replay request');
-    if(this.#restoreReplayInFlight) throw new Error('conflict: restore replay in flight');
+    if(this.#restoreReplayInFlight||this.#restoreControlInFlight) throw new Error('conflict: restore replay in flight');
     this.#restoreReplayInFlight=true;
     try {
       const receipt=await verifyReplayReceipt(input.receipt,env.REPLAY_PUBLIC_KEY);
@@ -1591,7 +1631,8 @@ export class RotationSchedulerV2 extends RotationScheduler {
   /** Local closing guard only; no control release or source-drain claim. */
   async prepareIndexClosure(input:{id:string}):Promise<{id:string;predecessor:{id:string;postDigest:string};commitment:string;activationAuthorized:false;restoreAuthorized:false}> {
     input=structuredClone(input);const env=this.env as V2Env;
-    if(env.INDEX_CLOSURE_ENABLED!=='true'||!input||!RESTORE_ID.test(input.id)||this.#historyPageInFlight||this.#admissionInFlight||this.#restoreReplayInFlight)throw new Error('conflict: index closure unavailable');
+    if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
+    if(env.INDEX_CLOSURE_ENABLED!=='true'||!input||!RESTORE_ID.test(input.id)||this.#historyPageInFlight||this.#admissionInFlight||this.#restoreReplayInFlight||this.#restoreControlInFlight)throw new Error('conflict: index closure unavailable');
     this.#historyPageInFlight=true;
     try{
       const state=this.#bootstrapState(),objectId=this.ctx.id.toString();
@@ -1676,6 +1717,7 @@ export class RotationSchedulerV2 extends RotationScheduler {
   }
 
   async verifyFencedRestore(input: { id: string }): Promise<void> {
+    return this.#runRestoreControl(async()=>{
     if (input) input = structuredClone(input);
     if (!input || !RESTORE_ID.test(input.id)) throw new Error('invalid v2 restore id');
     const control = (this.env as V2Env).RESTORE_CONTROL;
@@ -1688,7 +1730,9 @@ export class RotationSchedulerV2 extends RotationScheduler {
     if (!bookmark || after !== bookmark || marker()) throw new Error('conflict: v2 restore state changed');
     await this.#verifyRestoredHistory(input);
     if(marker()) throw new Error('conflict: v2 restore marker remains');
+    if(this.#localStopped())throw new Error('conflict: v2 Scheduler local stop held');
     await control.recordRestoreVerified({ id: input.id, bookmark });
+    });
   }
 }
 
