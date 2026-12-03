@@ -23,6 +23,7 @@ function sameHead(left: Head | null, right: Head | null): boolean {
 
 const encoder = new TextEncoder();
 const digestPattern = /^sha256:[0-9a-f]{64}$/;
+const journalHeadPattern = /^(?:sha256:|hmac-sha256:v2:)[0-9a-f]{64}$/;
 const identifierPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const signaturePattern = /^ecdsa-p256-sha256:[0-9a-f]{128}$/;
 const maxRecords = 256;
@@ -67,7 +68,7 @@ export class RetainedCheckpoint {
 
   private async verify(record: Record): Promise<void> {
     const body = record.body;
-    if (Object.keys(record).sort().join(',') !== 'body,signature' || !body || Object.keys(body).sort().join(',') !== 'authority,journalHead,previous,root,sequence' || body.authority !== this.authority || body.root !== this.root || !Number.isSafeInteger(body.sequence) || body.sequence < 1 || body.sequence > maxRecords || !digestPattern.test(body.journalHead) || (body.previous !== null && !digestPattern.test(body.previous)) || !signaturePattern.test(record.signature)) fail();
+    if (Object.keys(record).sort().join(',') !== 'body,signature' || !body || Object.keys(body).sort().join(',') !== 'authority,journalHead,previous,root,sequence' || body.authority !== this.authority || body.root !== this.root || !Number.isSafeInteger(body.sequence) || body.sequence < 1 || body.sequence > maxRecords || !journalHeadPattern.test(body.journalHead) || (body.previous !== null && !digestPattern.test(body.previous)) || !signaturePattern.test(record.signature)) fail();
     const signature = Uint8Array.from(record.signature.slice(18).match(/../g)!, part => parseInt(part, 16));
     if (!await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, this.verificationKey, signature, encoder.encode(JSON.stringify(fields(body))))) fail();
   }
@@ -75,7 +76,7 @@ export class RetainedCheckpoint {
   /** Records an observation only. It cannot grant activation or dispatch. */
   async commit(expected: Head | null, journalHead: string): Promise<{ head: Head; activationAuthorized: false }> {
     expected = structuredClone(expected);
-    if (!digestPattern.test(journalHead) || (expected !== null && (!expected || Object.keys(expected).sort().join(',') !== 'digest,sequence' || !Number.isSafeInteger(expected.sequence) || expected.sequence < 1 || !digestPattern.test(expected.digest)))) fail();
+    if (!journalHeadPattern.test(journalHead) || (expected !== null && (!expected || Object.keys(expected).sort().join(',') !== 'digest,sequence' || !Number.isSafeInteger(expected.sequence) || expected.sequence < 1 || !digestPattern.test(expected.digest)))) fail();
     const observation = await this.observe();
     if (!sameHead(observation.head, expected)) {
       const head = observation.head;
@@ -155,7 +156,7 @@ export class RetainedCheckpoint {
   /** Reports a point-in-time observation; it never authorizes a later effect. */
   async assertCurrent(expected: Head, journalHead: string): Promise<{ current: true; activationAuthorized: false }> {
     const pinned = structuredClone(expected);
-    if (!pinned || Object.keys(pinned).sort().join(',') !== 'digest,sequence' || !Number.isSafeInteger(pinned.sequence) || pinned.sequence < 1 || !digestPattern.test(pinned.digest) || !digestPattern.test(journalHead)) fail();
+    if (!pinned || Object.keys(pinned).sort().join(',') !== 'digest,sequence' || !Number.isSafeInteger(pinned.sequence) || pinned.sequence < 1 || !digestPattern.test(pinned.digest) || !journalHeadPattern.test(journalHead)) fail();
     const observed = await this.observe();
     if (observed.pending || !observed.head || observed.head.sequence !== pinned.sequence || observed.head.digest !== pinned.digest || observed.journalHead !== journalHead) fail();
     return { current: true, activationAuthorized: false };

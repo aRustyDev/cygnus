@@ -142,3 +142,13 @@ test('lost commit acknowledgement reconciles only the exact retained transition'
   await assert.rejects(f.make().commit(null, journal(1)), /unavailable/);
   await assert.rejects(f.make().commit({ sequence: first.head.sequence, digest: journal(9) }, journal(2)), /unavailable/);
 });
+
+test('checkpoint accepts the generation journal keyed head and binds its type', async () => {
+  const f = await fixture();
+  const keyed = 'hmac-sha256:v2:' + 'b'.repeat(64);
+  const first = await f.make().commit(null, keyed);
+  assert.equal((await f.make().observe()).journalHead, keyed);
+  assert.deepEqual(await f.make().assertCurrent(first.head, keyed), { current: true, activationAuthorized: false });
+  await assert.rejects(f.make().assertCurrent(first.head, 'sha256:' + 'b'.repeat(64)), /unavailable/);
+  await assert.rejects(f.make().commit(first.head, 'hmac-sha256:v1:' + 'b'.repeat(64)), /unavailable/);
+});
