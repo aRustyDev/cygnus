@@ -1,6 +1,6 @@
 # Cygnus Worker specifications — phase 4
 
-Status: **draft, independent review pending**. Source behavior is scoped to implementation `5b3e0bd26ce87ae44c37039166dcdd3a9da23ba6`; the phase 3 decomposition was independently accepted at `9bb86ea2058c735addb86767862b6a1523109811`. Configurations describe intended deployments, not observed hosted state. Proposed interfaces, gates and outcomes are not implemented or verified by this document. Read with the [accepted seam inventory](initial-seams.md), [decomposition](decomposition.md), [recovery runbook](../recovery.md), and the [phase 4 plan](../../../../runs/20261209-deja-design/wave1/cygnus/phase-04-plan.md). The source links below are the authoritative detail for full method signatures and wire shapes; named contracts below are representative operation contracts, not a claim of full Bao parity.
+Status: **phase 4 design review accepted at `8b260e4855934021c6f05c48f8c75eb216a9cec7`; subsequent changes require review**. Source behavior is scoped to implementation `5b3e0bd26ce87ae44c37039166dcdd3a9da23ba6`; the phase 3 decomposition was independently accepted at `9bb86ea2058c735addb86767862b6a1523109811`. Configurations describe intended deployments, not observed hosted state. Proposed interfaces, gates and outcomes are not implemented or verified by this document. Read with the [accepted seam inventory](initial-seams.md), [decomposition](decomposition.md), [recovery runbook](../recovery.md), and the [phase 4 plan](../../../../runs/20261209-deja-design/wave1/cygnus/phase-04-plan.md). The source links below are the authoritative detail for full method signatures and wire shapes; named contracts below are representative operation contracts, not a claim of full Bao parity.
 
 See the draft [data-flow and custody inventory](data-flows.md), [permissions matrix](permissions.md), [runtime assessment](runtime-analysis.md), and [backward stage draft](stage-backward.md), [forward stage draft](stage-forward.md), and [reconciled stage plan](stage-plan.md).
 
@@ -287,6 +287,12 @@ sequenceDiagram
  Note over G,O: Reopening requires a future reviewed mechanism; not implemented.
  Note over O,T: Missing evidence or outstanding admissions keeps maintenance closed; verification does not itself authorize resume.
 ```
+
+## Recovery evidence and cutover distinctions
+
+`restoreAuthorized:false` on reconciliation is not `resumeAuthorized:false` on readiness, `sourceResumeAuthorized:false` on replacement verification, `revocationAuthorized:false` on retirement readiness, or `currentStateVerified:false` on historical verification. Scheduling, marker verification, replacement readiness, provider revocation and reopening have separate evidence and authority; see [ADR-09–11](architecture-decisions.md#adr-09--w-002-sealed-restore-conflict). Before W-014/CY-I06, recovery/storage owners must define a coherent backup baseline and independently sealed head with coverage, gap and rollback detection; independent Checkpoint samples do not prove completeness.
+
+CY-I08 may use the approved current embedded authenticated operator ingress if per-action authorization/audit, least-privilege bindings and single authority are verified; a private split is a separate conditional decision. CY-I09 records separate operator, Checkpoint and Adapter-Durable cutover decisions, inventories and receipts; proof of one does not qualify the others. See the [ADR register](architecture-decisions.md).
 
 ## Stages, dependencies and cleanup
 

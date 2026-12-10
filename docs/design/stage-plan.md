@@ -4,6 +4,8 @@ Status: **canonical planning draft; independent whole-set review pending**, not 
 
 The [implementation task register](implementation-tasks.md) converts this plan into Worker-stage records and shared gates; the [phased roadmap](roadmap.md) sequences the reviewed task set.
 
+The [architecture decision register](architecture-decisions.md) records the proposed choices and unresolved approval/evidence.
+
 ## Reconciliation decisions
 
 | Topic and source | Disposition and affected gate |
