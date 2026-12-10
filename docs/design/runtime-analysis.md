@@ -2,6 +2,8 @@
 
 Status: **draft; independent review pending**. Assessed 2026-12-09 against accepted design `e56f110458c67a0d267a8369bf2123701e412c5e` and implementation `5b3e0bd26ce87ae44c37039166dcdd3a9da23ba6`. No candidate has been implemented, benchmarked or deployed. Stage placement below is provisional until backward/forward stage reconciliation; it does not alter the [draft W-001–W-018 inventory](../../../../runs/20261209-deja-design/wave1/cygnus/draft-plan/docs/github-issues.md). Read with [Worker specifications](worker-specifications.md), [data flows](data-flows.md), [permissions](permissions.md) and [recovery](../recovery.md). Hosted performance, costs, provider capacity and account entitlements are unmeasured.
 
+The [reconciled stage plan](stage-plan.md) governs the proposed sequence and gates; this document retains its domain-specific detail.
+
 ## Decision and alternatives
 
 Keep the existing TypeScript Worker hosts, SQLite Durable Objects (DOs), colocated Rotation Workflow, native Web Crypto and Node.js 1Password Container as baseline. The first *optional*, profiling-gated experiment is a **pure bounded Policy matcher** compiled from Rust to Wasm, taking synthetic role/rule/path/capability data and returning allow/deny. It must receive no JWTs, Bao tokens, secret values, signing keys or integrity keys. A parsed-once TypeScript matcher is an equal comparator; a kernel-only speedup does not establish whole-request benefit. Policy paths and roles remain sensitive metadata even when no credential enters Wasm.

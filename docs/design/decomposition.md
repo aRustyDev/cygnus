@@ -4,6 +4,8 @@ Status: **proposed and not implemented; phase 3 independently accepted at `9bb86
 
 The [phase 4 Worker specifications](worker-specifications.md) are a separate draft pending independent review.
 
+The [reconciled stage plan](stage-plan.md) governs the proposed sequence and gates; this document retains its domain-specific detail.
+
 ## Configured Worker-binding DAG
 
 Arrows mean a configured cross-Worker service binding from caller to callee; named exports are shown where consequential. Self-bindings to a Worker's own DO or Workflow, R2, provider calls, and public HTTP are omitted. This is a configuration graph, not a statement that each call runs on every request. See the individual [Gateway](../../services/gateway/cloudflare.config.ts), [KV](../../services/kv/cloudflare.config.ts), [Rotation](../../services/rotation/cloudflare.config.ts), [Audit](../../services/audit/cloudflare.config.ts), [Identity](../../services/identity/cloudflare.config.ts), [Issuer](../../services/issuer/cloudflare.config.ts), [Checkpoint](../../services/checkpoint/cloudflare.config.ts), [Consumer](../../services/staging-consumer/cloudflare.config.ts) and [Monitor](../../services/staging-monitor/cloudflare.config.ts) configurations.

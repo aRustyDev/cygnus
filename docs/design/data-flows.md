@@ -2,6 +2,8 @@
 
 Status: **draft; independent review pending**. Source baseline `5b3e0bd26ce87ae44c37039166dcdd3a9da23ba6`; accepted phase 4 `8b260e4855934021c6f05c48f8c75eb216a9cec7`. These are source-observed mechanisms and proposed qualification obligations, not hosted evidence or production approval. See [Worker specifications](worker-specifications.md), [permission inventory](permissions.md), [seams](initial-seams.md), [recovery](../recovery.md), and [draft stage and work inventory](../../../../runs/20261209-deja-design/wave1/cygnus/draft-plan/docs/github-issues.md). Synthetic identifiers below stand for isolated fixture objects, not real paths or credentials. No default retention, region, owner, deletion SLA, or account entitlement is established by source; owners must decide and verify them per environment.
 
+The [reconciled stage plan](stage-plan.md) governs the proposed sequence and gates; this document retains its domain-specific detail.
+
 ## Synthetic end-to-end trace
 
 | Step, synthetic object and version | Producer → consumer; interface, authority and trust boundary | State/copies, failure and cleanup |

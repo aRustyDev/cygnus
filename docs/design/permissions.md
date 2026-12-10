@@ -2,6 +2,8 @@
 
 Status: **draft; independent review pending**. Evaluated against accepted design `8b260e4855934021c6f05c48f8c75eb216a9cec7` and source `5b3e0bd26ce87ae44c37039166dcdd3a9da23ba6`. Provider documentation checked 2026-12-09; account entitlements, effective grants, identity owners and exact scoped resource IDs remain to be verified in each environment. This is a qualification matrix, not a grant or proof that a role exists. See [data flows](data-flows.md), [Worker specs](worker-specifications.md), [recovery](../recovery.md), and the [draft work inventory](../../../../runs/20261209-deja-design/wave1/cygnus/draft-plan/docs/github-issues.md).
 
+The [reconciled stage plan](stage-plan.md) governs the proposed sequence and gates; this document retains its domain-specific detail.
+
 ## Three distinct authorization layers
 
 | Layer | Principal and resource | Required authority and constraint |
