@@ -2,6 +2,8 @@
 
 Status: **draft, independent review pending**. Source behavior is scoped to implementation `5b3e0bd26ce87ae44c37039166dcdd3a9da23ba6`; the phase 3 decomposition was independently accepted at `9bb86ea2058c735addb86767862b6a1523109811`. Configurations describe intended deployments, not observed hosted state. Proposed interfaces, gates and outcomes are not implemented or verified by this document. Read with the [accepted seam inventory](initial-seams.md), [decomposition](decomposition.md), [recovery runbook](../recovery.md), and the [phase 4 plan](../../../../runs/20261209-deja-design/wave1/cygnus/phase-04-plan.md). The source links below are the authoritative detail for full method signatures and wire shapes; named contracts below are representative operation contracts, not a claim of full Bao parity.
 
+See the draft [data-flow and custody inventory](data-flows.md) and [permissions matrix](permissions.md).
+
 ## Index
 
 1. [Gateway](#1-gateway) · 2. [Operator Gateway](#2-operator-gateway-proposed) · 3. [Identity](#3-identity) · 4. [Policy](#4-policy) · 5. [KV](#5-kv) · 6. [Operations](#6-operations) · 7. [Audit](#7-audit) · 8. [Rotation](#8-rotation) · 9. [Issuer](#9-issuer) · 10. [Adapter](#10-adapter) · 11. [Checkpoint](#11-checkpoint) · 12. [Consumer](#12-staging-consumer) · 13. [Monitor](#13-staging-monitor) · 14. [Adapter-Durable](#14-adapter-durable-alternative).
