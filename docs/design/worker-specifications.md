@@ -146,8 +146,10 @@ sequenceDiagram
  I->>J: fetch public keys and verify claims
  I->>O: status / token registry admission
  I-->>G: bounded token and TTL
+ G->>O: assert epoch and finish login admission
  G-->>C: login response
  C->>G: token + scoped operation
+ G->>O: begin new request admission
  G->>I: lookup(token)
  G->>P: authorize(role, path, capability)
  G->>O: assert epoch and finish after handler
@@ -228,7 +230,12 @@ sequenceDiagram
  I->>O: complete issue admission
  I-->>S: item ID + item-bound digest
  S->>D: findStagedVersion if reconciliation needed
- S->>V: verify receipt and promote exact version
+ S->>I: verify(input, staged item ID)
+ I->>D: read staged credential
+ I->>V: retrieve and verify keyed receipt
+ I->>P: probe credential
+ I-->>S: verified item-bound digest
+ S->>V: RotationKV.promoteRotation with verified digest
  C->>V: read via Gateway
  C->>S: acknowledge exact role, subject, version via Gateway
  Note over S,P: Scheduler and Operations claims are distinct; ambiguous issuance is not repeated.
