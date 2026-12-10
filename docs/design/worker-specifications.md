@@ -115,6 +115,8 @@ Deploy fixture with Cron explicitly disabled; after Gateway and Monitor exist, v
 
 ## Flow and state contracts
 
+The request overview covers login and path-scoped operations only; token self-lookup and self-revoke follow separate handlers before ordinary path policy.
+
 ```mermaid
 flowchart TD
  A[Ordinary client request] --> O[Operations outer admission]
@@ -257,11 +259,12 @@ sequenceDiagram
  I->>P: probe credential
  I-->>S: verified item-bound digest
  S->>V: RotationKV.promoteRotation with verified digest
- else Item or receipt unconfirmed
- S->>S: needs_recovery and no promotion
- end
+ S->>S: complete job and register version-specific adoption roster
  C->>V: read via Gateway
  C->>S: acknowledge exact role, subject, version via Gateway
+ else Item or receipt unconfirmed
+ S->>S: needs_recovery and return without promotion or acknowledgement
+ end
  Note over S,P: Scheduler and Operations claims are distinct. Ambiguous issuance is not repeated.
 ```
 
@@ -284,8 +287,11 @@ stateDiagram-v2
  Maintenance --> Drained: operator observes zero admissions
  Drained --> Previewed: operator reviews target and bookmark
  Previewed --> Claimed: scoped restore permit
- Claimed --> OutcomeUnknown: schedule request returns 503 or 202
- OutcomeUnknown --> HistoricalVerification: confirmed scheduling and restart then marker absent
+ Claimed --> StatusPending: 503 with scheduling unconfirmed
+ Claimed --> ScheduledUnknown: 202 with confirmed scheduling record
+ StatusPending --> ScheduledUnknown: later status confirms scheduling
+ ScheduledUnknown --> HistoricalVerification: restart and marker absent with independent evidence
+ StatusPending --> StatusPending: remain sealed and inspect status
  HistoricalVerification --> Sealed: current state and completeness unverified
  HistoricalVerification --> UndoPreview: optional exact archived undo bookmark
  UndoPreview --> Claimed: separate reviewed undo restore
@@ -332,13 +338,19 @@ sequenceDiagram
  OP->>G: request restore verification after restart
  G->>I: authenticate operator for request
  G->>A: record verification intent
- G->>T: verify marker absence under scoped authorization
+ G->>O: inspect restore status
+ alt Scheduling not confirmed
+ G-->>OP: 409 scheduling not confirmed and remain sealed
+ else Confirmed scheduling record
+ G->>T: verify marker absence after restart under scoped authorization
  T->>O: record historical verification evidence
+ G->>O: confirm independent archived verification evidence
  G-->>OP: rollback_verified with currentStateVerified false
  opt Optional undo of latest verified restore
  OP->>G: request undo preview
  G->>O: verify latest restore and exact archived undo bookmark
  G-->>OP: separate reviewed preview requiring another apply
+ end
  end
  Note over O,T: Maintenance remains sealed. Reopening requires a future reviewed mechanism.
 ```
