@@ -118,14 +118,17 @@ Deploy fixture with Cron explicitly disabled; after Gateway and Monitor exist, v
 ```mermaid
 flowchart TD
  A[Ordinary client request] --> O[Operations outer admission]
- O --> B{Valid JWT or token?}
+ O --> L{Login route?}
+ L -- yes --> J[Audit login intent then Identity JWT verification]
+ L -- no --> B{Token valid?}
  B -- no --> D[Deny and audit]
  B -- yes --> C{Policy permits operation?}
  C -- no --> D
- C -- yes --> E[Read or mutate authority]
- E --> F{Read/list outcome audit successful?}
+ C -- yes --> E[Audit intent then read or mutate]
+ J --> G[Handler returns]
+ E --> F{Required read outcome audit succeeds?}
  F -- no --> H[Fail closed]
- F -- yes or mutation --> G[Handler returns]
+ F -- yes or mutation --> G
  D --> G
  G --> X{Epoch assertion and admission finish succeed?}
  X -- yes --> Y[Respond]
@@ -142,12 +145,15 @@ sequenceDiagram
  participant J as HTTPS JWKS
  participant O as Operations
  participant P as Policy
+ participant A as Audit
  C->>G: role + JWT login
  G->>O: begin outer admission
+ G->>A: record login request intent
  G->>I: login(role, JWT, requestId)
  I->>J: fetch public keys and verify claims
  I->>O: status / token registry admission
  I-->>G: bounded token and TTL
+ G->>A: record login outcome (failure may be caught)
  G->>O: assert epoch and finish login admission
  G-->>C: login response
  C->>G: token + scoped operation
@@ -170,6 +176,7 @@ sequenceDiagram
  C->>G: CAS write
  G->>O: outer admission
  G->>G: authenticate and authorize
+ G->>A: record request intent and await success
  G->>K: write(path, data, CAS, requestId)
  K->>V: reserve(path, CAS, operationId)
  K->>D: find or stage immutable version
@@ -182,11 +189,14 @@ sequenceDiagram
  V-->>K: version
  K-->>G: version result
  G->>A: outcome audit export
- Note over G,A: Mutation can return success if outcome export fails; Vault outbox remains for drain. Read/list require successful outcome export.
+ Note over G,A: Mutation success can follow outcome export failure. Vault outbox remains for drain. Read and list require outcome export.
  G->>O: assert epoch and finish
  G-->>C: result
  Note over K,D: Unknown dispatch is reconciled, not repeated.
- C->>G: authorized delete
+ C->>G: delete request
+ G->>O: begin new outer admission
+ G->>G: authenticate and authorize
+ G->>A: record delete request intent and await success
  G->>K: delete(path, requestId)
  K->>V: delete(path, requestId)
  V->>V: create deletion outbox
@@ -194,6 +204,8 @@ sequenceDiagram
  V->>V: commit tombstone + audit outbox
  V->>O: complete deletion
  G->>A: outcome audit
+ G->>O: assert epoch and finish delete admission
+ G-->>C: delete response
 ```
 
 ```mermaid
@@ -225,22 +237,32 @@ sequenceDiagram
  I->>O: begin issuer admission and claimIssue
  I->>O: assert epoch
  I->>P: rotate credential
- P-->>I: credential or uncertain outcome
+ P-->>I: provider response or uncertain outcome
+ alt Valid response contains client ID and client secret
  I->>V: record keyed receipt through IssuerKV
  I->>O: record same keyed receipt
  I->>D: stage credential as immutable item
  I->>O: complete issue admission
  I-->>S: item ID + item-bound digest
+ else Provider error, lost response or missing credential field
+ Note over I,O: Retain claim and admission. Reconcile without repeating issuance.
+ I-->>S: uncertain outcome
+ end
  S->>D: findStagedVersion if reconciliation needed
+ S->>V: get receipt for reserved version
+ alt Staged item and trusted receipt are available
  S->>I: verify(input, staged item ID)
  I->>D: read staged credential
  I->>V: retrieve and verify keyed receipt
  I->>P: probe credential
  I-->>S: verified item-bound digest
  S->>V: RotationKV.promoteRotation with verified digest
+ else Item or receipt unconfirmed
+ S->>S: needs_recovery and no promotion
+ end
  C->>V: read via Gateway
  C->>S: acknowledge exact role, subject, version via Gateway
- Note over S,P: Scheduler and Operations claims are distinct; ambiguous issuance is not repeated.
+ Note over S,P: Scheduler and Operations claims are distinct. Ambiguous issuance is not repeated.
 ```
 
 ```mermaid
@@ -252,19 +274,22 @@ sequenceDiagram
  CP->>V: currentBookmark()
  CP->>S: currentBookmark()
  CP->>R: conditional manifest write (coordinated=false)
- Note over V,S: Independently sampled; no distributed atomic snapshot.
+ Note over V,S: Independently sampled. No distributed atomic snapshot.
 ```
 
 ```mermaid
 stateDiagram-v2
  [*] --> Running
- Running --> Maintenance: authorized pause / epoch fence
- Maintenance --> Drained: reconcile all admissions and outboxes
- Drained --> Previewed: reviewed restore preview
- Previewed --> Restored: scoped permit and PITR
- Restored --> Verified: marker, bookmark and independent evidence verified
- Verified --> Sealed: current readiness does not authorize resume
- Sealed --> Running: proposed future reviewed mechanism
+ Running --> Maintenance: operator pause and epoch fence
+ Maintenance --> Drained: operator observes zero admissions
+ Drained --> Previewed: operator reviews target and bookmark
+ Previewed --> Claimed: scoped restore permit
+ Claimed --> OutcomeUnknown: schedule request returns 503 or 202
+ OutcomeUnknown --> HistoricalVerification: confirmed scheduling and restart then marker absent
+ HistoricalVerification --> Sealed: current state and completeness unverified
+ HistoricalVerification --> UndoPreview: optional exact archived undo bookmark
+ UndoPreview --> Claimed: separate reviewed undo restore
+ Sealed --> Running: proposed future reviewed mechanism only
  Maintenance --> Quarantined: uncertain issuer or incomplete evidence
  Quarantined --> Maintenance: reconcile without duplicate dispatch
 ```
@@ -272,20 +297,50 @@ stateDiagram-v2
 ```mermaid
 sequenceDiagram
  participant OP as Operator
- participant G as Current Gateway / future operator ingress
+ participant G as Current Gateway operator handler
+ participant I as Identity
+ participant A as Operator Audit
  participant O as Operations
  participant T as Vault or Scheduler
- OP->>G: authenticate, request pause and restore preview
- G->>O: authorize, audit, drain and inspect evidence
- O-->>G: preview or blocked admissions
- OP->>G: reviewed restore claim
- G->>O: scoped permit
- G->>T: apply and verify restore
- T->>O: record baseline / verified marker
- G->>O: reconcile independent history and quarantine
- O-->>G: readiness remains sealed; resumeAuthorized=false
- Note over G,O: Reopening requires a future reviewed mechanism; not implemented.
- Note over O,T: Missing evidence or outstanding admissions keeps maintenance closed; verification does not itself authorize resume.
+ OP->>G: operator JWT and pause request
+ G->>I: verifyOperator role and JWT
+ I-->>G: authenticated role and subject
+ G->>A: record action intent
+ G->>O: pause and inspect outstanding admissions
+ O-->>G: maintenance state and admission inventory
+ G-->>OP: status for operator review
+ Note over OP,O: Operator observes zero outstanding admissions and reviews evidence. Gateway does not drain automatically.
+ OP->>G: request and review restore preview
+ G->>I: authenticate operator for request
+ G->>A: record preview intent
+ G->>O: create preview with target bookmark and undo bookmark
+ G-->>OP: preview for review
+ OP->>G: apply reviewed restore ID
+ G->>I: authenticate operator for request
+ G->>A: record apply intent
+ G->>O: claim scoped restore permit
+ G->>T: applyRestore(id)
+ T->>O: record actual undo bookmark and scheduling evidence
+ alt Scheduling record not confirmed
+ G->>A: record failure
+ G-->>OP: 503 outcome unknown and inspect status
+ else Scheduling record confirmed
+ G->>A: record accepted
+ G-->>OP: 202 scheduled with outcome unknown
+ end
+ Note over T,O: After restart, scheduling evidence alone does not prove restored contents or cross-system completeness.
+ OP->>G: request restore verification after restart
+ G->>I: authenticate operator for request
+ G->>A: record verification intent
+ G->>T: verify marker absence under scoped authorization
+ T->>O: record historical verification evidence
+ G-->>OP: rollback_verified with currentStateVerified false
+ opt Optional undo of latest verified restore
+ OP->>G: request undo preview
+ G->>O: verify latest restore and exact archived undo bookmark
+ G-->>OP: separate reviewed preview requiring another apply
+ end
+ Note over O,T: Maintenance remains sealed. Reopening requires a future reviewed mechanism.
 ```
 
 ## Recovery evidence and cutover distinctions
