@@ -8,7 +8,7 @@ Status: **draft, independent review pending**. Source behavior is scoped to impl
 
 ## Shared contract and operations
 
-Unless stated otherwise, bindings are private service RPC, not independently authenticated public HTTP. Gateway applies caller identity and policy; internal binding possession is a deployment trust boundary and does not replace application authorization. Request IDs and operation IDs correlate retries; they are sensitive metadata, not credentials. Unknown external outcomes remain pending until reconciled; retries may not repeat an ambiguous secret-bearing mutation. Fail closed on authorization, required admission, audit or recovery evidence failure. Record redacted outcome, latency, dependency failure and backlog/age; never log secret values, JWTs, client tokens, signing keys or provider credentials. Paths, subject, IDs, digests, bookmarks and correlations also require restricted access and retention. No exact SLA, retention period or alert threshold is approved here. Provision scoped secrets through the deployment secret mechanism; verify principals and rotation separately. Stage gates and cleanup apply to every spec below.
+Unless stated otherwise, bindings are private service RPC, not independently authenticated public HTTP. Gateway applies caller identity and policy; internal binding possession is a deployment trust boundary and does not replace application authorization. Request IDs and operation IDs correlate retries; they are sensitive metadata, not credentials. Unknown external outcomes remain pending until reconciled; retries may not repeat an ambiguous secret-bearing mutation. Fail closed on authorization and required admission; read/list outcomes require successful audit export. A successful mutation can return when outcome-audit export fails, with transactional producer outbox evidence retained for reconciliation. Recovery evidence failures keep the system sealed. Record redacted outcome, latency, dependency failure and backlog/age; never log secret values, JWTs, client tokens, signing keys or provider credentials. Paths, subject, IDs, digests, bookmarks and correlations also require restricted access and retention. No exact SLA, retention period or alert threshold is approved here. Provision scoped secrets through the deployment secret mechanism; verify principals and rotation separately. Stage gates and cleanup apply to every spec below.
 
 ```mermaid
 flowchart LR
@@ -19,6 +19,7 @@ flowchart LR
  G --> K[KV / Vault DO] --> AD[Adapter / bridge / 1Password]
  K --> O
  G --> R[Rotation / Scheduler DO + Workflow] --> IS[Issuer] --> AD
+ R --> AD
  IS --> CF[Access API]
  R --> K
  G --> A[Audit / Journal DO] --> AR[(Audit R2)]
@@ -38,7 +39,7 @@ Arrows mix bindings and external calls; the exact configured DAG is in [decompos
 
 [Source](../../services/gateway/src/index.ts) · [configuration](../../services/gateway/cloudflare.config.ts). Public `fetch(Request) → Response`, `workersDev: true`, routes Bao-style `/v1/` login, token self lookup/revoke, mount discovery, KV reads/writes/deletes/list and rotation; current `/v1/operations/*` is operator-authenticated public ingress. Request/response compatibility must be tested against the pinned Bao CLI, including errors and version behavior. It binds Identity, Policy, KV, Rotation, Audit, Operations and privileged `OperationsAdmin`, `AuditOperator`, `VaultRecovery`, `RecoveryTarget`, `SchedulerRecovery`. No authoritative data store or provider secret is owned here; it temporarily handles tokens and returned values.
 
-Client authentication precedes path/capability decisions and admission; operator JWT role/subject is checked separately and each action audited. Denial or unavailable dependency produces an error rather than disclosing data; audit failure must not release unaudited reads. Current final egress check is epoch-based, not a proven same-epoch revocation fence. Test held reads against revoke and maintenance transitions before claiming W-005/W-007. Log redacted route class, decision, status and duration; alert on auth/dependency/audit failures. Recovery requires Operations readiness; preserve route semantics during operator cutover and verify rollback.
+For ordinary client routes, Gateway obtains an outer Operations admission before invoking the handler that authenticates and evaluates path/capability policy; it asserts the epoch and finishes that admission after the handler returns. The `/v1/operations/*` operator handler follows its own path. A failed downstream mutation may leave admission outstanding for reconciliation; read-only failures attempt to release it. Operator JWT role/subject is checked separately and each action audited. Denial or unavailable dependency produces an error rather than disclosing data; audit failure must not release unaudited reads. Current final egress check is epoch-based, not a proven same-epoch revocation fence. Test held reads against revoke and maintenance transitions before claiming W-005/W-007. Log redacted route class, decision, status and duration; alert on auth/dependency/audit failures. Recovery requires Operations readiness; preserve route semantics during operator cutover and verify rollback.
 
 ## 2. Operator Gateway (proposed)
 
@@ -58,35 +59,35 @@ Invalid credentials and unavailable JWKS differ: only the latter is a retryable 
 
 [Source](../../services/kv/src/index.ts) · [config](../../services/kv/cloudflare.config.ts). Private default RPC `write({path,data,cas?,requestId?}) → version result`, `read({path,version?}) → versioned value`, `list({path}) → {keys}`, `delete({path,requestId?})`, `recover({path})`. Gateway supplies authorization. Named `RotationKV`, `IssuerKV`, `AuditKV`, `VaultRecovery` restrict respective callers; recovery export currently also provides `currentBookmark() → string`, restore and inspection. One named Vault SQLite DO owns version rows, active pointer, CAS reservations, tombstones and publication/deletion/audit outboxes. Adapter holds provider items; `INTEGRITY_KEY` is a secret binding, not a freshness proof.
 
-A write reserves once, stages immutable provider item, prepares independent Operations publication, commits pointer and outboxes locally, then completes independent evidence and audit before the relevant acknowledgement. CAS conflict creates no version; ambiguous stage remains reserved for reconciliation, never blind reissue. Latest tombstone does not fall back; deletion retains history and pending independent tombstone blocks unsafe reads. The draft's production durability acknowledgement remains a qualification requirement, not established hosted evidence. Track conflicts, pending reservation/outbox age and audit/export failures without values. On recovery reconcile provider, tombstone and independent ledger before reopening; a bookmark alone cannot prove completeness. Test crash and lost reply at every boundary.
+Gateway calls the KV Worker, which reserves through Vault, finds or stages an immutable provider item through Adapter, verifies it, and commits through Vault. Vault prepares independent Operations publication before its local pointer and outbox commit, then completes publication evidence. Gateway can return mutation success even if its outcome-audit export fails; the Vault transactional audit outbox retains evidence for later drain. Reads and lists require successful outcome-audit export before release. CAS conflict creates no version; ambiguous stage remains reserved for reconciliation, never blind reissue. For deletion Vault records its deletion outbox, prepares independent Operations deletion evidence, then commits the local tombstone and audit outbox before completing independent deletion evidence. Latest tombstone does not fall back; deletion retains history and pending independent tombstone blocks unsafe reads. The draft's production durability acknowledgement remains a qualification requirement, not established hosted evidence. Track conflicts, pending reservation/outbox age and audit/export failures without values. On recovery reconcile provider, tombstone and independent ledger while sealed; a bookmark alone cannot prove completeness. Test crash and lost reply at every boundary.
 
 ## 6. Operations
 
 [Source](../../services/operations/src/index.ts) · [config](../../services/operations/cloudflare.config.ts). Private default `begin({id,kind})`, `assertEpoch({id,epoch})`, `finish({id})`, publication/deletion prepare and complete, token registry and issuer claim/receipt APIs serve callers. `OperationsAdmin` supplies pause, admission inspection, restore preview/claim/status and bootstrap/cutover; `OperationsRecovery` supplies target-scoped restore permits; `OperationsManifest`, `OperationsEvidence`, `OperationsMetrics` are narrower exports. One `control` SQLite DO owns maintenance, epoch, admissions, registry and evidence; independent recovery R2 archives are a separate failure domain. It holds no provider value, but identifiers, manifests and integrity evidence are sensitive.
 
-Admission refuses unsafe maintenance/epoch transitions; retained uncertain issuer work must not be cleared by timeout. Archive errors leave evidence unresolved. Report admissions by kind/age, epoch and archive failures; avoid raw records in logs. Recovery requires drained, sealed state, independent evidence reconciliation and explicit authorized reopening. A local state record or archive object alone proves neither complete history nor provider state; pre-ledger history needs an attested baseline.
+Admission refuses unsafe maintenance/epoch transitions; retained uncertain issuer work must not be cleared by timeout. Archive errors leave evidence unresolved. Report admissions by kind/age, epoch and archive failures; avoid raw records in logs. Recovery requires drained, sealed state and independent evidence reconciliation. Current readiness reports `resumeAuthorized: false`; reopening is unimplemented and would require a separately reviewed authority and mechanism. A local state record or archive object alone proves neither complete history nor provider state; pre-ledger history needs an attested baseline.
 
 ## 7. Audit
 
 [Source](../../services/audit/src/index.ts) · [config](../../services/audit/cloudflare.config.ts). Private `record(RequestAudit) → void`, `drain() → void`; `AuditOperator.record({requestId,role,subject,path,phase,...})` and aggregate `AuditMetrics` are named exports. Singleton AuditJournal SQLite DO appends events and synchronously exports to audit R2; it drains KV producer outbox through `AuditKV`, with other producers' outboxes reconciled through their own paths. Audit data must omit values and credentials; metadata access and retention are restricted.
 
-An export failure is not successful audit acknowledgement: retain journal/outbox and retry by alarm/schedule without silently dropping evidence. Monitor export error, backlog and oldest pending age. Restoration requires independent R2 and journal reconciliation, scoped access and completeness checks; R2 existence alone is not a sealed audit history. Queue wake-ups cannot replace this acknowledgement boundary.
+An export failure is not successful audit acknowledgement: retain journal/outbox and retry by alarm/schedule without silently dropping evidence. Gateway may nevertheless return mutation success after outcome-audit export failure, backed by transactional producer outbox evidence; read/list outcome audit must succeed before response. Monitor export error, backlog and oldest pending age. Restoration requires independent R2 and journal reconciliation, scoped access and completeness checks; R2 existence alone is not a sealed audit history. Queue wake-ups cannot replace this acknowledgement boundary.
 
 ## 8. Rotation
 
 [Source](../../services/rotation/src/index.ts) · [config](../../services/rotation/cloudflare.config.ts). Private default `configure`, `getSchedule({path})`, `start({path,...}) → Job`, `status({jobId}) → Job|null`, `acknowledge({path,version,role,subject,requestId}) → Adoption`, `disable`, `recover`, `quarantine`, and retirement readiness; scheduled entry and `RotationWorkflow.run({jobId})` drive work. `SchedulerRecovery` and `RecoveryTarget` expose privileged recovery. The singleton Scheduler SQLite DO owns schedules, job/issuer claims, roster, adoption and outboxes; Workflow is colocated. Bindings include Issuer, KV, Adapter, Audit and Operations; no provider API secret is owned by Scheduler.
 
-Readiness and admission precede issuance. Unknown issuer result enters recovery/quarantine, never repeat issuance blindly. Publication is a version, and only exact enrolled role/subject/version acknowledgements count; one acknowledgement does not prove fleet adoption. Disable rejects unsafe active/adoption states. Record job state, backlog, adoption deadline and reconciliation age without credentials. Restore requires independent scheduler history and quarantine reapplication; old/new Workflow versions must preserve claim fencing. Provider revocation is a separate authorized action and readiness does not itself authorize it.
+Workflow reserves a version, checks Adapter readiness and obtains a Scheduler `claimIssuer` before calling Issuer; Issuer separately obtains an Operations admission and `claimIssue` before dispatch. These are distinct fences. Rotation directly invokes Adapter readiness and staged-item lookup for reconciliation. Unknown issuer result enters recovery/quarantine, never repeat issuance blindly. Publication is a version, and only exact enrolled role/subject/version acknowledgements count; one acknowledgement does not prove fleet adoption. Disable rejects unsafe active/adoption states. Record job state, backlog, adoption deadline and reconciliation age without credentials. Restore requires independent scheduler history and quarantine reapplication; old/new Workflow versions must preserve claim fencing. Provider revocation is a separate authorized action and readiness does not itself authorize it.
 
 ## 9. Issuer
 
 [Source](../../services/issuer/src/index.ts) · [config](../../services/issuer/cloudflare.config.ts). Private `inspectToken({accountId,serviceTokenId}) → {createdAt,expiresAt}`, `issue(Issuance) → {itemId,digest}`, `verify(Issuance,itemId) → {digest}`; Rotation calls it and it uses Operations admission, Access API, Adapter and `IssuerKV` receipt. `CLOUDFLARE_API_TOKEN` and `INTEGRITY_KEY` are secret bindings; issued credentials transiently cross issuer and bridge and are stored in provider item, never telemetry.
 
-Provider timeout after dispatch is uncertain, not permission to call again. Preserve claim/admission and reconcile receipt/provider state; unavailable verification or incomplete receipt blocks promotion. Track redacted issue/verify outcome and uncertainty age, not token or item body. Readiness requires scoped Access permission, adapter readiness and explicit provider qualification; fixture issuer is a double unless real provider gates are separately met.
+After successful provider rotation, Issuer computes a keyed receipt bound to path, version and job, writes it to Vault via `IssuerKV.recordReceipt` and to Operations via `recordReceipt`, then stages the credential through Adapter and completes the issue admission. These receipt writes fence reconciliation before staging; the separate item-bound digest returned after staging is not the receipt. Provider timeout after dispatch is uncertain, not permission to call again. Preserve claim/admission and reconcile receipt/provider state; unavailable verification or incomplete receipt blocks promotion. Track redacted issue/verify outcome and uncertainty age, not token or item body. Readiness requires scoped Access permission, adapter readiness and explicit provider qualification; fixture issuer is a double unless real provider gates are separately met.
 
 ## 10. Adapter
 
-[Source](../../services/adapter/src/index.ts) · [config](../../services/adapter/cloudflare.config.ts). Private `ensureReady() → void`, `stageVersion(StagedVersion) → {itemId}`, `findStagedVersion({operationId}) → {itemId}|null`, `readVersion({itemId}) → {data}`. KV and Issuer call the Worker; named `vault` PasswordBridge DO fronts a Container and 1Password vault. `OP_SERVICE_ACCOUNT_TOKEN` is a secret binding; vault ID and item IDs are sensitive metadata. Items are immutable versions; authoritative active pointer remains Vault.
+[Source](../../services/adapter/src/index.ts) · [config](../../services/adapter/cloudflare.config.ts). Private `ensureReady() → void`, `stageVersion(StagedVersion) → {itemId}`, `findStagedVersion({operationId}) → {itemId}|null`, `readVersion({itemId}) → {data}`. KV, Issuer and Rotation call the Worker; Rotation calls `ensureReady` and `findStagedVersion` directly for readiness and reconciliation; named `vault` PasswordBridge DO fronts a Container and 1Password vault. `OP_SERVICE_ACCOUNT_TOKEN` is a secret binding; vault ID and item IDs are sensitive metadata. Items are immutable versions; authoritative active pointer remains Vault.
 
 Readiness retries only explicit pre-dispatch capacity errors with bounded delays (250, 500, 1000, 2000, 4000, 4000 ms). Secret-bearing POST failure is uncertain and is not automatically repeated. Find/reconcile by operation ID before further mutation. Monitor readiness, provider errors and unknown-result age without data. Recovery needs provider readback and credential validity; local deletion cannot establish provider-side physical disposal. Qualify Container capacity and scoped provider permissions independently.
 
@@ -94,7 +95,7 @@ Readiness retries only explicit pre-dispatch capacity errors with bounded delays
 
 [Source](../../services/checkpoint/src/index.ts) · [config](../../services/checkpoint/cloudflare.config.ts). Private scheduled handler calls `currentBookmark() → string` on Vault and Scheduler recovery bindings, then conditionally writes schema-1 manifest `{id,startedAt,completedAt,coordinated:false,bookmarks}` to checkpoint R2. Its current bindings confer full recovery capabilities even though it only invokes bookmark retrieval. Proposed named bookmark-only exports would expose only `currentBookmark() → string`; no restore or inspection. Their implementation, authorization and migration are pending.
 
-No secret values should enter manifest; bookmarks are sensitive recovery metadata. Missing bookmark or failed conditional R2 write fails the capture; next schedule is a new independent sample, not a coordinated backup. Monitor heartbeat/failure and age of last usable manifest. Restores require separately verified marker, ledger and operator permit; samples do not authorize reopening. Verify bookmark shape and mixed-version bindings before removing broad exports.
+No secret values should enter manifest; bookmarks are sensitive recovery metadata. Missing bookmark or failed conditional R2 write fails the capture; next schedule is a new independent sample, not a coordinated backup. Monitor heartbeat/failure and age of last usable manifest. Restores require separately verified marker, ledger and operator permit; samples do not authorize reopening. Current readiness is sealed with `resumeAuthorized: false`. Verify bookmark shape and mixed-version bindings before removing broad exports.
 
 ## 12. Staging Consumer
 
@@ -114,14 +115,19 @@ Deploy fixture with Cron explicitly disabled; after Gateway and Monitor exist, v
 
 ```mermaid
 flowchart TD
- A[Request] --> B{Valid JWT or token?}
+ A[Ordinary client request] --> O[Operations outer admission]
+ O --> B{Valid JWT or token?}
  B -- no --> D[Deny and audit]
- B -- yes --> C{Policy and admission?}
+ B -- yes --> C{Policy permits operation?}
  C -- no --> D
  C -- yes --> E[Read or mutate authority]
- E --> F{Required audit and epoch check succeed?}
- F -- no --> H[Fail closed / reconcile]
- F -- yes --> G[Respond]
+ E --> F{Read/list outcome audit successful?}
+ F -- no --> H[Fail closed]
+ F -- yes or mutation --> G[Handler returns]
+ D --> G
+ G --> X{Epoch assertion and admission finish succeed?}
+ X -- yes --> Y[Respond]
+ X -- no --> H
 ```
 
 The final check above represents the current epoch check; it does not establish same-epoch revoke ordering.
@@ -135,6 +141,7 @@ sequenceDiagram
  participant O as Operations
  participant P as Policy
  C->>G: role + JWT login
+ G->>O: begin outer admission
  G->>I: login(role, JWT, requestId)
  I->>J: fetch public keys and verify claims
  I->>O: status / token registry admission
@@ -143,7 +150,7 @@ sequenceDiagram
  C->>G: token + scoped operation
  G->>I: lookup(token)
  G->>P: authorize(role, path, capability)
- G->>O: admit / check epoch
+ G->>O: assert epoch and finish after handler
  Note over G,I: Same-epoch revoke versus final egress remains unproven.
 ```
 
@@ -151,25 +158,38 @@ sequenceDiagram
 sequenceDiagram
  participant C as Client
  participant G as Gateway
+ participant K as KV Worker
  participant V as Vault DO
  participant D as Adapter / provider
  participant O as Operations / archive
  participant A as Audit / R2
- C->>G: authorized CAS write
- G->>V: reserve(path, CAS, operationId)
- V->>D: stage immutable version
- D-->>V: item ID or uncertain result
+ C->>G: CAS write
+ G->>O: outer admission
+ G->>G: authenticate and authorize
+ G->>K: write(path, data, CAS, requestId)
+ K->>V: reserve(path, CAS, operationId)
+ K->>D: find or stage immutable version
+ D-->>K: item ID or uncertain result
+ K->>D: read and verify staged item
+ K->>V: commit(item ID, digest)
  V->>O: prepare publication
  V->>V: commit pointer + outboxes
  V->>O: complete publication
- G->>A: required audit export
- A-->>G: durable export or failure
- G-->>C: result only at required boundary
- Note over V,D: Unknown dispatch is reconciled, not repeated.
+ V-->>K: version
+ K-->>G: version result
+ G->>A: outcome audit export
+ Note over G,A: Mutation can return success if outcome export fails; Vault outbox remains for drain. Read/list require successful outcome export.
+ G->>O: assert epoch and finish
+ G-->>C: result
+ Note over K,D: Unknown dispatch is reconciled, not repeated.
  C->>G: authorized delete
- G->>V: tombstone latest
- V->>O: prepare / complete deletion evidence
- G->>A: audit outcome
+ G->>K: delete(path, requestId)
+ K->>V: delete(path, requestId)
+ V->>V: create deletion outbox
+ V->>O: prepare deletion
+ V->>V: commit tombstone + audit outbox
+ V->>O: complete deletion
+ G->>A: outcome audit
 ```
 
 ```mermaid
@@ -179,7 +199,8 @@ stateDiagram-v2
  Reserved --> Uncertain: lost provider response
  Uncertain --> Staged: reconcile same operation
  Staged --> Committed: publication prepared + local commit
- Committed --> Published: independent completion + audit settled
+ Committed --> Published: independent publication completed
+ Published --> AuditSettled: transactional audit outbox drained
  Published --> TombstonePending: delete
  TombstonePending --> Deleted: independent evidence settled
 ```
@@ -189,18 +210,28 @@ sequenceDiagram
  participant S as Scheduler / Workflow
  participant O as Operations
  participant I as Issuer
- participant D as Adapter / provider
+ participant P as Access provider
+ participant D as Adapter
  participant V as Vault
  participant C as Enrolled consumer
- S->>O: admission and issuer claim
- S->>I: issue(job)
- I->>D: stage provider item
- I->>V: record receipt
- I-->>S: item ID + digest, or uncertain
- S->>V: promote exact version
+ S->>V: reserve version through RotationKV
+ S->>D: ensureReady()
+ S->>S: Scheduler claimIssuer(jobId)
+ S->>I: issue(job, version)
+ I->>O: begin issuer admission and claimIssue
+ I->>O: assert epoch
+ I->>P: rotate credential
+ P-->>I: credential or uncertain outcome
+ I->>V: record keyed receipt through IssuerKV
+ I->>O: record same keyed receipt
+ I->>D: stage credential as immutable item
+ I->>O: complete issue admission
+ I-->>S: item ID + item-bound digest
+ S->>D: findStagedVersion if reconciliation needed
+ S->>V: verify receipt and promote exact version
  C->>V: read via Gateway
  C->>S: acknowledge exact role, subject, version via Gateway
- Note over S,C: Only enrolled identities count; ambiguous issuance is not repeated.
+ Note over S,P: Scheduler and Operations claims are distinct; ambiguous issuance is not repeated.
 ```
 
 ```mermaid
@@ -223,7 +254,8 @@ stateDiagram-v2
  Drained --> Previewed: reviewed restore preview
  Previewed --> Restored: scoped permit and PITR
  Restored --> Verified: marker, bookmark and independent evidence verified
- Verified --> Running: explicit authorized reopening
+ Verified --> Sealed: current readiness does not authorize resume
+ Sealed --> Running: proposed future reviewed mechanism
  Maintenance --> Quarantined: uncertain issuer or incomplete evidence
  Quarantined --> Maintenance: reconcile without duplicate dispatch
 ```
@@ -241,8 +273,10 @@ sequenceDiagram
  G->>O: scoped permit
  G->>T: apply and verify restore
  T->>O: record baseline / verified marker
- G->>O: reconcile independent history, quarantine and explicit reopen
- Note over O,T: Missing evidence or outstanding admissions keeps maintenance closed.
+ G->>O: reconcile independent history and quarantine
+ O-->>G: readiness remains sealed; resumeAuthorized=false
+ Note over G,O: Reopening requires a future reviewed mechanism; not implemented.
+ Note over O,T: Missing evidence or outstanding admissions keeps maintenance closed; verification does not itself authorize resume.
 ```
 
 ## Stages, dependencies and cleanup
