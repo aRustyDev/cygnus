@@ -2,7 +2,7 @@
 
 Status: **draft, independent review pending**. Source behavior is scoped to implementation `5b3e0bd26ce87ae44c37039166dcdd3a9da23ba6`; the phase 3 decomposition was independently accepted at `9bb86ea2058c735addb86767862b6a1523109811`. Configurations describe intended deployments, not observed hosted state. Proposed interfaces, gates and outcomes are not implemented or verified by this document. Read with the [accepted seam inventory](initial-seams.md), [decomposition](decomposition.md), [recovery runbook](../recovery.md), and the [phase 4 plan](../../../../runs/20261209-deja-design/wave1/cygnus/phase-04-plan.md). The source links below are the authoritative detail for full method signatures and wire shapes; named contracts below are representative operation contracts, not a claim of full Bao parity.
 
-See the draft [data-flow and custody inventory](data-flows.md), [permissions matrix](permissions.md), and [runtime assessment](runtime-analysis.md).
+See the draft [data-flow and custody inventory](data-flows.md), [permissions matrix](permissions.md), [runtime assessment](runtime-analysis.md), and [backward stage draft](stage-backward.md).
 
 ## Index
 
