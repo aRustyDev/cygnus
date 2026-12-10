@@ -1,6 +1,6 @@
 # Cygnus reconciled stage plan — phase 9
 
-Status: **canonical planning draft; independent whole-set review pending**, not execution, production approval or hosted evidence. Reconciled at `1d690dc7b9ac224776f1f95e592475958f641d21` from independently reviewed [backward](stage-backward.md) and [forward](stage-forward.md) drafts, which remain unchanged. The [Phase 9 analysis](../../../../runs/20261209-deja-design/wave1/cygnus/phase-09-analysis.md) records comparison; exact review provenance is in the run journal. Implementation baseline `5b3e0bd26ce87ae44c37039166dcdd3a9da23ba6`. [Issue index](../../../../runs/20261209-deja-design/wave1/cygnus/draft-plan/docs/github-issues.md) and original acceptances remain authoritative; owners, target account and hosted results remain open. Related [Worker contracts](worker-specifications.md), [flows](data-flows.md), [permissions](permissions.md), [runtime](runtime-analysis.md) and [recovery](../recovery.md) distinguish current behavior from proposed targets.
+Status: **canonical planning draft; independent whole-set review pending**, not execution, production approval or hosted evidence. Reconciled at `1d690dc7b9ac224776f1f95e592475958f641d21` from independently reviewed [backward](stage-backward.md) and [forward](stage-forward.md) drafts, which remain unchanged. The Phase 9 analysis (local run record `runs/20261209-deja-design/wave1/cygnus/phase-09-analysis.md`) records comparison; exact review provenance is in the run journal. Implementation baseline `5b3e0bd26ce87ae44c37039166dcdd3a9da23ba6`. Issue index (local run record `runs/20261209-deja-design/wave1/cygnus/draft-plan/docs/github-issues.md`) and original acceptances remain authoritative; owners, target account and hosted results remain open. Related [Worker contracts](worker-specifications.md), [flows](data-flows.md), [permissions](permissions.md), [runtime](runtime-analysis.md) and [recovery](../recovery.md) distinguish current behavior from proposed targets.
 
 The [implementation task register](implementation-tasks.md) converts this plan into Worker-stage records and shared gates; the [phased roadmap](roadmap.md) sequences the reviewed task set.
 
@@ -20,7 +20,7 @@ The [architecture decision register](architecture-decisions.md) records the prop
 
 ## Original direct issue graph
 
-Each row lists **direct prerequisites**, not stage sequencing or evidence-consumption edges. See the [source index](../../../../runs/20261209-deja-design/wave1/cygnus/draft-plan/docs/github-issues.md) for issue numbers and acceptance details.
+Each row lists **direct prerequisites**, not stage sequencing or evidence-consumption edges. See the source index (local run record `runs/20261209-deja-design/wave1/cygnus/draft-plan/docs/github-issues.md`) for issue numbers and acceptance details.
 
 | Work | Direct prerequisites | Work | Direct prerequisites |
 | --- | --- | --- | --- |
