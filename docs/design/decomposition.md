@@ -1,6 +1,8 @@
 # Cygnus revised decomposition — production target
 
-Status: **proposed, not implemented or independently reviewed**. Candidate revision `25ede01cdb8463f544911118bd65ee97615423a2`; implementation baseline `5b3e0bd26ce87ae44c37039166dcdd3a9da23ba6`; OpenBao v2.7.3 remains the scoped compatibility oracle. The [seam inventory](initial-seams.md) preserves the operations, evidence and stable draft IDs. Phase-two [analysis](../../../../runs/20261209-deja-design/wave1/cygnus/phase-02-analysis.md), [plan](../../../../runs/20261209-deja-design/wave1/cygnus/phase-02-plan.md), and [draft plan](../../../../runs/20261209-deja-design/wave1/cygnus/draft-plan/PLAN.md) are uncommitted run inputs, not accepted deployment evidence. All production behavior and qualification below are design requirements unless explicitly identified as current source.
+Status: **proposed and not implemented; phase 3 independently accepted at `9bb86ea2058c735addb86767862b6a1523109811`**. Candidate revision `25ede01cdb8463f544911118bd65ee97615423a2`; implementation baseline `5b3e0bd26ce87ae44c37039166dcdd3a9da23ba6`; OpenBao v2.7.3 remains the scoped compatibility oracle. The [seam inventory](initial-seams.md) preserves the operations, evidence and stable draft IDs. Phase-two [analysis](../../../../runs/20261209-deja-design/wave1/cygnus/phase-02-analysis.md), [plan](../../../../runs/20261209-deja-design/wave1/cygnus/phase-02-plan.md), and [draft plan](../../../../runs/20261209-deja-design/wave1/cygnus/draft-plan/PLAN.md) are uncommitted run inputs, not accepted deployment evidence. All production behavior and qualification below are design requirements unless explicitly identified as current source.
+
+The [phase 4 Worker specifications](worker-specifications.md) are a separate draft pending independent review.
 
 ## Configured Worker-binding DAG
 
