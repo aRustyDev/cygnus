@@ -1,9 +1,22 @@
 import { createServer } from "node:http";
+import { timingSafeEqual } from "node:crypto";
 import sdk from "@1password/sdk";
 import { readJsonBody } from "./body.mjs";
+import { createStageQueue } from "./stage-queue.mjs";
+import { readStagedMetadata } from "./item-metadata.mjs";
+import { stageInBoundVault } from "./bound-stage.mjs";
 
 const vaultId = process.env.OP_VAULT_ID;
 const token = process.env.OP_SERVICE_ACCOUNT_TOKEN;
+const generationProtected = process.env.OP_GENERATION_PROTECTED === "true";
+const containerKey = process.env.OP_GENERATION_CONTAINER_KEY;
+function canonicalKey(value) {
+  return typeof value === "string" && /^[A-Za-z0-9+/]{43}=$/.test(value) && Buffer.from(value, "base64").length === 32 && Buffer.from(value, "base64").toString("base64") === value;
+}
+if (generationProtected && !canonicalKey(containerKey)) throw new Error("generation container key unavailable");
+function authorizedContainerKey(candidate) {
+  return canonicalKey(candidate) && timingSafeEqual(Buffer.from(candidate, "base64"), Buffer.from(containerKey, "base64"));
+}
 if (!vaultId || !token) throw new Error("1Password adapter is not configured");
 
 const client = await sdk.createClient({
@@ -64,13 +77,20 @@ async function read(itemId) {
   return { data };
 }
 
-// Serialize creation inside the bridge so simultaneous attempts see the same item.
-let staging = Promise.resolve();
-async function serializedStage(input) {
-  const result = staging.then(() => stage(input));
-  staging = result.then(() => undefined, () => undefined);
-  return result;
+// Used by the isolated v2 bridge only. Validate unique item metadata as well
+// as the concealed payload; do not trust a title-only search result.
+async function readStaged(itemId) {
+  if (typeof itemId !== "string" || !itemId || itemId.length > 512) throw new Error("invalid item ID");
+  const item = await client.items.get(vaultId, itemId);
+  return readStagedMetadata(item,sdk.ItemFieldType,itemId);
 }
+
+// Serialize creation inside the bridge so simultaneous attempts see the same item.
+const stageQueue = createStageQueue();
+async function serializedStage(input) { return stageQueue(() => stage(input)); }
+// Local-process ordering only. This cannot prove an in-flight remote create
+// did not outlive a container restart or a request waiting outside the queue.
+async function findAfterLocalStage(input) { return stageQueue(() => find(input.operationId)); }
 
 createServer(async (request, response) => {
   response.setHeader("Cache-Control", "no-store");
@@ -79,7 +99,13 @@ createServer(async (request, response) => {
     return;
   }
   response.setHeader("Content-Type", "application/json");
-  if (request.method !== "POST" || !["/stage", "/find", "/read"].includes(request.url)) {
+  if (request.method !== "POST" || !["/stage", "/stage-bound", "/read-staged-bound", "/find", "/find-after-local-stage", "/read", "/read-staged"].includes(request.url)) {
+    response.writeHead(404).end(JSON.stringify({ error: "not found" }));
+    return;
+  }
+  // Even a direct container request must not use the legacy stage route when
+  // this container was started with the successor credential.
+  if ((request.url === "/stage" && generationProtected) || (["/stage-bound", "/read-staged-bound"].includes(request.url) && !generationProtected) || (generationProtected && !authorizedContainerKey(request.headers["x-cygnus-container-key"]))) {
     response.writeHead(404).end(JSON.stringify({ error: "not found" }));
     return;
   }
@@ -87,8 +113,17 @@ createServer(async (request, response) => {
     const input = await readJsonBody(request);
     let result;
     if (request.url === "/stage") result = await serializedStage(input);
+    // The caller must already have obtained a generation claim. The runtime
+    // vault comparison ensures a surviving old container cannot write a
+    // different target after the Worker configuration changes.
+    if (request.url === "/stage-bound") {
+      result = await stageInBoundVault(vaultId, input, serializedStage);
+    }
+    if (request.url === "/read-staged-bound") result = await stageInBoundVault(vaultId, input, x => readStaged(x.itemId));
     if (request.url === "/find") result = await find(input.operationId);
+    if (request.url === "/find-after-local-stage") result = await findAfterLocalStage(input);
     if (request.url === "/read") result = await read(input.itemId);
+    if (request.url === "/read-staged") result = await readStaged(input.itemId);
     response.writeHead(200).end(JSON.stringify(result));
   } catch {
     // SDK errors can include sensitive data, so never propagate them.

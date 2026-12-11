@@ -22,6 +22,8 @@ interface Env {
     getReceipt(input: { path: string; jobId: string; version: number }): Promise<string | null>;
   };
   CLOUDFLARE_API_TOKEN: string;
+  ISSUER_CREDENTIAL_IDENTITY_ENABLED?: string;
+  ISSUER_CREDENTIAL_IDENTITY_ACCOUNT?: string;
   INTEGRITY_KEY: string;
   ALLOWED_PROBE_HOSTS: string;
 }
@@ -43,6 +45,36 @@ function probeAllowed(url: string, allowedHosts: string): boolean {
       allowedHosts.split(',').map((host) => host.trim().toLowerCase()).includes(parsed.hostname.toLowerCase());
   } catch {
     return false;
+  }
+}
+
+/** Private cutover aid for the credential actually bound to this Worker.
+ * This does not prove deployment topology, revocation, or request drain. */
+export class IssuerCredentialIdentity extends WorkerEntrypoint<Env> {
+  async credentialIdentity(): Promise<{ id:string; status:'active'|'disabled'|'expired' }> {
+    const account=this.env.ISSUER_CREDENTIAL_IDENTITY_ACCOUNT, token=this.env.CLOUDFLARE_API_TOKEN;
+    if(this.env.ISSUER_CREDENTIAL_IDENTITY_ENABLED!=='true' || typeof account!=='string' || !/^[0-9a-f]{32}$/.test(account) || typeof token!=='string' || !token || token.length>512 || /[\r\n]/.test(token)) throw new Error('issuer credential identity unavailable');
+    try {
+      const response=await fetch(`https://api.cloudflare.com/client/v4/accounts/${account}/tokens/verify`,{
+        method:'GET',headers:{Authorization:`Bearer ${token}`},redirect:'manual',signal:AbortSignal.timeout(15000),
+      });
+      if(response.status!==200 || !response.body) throw new Error('unavailable');
+      const reader=response.body.getReader(),parts:Uint8Array[]=[]; let size=0;
+      for(;;) {
+        const chunk=await reader.read(); if(chunk.done) break;
+        size+=chunk.value.byteLength; if(size>16_384){await reader.cancel();throw new Error('unavailable');} parts.push(chunk.value);
+      }
+      const bytes=new Uint8Array(size);let offset=0;for(const part of parts){bytes.set(part,offset);offset+=part.byteLength;}
+      const body=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)) as {success?:unknown;result?:{id?:unknown;status?:unknown}};
+      const id=body?.result?.id,status=body?.result?.status;
+      if(body?.success!==true || typeof id!=='string' || !/^[0-9a-f]{32}$/.test(id) || (status!=='active' && status!=='disabled' && status!=='expired')) throw new Error('unavailable');
+      // Never return a provider field that repeats the bound credential. Use
+      // Web Crypto verification rather than a timing-sensitive secret compare.
+      const enc=new TextEncoder(),key=await crypto.subtle.importKey('raw',enc.encode(token),{name:'HMAC',hash:'SHA-256'},false,['sign','verify']);
+      const check=await crypto.subtle.sign('HMAC',key,enc.encode(token));
+      if(await crypto.subtle.verify('HMAC',key,check,enc.encode(id))) throw new Error('unavailable');
+      return {id,status};
+    } catch {throw new Error('issuer credential identity unavailable');}
   }
 }
 

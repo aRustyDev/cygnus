@@ -11,12 +11,12 @@ const js = ts.transpileModule(source.replace(
   "import { DurableObject, WorkerEntrypoint, WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';",
   'const DurableObject = globalThis.RotationBase, WorkerEntrypoint = globalThis.RotationBase, WorkflowEntrypoint = globalThis.RotationBase;',
 ), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-const { RotationScheduler, RotationWorkflow, SchedulerRecovery, RecoveryTarget, default: Rotation } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+const { RotationScheduler, RotationWorkflow, SchedulerMetrics, SchedulerRecovery, RecoveryTarget, default: Rotation } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 globalThis.OperationsIntegrationBase = class { constructor(ctx, env) { this.ctx = ctx; this.env = env; } };
 const opsSource = (await readFile(new URL('../services/operations/src/index.ts', import.meta.url), 'utf8')).replace(
   "import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.OperationsIntegrationBase, WorkerEntrypoint = globalThis.OperationsIntegrationBase;',
 );
-const opsJs = ts.transpileModule(opsSource, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
+const opsJs = ts.transpileModule(opsSource.replace("'../../shared/migration-inventory-schema'", JSON.stringify(new URL('../services/shared/migration-inventory-schema.ts', import.meta.url).href)), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
 const { OperationsState } = await import(`data:text/javascript;base64,${Buffer.from(opsJs).toString('base64')}`);
 
 function integrationOperations() {
@@ -62,6 +62,7 @@ function fixture() {
   let failVerify = false;
   const auditEvents = new Map();
   const env = {
+    SCHEDULER_AUDIT_KEY:Buffer.alloc(32,55).toString('base64'),
     OPERATIONS: { async begin({ id }) { return { id, epoch: 1 }; }, async assertEpoch() {}, async finish() {}, async recordSchedulerHistory() {} },
     ALLOWED_PROBE_HOSTS: 'probe.example.com',
     SCHEDULER: { getByName: () => sched },
@@ -79,7 +80,7 @@ function fixture() {
       async issue() { issueCount++; item = { itemId: 'item' }; return item; },
       async verify() { if (failVerify) throw Error('probe unavailable'); return { digest: 'digest' }; },
     },
-    AUDIT: { async record(event) {
+    AUDIT: { async recordScheduler(event) { return this.record(event); }, async record(event) {
       const key = `${event.requestId}:${event.phase}`;
       if (auditEvents.has(key)) assert.deepEqual(auditEvents.get(key), event);
       auditEvents.set(key, event);
@@ -98,11 +99,265 @@ function fixture() {
     setFailVerify(value) { failVerify = value; }, setItem(value) { item = value; }, get issueCount() { return issueCount; } };
 }
 
+test('rotation configuration rejects unknown top-level and consumer fields before persistence', async () => {
+  const f = fixture();
+  try {
+    const badInputs = [
+      { ...f.config, accessSecret: 'must-not-persist' },
+      { ...f.config, consumers: [{ ...f.config.consumers[0], credential: 'must-not-persist' }] },
+    ];
+    for (const input of badInputs) {
+      await assert.rejects(f.worker.configure(input), /invalid rotation configuration/);
+      await assert.rejects(f.sched.configure(input), /invalid rotation configuration/);
+      await assert.rejects(f.sched.activate(input), /invalid rotation configuration/);
+    }
+    await assert.rejects(f.sched.enrollLegacy({ jobId: 'legacy', consumers: badInputs[1].consumers, requestId: 'r' }), /invalid consumers/);
+    for (const table of ['schedules', 'pending_schedules', 'jobs', 'history_outbox', 'audit_outbox'])
+      assert.equal(f.db.prepare(`SELECT count(*) AS count FROM ${table}`).get().count, 0);
+    await f.worker.configure(f.config);
+    const job = await f.sched.start(f.config.path);
+    assert.deepEqual(job.consumers, f.config.consumers);
+    assert.deepEqual(Object.keys(job).filter(k => k in f.config).sort(), Object.keys(f.config).sort());
+  } finally { f.db.close(); }
+});
+
+test('scheduler snapshots configuration before asynchronous admission', async () => {
+  const f = fixture();
+  try {
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const original = f.sched.admitMutation.bind(f.sched);
+    f.sched.admitMutation = async (kind, operation) => { await gate; return original(kind, operation); };
+    const input = structuredClone(f.config);
+    const pending = f.sched.configure(input);
+    input.consumers[0].credential = 'must-not-persist';
+    input.extra = 'must-not-persist';
+    release();
+    await pending;
+    const saved = f.db.prepare('SELECT config FROM schedules WHERE path=?').get(f.config.path).config;
+    assert.deepEqual(JSON.parse(saved), f.config);
+  } finally { f.db.close(); }
+});
+
+test('legacy unexpected configuration is preserved but cannot start a new job', async () => {
+  const f = fixture();
+  try {
+    await f.worker.configure(f.config);
+    const legacy = { ...f.config, unexpected: 'legacy-data' };
+    f.db.prepare('UPDATE schedules SET config=?, next_due=0 WHERE path=?').run(JSON.stringify(legacy), f.config.path);
+    const result = await f.sched.startDue(f.config.path);
+    assert.equal(result.blocked, 'configuration_requires_reconciliation');
+    assert.equal(f.db.prepare('SELECT config FROM schedules WHERE path=?').get(f.config.path).config, JSON.stringify(legacy));
+    assert.equal(f.db.prepare('SELECT count(*) AS count FROM jobs').get().count, 0);
+  } finally { f.db.close(); }
+});
+
+test('batched migration Scheduler observation rejects bookmark drift',async()=>{
+  const f=fixture();let bookmark='one';f.sched.currentBookmark=async()=>bookmark;
+  const observed=await f.sched.migrationCutoverObservation();assert.equal(observed.bookmark,'one');assert.equal(observed.state.auditPending,0);
+  const read=f.sched.bridgeCutoverState.bind(f.sched);f.sched.bridgeCutoverState=()=>{const value=read();bookmark='two';return value;};
+  await assert.rejects(f.sched.migrationCutoverObservation(),/bookmark changed/);f.db.close();
+});
+
 test('scheduler cutover inspection includes undrained audit records', () => {
   const f = fixture();
   assert.equal(f.sched.bridgeCutoverState().auditPending, 0);
   f.db.prepare('INSERT INTO audit_outbox(id, event) VALUES (?, ?)').run('event','{}');
   assert.equal(f.sched.bridgeCutoverState().auditPending, 1);
+});
+
+test('reused request IDs retain different paths, configurations and effective due times',async()=>{
+ const f=fixture(),original=Date.now;
+ try {
+  let now=1_800_000_000_000;Date.now=()=>now;
+  await f.sched.configure(f.config,'same-request');
+  const first=(await f.sched.auditEvents()).find(row=>JSON.parse(row.event).phase==='rotation-configure-pending');
+  await f.sched.configure({...f.config},'same-request');
+  assert.equal((await f.sched.auditEvents()).length,1);
+  now+=100;
+  await f.sched.configure({...f.config,intervalSeconds:f.config.intervalSeconds+100},'same-request');
+  const events=await f.sched.auditEvents();assert.equal(events.length,2);
+  const payloads=events.map(row=>JSON.parse(row.event));assert.notEqual(payloads[0].intent,payloads[1].intent);
+  assert.equal(JSON.stringify(payloads).includes(f.config.probeUrl),false);
+  await f.sched.ackAudit(events.map(row=>row.id));assert.deepEqual(await f.sched.auditEvents(),[]);
+  // Simulate a Scheduler restore to the earlier configuration; the same request
+  // can be recorded again, and an Audit journal deduplicates its exact identity.
+  f.db.exec('DELETE FROM schedules; DELETE FROM pending_schedules; UPDATE history_revision SET revision=0,rebased=0,base_revision=0; DELETE FROM history_outbox');
+  now-=100;await f.sched.configure(f.config,'same-request');
+  const retry=(await f.sched.auditEvents())[0];assert.equal(retry.id,first.id);assert.equal(retry.event,first.event);
+  await f.sched.configure({...f.config,path:'access/other',serviceTokenId:'c'.repeat(36)},'same-request');
+  assert.equal((await f.sched.auditEvents()).length,2);
+ } finally {Date.now=original;f.db.close();}
+});
+
+test('changed prior Scheduler state changes a reused request event; concurrent changes roll back',async()=>{
+ const f=fixture(),original=Date.now;
+ try {
+  Date.now=()=>1_800_000_000_000;
+  await f.sched.configure(f.config,'first');await f.sched.activate(f.config,'activate');
+  const row=f.db.prepare('SELECT config,next_due FROM schedules WHERE path=?').get(f.config.path);
+  await f.sched.disable(f.config.path,undefined,'disable-reused');
+  const initial=(await f.sched.auditEvents()).find(x=>JSON.parse(x.event).phase==='rotation-disabled');
+  f.db.prepare('INSERT INTO schedules VALUES (?,?,?)').run(f.config.path,row.config,row.next_due+1);
+  await f.sched.disable(f.config.path,undefined,'disable-reused');
+  const disables=(await f.sched.auditEvents()).filter(x=>JSON.parse(x.event).phase==='rotation-disabled');
+  assert.equal(disables.length,2);assert.notEqual(disables[1].id,initial.id);
+  f.db.prepare('INSERT INTO schedules VALUES (?,?,?)').run(f.config.path,row.config,row.next_due);
+  f.sched.ctx.storage.alarmTime=null;
+  const originalAlarm=f.sched.ctx.storage.setAlarm;
+  f.sched.ctx.storage.setAlarm=async value=>{f.db.prepare('UPDATE schedules SET next_due=next_due+1 WHERE path=?').run(f.config.path);await originalAlarm.call(f.sched.ctx.storage,value);};
+  await assert.rejects(f.sched.disable(f.config.path,undefined,'concurrent'),/scheduler changed/);
+  assert.ok(f.db.prepare('SELECT path FROM schedules WHERE path=?').get(f.config.path));
+ } finally {Date.now=original;f.db.close();}
+});
+
+test('new scheduler events remain queued when an old or mismatched Audit Worker rejects them',async()=>{
+ const f=fixture();
+ try {
+  await f.sched.configure(f.config,'request');
+  delete f.env.AUDIT.recordScheduler;
+  assert.equal(await f.worker.drainAudit(),true);
+  assert.equal((await f.sched.auditEvents()).length,1);
+  f.env.AUDIT.recordScheduler=async()=>{throw Error('scheduler audit key differs');};
+  assert.equal(await f.worker.drainAudit(),true);
+  assert.equal((await f.sched.auditEvents()).length,1);
+ } finally {f.db.close();}
+});
+
+test('missing Scheduler audit key rejects before mutation and releases the admission',async()=>{
+ const f=fixture();let began=0,finished=0;
+ try {
+  f.env.SCHEDULER_AUDIT_KEY=undefined;
+  f.env.OPERATIONS.begin=async({id})=>{began++;return {id,epoch:1};};
+  f.env.OPERATIONS.finish=async()=>{finished++;};
+  await assert.rejects(f.sched.configure(f.config,'request'),/scheduler audit key unavailable/);
+  assert.equal(began,1);assert.equal(finished,1);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM schedules').get().n,0);
+  assert.equal((await f.sched.auditEvents()).length,0);
+ } finally {f.db.close();}
+});
+
+test('a legacy outbox ID collision never silently suppresses a new scheduler event',async()=>{
+ const f=fixture();
+ try {
+  const old={requestId:'same',path:f.config.path,phase:'rotation-configure-pending'};
+  f.db.prepare('INSERT INTO audit_outbox VALUES (?,?)').run('same:rotation-configure-pending',JSON.stringify(old));
+  await f.sched.configure(f.config,'same');
+  const events=await f.sched.auditEvents();assert.equal(events.length,2);
+  assert.equal(JSON.parse(events[0].event).schedulerAuditV2,undefined);
+  assert.equal(JSON.parse(events[1].event).schedulerAuditV2,true);
+ } finally {f.db.close();}
+});
+
+test('private scheduler capacity metrics measure history without exposing or changing state', async () => {
+  const f = fixture();
+  f.env.SCHEDULER_HISTORY_MAX_JOBS = '10';
+  await f.worker.configure(f.config);
+  const before = f.sched.historyState();
+  const metrics = await new SchedulerMetrics({}, f.env).historyCapacity();
+  assert.equal(metrics.jobsLowerBound, 0);
+  assert.equal(metrics.scanCapped, false);
+  assert.equal(metrics.maxJobs, 10);
+  assert.ok(metrics.estimatedSnapshotBytes >= 256);
+  assert.equal(JSON.stringify(metrics).includes(f.config.path), false);
+  assert.deepEqual(f.sched.historyState(), before);
+  f.env.SCHEDULER_HISTORY_MAX_BYTES = 'broken';
+  await assert.rejects(new SchedulerMetrics({}, f.env).historyCapacity(), /invalid scheduler history byte limit/);
+  assert.deepEqual(f.sched.historyState(), before);
+});
+
+test('scheduler capacity scan reports a capped lower bound on large history', async () => {
+  const f = fixture();
+  f.db.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 100002)
+    INSERT INTO jobs(id,path,state,job) SELECT printf('job-%d',i), 'path', 'complete', '{}' FROM n`);
+  const metrics = await new SchedulerMetrics({}, f.env).historyCapacity();
+  assert.equal(metrics.jobsLowerBound, 100001);
+  assert.equal(metrics.scanCapped, true);
+  assert.ok(metrics.estimatedSnapshotBytes > metrics.maxSnapshotBytes);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM jobs').get().n, 100002);
+  f.db.close();
+});
+
+test('scheduler history job cap blocks new issuer jobs without blocking active completion or deleting history', async () => {
+  const f = fixture();
+  f.env.SCHEDULER_HISTORY_MAX_JOBS = '1';
+  await f.worker.configure(f.config);
+  const warnings = [];
+  const previousWarn = console.warn;
+  let job;
+  console.warn = (...args) => { warnings.push(args.join(' ')); };
+  try { job = await f.sched.start(f.config.path, undefined, 'first'); } finally { console.warn = previousWarn; }
+  assert.ok(warnings.some(value => JSON.parse(value).event === 'rotation_scheduler_history_capacity_warning'));
+  // A lower byte budget must also leave in-flight work recoverable.
+  f.env.SCHEDULER_HISTORY_MAX_BYTES = '1024';
+  const history = f.sched.historyState();
+  const same = await f.sched.start(f.config.path, undefined, 'rediscovered');
+  assert.equal(same.jobId, job.jobId);
+  assert.equal(f.sched.historyState().revision, history.revision, 'rediscovery has no logical history change');
+  assert.ok((await f.sched.auditEvents()).some(row => JSON.parse(row.event).requestId === 'rediscovered'));
+  assert.equal((await f.sched.claimIssuer(job.jobId)).state, 'issuing');
+  await f.sched.setState(job.jobId, 'complete', 'completed', 1);
+  await f.sched.acknowledge({ path: f.config.path, version: 1, role: 'reader', subject: 'workload', requestId: 'ack' });
+  const before = f.sched.historyState();
+  await assert.rejects(f.sched.start(f.config.path, undefined, 'blocked'), /scheduler retained history capacity reached/);
+  assert.deepEqual(f.sched.historyState(), before, 'capacity check does not mutate history');
+  assert.equal((await f.sched.get(job.jobId)).state, 'complete');
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM jobs').get().n, 1);
+  assert.equal(f.issueCount, 0);
+});
+
+test('scheduler history byte estimate blocks a new job before dispatch and reports scheduled capacity', async () => {
+  const f = fixture();
+  await f.worker.configure(f.config);
+  f.env.SCHEDULER_HISTORY_MAX_BYTES = '1024';
+  f.db.prepare('UPDATE schedules SET next_due = 0 WHERE path = ?').run(f.config.path);
+  const before = f.sched.historyState();
+  const messages = [];
+  const previous = console.error;
+  console.error = (...args) => { messages.push(args.join(' ')); };
+  try { await f.worker.scheduled(); } finally { console.error = previous; }
+  assert.ok(messages.some(value => JSON.parse(value).event === 'rotation_scheduler_history_capacity'));
+  const after = f.sched.historyState();
+  assert.equal(after.revision, before.revision);
+  assert.equal(after.snapshot, before.snapshot, 'capacity refusal does not alter logical scheduler state');
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM jobs').get().n, 0);
+  assert.equal(f.jobs.size, 0);
+  assert.equal(f.issueCount, 0);
+});
+
+test('invalid scheduler history limits fail closed before a new job is reserved', async () => {
+  for (const [key, value] of [['SCHEDULER_HISTORY_MAX_JOBS', '0'], ['SCHEDULER_HISTORY_MAX_BYTES', 'NaN'], ['SCHEDULER_HISTORY_MAX_BYTES', '999999999']]) {
+    const f = fixture();
+    await f.worker.configure(f.config);
+    f.env[key] = value;
+    await assert.rejects(f.sched.start(f.config.path), /invalid scheduler history/);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM jobs').get().n, 0);
+    assert.equal(f.issueCount, 0);
+  }
+});
+
+test('invalid scheduler history limits do not strand cron admissions across retries', async () => {
+  for (const [key, value] of [['SCHEDULER_HISTORY_MAX_JOBS', '0'], ['SCHEDULER_HISTORY_MAX_BYTES', 'NaN']]) {
+    const f = fixture(), operations = integrationOperations();
+    f.env.OPERATIONS = {
+      async begin(input) { return operations.state.begin(input); },
+      async finish(input) { return operations.state.finish(input); },
+      async recordSchedulerHistory() {},
+    };
+    await f.worker.configure(f.config);
+    f.env[key] = value;
+    f.db.prepare('UPDATE schedules SET next_due = 0 WHERE path = ?').run(f.config.path);
+    const messages = [], original = console.error;
+    console.error = (...args) => { messages.push(args.join(' ')); };
+    try {
+      await f.worker.scheduled();
+      await f.worker.scheduled();
+    } finally { console.error = original; }
+    assert.equal(messages.filter(value => JSON.parse(value).event === 'rotation_scheduler_history_config_invalid').length, 2);
+    assert.equal(operations.state.outstandingAdmissions({ limit: 100 }).length, 0);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM jobs').get().n, 0);
+    assert.equal(f.issueCount, 0);
+  }
 });
 
 test('Workflow retries read-only bridge readiness before claiming issuer', async () => {
@@ -1243,6 +1498,73 @@ test('every registered consumer must acknowledge the published version before th
   await assert.rejects(f.worker.start({ path: config.path }), /waiting for consumer/);
   await f.worker.acknowledge({ ...ack, subject: 'second', requestId: 'two' });
   assert.equal((await f.worker.start({ path: config.path })).state, 'reserved');
+});
+
+test('pre-consumer schedules can be reconfigured without an active job', async () => {
+  for (const emptyRoster of [false, true]) {
+    const f = fixture();
+    try {
+      await f.worker.configure(f.config);
+      const legacy = { ...f.config };
+      if (emptyRoster) legacy.consumers = []; else delete legacy.consumers;
+      f.db.prepare('UPDATE schedules SET config = ? WHERE path = ?').run(JSON.stringify(legacy), legacy.path);
+      await assert.rejects(f.worker.start({ path: legacy.path }), /consumer enrollment/);
+      await f.worker.configure(f.config);
+      assert.deepEqual((await f.worker.getSchedule({ path: legacy.path })).config, f.config);
+      assert.deepEqual((await f.worker.start({ path: legacy.path })).consumers, f.config.consumers);
+    } finally { f.db.close(); }
+  }
+});
+
+test('unknown fields in an existing or pending configuration are not overwritten', async () => {
+  for (const table of ['schedules', 'pending_schedules']) {
+    const f = fixture();
+    try {
+      await f.worker.configure(f.config);
+      const legacy = { ...f.config, secret: 'must-be-reconciled' }; delete legacy.consumers;
+      const original = JSON.stringify(legacy);
+      if (table === 'schedules') f.db.prepare('UPDATE schedules SET config=? WHERE path=?').run(original, legacy.path);
+      else f.db.prepare('INSERT INTO pending_schedules(path,config) VALUES (?,?)').run(legacy.path, original);
+      await assert.rejects(f.worker.configure(f.config), /requires reconciliation/);
+      assert.equal(f.db.prepare(`SELECT config FROM ${table} WHERE path=?`).get(legacy.path).config, original);
+    } finally { f.db.close(); }
+  }
+});
+
+test('legacy enrollment preserves unexpected job and schedule roster fields', async () => {
+  for (const invalid of ['job-field', 'job-roster', 'schedule-roster']) {
+    const f = fixture();
+    try {
+      await f.worker.configure(f.config);
+      const job = await f.worker.start({ path: f.config.path });
+      const legacyJob = { ...job }; delete legacyJob.consumers;
+      const legacyConfig = { ...f.config }; delete legacyConfig.consumers;
+      if (invalid === 'job-field') legacyJob.secret = 'preserve';
+      if (invalid === 'job-roster') legacyJob.consumers = [{ role: 'reader', secret: 'preserve' }];
+      if (invalid === 'schedule-roster') legacyConfig.consumers = [{ ...f.config.consumers[0], secret: 'preserve' }];
+      const originalJob = JSON.stringify(legacyJob), originalConfig = JSON.stringify(legacyConfig);
+      f.db.prepare('UPDATE jobs SET job=? WHERE id=?').run(originalJob, job.jobId);
+      f.db.prepare('UPDATE schedules SET config=? WHERE path=?').run(originalConfig, f.config.path);
+      await assert.rejects(f.worker.enrollLegacy({ jobId: job.jobId, consumers: f.config.consumers, requestId: 'enroll' }), /reconciliation/);
+      assert.equal(f.db.prepare('SELECT job FROM jobs WHERE id=?').get(job.jobId).job, originalJob);
+      assert.equal(f.db.prepare('SELECT config FROM schedules WHERE path=?').get(f.config.path).config, originalConfig);
+    } finally { f.db.close(); }
+  }
+});
+
+test('legacy enrollment matches equivalent consumer identities and preserves the existing roster', async () => {
+  const f = fixture();
+  try {
+    f.config.consumers.push({ role: 'other', subject: 'second' });
+    await f.worker.configure(f.config);
+    const job = await f.worker.start({ path: f.config.path });
+    const legacyJob = { ...job }; delete legacyJob.consumers;
+    f.db.prepare('UPDATE jobs SET job=? WHERE id=?').run(JSON.stringify(legacyJob), job.jobId);
+    const supplied = [...f.config.consumers].reverse().map(({ role, subject }) => ({ subject, role }));
+    const enrolled = await f.worker.enrollLegacy({ jobId: job.jobId, consumers: supplied, requestId: 'enroll' });
+    assert.deepEqual(enrolled.consumers, f.config.consumers);
+    assert.deepEqual((await f.worker.getSchedule({ path: f.config.path })).config.consumers, f.config.consumers);
+  } finally { f.db.close(); }
 });
 
 test('legacy schedules cannot issue before consumers are enrolled', async () => {

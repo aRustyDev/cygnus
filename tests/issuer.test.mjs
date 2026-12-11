@@ -11,7 +11,37 @@ const javascript = ts.transpileModule(source
   .replace("import { WorkerEntrypoint } from 'cloudflare:workers';", 'const WorkerEntrypoint = globalThis.IssuerTestBase;')
   .replace("'../../shared/integrity'", JSON.stringify(integrity)),
   { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-const { default: Issuer } = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
+const { default: Issuer, IssuerCredentialIdentity } = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
+
+test('private credential identity verifies the actual bound account token and never returns it', async () => {
+  const originalFetch=globalThis.fetch, account='a'.repeat(32), id='b'.repeat(32), token='synthetic-bound-token';
+  const env={CLOUDFLARE_API_TOKEN:token,ISSUER_CREDENTIAL_IDENTITY_ENABLED:'true',ISSUER_CREDENTIAL_IDENTITY_ACCOUNT:account};
+  const identity=new IssuerCredentialIdentity({},env);let calls=0;
+  try {
+    globalThis.fetch=async (url,options)=>{
+      calls++; assert.equal(url,`https://api.cloudflare.com/client/v4/accounts/${account}/tokens/verify`);
+      assert.equal(options.method,'GET');assert.equal(options.redirect,'manual');assert.equal(options.headers.Authorization,`Bearer ${token}`);
+      return Response.json({success:true,result:{id,status:'active',ignored:token}});
+    };
+    const result=await identity.credentialIdentity();assert.deepEqual(result,{id,status:'active'});
+    assert.equal(JSON.stringify(result).includes(token),false);
+    for(const status of ['disabled','expired']) {globalThis.fetch=async()=>Response.json({success:true,result:{id,status}});assert.deepEqual(await identity.credentialIdentity(),{id,status});}
+    env.ISSUER_CREDENTIAL_IDENTITY_ENABLED='false';await assert.rejects(identity.credentialIdentity(),/unavailable/);assert.equal(calls,1);
+    env.ISSUER_CREDENTIAL_IDENTITY_ENABLED='true';env.ISSUER_CREDENTIAL_IDENTITY_ACCOUNT='a'.repeat(31)+'/' ;await assert.rejects(identity.credentialIdentity(),/unavailable/);assert.equal(calls,1);
+    env.ISSUER_CREDENTIAL_IDENTITY_ACCOUNT=account;env.CLOUDFLARE_API_TOKEN='bad\r\nheader';await assert.rejects(identity.credentialIdentity(),/unavailable/);assert.equal(calls,1);
+    env.CLOUDFLARE_API_TOKEN=id;
+    globalThis.fetch=async()=>Response.json({success:true,result:{id,status:'active'}});
+    await assert.rejects(identity.credentialIdentity(),error=>error.message==='issuer credential identity unavailable'&&!error.message.includes(id));
+    env.CLOUDFLARE_API_TOKEN=token;
+    for(const response of [
+      new Response(null,{status:302}),new Response(null,{status:403}),new Response('bad json'),
+      Response.json({success:false,result:{id,status:'active'}}),Response.json({success:true,result:{id:'bad',status:'active'}}),
+      Response.json({success:true,result:{id,status:'unknown'}}),new Response('x'.repeat(16385)),
+    ]) {globalThis.fetch=async()=>response;await assert.rejects(identity.credentialIdentity(),/unavailable/);}
+    globalThis.fetch=async()=>{throw new Error(token);};
+    await assert.rejects(identity.credentialIdentity(),error=>error.message==='issuer credential identity unavailable'&&!error.message.includes(token));
+  } finally {globalThis.fetch=originalFetch;}
+});
 
 test('recovery token inspection requires matching live provider creation metadata', async () => {
   const originalFetch = globalThis.fetch;

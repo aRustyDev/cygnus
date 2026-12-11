@@ -14,13 +14,21 @@ globalThis.TestWorkerEntrypoint = class {
 const integritySource = await readFile(new URL('../services/shared/integrity.ts', import.meta.url), 'utf8');
 const integrityJs = ts.transpileModule(integritySource, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
 const integrityUrl = `data:text/javascript;base64,${Buffer.from(integrityJs).toString('base64')}`;
-const source = (await readFile(new URL('../services/kv/src/index.ts', import.meta.url), 'utf8')).replace("'../../shared/integrity'", JSON.stringify(integrityUrl));
+const source = (await readFile(new URL('../services/kv/src/index.ts', import.meta.url), 'utf8')).replace("'../../shared/integrity'", JSON.stringify(integrityUrl)).replace("'../../shared/v2-source-manifest'",JSON.stringify(new URL('../services/shared/v2-source-manifest.ts',import.meta.url).href)).replace("'../../shared/migration-inventory-schema'", JSON.stringify(new URL('../services/shared/migration-inventory-schema.ts', import.meta.url).href));
 const js = ts.transpileModule(source.replace("import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';", 'const DurableObject = globalThis.TestDurableObject; const WorkerEntrypoint = globalThis.TestWorkerEntrypoint;'), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-const { Vault, default: KV, RotationKV, IssuerKV, VaultRecovery } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+const { Vault, default: KV, RotationKV, IssuerKV, AuditKV, VaultRecovery, VaultMigrationSource } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 const issuerSource = (await readFile(new URL('../services/issuer/src/index.ts', import.meta.url), 'utf8')).replace("'../../shared/integrity'", JSON.stringify(integrityUrl));
 const issuerJs = ts.transpileModule(issuerSource.replace("import { WorkerEntrypoint } from 'cloudflare:workers';", 'const WorkerEntrypoint = globalThis.TestWorkerEntrypoint;'), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
 const { default: Issuer } = await import(`data:text/javascript;base64,${Buffer.from(issuerJs).toString('base64')}`);
 const { signSecret } = await import(integrityUrl);
+
+test('KV entrypoints do not expose their underlying vault capability', () => {
+  for (const Entrypoint of [KV, RotationKV, IssuerKV, AuditKV, VaultRecovery]) {
+    const worker = new Entrypoint({}, { VAULT: { getByName: () => ({}) } });
+    assert.equal(worker.vault, undefined);
+    assert.equal(Object.getOwnPropertyDescriptor(Entrypoint.prototype, 'vault'), undefined);
+  }
+});
 
 function fixture() {
   const db = new DatabaseSync(':memory:');
@@ -302,7 +310,7 @@ test('recovery inventory pages metadata and detects altered active item contents
   assert.throws(() => recovery.paths({ limit: 101 }), /invalid recovery page/);
 });
 
-test('bootstrap capture authenticates every historical and deleted item without returning secret bytes', async () => {
+test('bootstrap capture authenticates every historical and deleted item without returning credential payloads', async () => {
   const f = fixture();
   f.operations.authorizeBootstrap = async () => {};
   await f.worker.write({ path: 'key', data: { secret: 'first-value' }, requestId: 'write-1' });
@@ -633,4 +641,72 @@ test('recovery path inventory retains a local quarantine even when its path was 
   f.db.prepare('INSERT INTO quarantined_paths (path, job_id) VALUES (?, ?)').run('orphan', 'job');
   assert.deepEqual(f.vault.recoveryPaths({ limit: 10 }).map(row => ({ ...row })), [{ path: 'orphan', current_version: null, managed: null }]);
   assert.equal(f.vault.recoveryQuarantine({ path: 'orphan' }), 'job');
+});
+
+test('fenced Vault migration captures every metadata table and checks committed and staged item integrity', async () => {
+  const f=fixture();
+  await f.worker.write({path:'migrate/key',data:{value:'one'},requestId:'migrated'});
+  f.vault.env.MIGRATION_OPERATIONS={async sourceState(){return {epoch:2,bookmark:'ops-bookmark',end:1,maintenance:true,outstanding:1};}};
+  const source=new VaultMigrationSource({}, {VAULT:{getByName:()=>f.vault},ADAPTER:f.adapter,INTEGRITY_KEY:f.INTEGRITY_KEY});
+  const request={id:'lease',epoch:2,operationsBookmark:'ops-bookmark'};
+  const inventory=await source.capture(request);
+  const tables=Object.fromEntries(JSON.parse(inventory.snapshot)[1]);
+  assert.equal(tables.paths.length,1);assert.equal(tables.versions.length,1);assert.ok(tables.audit_outbox.length);
+  f.items.set('migrated',{value:'changed'});
+  await assert.rejects(source.capture(request),/migration item mismatch/);
+  f.items.set('migrated',{value:'one'});
+  const pendingDigest=await signSecret(f.INTEGRITY_KEY,'pending',{value:'pending'},0,'pending-op');
+  await f.vault.reserve({path:'pending',operationId:'pending-op',digest:pendingDigest,kind:'write'});
+  f.items.set('pending-op',{value:'changed'});
+  await assert.rejects(source.capture(request),/staged item mismatch/);
+  f.items.set('pending-op',{value:'pending'});
+  assert.equal(Object.fromEntries(JSON.parse((await source.capture(request)).snapshot)[1]).pending.length,1);
+  f.vault.env.MIGRATION_OPERATIONS.sourceState=async()=>({epoch:3,bookmark:'changed',end:1,maintenance:true,outstanding:1});
+  await assert.rejects(source.capture(request),/bookmark changed/);
+});
+
+test('migration capture checks committed receipt against item and leaves absent staged receipts unresolved', async () => {
+  const f=fixture();
+  await f.worker.write({path:'rotated',data:{value:'credential'},requestId:'job'});
+  f.vault.env.MIGRATION_OPERATIONS={async sourceState(){return {epoch:2,bookmark:'ops-bookmark',end:1,maintenance:true,outstanding:1};}};
+  const source=new VaultMigrationSource({}, {VAULT:{getByName:()=>f.vault},ADAPTER:f.adapter,INTEGRITY_KEY:f.INTEGRITY_KEY});
+  const request={id:'lease',epoch:2,operationsBookmark:'ops-bookmark'};
+  const receipt=await signSecret(f.INTEGRITY_KEY,'rotated',{value:'credential'},1,'rotation-receipt:job');
+  f.db.prepare('INSERT INTO rotation_receipts VALUES (?,?,?,?)').run('job','rotated',1,receipt);
+  await source.capture(request);
+  const fake='hmac-sha256:v2:'+'a'.repeat(64);
+  f.db.prepare('UPDATE rotation_receipts SET digest=? WHERE operation_id=?').run(fake,'job');
+  await assert.rejects(source.capture(request),/rotation receipt mismatch/);
+  f.db.prepare('DELETE FROM rotation_receipts').run();
+  f.db.prepare("INSERT INTO paths VALUES ('pending-rotation',0,1)").run();
+  f.db.prepare("INSERT INTO pending VALUES ('pending-rotation',1,'pending-job',NULL,'rotation','2026-01-01')").run();
+  const future=await signSecret(f.INTEGRITY_KEY,'pending-rotation',{value:'credential'},1,'rotation-receipt:pending-job');
+  f.db.prepare('INSERT INTO rotation_receipts VALUES (?,?,?,?)').run('pending-job','pending-rotation',1,future);
+  await assert.rejects(source.capture(request),/receipt unresolved/);
+  f.items.set('pending-job',{value:'credential'});
+  await source.capture(request);
+  f.items.set('pending-job',{value:'changed'});
+  await assert.rejects(source.capture(request),/staged item mismatch/);
+});
+
+test('Vault migration capture rejects an extra plaintext column before producing an inventory',async()=>{
+  const f=fixture();await f.worker.write({path:'schema-test',data:{value:'credential'},requestId:'operation'});
+  f.vault.env.MIGRATION_OPERATIONS={async sourceState(){return {epoch:2,bookmark:'ops-bookmark',end:1,maintenance:true,outstanding:1};}};
+  const source=new VaultMigrationSource({}, {VAULT:{getByName:()=>f.vault},ADAPTER:f.adapter,INTEGRITY_KEY:f.INTEGRITY_KEY});
+  f.db.exec('ALTER TABLE versions ADD COLUMN exposed_secret TEXT');
+  f.db.prepare('UPDATE versions SET exposed_secret=?').run('private-should-not-escape');
+  await assert.rejects(source.capture({id:'lease',epoch:2,operationsBookmark:'ops-bookmark'}),error=>/schema differs/.test(String(error)) && !String(error).includes('private-should-not-escape'));
+});
+
+
+test('diagnostic rejects a source admission released during its final state observation',async()=>{
+ const f=fixture(),objectId='1'.repeat(64);let listCount=0,active=true;
+ f.vault.ctx.id={toString:()=>objectId};
+ f.vault.ctx.storage.list=async()=>{if(++listCount===9)active=false;return new Map();};
+ f.vault.env.V2_SOURCE_MANIFEST_KEY=Buffer.alloc(32,9).toString('base64');
+ f.vault.env.MIGRATION_OPERATIONS={async sourceState(){if(!active)throw Error('source fence released');return {epoch:1,bookmark:'ops-bookmark',end:0,maintenance:true,outstanding:1};}};
+ const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(['cygnus.v1-migration-source.v1','vault',objectId])));
+ const identity='sha256:'+Buffer.from(digest).toString('hex');
+ await assert.rejects(f.vault.observeMigrationState({id:'lease',epoch:1,operationsBookmark:'ops-bookmark',expectedSourceIdentity:identity}),/source fence released/);
+ assert.equal(listCount,9);
 });

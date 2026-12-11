@@ -17,7 +17,7 @@ export default defineConfig({
     workersDev: false,
     previewUrls: false,
     observability: { enabled: true, redactQueryString: true, traces: { enabled: true } },
-    exports: { DurablePasswordBridge: exports.durableObject({ storage: "sqlite", container: bridge }) },
+    exports: { DurablePasswordBridge: exports.durableObject({ storage: "sqlite", container: bridge }), PasswordReadAdapter: exports.worker() },
     env: {
       BRIDGE: bindings.durableObject({ worker: "cygnus-adapter-durable", exportName: "DurablePasswordBridge" }),
       OP_SERVICE_ACCOUNT_TOKEN: bindings.secret(),

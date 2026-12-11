@@ -63,7 +63,7 @@ test('readiness retries only bounded, explicitly unavailable capacity using fres
   let calls = 0, stubs = 0;
   const adapter = new Adapter({}, { BRIDGE: { getByName(name) {
     assert.equal(name, 'vault'); stubs++;
-    return { async fetch(url) { assert.equal(url, 'http://container/health'); calls++; if (calls <= 2) throw Error(capacityError); return new Response(null, {status: 200}); } };
+    return { async writeReadiness() { calls++; if (calls <= 2) throw Error(capacityError); return {writable:true}; } };
   } } });
   try {
     await adapter.ensureReady();
@@ -75,7 +75,7 @@ test('readiness fails closed on other errors and caps capacity retries', async (
   const previous = globalThis.scheduler;
   globalThis.scheduler = { async wait() {} };
   let calls = 0, message = 'ambiguous transport failure';
-  const adapter = new Adapter({}, { BRIDGE: { getByName() { return { async fetch() { calls++; throw Error(message); } }; } } });
+  const adapter = new Adapter({}, { BRIDGE: { getByName() { return { async writeReadiness() { calls++; throw Error(message); } }; } } });
   try {
     await assert.rejects(adapter.ensureReady(), /readiness unavailable/);
     assert.equal(calls, 1);
@@ -87,8 +87,7 @@ test('readiness fails closed on other errors and caps capacity retries', async (
 
 test('an uncertain stage POST is never retried after a successful readiness check', async () => {
   let health = 0, stages = 0;
-  const adapter = new Adapter({}, { BRIDGE: { getByName() { return { async fetch(url, init) {
-    if (url.endsWith('/health')) { health++; return new Response(null, {status:200}); }
+  const adapter = new Adapter({}, { BRIDGE: { getByName() { return { async writeReadiness(){health++;return {writable:true};},async fetch(url, init) {
     assert.equal(url, 'http://container/stage'); assert.equal(init.method, 'POST'); stages++;
     throw Error('stage acknowledgement lost');
   } }; } } });
@@ -100,12 +99,66 @@ test('unavailable capacity never dispatches a secret-bearing stage request', asy
   const previous = globalThis.scheduler;
   globalThis.scheduler = { async wait() {} };
   let health = 0, stages = 0;
-  const adapter = new Adapter({}, { BRIDGE: { getByName() { return { async fetch(url) {
-    if (url.endsWith('/health')) { health++; throw Error(capacityError); }
+  const adapter = new Adapter({}, { BRIDGE: { getByName() { return { async writeReadiness(){health++;throw Error(capacityError);},async fetch() {
     stages++; throw Error('unexpected stage');
   } }; } } });
   try {
     await assert.rejects(adapter.stageVersion({operationId:'one',path:'test',version:1,data:{value:'test'}}), /readiness unavailable/);
     assert.equal(health, 7); assert.equal(stages, 0);
   } finally { globalThis.scheduler = previous; }
+});
+
+test('read-only bridge rejects direct mutating routes before container startup', async () => {
+  let starts = 0, forwards = 0;
+  const container = { running: false, start() { starts++; }, async setInactivityTimeout() {}, getTcpPort() {
+    return { async fetch() { forwards++; return new Response(null, { status: 200 }); } };
+  } };
+  // A stale caller can possess a raw DO stub; no Worker entrypoint is involved.
+  const bridge = new PasswordBridge({ container }, { OP_BRIDGE_READ_ONLY: 'true', OP_SERVICE_ACCOUNT_TOKEN: 'synthetic', OP_VAULT_ID: 'synthetic' });
+  for (const path of ['/stage', '/stage-bound', '/unknown', '/stage?ignored=true']) {
+    const response = await bridge.fetch(new Request('http://container' + path, {method:'POST', body:'{}'}));
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+  }
+  assert.equal(starts, 0);
+  assert.equal(forwards, 0);
+  assert.equal((await bridge.fetch(new Request('http://container/read-staged', {method:'POST', body:'{}'}))).status, 200);
+  assert.equal(starts, 1);
+  assert.equal(forwards, 2); // readiness and the allowed read
+});
+
+test('read-only mode cannot cancel a provider request already forwarded', async () => {
+  let release, accepted = 0, completed = 0;
+  const pending = new Promise(resolve => { release = resolve; });
+  const container = { running: true, async setInactivityTimeout() {}, getTcpPort() {
+    return { async fetch(request) {
+      if (typeof request === 'string') return new Response(null, {status:200});
+      accepted++; await pending; completed++; return new Response(null, {status:200});
+    } };
+  } };
+  const env = {};
+  const bridge = new PasswordBridge({container}, env);
+  const forwarded = bridge.fetch(new Request('http://container/stage', {method:'POST', body:'{}'}));
+  while (accepted === 0) await new Promise(resolve => setImmediate(resolve));
+  env.OP_BRIDGE_READ_ONLY = 'true';
+  assert.equal((await bridge.fetch(new Request('http://container/stage', {method:'POST', body:'{}'}))).status, 503);
+  release();
+  assert.equal((await forwarded).status, 200);
+  assert.equal(completed, 1);
+});
+
+test('write readiness rejects a read-only transition during container health', async () => {
+  let release, started;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const entering = new Promise(resolve => { started = resolve; });
+  const container = { running: true, async setInactivityTimeout() {}, getTcpPort() {
+    return { async fetch() { started(); await blocked; return new Response(null, {status:200}); } };
+  } };
+  const env = {};
+  const bridge = new PasswordBridge({container}, env);
+  const pending = bridge.writeReadiness();
+  await entering;
+  env.OP_BRIDGE_READ_ONLY = 'true';
+  release();
+  await assert.rejects(pending, /bridge writes unavailable/);
 });

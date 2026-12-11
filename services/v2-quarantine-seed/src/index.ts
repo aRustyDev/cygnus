@@ -1,0 +1,12 @@
+import {WorkerEntrypoint} from 'cloudflare:workers';import {QuarantineSeed,type Witness} from './seed';
+import {MultiQuarantineSeed,type Source,type Closure} from './multi-seed';
+interface Env{ENABLED:string;MULTI_ENABLED:string;CONTROL_ID:string;TARGET_NAMESPACE:string;SOURCE_NAMESPACE:string;RETIREMENT_ID:string;ANCHOR_ID:string;SEED_KEY:string;MULTI_ENCRYPTION_KEY:string;MULTI_ROWS_KEY:string;JOURNAL:R2Bucket;WITNESS:Witness;V2_SOURCE:Source;V2_CLOSURE:Closure;V2_SOURCE_CONTROL_ID:string;V2_SOURCE_NAMESPACE:string;V2_SOURCE_OBJECT_ID:string;V2_PAUSE_SEQUENCE:string;V2_PAUSE_HEAD:string;V2_CANDIDATE:string}
+function seed(e:Env){if(e.ENABLED!=='true')throw Error('quarantine seed disabled');return new QuarantineSeed(e.JOURNAL,e.WITNESS,{controlId:e.CONTROL_ID,targetNamespace:e.TARGET_NAMESPACE,sourceNamespace:e.SOURCE_NAMESPACE,retirementId:e.RETIREMENT_ID,anchorId:e.ANCHOR_ID,key:e.SEED_KEY});}
+export class QuarantineSeedAdmin extends WorkerEntrypoint<Env>{initialize(){return seed(this.env).initialize();}}
+export class QuarantineSeedReader extends WorkerEntrypoint<Env>{current(){return seed(this.env).current();}}
+function multi(e:Env){if(e.MULTI_ENABLED!=='true'||!/^[1-9][0-9]*$/.test(e.V2_PAUSE_SEQUENCE)||typeof e.V2_CANDIDATE!=='string'||e.V2_CANDIDATE.length>16384)throw Error('multi-source seed disabled');let candidate:unknown;try{candidate=JSON.parse(e.V2_CANDIDATE);}catch{throw Error('multi-source seed unavailable');}return new MultiQuarantineSeed(e.JOURNAL,e.WITNESS,e.V2_SOURCE,e.V2_CLOSURE,{controlId:e.CONTROL_ID,targetNamespace:e.TARGET_NAMESPACE,legacyNamespace:e.SOURCE_NAMESPACE,retirementId:e.RETIREMENT_ID,anchorId:e.ANCHOR_ID,sourceControlId:e.V2_SOURCE_CONTROL_ID,sourceNamespace:e.V2_SOURCE_NAMESPACE,sourceObjectId:e.V2_SOURCE_OBJECT_ID,pauseSequence:Number(e.V2_PAUSE_SEQUENCE),pauseHead:e.V2_PAUSE_HEAD,candidate:candidate as Parameters<Closure['observe']>[0],key:e.SEED_KEY,encryptionKey:e.MULTI_ENCRYPTION_KEY,rowsKey:e.MULTI_ROWS_KEY});}
+export class MultiQuarantineSeedAdmin extends WorkerEntrypoint<Env>{initialize(){return multi(this.env).initialize();}}
+export class MultiQuarantineSeedReader extends WorkerEntrypoint<Env>{current(){return multi(this.env).current();}}
+/** Restrict retained metadata to the maintenance importer. */
+export class MultiQuarantineSeedInventory extends WorkerEntrypoint<Env>{readV2(){return multi(this.env).readV2();}}
+export default {fetch(){return new Response('Not Found',{status:404});}};
