@@ -93,7 +93,7 @@ function archiveFixture() {
   };
 }
 
-async function fixture(t) {
+async function fixture(t, { beforeProviderRead, afterGatewayAudit } = {}) {
   const databases = [];
   const archive = archiveFixture();
   const auditArchive = archiveFixture();
@@ -129,6 +129,7 @@ async function fixture(t) {
     },
     async readVersion({ itemId }) {
       readItems.push(itemId);
+      await beforeProviderRead?.(itemId);
       if (itemId === unavailableItem) throw Error('private fixture provider outage');
       if (!items.has(itemId)) throw Error('provider item unavailable');
       return { data: structuredClone(items.get(itemId)) };
@@ -174,7 +175,8 @@ async function fixture(t) {
   }) });
   const gatewayEnv = {
     IDENTITY: new Identity({}, identityEnv), POLICY: policy, KV: new KV({}, vaultEnv),
-    AUDIT: audit, OPERATIONS: operations,
+    AUDIT: { async record(event) { await audit.record(event); await afterGatewayAudit?.(event); } },
+    OPERATIONS: operations,
   };
   const request = (route, token, method = 'GET', body) => gateway.fetch(new Request(
     'https://cygnus-fixture.example/v1/' + route, {
@@ -478,4 +480,73 @@ test('retire exactly one superseded webhook key at the Cygnus boundary', async (
       assert.ok(!audit.includes(secret), 'audit must exclude key and token material');
     }
   });
+});
+
+test('retirement wins against admitted reads paused before the final release decision', { timeout: 5_000 }, async (t) => {
+  for (const stage of ['provider read', 'outcome audit']) {
+    await t.test(`hold v1 at ${stage} while v2 remains available`, async (t) => {
+      const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+      let oldItem;
+      let pauseAudit = false;
+      const f = await fixture(t, {
+        async beforeProviderRead(itemId) {
+          if (stage === 'provider read' && itemId === oldItem) {
+            entered.resolve();
+            await resume.promise;
+          }
+        },
+        async afterGatewayAudit(event) {
+          if (pauseAudit && event.phase === 'success' && event.capability === 'read' &&
+              event.subject === 'deja-dispatcher' && event.path === leaf) {
+            pauseAudit = false;
+            entered.resolve();
+            await resume.promise;
+          }
+        },
+      });
+      const v1 = randomBytes(32), v2 = randomBytes(32);
+      t.after(() => { v1.fill(0); v2.fill(0); });
+      const provisioner = await tokenFor(f, 'provisioner', 'provisioner', 600);
+      const dispatcher = await tokenFor(f, 'dispatcher', 'deja-dispatcher', 120);
+      const custodian = await tokenFor(f, 'custodian', 'custodian', 120);
+      const verifier = await tokenFor(f, 'verifier', 'independent-verifier', 120);
+      await provision(f, provisioner, leaf, 0, v1);
+      oldItem = f.itemId(leaf, 1);
+      if (stage === 'provider read') await provision(f, provisioner, leaf, 1, v2);
+      pauseAudit = stage === 'outcome audit';
+      const delayed = f.request(stage === 'provider read' ? `${leaf}?version=1` : leaf, dispatcher);
+      try {
+        await Promise.race([entered.promise, delayed.then(() => { throw Error('read unexpectedly completed before retirement'); })]);
+        if (stage === 'outcome audit') await provision(f, provisioner, leaf, 1, v2);
+        assert.equal((await f.request(retirement, custodian, 'POST', { version: 1 })).status, 204);
+        assert.ok(f.hasItem(oldItem), 'the provider still holds v1 at retirement');
+        const body = Buffer.from('{"fixture":"held-read"}');
+        const signature = await sign(f, verifier, 2, body);
+        assert.ok(verify(signature, body, new Map([[2, { key: v2, acceptFrom: f.now(), acceptBefore: Infinity }]]), f.now()));
+      } finally {
+        resume.resolve();
+      }
+      const denied = await delayed;
+      assert.equal(denied.status, 404);
+      assert.equal(denied.headers.get('cache-control'), 'no-store');
+      assert.deepEqual(await denied.json(), { errors: ['not_found: secret version'] });
+      assert.equal(f.readItems.filter(item => item === oldItem).length, 2, 'only v1 staging and the already-admitted read fetched the item');
+      assert.equal((await f.request(`${leaf}?version=1`, verifier)).status, 404);
+      await f.drain();
+      const events = f.auditText().split('\n').map(JSON.parse);
+      const request = events.find(event => event.type === 'request' && event.subject === 'deja-dispatcher' && event.capability === 'read' && event.phase === 'request');
+      assert.ok(events.some(event => event.requestId === request.requestId && event.status === 404 && event.phase === 'failure'));
+      for (const token of [verifier, custodian, dispatcher, provisioner]) {
+        assert.equal((await f.request('auth/token/revoke-self', token, 'POST')).status, 204);
+        assert.equal((await f.request('auth/token/lookup-self', token)).status, 403);
+      }
+      await f.drain();
+      assert.ok(f.eraseItem(oldItem));
+      assert.ok(f.eraseItem(f.itemId(leaf, 2)));
+      f.verifyProviderEmpty();
+      for (const privateValue of [v1.toString('base64'), v2.toString('base64'), dispatcher]) {
+        assert.ok(!f.auditText().includes(privateValue), 'audit must exclude key and token material');
+      }
+    });
+  }
 });

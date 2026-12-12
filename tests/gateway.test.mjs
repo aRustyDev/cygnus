@@ -7,7 +7,7 @@ const env = {
   IDENTITY: { login: async () => ({client_token:'token'}), lookup: async token => token === 'good' ? {role:'test',subject:'workload',expiresAt:Date.now()+1000} : null, revoke: async () => true },
   POLICY: { authorize: async (_role, path, operation) => { calls.push([path,operation]); return path === 'secret/data/app' && ['read','write'].includes(operation); } },
   KV: { read: async () => ({data:{password:'value'},metadata:{version:1}}), write: async input => ({version:input.cas+1}), list: async () => ({keys:[]}), delete: async () => {} },
-  OPERATIONS: { begin: async ({id}) => ({ id, epoch: 1 }), assertEpoch: async () => {}, finish: async () => {} },
+  OPERATIONS: { begin: async ({id}) => ({ id, epoch: 1 }), assertEpoch: async () => {}, finish: async () => {}, finishVaultRead: async () => true },
   ROTATION: {}, AUDIT: { record: async () => {} }
 };
 function req(path, options={}) { return new Request(`https://example.test/v1/${path}`, { ...options, headers:{'x-vault-token':'good', ...options.headers} }); }
@@ -136,6 +136,16 @@ test('reads preserve KV envelope and disable caching', async () => {
   assert.equal((await result.json()).data.data.password,'value');
 });
 
+test('a Vault read fails closed when Operations lacks the exact-version release RPC', async () => {
+  const finished = [];
+  const { begin, assertEpoch } = env.OPERATIONS;
+  const oldBinding = { begin, assertEpoch, async finish({ id }) { finished.push(id); } };
+  const result = await gateway.fetch(req('secret/data/app'), { ...env, OPERATIONS: oldBinding });
+  assert.equal(result.status, 503);
+  assert.deepEqual(await result.json(), { errors: ['service unavailable'] });
+  assert.equal(finished.length, 1);
+});
+
 test('failed KV reads release only the read admission and correlate audit IDs', async () => {
   const active = new Map(), events = []; let admission;
   const operations = {
@@ -194,7 +204,7 @@ test('only canonical KV reads and metadata lists receive a read admission', asyn
   let admission;
   const tested = { ...env, OPERATIONS:{
     async begin(input) { admission = input; return {id:input.id,epoch:1}; },
-    async assertEpoch() {}, async finish() {},
+    async assertEpoch() {}, async finish() {}, async finishVaultRead() { return true; },
   }};
   for (const [request, kind] of [
     [req('secret/data/app'), 'gateway-read'],
@@ -376,6 +386,11 @@ test('maintenance fencing drains successful requests and retains uncertain opera
     begin: async ({ id }) => { if (paused) throw Error('maintenance'); active.set(id, true); return { id, epoch: 1 }; },
     assertEpoch: async () => { if (paused) throw Error('maintenance'); },
     finish: async ({ id }) => { active.delete(id); },
+    async finishVaultRead(input) {
+      await this.assertEpoch(input);
+      await this.finish(input);
+      return true;
+    },
   };
   const tested = { ...env, OPERATIONS: operations };
   assert.equal((await gateway.fetch(req('secret/data/app'), tested)).status, 200);
