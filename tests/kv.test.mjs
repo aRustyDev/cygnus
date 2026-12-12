@@ -419,6 +419,74 @@ test('independent tombstone prevents a restored deleted version from becoming re
   await assert.rejects(recovery.verifyActive({ path: 'key' }), /not_found/);
 });
 
+test('superseded retirement isolates pending deletes and independently fences v1 on stale Vault state', async (t) => {
+  const f = fixture();
+  t.after(() => f.db.close());
+  await f.worker.write({ path: 'key', data: { value: 'old' }, requestId: 'publish-1' });
+  await f.worker.write({ path: 'key', data: { value: 'current' }, requestId: 'publish-2' });
+  let markStarted;
+  let complete;
+  const started = new Promise(resolve => { markStarted = resolve; });
+  const completion = new Promise(resolve => { complete = resolve; });
+  f.operations.completeDeletion = async () => {
+    markStarted();
+    await completion;
+  };
+  const retirement = f.worker.retire({ path: 'key', version: 1, requestId: 'retire-1' });
+  await Promise.race([started, retirement]);
+  try {
+    await assert.rejects(f.worker.delete({ path: 'key', requestId: 'delete-current' }), /different version deletion is pending/);
+    await assert.rejects(f.rotation.markManaged({ path: 'key' }), /deletion is pending/);
+    assert.deepEqual((await f.worker.read({ path: 'key', version: 2 })).data, { value: 'current' });
+  } finally {
+    complete();
+    await retirement;
+  }
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM deletion_outbox').get().count, 0);
+  f.db.prepare('UPDATE versions SET deleted_at = NULL WHERE path = ? AND version = ?').run('key', 1);
+  await assert.rejects(f.worker.read({ path: 'key', version: 1 }), /not_found/);
+  assert.equal(f.tombstones.get('key:1').operationId, 'retire-1');
+  assert.equal(f.tombstones.has('key:2'), false);
+  assert.ok(f.items.has('publish-1'));
+  await f.rotation.markManaged({ path: 'key' });
+  await assert.rejects(f.worker.retire({ path: 'key', version: 1, requestId: 'retire-managed' }), /forbidden: managed credential/);
+});
+
+test('superseded retirement with a stale ledger lookup cannot create another outbox entry', async (t) => {
+  const f = fixture();
+  t.after(() => f.db.close());
+  await f.worker.write({ path: 'key', data: { value: 'old' }, requestId: 'publish-1' });
+  await f.worker.write({ path: 'key', data: { value: 'current' }, requestId: 'publish-2' });
+  let markStarted;
+  let release;
+  const started = new Promise(resolve => { markStarted = resolve; });
+  const paused = new Promise(resolve => { release = resolve; });
+  const lookup = f.operations.deletionStatus;
+  let firstLookup = true;
+  f.operations.deletionStatus = async input => {
+    const snapshot = await lookup(input);
+    if (firstLookup) {
+      firstLookup = false;
+      markStarted();
+      await paused;
+    }
+    return snapshot;
+  };
+  const retire = (requestId) => f.worker.retire({ path: 'key', version: 1, requestId });
+  const late = retire('retire-late');
+  await Promise.race([started, late]);
+  try {
+    await retire('retire-first');
+  } finally {
+    release();
+    await assert.rejects(late, /conflict: deletion changed/);
+  }
+  await retire('retire-retry');
+  assert.equal(f.tombstones.get('key:1').operationId, 'retire-first');
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM deletion_outbox').get().count, 0);
+  assert.deepEqual((await f.worker.read({ path: 'key' })).data, { value: 'current' });
+});
+
 test('a lost deletion acknowledgement leaves a durable outbox that retries without the original caller', async () => {
   const f = fixture();
   await f.worker.write({ path: 'key', data: { secret: 'value' }, requestId: 'write' });

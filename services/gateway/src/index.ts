@@ -11,6 +11,7 @@ interface KV {
   write(input: { path: string; data: Record<string, unknown>; cas?: number; requestId: string }): Promise<unknown>;
   list(input: { path: string }): Promise<unknown>;
   delete(input: { path: string; requestId: string }): Promise<unknown>;
+  retire(input: { path: string; requestId: string; version: number }): Promise<void>;
 }
 interface Rotation {
   acknowledge(input: { path: string; version: number; role: string; subject: string; requestId: string }): Promise<unknown>;
@@ -215,6 +216,9 @@ async function handle(request: Request, env: Env, requestId: string): Promise<Re
         if (request.method === 'GET') { action = 'read'; capability = 'read'; }
         if (request.method === 'POST' || request.method === 'PUT') { action = 'write'; capability = 'write'; }
         if (request.method === 'DELETE') { action = 'delete'; capability = 'delete'; }
+      } else if (route.startsWith(`${mount}/retire/`) && request.method === 'POST') {
+        key = route.slice(`${mount}/retire/`.length);
+        action = 'retire'; capability = 'retire';
       } else if (route === `${mount}/metadata` || route.startsWith(`${mount}/metadata/`)) {
         key = route.slice(`${mount}/metadata`.length).replace(/^\//, '');
         if (request.method === 'LIST' || (request.method === 'GET' && new URL(request.url).searchParams.get('list') === 'true')) { action = 'list'; capability = 'list'; }
@@ -258,6 +262,12 @@ async function handle(request: Request, env: Env, requestId: string): Promise<Re
         result = await env.KV.write({ path: key, data: body.data as Record<string, unknown>, cas: options?.cas as number | undefined, requestId });
       } else if (action === 'list') result = await env.KV.list({ path: key });
       else if (action === 'delete') { await env.KV.delete({ path: key, requestId }); result = null; }
+      else if (action === 'retire') {
+        const { version } = await json(request);
+        if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 1) return await reject(400, 'invalid retirement version');
+        await env.KV.retire({ path: key, requestId, version });
+        result = null;
+      }
       else {
         const parts = route.split('/');
         let target: { path: string; accountId: string; serviceTokenId: string } | null = null;
@@ -319,7 +329,7 @@ async function handle(request: Request, env: Env, requestId: string): Promise<Re
       const outcome = env.AUDIT.record({ requestId, role: identity.role, subject: identity.subject, path: route, capability, phase: 'success' });
       if (action === 'read' || action === 'list' || (action === 'rotation' && request.method === 'GET')) await outcome;
       else await outcome.catch(() => {});
-      return action === 'delete' ? response(204) : response(200, envelope(requestId, result));
+      return action === 'delete' || action === 'retire' ? response(204) : response(200, envelope(requestId, result));
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : '';
       const status = /invalid credentials|forbidden/i.test(message) ? 403 : /not[_ ]found/i.test(message) ? 404 : /cas|conflict|pending/i.test(message) ? 400 : /invalid|malformed/i.test(message) || cause instanceof SyntaxError ? 400 : 503;

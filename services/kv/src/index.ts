@@ -21,7 +21,7 @@ type VaultEnv = { INTEGRITY_KEY: string; VAULT: DurableObjectNamespace<Vault>; A
   publicationHighWater(input: { path: string }): Promise<number>;
   prepareDeletion(input: Deletion): Promise<void>;
   completeDeletion(input: Deletion): Promise<void>;
-  deletionStatus(input: { path: string; version: number }): Promise<Deletion | null>;
+  deletionStatus(input: { path: string; version: number }): Promise<(Deletion & { completed: boolean }) | null>;
   deletionStatuses(input: { path: string; versions: number[] }): Promise<Array<Deletion & { completed: boolean }>>;
 }; RECOVERY_OPERATIONS: {
   finish(input: { id: string }): Promise<void>;
@@ -358,16 +358,30 @@ export class Vault extends DurableObject<VaultEnv> {
   }
 
   async delete(input: { path: string; requestId: string }): Promise<void> {
+    return this.#deleteVersion(input);
+  }
+
+  async retire(input: { path: string; requestId: string; version: number }): Promise<void> {
+    if (!Number.isSafeInteger(input.version) || input.version < 1) fail('invalid retirement version');
+    return this.#deleteVersion(input, input.version);
+  }
+
+  async #deleteVersion(input: { path: string; requestId: string }, selected?: number): Promise<void> {
     return this.guardMutation('delete', async () => {
       const sql = this.ctx.storage.sql;
       const current = sql.exec<{ current_version: number; managed: number }>('SELECT current_version, managed FROM paths WHERE path = ?', input.path).toArray()[0];
-      if (!current?.current_version) return;
+      if (!current?.current_version) {
+        if (selected !== undefined) fail('not_found: secret version');
+        return;
+      }
       if (current.managed) fail('forbidden: managed credential');
+      if (selected === current.current_version) fail('invalid retirement: version is current');
       if (sql.exec('SELECT path FROM pending WHERE path = ?', input.path).toArray().length) fail('conflict: a write is pending');
-      const version = sql.exec<VersionRow>('SELECT * FROM versions WHERE path = ? AND version = ?', input.path, current.current_version).toArray()[0];
-      if (!version) fail('integrity: current version missing');
-      const existing = await this.env.OPERATIONS.deletionStatus({ path: input.path, version: current.current_version });
-      const proposed: Deletion = existing ?? { operationId: input.requestId, path: input.path, version: current.current_version, deletedAt: version.deleted_at ?? new Date().toISOString() };
+      const target = selected ?? current.current_version;
+      const version = sql.exec<VersionRow>('SELECT * FROM versions WHERE path = ? AND version = ?', input.path, target).toArray()[0];
+      if (!version || target > current.current_version) fail(selected === undefined ? 'integrity: current version missing' : 'not_found: secret version');
+      const existing = await this.env.OPERATIONS.deletionStatus({ path: input.path, version: target });
+      const proposed: Deletion = existing ?? { operationId: input.requestId, path: input.path, version: target, deletedAt: version.deleted_at ?? new Date().toISOString() };
       const alarm = await this.ctx.storage.getAlarm();
       if (alarm === null || alarm > Date.now() + 1000) await this.ctx.storage.setAlarm(Date.now() + 1000);
       const row = this.ctx.storage.transactionSync(() => {
@@ -376,11 +390,17 @@ export class Vault extends DurableObject<VaultEnv> {
         if (!latest || latest.current_version !== current.current_version || latest.managed) fail('conflict: current version changed');
         if (sql.exec('SELECT path FROM pending WHERE path = ?', input.path).toArray().length) fail('conflict: a write is pending');
         const pending = sql.exec<{ operation_id: string; path: string; version: number; deleted_at: string }>('SELECT operation_id, path, version, deleted_at FROM deletion_outbox WHERE path = ?', input.path).toArray()[0];
-        if (pending) return { operationId: pending.operation_id, path: pending.path, version: pending.version, deletedAt: pending.deleted_at };
+        if (pending) {
+          if (pending.version !== target) fail('conflict: a different version deletion is pending');
+          return { operationId: pending.operation_id, path: pending.path, version: pending.version, deletedAt: pending.deleted_at };
+        }
+        const selectedRow = sql.exec<{ deleted_at: string | null }>('SELECT deleted_at FROM versions WHERE path = ? AND version = ?', input.path, target).toArray()[0];
+        if (!selectedRow || selectedRow.deleted_at !== version.deleted_at) fail('conflict: deletion changed');
+        if (existing?.completed && selectedRow.deleted_at === existing.deletedAt) return null;
         sql.exec('INSERT INTO deletion_outbox (operation_id, path, version, deleted_at) VALUES (?, ?, ?, ?)', proposed.operationId, proposed.path, proposed.version, proposed.deletedAt);
         return proposed;
       });
-      await this.processDeletion(row);
+      if (row) await this.processDeletion(row);
     });
   }
 
@@ -410,6 +430,7 @@ export class Vault extends DurableObject<VaultEnv> {
         if (sql.exec('SELECT path FROM quarantined_paths WHERE path = ?', input.path).toArray().length) fail('conflict: path is quarantined');
         sql.exec('INSERT OR IGNORE INTO paths (path) VALUES (?)', input.path);
         if (sql.exec('SELECT path FROM pending WHERE path = ?', input.path).toArray().length) fail('conflict: a write is pending');
+        if (sql.exec('SELECT path FROM deletion_outbox WHERE path = ?', input.path).toArray().length) fail('conflict: deletion is pending');
         sql.exec('UPDATE paths SET managed = 1 WHERE path = ?', input.path);
         sql.exec('INSERT OR IGNORE INTO audit_outbox VALUES (?, ?, ?, NULL, ?)', input.requestId, 'manage', input.path, new Date().toISOString());
       });
@@ -592,6 +613,7 @@ export default class KvWorker extends WorkerEntrypoint<VaultEnv> {
 
   async list(input: { path: string }) { return { keys: await this.vault().list(input) }; }
   async delete(input: { path: string; requestId?: string }) { return this.vault().delete({ path: input.path, requestId: input.requestId ?? crypto.randomUUID() }); }
+  async retire(input: { path: string; requestId: string; version: number }) { return this.vault().retire(input); }
   async recover(input: { path: string }) {
     const pending = await this.vault().pending(input);
     if (!pending || pending.kind !== 'write' || !pending.digest) fail('not_found: pending write');

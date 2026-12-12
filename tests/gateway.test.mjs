@@ -12,6 +12,19 @@ const env = {
 };
 function req(path, options={}) { return new Request(`https://example.test/v1/${path}`, { ...options, headers:{'x-vault-token':'good', ...options.headers} }); }
 
+test('superseded retirement fails closed with a KV binding that only supports current deletion', async () => {
+  let currentDeletes = 0;
+  const tested = {
+    ...env,
+    POLICY: { ...env.POLICY, authorize: async (_role, path, capability) => path === 'secret/retire/app' && capability === 'retire' },
+    KV: { ...env.KV, delete: async () => { currentDeletes++; } },
+  };
+  const result = await gateway.fetch(req('secret/retire/app', { method: 'POST', body: JSON.stringify({ version: 1 }) }), tested);
+  assert.equal(result.status, 503);
+  assert.deepEqual(await result.json(), { errors: ['service unavailable'] });
+  assert.equal(currentDeletes, 0);
+});
+
 function cutoverFixture() {
   const id = '11111111-1111-4111-8111-111111111111';
   const path = {path:'migrate/key',currentVersion:1,managed:false,versions:[{operationId:'op',version:1,itemId:'item',digest:'hmac',createdAt:'2026-01-01T00:00:00Z',deletedAt:null}]};

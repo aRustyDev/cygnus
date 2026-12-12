@@ -10,7 +10,7 @@ The fixture used the repository's Gateway, Identity and TokenRecord, Policy, KV 
 
 ## Setup and run
 
-Run from the Cygnus repository root with Node.js 26.14.0. The lockfile resolved JOSE 6.2.18. The source digest of the [test](../../../tests/webhook-signing.test.mjs) used for the recorded run was SHA-256 `9dd83ec2e268cbc9385fe59a58384e17b65bc9f53de22c9a775cde3dfb8aeaeb`.
+Run from the Cygnus repository root with Node.js 26.14.0. The lockfile resolved JOSE 6.2.18. The recorded test had SHA-256 `9dd83ec2e268cbc9385fe59a58384e17b65bc9f53de22c9a775cde3dfb8aeaeb`. [Test source at the merged proof revision](https://github.com/aRustyDev/cygnus/blob/8f06a09726117095bf7f46fe78fdd3f2a93c02aa/tests/webhook-signing.test.mjs)
 
 ```sh
 npm ci --ignore-scripts --no-audit --no-fund
@@ -22,6 +22,8 @@ env -u BAO_CLI -u CYGNUS_LIVE_STAGING -u CYGNUS_LIVE_1PASSWORD npm test
 All commands exited 0. The [targeted TAP evidence](result.tap) contains five checks and their enclosing test. TypeScript checking passed. The broader suite returned 274 passes and two voluntary skips, the upstream Bao binary integration and live provider staging.
 
 The fixture starts with empty memory-only bindings, random throwaway keys and a workload credential separate from the provisioner. The provisioner receives only the seed and teardown grants for named paths. A test clock bounds the receiver overlap to 30 seconds and the dispatcher session to 120 seconds. The test intercepts every fetch. It drains pending admission and audit state before clearing the provider and archive fixture stores and closing SQLite handles. No account, managed provider, listening socket, scheduler or persistent test datastore is needed.
+
+The follow-up evaluation exercises retired-version denial through the Gateway and the independent tombstone ledger. [Local retirement proof](../workstream-c-key-retirement/index.md)
 
 ## Executed gates
 

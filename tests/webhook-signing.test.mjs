@@ -37,6 +37,7 @@ const [
 const leaf = 'secret/data/deja/first-webhook';
 const sibling = 'secret/data/deja/second-webhook';
 const foreign = 'secret/data/foreign/webhook';
+const retirement = 'secret/retire/deja/first-webhook';
 const keyIssuer = 'https://signing-fixture.example';
 
 function sqliteContext(databases, id) {
@@ -149,7 +150,9 @@ async function fixture(t) {
   });
   const roles = {
     provisioner: role('provisioner', 600),
+    custodian: role('custodian', 120),
     dispatcher: role('deja-dispatcher', 120),
+    verifier: role('independent-verifier', 120),
     foreign: role('foreign-dispatcher', 120),
   };
   const identityEnv = {
@@ -164,7 +167,9 @@ async function fixture(t) {
   const rule = (path, capabilities) => ({ path, capabilities });
   const policy = new Policy({}, { POLICIES: JSON.stringify({
     provisioner: [rule(leaf, ['write', 'delete']), rule(sibling, ['write']), rule(foreign, ['write'])],
+    custodian: [rule(retirement, ['retire'])],
     dispatcher: [rule(leaf, ['read'])],
+    verifier: [rule(leaf, ['read'])],
     foreign: [rule(foreign, ['read'])],
   }) });
   const gatewayEnv = {
@@ -195,7 +200,11 @@ async function fixture(t) {
       ).one().item_id;
     },
     setUnavailable(itemId) { unavailableItem = itemId; },
+    hasItem(itemId) { return items.has(itemId); },
     eraseItem(itemId) { return items.delete(itemId); },
+    deletionReceipts() {
+      return [...archive.values].filter(([key]) => key.startsWith('deletions/')).map(([, value]) => JSON.parse(value));
+    },
     verifyProviderEmpty() { assert.equal(items.size, 0); },
     async drain() {
       for (const token of tokenRecords.values()) await token.alarm();
@@ -382,6 +391,91 @@ test('a scoped workload signs exact bytes using two explicitly selected KV versi
     assert.ok(records.some((row) => row.path === 'auth/token/revoke-self' && row.phase === 'token-revoked'));
     for (const secret of [v1.toString('base64'), v2.toString('base64'), unrelated.toString('base64'), worker, provisioner, fresh, other]) {
       assert.ok(!f.auditText().includes(secret), 'audit must exclude key and token material');
+    }
+  });
+});
+
+test('retire exactly one superseded webhook key at the Cygnus boundary', async (t) => {
+  const f = await fixture(t);
+  const v1 = randomBytes(32), v2 = randomBytes(32);
+  t.after(() => { v1.fill(0); v2.fill(0); });
+  const provisioner = await tokenFor(f, 'provisioner', 'provisioner', 600);
+  const worker = await tokenFor(f, 'dispatcher', 'deja-dispatcher', 120);
+  const custodian = await tokenFor(f, 'custodian', 'custodian', 120);
+  const verifier = await tokenFor(f, 'verifier', 'independent-verifier', 120);
+  const payload = Buffer.from('{ "status": "resolved" }');
+  const overlapEnd = f.now() + 30_000;
+  const keys = new Map([
+    [1, { key: v1, acceptFrom: f.now(), acceptBefore: overlapEnd }],
+    [2, { key: v2, acceptFrom: f.now(), acceptBefore: Infinity }],
+  ]);
+  const retire = (token, version, route = retirement) => f.request(route, token, 'POST', { version });
+  await provision(f, provisioner, leaf, 0, v1);
+  await provision(f, provisioner, leaf, 1, v2);
+  const v1Item = f.itemId(leaf, 1);
+  const v2Item = f.itemId(leaf, 2);
+
+  await t.test('separate custody and receiver overlap precede retirement', async () => {
+    f.advance(29_999);
+    const old = await sign(f, worker, 1, payload);
+    assert.ok(verify(old, payload, keys, f.now()));
+    assert.ok(verify(await sign(f, worker, 2, payload), payload, keys, f.now()));
+    for (const token of [worker, verifier, provisioner, null]) assert.equal((await retire(token, 1)).status, 403);
+    assert.equal((await retire(custodian, 1, 'secret/retire/deja/second-webhook')).status, 403);
+    assert.equal((await f.request(`${leaf}?version=1`, custodian)).status, 403);
+    assert.equal((await f.request(leaf, custodian, 'DELETE')).status, 403);
+    for (const version of [undefined, '1', 0, 1.5, Number.MAX_SAFE_INTEGER + 1, 2]) {
+      assert.equal((await retire(custodian, version)).status, 400);
+    }
+    assert.equal((await retire(custodian, 3)).status, 404);
+    assert.deepEqual(f.deletionReceipts(), []);
+    f.advance(1);
+    assert.ok(!verify(old, payload, keys, f.now()));
+  });
+
+  await t.test('custodian retires v1 and a second principal verifies denial with v2 still usable', async () => {
+    assert.equal((await retire(custodian, 1)).status, 204);
+    assert.ok(f.hasItem(v1Item), 'keep provider bytes present for independent readback');
+    const beforeReads = f.readItems.length;
+    assert.deepEqual(await sign(f, worker, 1, payload), { state: 'held', status: 404 });
+    const readback = await f.request(`${leaf}?version=1`, verifier);
+    assert.equal(readback.status, 404);
+    assert.equal(readback.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await readback.json(), { errors: ['not_found: secret version'] });
+    assert.equal(f.readItems.length, beforeReads, 'no provider read for v1 and no fallback to v2');
+    for (const token of [worker, verifier]) {
+      assert.ok(verify(await sign(f, token, 2, payload), payload, keys, f.now()));
+    }
+    assert.deepEqual(f.readItems.slice(beforeReads), [v2Item, v2Item]);
+    const latest = await f.request(leaf, verifier);
+    assert.equal(latest.status, 200);
+    assert.equal((await latest.json()).data.metadata.version, 2);
+    await f.drain();
+    assert.equal((await retire(custodian, 1)).status, 204, 'retry after drain must be a no-op');
+    await f.drain();
+    const receipts = f.deletionReceipts();
+    assert.deepEqual(receipts.map(({ path, version, phase }) => [path, version, phase]), [
+      ['deja/first-webhook', 1, 'prepared'], ['deja/first-webhook', 1, 'completed'],
+    ]);
+    assert.equal(receipts[0].operationId, receipts[1].operationId);
+    const mutations = f.auditText().split('\n').map(JSON.parse).filter(row => row.type === 'mutation' && row.action === 'delete');
+    assert.deepEqual(mutations.map(({ path, version }) => [path, version]), [['deja/first-webhook', 1]]);
+  });
+
+  await t.test('fixture cleanup follows denial readback and drains all admissions and audit work', async () => {
+    assert.equal((await f.request(leaf, provisioner, 'DELETE')).status, 204);
+    assert.deepEqual(await sign(f, verifier, 2, payload), { state: 'held', status: 404 });
+    for (const token of [worker, custodian, verifier, provisioner]) {
+      assert.equal((await f.request('auth/token/revoke-self', token, 'POST')).status, 204);
+      assert.equal((await f.request('auth/token/lookup-self', token)).status, 403);
+    }
+    await f.drain();
+    assert.ok(f.eraseItem(v1Item));
+    assert.ok(f.eraseItem(v2Item));
+    f.verifyProviderEmpty();
+    const audit = f.auditText();
+    for (const secret of [v1.toString('base64'), v2.toString('base64'), worker, custodian, verifier, provisioner]) {
+      assert.ok(!audit.includes(secret), 'audit must exclude key and token material');
     }
   });
 });
