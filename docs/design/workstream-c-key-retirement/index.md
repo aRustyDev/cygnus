@@ -6,6 +6,8 @@ The local candidate prevents a still-authenticated dispatcher from reading a sup
 
 [Workstream C local signing baseline](../workstream-c-signing/index.md#finding-retained-version) · [CY-I03 retirement and cleanup](../implementation-tasks.md#shared-prerequisites-and-integrated-tests) · [Cygnus roadmap](../roadmap.md#prototype-milestone--wire-identity-cas-and-fences)
 
+The follow-up proof exercises reads that were already admitted when a superseded version was retired. [Exact-version release evidence](../workstream-c-retirement-fence/index.md)
+
 ## Custody contract
 
 The Cygnus Gateway extension `POST /v1/<mount>/retire/<path>` accepts one positive safe integer `version`. An exact-route `retire` grant allows a custodian to tombstone a superseded unmanaged version. A dispatcher, verifier or principal with the existing data-route `delete` grant receives 403. New calls get 400 for a missing, malformed or current version, 404 for a missing version, and 403 for a managed path. Current-version DELETE retains its existing route and semantics.
@@ -30,9 +32,9 @@ Each command exited 0. The signing run passed 10 tests including two enclosing t
 
 | Test source | SHA-256 |
 | --- | --- |
-| [Gateway signing and retirement fixture](../../../tests/webhook-signing.test.mjs) | `c0211ac60f4ad5b1a9eb584e9835fddf2d7bfb4b4b9e78fb4a7faa9dd798baba` |
+| [Gateway signing and retirement fixture at #34](https://github.com/aRustyDev/cygnus/blob/68e54f24cf41d071d00f53454100c18679ab012b/tests/webhook-signing.test.mjs) | `c0211ac60f4ad5b1a9eb584e9835fddf2d7bfb4b4b9e78fb4a7faa9dd798baba` |
 | [KV state and fence tests](../../../tests/kv.test.mjs) | `1361760e415e50ecce602bebc5a948106fbce7b30a582d078cbb0537097865c3` |
-| [Gateway binding compatibility test](../../../tests/gateway.test.mjs) | `1e437b8aa1716728d701979abf0adbbc2e9c78e1f62c7bb663035e5df601d70d` |
+| [Gateway binding compatibility test at #34](https://github.com/aRustyDev/cygnus/blob/68e54f24cf41d071d00f53454100c18679ab012b/tests/gateway.test.mjs) | `1e437b8aa1716728d701979abf0adbbc2e9c78e1f62c7bb663035e5df601d70d` |
 
 <a id="gate-overlap-and-scope"></a>
 ### Receiver overlap and independent custody

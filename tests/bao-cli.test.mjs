@@ -87,7 +87,7 @@ test('upstream Bao CLI operates against gateway, identity, policy, and KV Durabl
   const env = {
     IDENTITY: identity.worker,
     POLICY: policy,
-    OPERATIONS: { begin: async ({id}) => ({id,epoch:1}), assertEpoch: async () => {}, finish: async () => {} },
+    OPERATIONS: { begin: async ({id}) => ({id,epoch:1}), assertEpoch: async () => {}, finish: async () => {}, finishVaultRead: async () => true },
     AUDIT: { async record() {} },
     KV: kv,
   };

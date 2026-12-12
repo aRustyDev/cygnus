@@ -7,7 +7,7 @@ interface Identity {
 }
 interface Policy { authorize(role: string, path: string, capability: string): Promise<boolean>; authorizeMount(role: string, mount: string): Promise<boolean> }
 interface KV {
-  read(input: { path: string; version?: number }): Promise<unknown>;
+  read(input: { path: string; version?: number }): Promise<{ metadata: { version: number } }>;
   write(input: { path: string; data: Record<string, unknown>; cas?: number; requestId: string }): Promise<unknown>;
   list(input: { path: string }): Promise<unknown>;
   delete(input: { path: string; requestId: string }): Promise<unknown>;
@@ -30,6 +30,7 @@ interface Operations {
   begin(input: { id: string; kind: string }): Promise<{ id: string; epoch: number }>;
   finish(input: { id: string }): Promise<void>;
   assertEpoch(input: { id: string; epoch: number }): Promise<void>;
+  finishVaultRead(input: { id: string; epoch: number; path: string; version: number }): Promise<boolean>;
 }
 interface OperationsAdmin {
   bridgeCutoverTokens(input: { id: string }): Promise<Array<{ id: string; generation: number }>>;
@@ -169,7 +170,13 @@ async function json(request: Request): Promise<Record<string, unknown>> {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('invalid body');
   return body as Record<string, unknown>;
 }
-async function handle(request: Request, env: Env, requestId: string): Promise<Response> {
+type HandlerContext = {
+  requestId: string;
+  vaultRead?: { path: string; version: number; route: string; role: string; subject: string };
+};
+
+async function handle(request: Request, env: Env, context: HandlerContext): Promise<Response> {
+    const { requestId } = context;
     const rejectEarly = async (status: number, message: string) => {
       try { await env.AUDIT.record({ requestId, path: 'invalid-request', phase: 'failure', status }); }
       catch { return error(503, 'service unavailable'); }
@@ -252,8 +259,14 @@ async function handle(request: Request, env: Env, requestId: string): Promise<Re
       } else if (action === 'read') {
         const raw = new URL(request.url).searchParams.get('version');
         const version = raw === null ? undefined : Number(raw);
-        if (version !== undefined && (!Number.isInteger(version) || version < 1)) return await reject(400, 'invalid version');
-        result = await env.KV.read({ path: key, version });
+        if (version !== undefined && (!Number.isSafeInteger(version) || version < 1)) return await reject(400, 'invalid version');
+        const read = await env.KV.read({ path: key, version });
+        const resolved = read?.metadata?.version;
+        if (!Number.isSafeInteger(resolved) || resolved < 1 || (version !== undefined && resolved !== version)) {
+          throw new Error('KV response version unavailable');
+        }
+        context.vaultRead = { path: key, version: resolved, route, role: identity.role, subject: identity.subject };
+        result = read;
       } else if (action === 'write') {
         const body = await json(request);
         if (!body.data || typeof body.data !== 'object' || Array.isArray(body.data)) return await reject(400, 'data must be an object');
@@ -914,8 +927,9 @@ export default {
     let admission: { id: string; epoch: number };
     try { admission = await env.OPERATIONS.begin({ id, kind: readOnly ? 'gateway-read' : 'gateway' }); }
     catch { return error(503, 'service unavailable'); }
+    const context: HandlerContext = { requestId: id };
     let result: Response;
-    try { result = await handle(request, env, id); }
+    try { result = await handle(request, env, context); }
     catch {
       if (readOnly) { try { await env.OPERATIONS.finish({ id }); } catch { /* remain fenced */ } }
       return error(503, 'service unavailable');
@@ -928,6 +942,14 @@ export default {
       return error(503, 'service unavailable');
     }
     try {
+      if (result.ok && context.vaultRead) {
+        const { path, version, route, role, subject } = context.vaultRead;
+        const released = await env.OPERATIONS.finishVaultRead({ ...admission, path, version });
+        if (released === true) return result;
+        if (released !== false) throw new Error('invalid vault release decision');
+        await env.AUDIT.record({ requestId: id, path: route, role, subject, capability: 'read', phase: 'failure', status: 404 });
+        return error(404, 'not_found: secret version');
+      }
       await env.OPERATIONS.assertEpoch(admission);
       await env.OPERATIONS.finish({ id });
       return result;

@@ -41,7 +41,7 @@ Arrows mix bindings and external calls; the exact configured DAG is in [decompos
 
 [Source](../../services/gateway/src/index.ts) · [configuration](../../services/gateway/cloudflare.config.ts). Public `fetch(Request) → Response`, `workersDev: true`, routes Bao-style `/v1/` login, token self lookup/revoke, mount discovery, KV reads/writes/deletes/list and rotation; current `/v1/operations/*` is operator-authenticated public ingress. Request/response compatibility must be tested against the pinned Bao CLI, including errors and version behavior. It binds Identity, Policy, KV, Rotation, Audit, Operations and privileged `OperationsAdmin`, `AuditOperator`, `VaultRecovery`, `RecoveryTarget`, `SchedulerRecovery`. No authoritative data store or provider secret is owned here; it temporarily handles tokens and returned values.
 
-For ordinary client routes, Gateway obtains an outer Operations admission before invoking the handler that authenticates and evaluates path/capability policy; it asserts the epoch and finishes that admission after the handler returns. The `/v1/operations/*` operator handler follows its own path. A failed downstream mutation may leave admission outstanding for reconciliation; read-only failures attempt to release it. Operator JWT role/subject is checked separately and each action audited. Denial or unavailable dependency produces an error rather than disclosing data; audit failure must not release unaudited reads. Current final egress check is epoch-based, not a proven same-epoch revocation fence. Test held reads against revoke and maintenance transitions before claiming W-005/W-007. Log redacted route class, decision, status and duration; alert on auth/dependency/audit failures. Recovery requires Operations readiness; preserve route semantics during operator cutover and verify rollback.
+For ordinary client routes, Gateway obtains an outer Operations admission before invoking the handler that authenticates and evaluates path/capability policy. A successful KV value read sends its resolved path and version to `finishVaultRead` after the outcome audit. Operations atomically validates the epoch, checks the exact version's tombstone and completes the read admission. Other successful handlers use the epoch assertion and ordinary admission finish. The `/v1/operations/*` handler uses separate operator JWT authorization. A failed downstream mutation may leave its admission outstanding for reconciliation. Read-only failures attempt to release their own admission. Unavailable dependencies or outcome audit fail closed. Same-epoch token revocation and the network delivery of an already-authorized response remain separate gates. Test token revoke and maintenance transitions before claiming W-005/W-007. Log redacted route class, decision, status and duration. Preserve route semantics and verify rollback during operator cutover. [Exact-version release evidence](workstream-c-retirement-fence/index.md)
 
 ## 2. Operator Gateway (proposed)
 
@@ -65,7 +65,7 @@ Gateway calls the KV Worker, which reserves through Vault, finds or stages an im
 
 ## 6. Operations
 
-[Source](../../services/operations/src/index.ts) · [config](../../services/operations/cloudflare.config.ts). Private default `begin({id,kind})`, `assertEpoch({id,epoch})`, `finish({id})`, publication/deletion prepare and complete, token registry and issuer claim/receipt APIs serve callers. `OperationsAdmin` supplies pause, admission inspection, restore preview/claim/status and bootstrap/cutover; `OperationsRecovery` supplies target-scoped restore permits; `OperationsManifest`, `OperationsEvidence`, `OperationsMetrics` are narrower exports. One `control` SQLite DO owns maintenance, epoch, admissions, registry and evidence; independent recovery R2 archives are a separate failure domain. It holds no provider value, but identifiers, manifests and integrity evidence are sensitive.
+[Source](../../services/operations/src/index.ts) · [config](../../services/operations/cloudflare.config.ts). Private default `begin({id,kind})`, `assertEpoch({id,epoch})`, `finish({id})`, `finishVaultRead({id,epoch,path,version})`, publication/deletion prepare and complete, token registry and issuer claim/receipt APIs serve callers. `OperationsAdmin` supplies pause, admission inspection, restore preview/claim/status and bootstrap/cutover; `OperationsRecovery` supplies target-scoped restore permits; `OperationsManifest`, `OperationsEvidence`, `OperationsMetrics` are narrower exports. One `control` SQLite DO owns maintenance, epoch, admissions, registry and evidence; independent recovery R2 archives are a separate failure domain. It holds no provider value, but identifiers, manifests and integrity evidence are sensitive.
 
 Admission refuses unsafe maintenance/epoch transitions; retained uncertain issuer work must not be cleared by timeout. Archive errors leave evidence unresolved. Report admissions by kind/age, epoch and archive failures; avoid raw records in logs. Recovery requires drained, sealed state and independent evidence reconciliation. Current readiness reports `resumeAuthorized: false`; reopening is unimplemented and would require a separately reviewed authority and mechanism. A local state record or archive object alone proves neither complete history nor provider state; pre-ledger history needs an attested baseline.
 
@@ -132,12 +132,12 @@ flowchart TD
  F -- no --> H[Fail closed]
  F -- yes or mutation --> G
  D --> G
- G --> X{Epoch assertion and admission finish succeed?}
+ G --> X{Final Operations gate permits response?}
  X -- yes --> Y[Respond]
  X -- no --> H
 ```
 
-The final check above represents the current epoch check; it does not establish same-epoch revoke ordering.
+For KV values the final gate checks the resolved version against the deletion ledger in the same transaction that validates the epoch and completes the read admission. Same-epoch token revoke ordering remains unproven.
 
 ```mermaid
 sequenceDiagram
@@ -162,7 +162,8 @@ sequenceDiagram
  G->>O: begin new request admission
  G->>I: lookup(token)
  G->>P: authorize(role, path, capability)
- G->>O: assert epoch and finish after handler
+ G->>O: finalize admission after handler
+ Note over G,O: KV values also require exact-version tombstone clearance.
  Note over G,I: Same-epoch revoke versus final egress remains unproven.
 ```
 
@@ -370,4 +371,4 @@ CY-I08 may use the approved current embedded authenticated operator ingress if p
 5. **Recovery gate:** W-002/#14 remains **held at its original combined hosted acceptance**: the draft requires a hosted observed restore with retained uncertain issuer admission, while the current runbook requires zero outstanding admissions. A drained sealed PITR drill and separate retained-admission rejection/non-repeat drill do not satisfy that combined acceptance. A reviewed compatible mechanism or owner amendment is required. No hosted execution is claimed.
 6. **Cleanup gate:** identify fixture resources and owners, stop ingress and schedules, fence work, drain or reconcile admissions/outboxes and uncertain calls, revoke fixture identities and credentials, then remove only scoped resources in reverse dependency order under retention policy. Independently read back schedules, resources and provider credential/item state; preserve unresolved evidence and report when provider-side disposal cannot be verified. Do not erase shared state or treat local absence as provider disposal.
 
-[CY-DEJA-01](initial-seams.md#provisional-cygnus--deja-contract) remains provisional. Deja bootstraps with an independently provisioned initial credential. Owners must agree identity, path scope, token expiry, bounded cache and outage behavior, immutable version and exact consumer roster; an acknowledgement after successful use applies only to the identified consumer. Neither a single acknowledgement nor the current epoch-only check proves universal adoption or immediate revocation.
+[CY-DEJA-01](initial-seams.md#provisional-cygnus--deja-contract) remains provisional. Deja bootstraps with an independently provisioned initial credential. Owners must agree identity, path scope, token expiry, bounded cache and outage behavior, immutable version and exact consumer roster. An acknowledgement after successful use applies only to the identified consumer. Universal adoption and immediate token revocation require separate evidence.

@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "kind": "evaluation",
+  "application_id": "app-cygnus",
+  "environment": "local",
+  "inputs": [
+    "../workstream-c-key-retirement/index.md",
+    "../worker-specifications.md",
+    "../../../tests/webhook-signing.test.mjs",
+    "../../../tests/gateway.test.mjs",
+    "../../../scripts/prove-retirement-fence.mjs",
+    "../../../tests/fixtures/retirement-fence.worker.mjs"
+  ],
+  "artifacts": ["index.md", "baseline.tap", "retirement-fence.tap", "workerd.txt"]
+}

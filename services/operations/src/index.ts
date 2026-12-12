@@ -1111,11 +1111,27 @@ export class OperationsState extends DurableObject<Env> {
   }
 
   assertEpoch(input: { id: string; epoch: number }): void {
+    this.assertAdmission(input);
+  }
+
+  private assertAdmission(input: { id: string; epoch: number }, kind?: string): void {
     const state = this.status();
-    const admission = this.ctx.storage.sql.exec<{ epoch: number; completed: number }>('SELECT epoch, completed FROM admissions WHERE id = ?', input.id).toArray()[0];
-    if (state.maintenance || state.epoch !== input.epoch || !admission || admission.completed || admission.epoch !== input.epoch) {
+    const admission = this.ctx.storage.sql.exec<{ epoch: number; completed: number; kind: string }>('SELECT epoch, completed, kind FROM admissions WHERE id = ?', input.id).toArray()[0];
+    if (state.maintenance || state.epoch !== input.epoch || !admission || admission.completed ||
+        admission.epoch !== input.epoch || (kind !== undefined && admission.kind !== kind)) {
       throw new Error('maintenance: admission no longer valid');
     }
+  }
+
+  finishVaultRead(input: { id: string; epoch: number; path: string; version: number }): boolean {
+    return this.ctx.storage.transactionSync(() => {
+      this.assertAdmission(input, 'gateway-read');
+      // The tombstone and the authorization to release an exact version are
+      // ordered by the same DO. A prepared tombstone already denies release.
+      const released = !this.deletionStatus(input);
+      this.ctx.storage.sql.exec('UPDATE admissions SET completed = 1 WHERE id = ?', input.id);
+      return released;
+    });
   }
 
   finish(input: { id: string }): void {
@@ -1314,6 +1330,7 @@ export default class Operations extends WorkerEntrypoint<Env> {
   beginWorkflowLaunch(input: { id: string; jobId: string }) { return this.state().beginWorkflowLaunch(input); }
   tryBeginWorkflowLaunch(input: { id: string; jobId: string }) { return this.state().tryBeginWorkflowLaunch(input); }
   assertEpoch(input: { id: string; epoch: number }) { return this.state().assertEpoch(input); }
+  finishVaultRead(input: { id: string; epoch: number; path: string; version: number }) { return this.state().finishVaultRead(input); }
   finish(input: { id: string }) { return this.state().finish(input); }
   claimIssue(input: Issue) { return this.state().claimIssue(input); }
   quarantineTarget(input: { path: string; accountId: string; serviceTokenId: string; jobId: string }) { return this.state().quarantineTarget(input); }
