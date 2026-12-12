@@ -1,0 +1,47 @@
+TAP version 13
+# Subtest: a scoped workload signs exact bytes using two explicitly selected KV versions
+    # Subtest: exact leaf policy denies foreign, sibling, list and mutation before key lookup
+    ok 1 - exact leaf policy denies foreign, sibling, list and mutation before key lookup
+      ---
+      duration_ms: 6.39075
+      type: 'test'
+      ...
+    # Subtest: read pinned v1 and sign unmodified JSON and binary
+    ok 2 - read pinned v1 and sign unmodified JSON and binary
+      ---
+      duration_ms: 1.0585
+      type: 'test'
+      ...
+    # Subtest: rotate with CAS and accept old and new signatures only within the fixture overlap
+    ok 3 - rotate with CAS and accept old and new signatures only within the fixture overlap
+      ---
+      duration_ms: 2.542375
+      type: 'test'
+      ...
+    # Subtest: missing or unavailable version holds that attempt with no latest-key substitution
+    ok 4 - missing or unavailable version holds that attempt with no latest-key substitution
+      ---
+      duration_ms: 1.599458
+      type: 'test'
+      ...
+    # Subtest: expiry, revocation and teardown readback leave no fixture key or unsettled work
+    ok 5 - expiry, revocation and teardown readback leave no fixture key or unsettled work
+      ---
+      duration_ms: 5.708708
+      type: 'test'
+      ...
+    1..5
+ok 1 - a scoped workload signs exact bytes using two explicitly selected KV versions
+  ---
+  duration_ms: 36.255667
+  type: 'test'
+  ...
+1..1
+# tests 6
+# suites 0
+# pass 6
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 137.545833

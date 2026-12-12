@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "kind": "evaluation",
+  "application_id": "app-cygnus",
+  "environment": "local",
+  "inputs": [
+    "../roadmap.md",
+    "../worker-specifications.md",
+    "../implementation-tasks.md",
+    "../../../tests/webhook-signing.test.mjs"
+  ],
+  "artifacts": ["index.md", "result.tap"]
+}
