@@ -1,6 +1,6 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
 
-type Capability = 'read' | 'list' | 'write' | 'delete' | 'rotate';
+type Capability = 'read' | 'list' | 'write' | 'delete' | 'rotate' | 'retire';
 interface PolicyRule {
   path: string;
   capabilities: Capability[];
@@ -31,7 +31,7 @@ export default class PolicyWorker extends WorkerEntrypoint<Env> {
         path.includes('\\') || path.split('/').some((part) => !part || part === '.' || part === '..')) {
       return false;
     }
-    if (!['read', 'list', 'write', 'delete', 'rotate'].includes(capability)) return false;
+    if (!['read', 'list', 'write', 'delete', 'rotate', 'retire'].includes(capability)) return false;
     let policies: unknown;
     try {
       policies = JSON.parse(this.env.POLICIES);

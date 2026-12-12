@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "kind": "evaluation",
+  "application_id": "app-cygnus",
+  "environment": "local",
+  "inputs": [
+    "../workstream-c-signing/index.md",
+    "../roadmap.md",
+    "../implementation-tasks.md",
+    "../../../tests/webhook-signing.test.mjs",
+    "../../../tests/kv.test.mjs",
+    "../../../tests/gateway.test.mjs"
+  ],
+  "artifacts": ["index.md", "signing.tap", "retirement-kv.tap"]
+}
