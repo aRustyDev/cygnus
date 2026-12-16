@@ -69,3 +69,8 @@ All owners below are open; assign before the corresponding fixture starts. A rec
 ## Open gates and review
 
 Original issue acceptance and direct blockers remain in the [stage plan](stage-plan.md#original-direct-issue-graph). CY-DEJA-01 remains disabled until bilateral identity/path, expiry/cache/outage, immutable version, roster and post-use adoption terms are accepted; Deja bootstraps independently. No current response fence proves same-epoch revoke; no restore or ready observation authorizes resume. Production acknowledgements and RPO/RTO are proposed W-014 outcomes conditional on surviving ledger/provider/key, not measured guarantees. Each conditional cutover, provider permission, retention floor and task owner is an open decision. Independent Astra task-set review must verify every cell, task ordering, issue coverage, integrated tests, cleanup and evidence scope before a roadmap is generated.
+
+<!-- OBS-v1 -->
+## Worker observability acceptance
+
+For each applicable task, add the matching role check after working behavior and before refinement. Include independent evidence of success, fault, recovery, signal safety and cleanup. A failed observation holds the affected path. See [Cygnus OBS-v1](observability.md#task-observe).

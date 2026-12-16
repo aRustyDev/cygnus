@@ -57,3 +57,8 @@ PoC uses only synthetic signer, scoped role, independent provider double and iso
 W-002 combined hosted acceptance remains held: a retained uncertain issuer admission conflicts with the runbook's zero-admission hosted PITR precondition. Separate drills do not close it; a reviewed mechanism or owner amendment is required. `resumeAuthorized:false` remains current; no control-plane role or bookmark grants permission to reopen restored source.
 
 Cleanup is self-service only where entitlement and APIs are verified. Record resource baseline and owner; stop public ingress and schedules, prevent new work, reconcile uncertain calls and drain outboxes, revoke scoped JWT signer, provider and API credentials, verify denial and read back scheduled jobs, bindings, objects and provider state. Remove only identified fixture resources in reverse dependency order, subject to approved retention. Preserve independent evidence and record unresolved operations. Logical tombstone, credential revocation, retained PITR/R2 copies and provider physical disposal are different outcomes; absence of a local item is not proof of physical disposal. If required steps need provider intervention or unavailable permissions, defer that capability and report the gap rather than claiming Support independence.
+
+<!-- OBS-v1 -->
+## Worker observability acceptance
+
+Inventory the deployer, scoped observer, independent reviewer and sink custodian. Test intended query access and foreign denial, record sampling and retention, then restore grants and verify disposal. See [Cygnus OBS-v1](observability.md#task-observe).
