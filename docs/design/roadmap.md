@@ -67,3 +67,8 @@ For each fresh stage, record exact account and resource identities, tier/quotas,
 Every task records before-state and rollback, fences anomalies during work, then stops disposable ingress/schedules, reconciles claims/outboxes and provider effects, revokes scoped fixture credentials and obtains independent reverse-order resource, schedule and provider readback. Retain operational stores/identities, unresolved admissions, archive/PITR evidence and encrypted exports until authorized disposal. Local tombstone or resource absence does not prove physical provider disposal. Retirement IDs CY-R01–R05 and last-consumer conditions are in the [task register](implementation-tasks.md#temporary-artifacts-and-retirement-tasks).
 
 [CY-DEJA-01](initial-seams.md#provisional-cygnus--deja-contract) remains disabled until both owners approve workload identity/path, token expiry, bounded cache/outage, immutable version, exact consumer roster, rotation, revocation and post-use adoption evidence. Deja independently bootstraps with its own credential. TypeScript Worker/Node bridge remains the baseline; the Rust/Wasm policy experiment is optional, dependent on parity and paired whole-path evidence, and never a stage prerequisite. No synthetic, local or staging observation alone establishes production authorization.
+
+<!-- OBS-v1 -->
+## Worker observability acceptance
+
+Require the Observed checkpoint for each working slice before refinement and at each stage exit. Schedule isolated hosted observation at first deployment and by Prototype exit for serving Workers. Keep pilot and release gates separate. See [Cygnus OBS-v1](observability.md#task-observe).

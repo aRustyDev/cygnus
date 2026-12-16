@@ -45,3 +45,8 @@ The draft W-001–W-018 work inventory (local run record `runs/20261209-deja-des
 **W-002 remains held at its original combined hosted acceptance:** draft acceptance needs restored bookmark/marker evidence while an uncertain issuer admission remains retained, but the current runbook requires zero outstanding admissions before hosted PITR. Separate drained restore and retained-admission rejection/non-repeat drills do not satisfy the combined case. An owner-approved amendment or reviewed compatible mechanism is required. Recovery remains sealed.
 
 Before a fixture, verify account/tier, quotas, store regions and roles; provision independent HTTPS JWKS matching synthetic signer, Operations and Adapter, KV, Audit, Identity, Policy, Issuer, Rotation, Gateway, then Checkpoint. For optional staging provision Monitor after Operations/Audit and Consumer after Gateway/Monitor with Cron disabled; verify public JWKS and exact role before enabling Cron. For cleanup stop ingress/schedules, fence and reconcile admissions, drain outboxes, revoke scoped credentials, read back provider/resource/schedule state, then remove only identified fixture resources subject to retained evidence and PITR policy. Escalate unresolved dispatches; do not infer 1Password physical disposal from local cleanup.
+
+<!-- OBS-v1 -->
+## Worker observability acceptance
+
+Carry opaque correlation across the listed boundaries. Inspect automatic capture, exports and retry links with synthetic markers. Treat diagnostic copies as restricted, with sampled records separate from durable audit. See [Cygnus OBS-v1](observability.md#task-observe).

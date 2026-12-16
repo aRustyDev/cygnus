@@ -65,3 +65,8 @@ Status: **proposed decisions; independent ADR review passed at `35ce2f0e72a58aed
 ## Endpoint-specific recovery evidence
 
 These flags do not imply each other. A reconcile/bootstrap observation reports `restoreAuthorized:false`; a readiness or manifest/cancel result can report `resumeAuthorized:false`; replacement verification reports `sourceResumeAuthorized:false`; retirement readiness reports `revocationAuthorized:false` and `currentStateVerified:false`; historical restore verification reports `currentStateVerified:false`. Exact fields and routes are in [recovery](../recovery.md) and [Gateway](../../services/gateway/src/index.ts). A permitted restore scheduling action, historical marker verification, replacement ready observation, provider revocation and reopening have different authorities and evidence; none automatically authorizes the others.
+
+<!-- OBS-v1 -->
+## Worker observability acceptance
+
+OBS-v1 is the portfolio development requirement. Retain stronger service-specific restrictions. Any prohibited signal needs a reviewed alternative with an owner, test receipt and review trigger. Existing proposed sink and release decisions keep their status. See [Cygnus OBS-v1](observability.md#dec-obs-v1).

@@ -372,3 +372,8 @@ CY-I08 may use the approved current embedded authenticated operator ingress if p
 6. **Cleanup gate:** identify fixture resources and owners, stop ingress and schedules, fence work, drain or reconcile admissions/outboxes and uncertain calls, revoke fixture identities and credentials, then remove only scoped resources in reverse dependency order under retention policy. Independently read back schedules, resources and provider credential/item state; preserve unresolved evidence and report when provider-side disposal cannot be verified. Do not erase shared state or treat local absence as provider disposal.
 
 [CY-DEJA-01](initial-seams.md#provisional-cygnus--deja-contract) remains provisional. Deja bootstraps with an independently provisioned initial credential. Owners must agree identity, path scope, token expiry, bounded cache and outage behavior, immutable version and exact consumer roster. An acknowledgement after successful use applies only to the identified consumer. Universal adoption and immediate token revocation require separate evidence.
+
+<!-- OBS-v1 -->
+## Worker observability acceptance
+
+Each active role inherits the stage-specific signal contract and operation proof. Embedded work uses the serving host. Preserve explicitly disabled roles and document their activation gate. See [Cygnus OBS-v1](observability.md#task-observe).
