@@ -36,7 +36,7 @@ export class AuditJournal extends DurableObject<Env> {
     // R2 export is create-only and outside the restored journal. Any late KV
     // mutation from drain has its own admission, so this local invocation is
     // finished even when an RPC outcome is unknown.
-    try { await this.appendAdmitted(input); }
+    try { await this.#appendAdmitted(input); }
     finally { await this.env.OPERATIONS.finish({ id }); }
   }
 
@@ -55,7 +55,7 @@ export class AuditJournal extends DurableObject<Env> {
       pendingCountCapped: pending === 1001, oldestPendingAt: oldest?.recorded_at ?? null, databaseBytes: sql.databaseSize };
   }
 
-  private async appendAdmitted(input: { id: string; payload: string }): Promise<void> {
+  async #appendAdmitted(input: { id: string; payload: string }): Promise<void> {
     // Arm before committing the local record so a failed export is retried.
     const alarm = await this.ctx.storage.getAlarm();
     if (alarm === null || alarm > Date.now() + 1000) await this.ctx.storage.setAlarm(Date.now() + 1000);
@@ -66,10 +66,10 @@ export class AuditJournal extends DurableObject<Env> {
     const row = sql.exec<{ id: string; payload: string; recorded_at: string }>(
       "SELECT id, payload, recorded_at FROM events WHERE id = ?", input.id,
     ).toArray()[0];
-    await this.exportEvent(row);
+    await this.#exportEvent(row);
   }
 
-  private async exportEvent(event: { id: string; payload: string; recorded_at: string }): Promise<void> {
+  async #exportEvent(event: { id: string; payload: string; recorded_at: string }): Promise<void> {
     const key = `audit/${encodeURIComponent(event.id)}.json`;
     const payload = JSON.parse(event.payload) as Record<string, unknown>;
     const output = JSON.stringify({ ...payload, recorded_at: event.recorded_at });
@@ -96,23 +96,31 @@ export class AuditJournal extends DurableObject<Env> {
   }
 
   async drain(): Promise<void> {
-    const id = crypto.randomUUID();
-    await this.env.OPERATIONS.begin({ id, kind: 'audit-drain' });
-    try { await this.drainAdmitted(); }
-    finally { await this.env.OPERATIONS.finish({ id }); }
+    const started = Date.now();
+    let outcome: 'drained' | 'error' = 'error';
+    try {
+      const id = crypto.randomUUID();
+      await this.env.OPERATIONS.begin({ id, kind: 'audit-drain' });
+      try { await this.#drainAdmitted(); }
+      finally { await this.env.OPERATIONS.finish({ id }); }
+      outcome = 'drained';
+    } finally {
+      try { console.log(JSON.stringify({ event: 'audit_drain', role: 'audit', operation: 'drain', outcome, duration_ms: Math.max(0, Date.now() - started) })); }
+      catch { /* Observation must not change archival behavior. */ }
+    }
   }
 
-  private async drainAdmitted(): Promise<void> {
+  async #drainAdmitted(): Promise<void> {
     const events = await this.env.KV.auditEvents();
     for (const event of events) {
       const payload = JSON.stringify({ type: "mutation", ...event });
-      await this.appendAdmitted({ id: `mutation:${event.id}`, payload });
+      await this.#appendAdmitted({ id: `mutation:${event.id}`, payload });
     }
     if (events.length) await this.env.KV.ackAudit({ ids: events.map((event) => event.id) });
     const pending = this.ctx.storage.sql.exec<{ id: string; payload: string; recorded_at: string }>(
       "SELECT id, payload, recorded_at FROM events WHERE exported = 0 ORDER BY rowid LIMIT 100",
     ).toArray();
-    for (const event of pending) await this.exportEvent(event);
+    for (const event of pending) await this.#exportEvent(event);
     if (events.length === 100 || pending.length === 100) await this.ctx.storage.setAlarm(Date.now() + 1000);
   }
 

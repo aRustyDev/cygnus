@@ -173,3 +173,37 @@ test('operator audit reconciles a lost R2 write acknowledgement', async () => {
   await audit.record(event);
   assert.equal(f.objects.size, 1);
 });
+
+
+test('audit drain observes failed export and recovery without event identifiers', async () => {
+  const f = fixture(), events = [], original = console.log;
+  console.log = line => events.push(JSON.parse(line));
+  try {
+    f.setFailure(true);
+    await assert.rejects(f.journal.drain(), /R2 unavailable/);
+    assert.equal(f.acknowledgements, 0);
+    f.setFailure(false);
+    await f.journal.drain();
+    await f.journal.drain();
+    assert.equal(f.objects.size, 1);
+    assert.deepEqual(events.map(event => event.outcome), ['error', 'drained', 'drained']);
+    assert.ok(events.every(event => Object.keys(event).sort().join(',') === 'duration_ms,event,operation,outcome,role'));
+    assert.doesNotMatch(JSON.stringify(events), /mutation:|unavailable|event-id|payload/);
+    console.log = () => { throw Error('sink failure'); };
+    await f.journal.drain();
+    assert.equal(f.objects.size, 1);
+  } finally { console.log = original; f.db.close(); }
+});
+
+test('admitted audit helpers are not externally callable', async () => {
+  const f = fixture();
+  f.setMaintenance(true);
+  for (const method of ['appendAdmitted', 'exportEvent', 'drainAdmitted']) {
+    assert.equal(f.journal[method], undefined);
+    assert.equal(Object.getOwnPropertyNames(Object.getPrototypeOf(f.journal)).includes(method), false);
+  }
+  await assert.rejects(f.journal.append({ id: 'guarded', payload: '{}' }), /maintenance/);
+  await assert.rejects(f.journal.drain(), /maintenance/);
+  assert.equal(f.objects.size, 0);
+  f.db.close();
+});

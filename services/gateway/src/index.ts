@@ -944,7 +944,19 @@ export default {
     try {
       if (result.ok && context.vaultRead) {
         const { path, version, route, role, subject } = context.vaultRead;
-        const released = await env.OPERATIONS.finishVaultRead({ ...admission, path, version });
+        const started = Date.now();
+        let fenceOutcome: 'released' | 'denied' | 'error' = 'error';
+        let released: boolean;
+        try {
+          released = await env.OPERATIONS.finishVaultRead({ ...admission, path, version });
+          if (released === true) fenceOutcome = 'released';
+          else if (released === false) fenceOutcome = 'denied';
+        } finally {
+          // Never include the path, identity, request, response or RPC error.
+          try {
+            console.log(JSON.stringify({ event: 'gateway_read_fence', role: 'gateway', operation: 'read_fence', outcome: fenceOutcome, duration_ms: Math.max(0, Date.now() - started) }));
+          } catch { /* Telemetry must not alter the fence decision. */ }
+        }
         if (released === true) return result;
         if (released !== false) throw new Error('invalid vault release decision');
         await env.AUDIT.record({ requestId: id, path: route, role, subject, capability: 'read', phase: 'failure', status: 404 });

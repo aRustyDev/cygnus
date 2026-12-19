@@ -335,3 +335,34 @@ test('pause after identity status prevents cursor advancement and rearming', asy
   control.resume();
   assert.deepEqual(control.nextTokenBatch().map(row => row.id), ids.slice(0, 100));
 });
+
+
+test('identity lookup observes denial, dependency failure and recovery without identifiers', async () => {
+  const events = [], original = console.log;
+  let state = 'allow';
+  const identity = new Identity({}, {
+    TOKENS: { getByName: () => ({ lookup: async () => {
+      if (state === 'error') throw new Error('secret-sentinel');
+      return state === 'deny' ? null : { role: 'role-sentinel', subject: 'subject-sentinel', expiresAt: Date.now() + 1000, epoch: 1 };
+    } }) },
+    OPERATIONS: { status: async () => ({ epoch: 1 }) },
+  });
+  const token = `hvs.${'a'.repeat(64)}`;
+  console.log = line => events.push(JSON.parse(line));
+  try {
+    assert.equal((await identity.lookup(token)).subject, 'subject-sentinel');
+    state = 'deny'; assert.equal(await identity.lookup(token), null);
+    state = 'error'; await assert.rejects(identity.lookup(token), /secret-sentinel/);
+    state = 'allow'; assert.ok(await identity.lookup(token));
+    assert.deepEqual(events.map(event => event.outcome), ['allow', 'deny', 'error', 'allow']);
+    for (const event of events) {
+      assert.deepEqual(Object.keys(event).sort(), ['duration_ms', 'event', 'operation', 'outcome', 'role']);
+      assert.equal(event.event, 'identity_lookup');
+      assert.ok(Number.isFinite(event.duration_ms) && event.duration_ms >= 0);
+    }
+    assert.doesNotMatch(JSON.stringify(events), /sentinel|hvs\.|aaaaaaaa/);
+    console.log = () => { throw new Error('sink failed'); };
+    assert.ok(await identity.lookup(token));
+    state = 'deny'; assert.equal(await identity.lookup(token), null);
+  } finally { console.log = original; }
+});

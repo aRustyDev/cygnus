@@ -702,3 +702,24 @@ test('recovery path inventory retains a local quarantine even when its path was 
   assert.deepEqual(f.vault.recoveryPaths({ limit: 10 }).map(row => ({ ...row })), [{ path: 'orphan', current_version: null, managed: null }]);
   assert.equal(f.vault.recoveryQuarantine({ path: 'orphan' }), 'job');
 });
+
+
+test('KV telemetry observes CAS conflict and replay without secret material', async () => {
+  const f = fixture(), events = [], original = console.log;
+  assert.equal(f.worker.writeInternal, undefined);
+  assert.equal(Object.getOwnPropertyNames(Object.getPrototypeOf(f.worker)).includes('writeInternal'), false);
+  console.log = line => events.push(JSON.parse(line));
+  try {
+    const input = { path: 'path-sentinel', data: { value: 'value-sentinel' }, cas: 0, requestId: 'id-sentinel' };
+    assert.equal((await f.worker.write(input)).version, 1);
+    await assert.rejects(f.worker.write({ ...input, requestId: 'conflict-sentinel' }), /check-and-set/);
+    assert.equal((await f.worker.write(input)).version, 1);
+    assert.equal(f.attempts, 1);
+    assert.deepEqual(events.map(e => e.outcome), ['committed', 'error', 'committed']);
+    assert.doesNotMatch(JSON.stringify(events), /sentinel|hmac|version/);
+    assert.ok(events.every(e => Number.isFinite(e.duration_ms) && e.duration_ms >= 0));
+    console.log = () => { throw new Error('sink failure'); };
+    assert.equal((await f.worker.write(input)).version, 1);
+    assert.equal(f.attempts, 1);
+  } finally { console.log = original; f.db.close(); }
+});
