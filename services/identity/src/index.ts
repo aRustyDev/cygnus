@@ -215,10 +215,18 @@ export default class IdentityWorker extends WorkerEntrypoint<Env> {
   }
 
   async lookup(token: string): Promise<Identity | null> {
-    if (!/^hvs\.[0-9a-f]{64}$/.test(token)) return null;
-    const identity = await this.env.TOKENS.getByName(await digest(token)).lookup();
-    if (!identity || identity.epoch !== (await this.env.OPERATIONS.status()).epoch) return null;
-    return identity;
+    const started = Date.now();
+    let outcome: 'allow' | 'deny' | 'error' = 'error';
+    try {
+      if (!/^hvs\.[0-9a-f]{64}$/.test(token)) { outcome = 'deny'; return null; }
+      const identity = await this.env.TOKENS.getByName(await digest(token)).lookup();
+      if (!identity || identity.epoch !== (await this.env.OPERATIONS.status()).epoch) { outcome = 'deny'; return null; }
+      outcome = 'allow';
+      return identity;
+    } finally {
+      try { console.log(JSON.stringify({ event: 'identity_lookup', role: 'identity', operation: 'lookup', outcome, duration_ms: Math.max(0, Date.now() - started) })); }
+      catch { /* Telemetry must not change authorization. */ }
+    }
   }
 
   async revoke(token: string, requestId = crypto.randomUUID()): Promise<boolean> {
