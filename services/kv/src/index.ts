@@ -553,6 +553,19 @@ export default class KvWorker extends WorkerEntrypoint<VaultEnv> {
   }
 
   async write(input: { path: string; data: SecretData; cas?: number; requestId?: string }) {
+    const started = Date.now();
+    let outcome: 'committed' | 'error' = 'error';
+    try {
+      const result = await this.#writeInternal(input);
+      outcome = 'committed';
+      return result;
+    } finally {
+      try { console.log(JSON.stringify({ event: 'kv_write', role: 'kv', operation: 'write', outcome, duration_ms: Math.max(0, Date.now() - started) })); }
+      catch { /* Telemetry must not affect writes. */ }
+    }
+  }
+
+  async #writeInternal(input: { path: string; data: SecretData; cas?: number; requestId?: string }) {
     const operationId = input.requestId ?? crypto.randomUUID();
     const contentDigest = await signSecret(this.env.INTEGRITY_KEY, input.path, input.data, 0, operationId);
     const completed = await this.vault().completed({ operationId });

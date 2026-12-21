@@ -14,6 +14,17 @@ type ReplacementEvidence = { manifestId: string; replacementJobId: string; versi
 interface Env { OPERATIONS: DurableObjectNamespace<OperationsState>; OPERATIONS_ARCHIVE: R2Bucket }
 
 /** State in this namespace must never be included in a vault or scheduler restore. */
+// Admission telemetry excludes IDs, kinds, epochs and exception details.
+function observeAdmission<T>(operation: 'begin' | 'assert' | 'finish', run: () => T): T {
+  const started = Date.now();
+  let outcome: 'ok' | 'error' = 'error';
+  try { const result = run(); outcome = 'ok'; return result; }
+  finally {
+    try { console.log(JSON.stringify({ event: 'operations_admission', role: 'operations', operation, outcome, duration_ms: Math.max(0, Date.now() - started) })); }
+    catch { /* Telemetry must not alter admission behavior. */ }
+  }
+}
+
 export class OperationsState extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -1069,6 +1080,10 @@ export class OperationsState extends DurableObject<Env> {
   }
 
   begin(input: { id: string; kind: string }): Admission {
+    return observeAdmission('begin', () => this.#beginInternal(input));
+  }
+
+  #beginInternal(input: { id: string; kind: string }): Admission {
     if (!input.id || !input.kind) throw new Error('invalid admission');
     const normalizedKind = input.kind.toLowerCase();
     if (normalizedKind.startsWith('quarantine-reapply:') || normalizedKind === 'scheduler-history-recovery' || normalizedKind === 'recovery-manifest' || normalizedKind === 'bridge-cutover') throw new Error('invalid reserved admission kind');
@@ -1111,7 +1126,7 @@ export class OperationsState extends DurableObject<Env> {
   }
 
   assertEpoch(input: { id: string; epoch: number }): void {
-    this.assertAdmission(input);
+    return observeAdmission('assert', () => this.assertAdmission(input));
   }
 
   private assertAdmission(input: { id: string; epoch: number }, kind?: string): void {
@@ -1135,6 +1150,10 @@ export class OperationsState extends DurableObject<Env> {
   }
 
   finish(input: { id: string }): void {
+    return observeAdmission('finish', () => this.#finishInternal(input));
+  }
+
+  #finishInternal(input: { id: string }): void {
     this.ctx.storage.transactionSync(() => {
       if (this.ctx.storage.sql.exec('SELECT id FROM retirement_admissions WHERE id = ?', input.id).toArray().length) throw new Error('conflict: retired admission is preserved');
       const row = this.ctx.storage.sql.exec<{ kind: string }>('SELECT kind FROM admissions WHERE id = ?', input.id).toArray()[0];

@@ -1161,3 +1161,27 @@ test('recovery inventory includes issuer, quarantine, and bootstrap-only paths a
   assert.deepEqual(state.recoveryPathState({ path: 'bootstrap-only' }), { unresolvedIssuance: 0, quarantined: false, quarantineJobId: null, pendingBootstraps: 1 });
   await assert.rejects(state.recoveryVersions({ path: 'issue-only', limit: 9 }), /invalid/);
 });
+
+
+test('admission telemetry records stale epoch and recovery without identifiers', () => {
+  const state = fixture(), events = [], original = console.log;
+  assert.equal(state.beginInternal, undefined);
+  assert.equal(state.finishInternal, undefined);
+  console.log = line => events.push(JSON.parse(line));
+  try {
+    const admission = state.begin({ id: 'id-sentinel', kind: 'kind-sentinel' });
+    state.assertEpoch(admission);
+    state.pause();
+    assert.throws(() => state.assertEpoch(admission), /no longer valid/);
+    state.finish(admission);
+    state.resume();
+    const next = state.begin({ id: 'next-sentinel', kind: 'kind-sentinel' });
+    state.finish(next);
+    assert.deepEqual(events.map(e => [e.operation, e.outcome]), [['begin', 'ok'], ['assert', 'ok'], ['assert', 'error'], ['finish', 'ok'], ['begin', 'ok'], ['finish', 'ok']]);
+    assert.doesNotMatch(JSON.stringify(events), /sentinel|epoch/);
+    assert.ok(events.every(e => Number.isFinite(e.duration_ms) && e.duration_ms >= 0));
+    console.log = () => { throw new Error('sink failure'); };
+    const last = state.begin({ id: 'last-sentinel', kind: 'read' });
+    state.finish(last);
+  } finally { console.log = original; }
+});
