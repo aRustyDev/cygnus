@@ -1327,3 +1327,87 @@ test('W-002 isolated rollback retains the original issuer fence across restarts'
     assert.deepEqual(state.status(), sealed);
   }
 });
+
+// ADR-09 scenario A has its own drained journal. No outstanding issuer
+// admission from scenario B may be settled to make this rehearsal possible.
+test('W-002 sealed scheduling, cold marker rollback and exact undo stay distinct', async t => {
+  const { backup } = await import('node:sqlite');
+  const { mkdtemp, rm, copyFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const { createHash } = await import('node:crypto');
+  const dir = await mkdtemp(join(tmpdir(), 'cygnus-drained-'));
+  const file = name => join(dir, name);
+  const digest = async name => createHash('sha256').update(await readFile(file(name))).digest('hex');
+  const trace = crypto.randomUUID();
+  let sequence = 0, last = performance.now();
+  function observe(step, outcome) {
+    const now = performance.now();
+    console.log(JSON.stringify({event:'cygnus.local.restore', trace, sequence:++sequence,
+      step, outcome, elapsedMs:now-last}));
+    last = now;
+  }
+  let ledger = new DatabaseSync(file('operations'));
+  let vault = new DatabaseSync(file('vault'));
+  t.after(async () => {
+    if (vault.isOpen) vault.close();
+    if (ledger.isOpen) ledger.close();
+    await rm(dir, {recursive:true, force:true});
+  });
+  let state = fixture(ledger);
+  const archive = state.env.OPERATIONS_ARCHIVE;
+  const sealed = state.pause();
+  assert.equal(sealed.outstanding, 0);
+  assert.equal(sealed.maintenance, true);
+  vault.exec("CREATE TABLE source(id TEXT); INSERT INTO source VALUES ('drained'); CREATE TABLE marker(id TEXT)");
+  await backup(vault, file('before'));
+  const prior = await digest('before');
+  vault.exec("INSERT INTO marker VALUES ('pending')");
+  await backup(vault, file('undo'));
+  const undo = await digest('undo');
+  assert.notEqual(prior, undo);
+  const preview = { id:'11111111-1111-4111-8111-111111111182', target:'vault',
+    bookmark:'a-prior', undoBookmark:'z-preview', operator:'fixture', requestId:'preview', reason:'local drill' };
+  const subject = { id:preview.id, target:preview.target };
+  await state.createRestorePreview(preview);
+  await state.claimRestore({ id:preview.id, operator:'fixture', requestId:'claim' });
+  assert.deepEqual(state.consumeRestore(subject), { bookmark:preview.bookmark });
+  assert.throws(() => state.consumeRestore(subject), /permit/);
+  await state.recordRestoreBaseline({ ...subject, bookmark:'z-marker' });
+  await state.recordRestoreUndo({ ...subject, bookmark:'z-actual' });
+  assert.equal(state.restoreStatus(subject).state, 'undo_recorded');
+  observe('scheduled', 'ok');
+  const readback = async () => {
+    assert.deepEqual(state.status(), sealed);
+    assert.equal(state.restoreStatus(subject).actual_undo_bookmark, 'z-actual');
+    assert.equal(vault.prepare('SELECT id FROM source').get().id, 'drained');
+    assert.equal(vault.prepare('SELECT count(*) AS n FROM marker').get().n, 0, 'marker still present');
+    assert.equal(await digest('undo'), undo);
+    await state.recordRestoreVerified({ ...subject, operator:'reader', requestId:'verify' });
+  };
+  await assert.rejects(readback(), /marker still present/);
+  assert.equal(await archive.head('restores/' + preview.id + '/verified.json'), null);
+  observe('early-verification', 'denied');
+  vault.close();
+  ledger.close();
+  // Model the delayed provider effect by replacing the stopped local DB.
+  await copyFile(file('before'), file('vault'));
+  assert.equal(await digest('vault'), prior);
+  ledger = new DatabaseSync(file('operations'));
+  state = fixture(ledger);
+  state.env.OPERATIONS_ARCHIVE = archive;
+  vault = new DatabaseSync(file('vault'), { readOnly:true });
+  assert.throws(() => state.consumeRestore(subject), /permit/);
+  await readback();
+  await state.verifiedRestoreEvidence(subject);
+  assert.deepEqual(state.status(), sealed);
+  observe('cold-read', 'verified');
+  const reversal = { ...preview, id:'11111111-1111-4111-8111-111111111183',
+    undoOf:preview.id, requestId:'undo', undoBookmark:'z-current' };
+  await assert.rejects(state.createRestorePreview({ ...reversal, bookmark:'z-preview' }), /undo/);
+  await state.createRestorePreview({ ...reversal, bookmark:'z-actual' });
+  assert.equal(state.restoreStatus(reversal).state, 'preview');
+  assert.deepEqual(state.status(), sealed);
+  assert.throws(() => state.begin({ id:'blocked', kind:'issuer' }), /maintenance/);
+  observe('undo-preview', 'sealed');
+});
