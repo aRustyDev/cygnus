@@ -1206,9 +1206,13 @@ test('W-002 isolated rollback retains the original issuer fence across restarts'
   });
   const vault = database('vault');
   vault.exec("CREATE TABLE marker(value TEXT); INSERT INTO marker VALUES ('before')");
+  vault.exec("CREATE TABLE source(id TEXT PRIMARY KEY); INSERT INTO source VALUES ('fixture-vault')");
   await backup(vault, join(dir, 'before'));
   vault.exec("UPDATE marker SET value = 'after'");
   await backup(vault, join(dir, 'undo'));
+  const { createHash } = await import('node:crypto');
+  const fingerprint = async file => createHash('sha256').update(await readFile(join(dir, file))).digest('hex');
+  const images = { before: await fingerprint('before'), undo: await fingerprint('undo') };
   let ledger = database('operations');
   let state = fixture(ledger);
   const archive = state.env.OPERATIONS_ARCHIVE;
@@ -1231,6 +1235,46 @@ test('W-002 isolated rollback retains the original issuer fence across restarts'
   const restore = { id: '11111111-1111-4111-8111-111111111117', target: 'vault',
     bookmark: 'before', undoBookmark: 'undo', reason: 'synthetic drill', operator: 'fixture', requestId: 'preview' };
   const marker = db => db.prepare('SELECT value FROM marker').get().value;
+  // Reconcile independent evidence only. This path has no restore or
+  // settlement callback and never hands a writable image to the inspector.
+  const observe = async () => ({
+    status: state.status(),
+    admissions: ledger.prepare('SELECT id, kind, epoch FROM admissions WHERE completed=0').all().map(r => ({...r})),
+    attempts: ledger.prepare(`SELECT job_id AS jobId, path, account_id AS accountId, token_id AS serviceTokenId,
+      admission_id AS admissionId, version FROM issuer_attempts WHERE settled=0`).all().map(r => ({...r})),
+    archived: JSON.parse(await (await archive.get('issuance/w002/attempt.json')).text()),
+    source: vault.prepare('SELECT id FROM source').get().id,
+    before: await fingerprint('before'), undo: await fingerprint('undo'),
+  });
+  const {epoch, ...expectedAttempt} = issue;
+  const expected = {status: sealed, admissions:[{id:admission.id, kind:'issuer', epoch}],
+    attempts:[expectedAttempt], archived:issue, source:'fixture-vault', ...images};
+  const inspect = async (first, reread = observe) => {
+    assert.deepEqual(first, expected);
+    for (const [name, value] of [['before','before'], ['undo','after']]) {
+      const image = database(name, {readOnly:true});
+      try {
+        assert.equal(image.prepare('SELECT id FROM source').get().id, first.source);
+        assert.equal(marker(image), value);
+        assert.throws(() => image.exec("UPDATE marker SET value = 'write'"), /readonly/);
+      } finally { image.close(); }
+    }
+    assert.equal(marker(vault), 'after');
+    assert.deepEqual(await reread(), expected);
+    return { inspected:true, resumeAuthorized:false };
+  };
+  for (const drift of [
+    row => row.status.epoch++, row => row.status.maintenance = false, row => row.admissions.pop(),
+    row => row.admissions.push({...row.admissions[0], id:'other'}), row => row.attempts[0].admissionId = 'other',
+    row => row.attempts[0].version++, row => row.archived = null, row => row.archived.jobId = 'other',
+    row => row.source = 'other', row => row.undo = row.before, row => row.before = row.undo,
+  ]) {
+    const changed = await observe();
+    drift(changed);
+    await assert.rejects(inspect(changed), assert.AssertionError);
+    await assert.rejects(inspect(await observe(), async () => changed), assert.AssertionError);
+  }
+  await assert.rejects(inspect(await observe(), async () => { throw Error('lost ledger'); }), /lost ledger/);
   for (let attempt = 0; attempt < 2; attempt++) {
     // Discard the holder mid-reconciliation. Reopen the independent journal
     // from disk, keeping the same immutable archive across both recoveries.
@@ -1241,12 +1285,7 @@ test('W-002 isolated rollback retains the original issuer fence across restarts'
     assert.deepEqual(state.status(), sealed);
     await assert.rejects(state.createRestorePreview(restore), /drained/);
     assert.equal(state.restoreStatus({ id: restore.id }), null);
-    const copy = database('before', { readOnly: true });
-    assert.equal(marker(copy), 'before');
-    assert.throws(() => copy.exec("UPDATE marker SET value = 'write'"), /readonly/);
-    const undo = database('undo', { readOnly: true });
-    assert.equal(marker(undo), 'after');
-    assert.equal(marker(vault), 'after');
+    assert.deepEqual(await inspect(await observe()), {inspected:true, resumeAuthorized:false});
     assert.equal(state.publicationPath({ path: issue.path }).unresolvedIssuance, 1);
     assert.ok(await archive.head('issuance/w002/attempt.json'));
     assert.throws(() => state.resume(), /drained/);
@@ -1255,7 +1294,5 @@ test('W-002 isolated rollback retains the original issuer fence across restarts'
     await assert.rejects(send({ ...issue, jobId: 'second', epoch: sealed.epoch }), /no longer valid/);
     assert.equal(effects, 1);
     assert.deepEqual(state.status(), sealed);
-    copy.close();
-    undo.close();
   }
 });
