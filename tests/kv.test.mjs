@@ -718,6 +718,14 @@ test('KV telemetry observes CAS conflict and replay without secret material', as
     assert.deepEqual(events.map(e => e.outcome), ['committed', 'error', 'committed']);
     assert.doesNotMatch(JSON.stringify(events), /sentinel|hmac|version/);
     assert.ok(events.every(e => Number.isFinite(e.duration_ms) && e.duration_ms >= 0));
+    // Correlate one local fixture sequence without admitting any product ID.
+    const trace = crypto.randomUUID();
+    for (const [i, row] of events.entries()) {
+      const { operation, outcome, duration_ms } = row;
+      assert.deepEqual(row, { event: 'kv_write', role: 'kv', operation, outcome, duration_ms });
+      original(JSON.stringify({ event: 'cygnus.local.kv', trace, sequence: i + 1,
+        step: operation, outcome, elapsedMs: duration_ms }));
+    }
     console.log = () => { throw new Error('sink failure'); };
     assert.equal((await f.worker.write(input)).version, 1);
     assert.equal(f.attempts, 1);

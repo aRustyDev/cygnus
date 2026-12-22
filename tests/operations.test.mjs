@@ -1180,6 +1180,14 @@ test('admission telemetry records stale epoch and recovery without identifiers',
     assert.deepEqual(events.map(e => [e.operation, e.outcome]), [['begin', 'ok'], ['assert', 'ok'], ['assert', 'error'], ['finish', 'ok'], ['begin', 'ok'], ['finish', 'ok']]);
     assert.doesNotMatch(JSON.stringify(events), /sentinel|epoch/);
     assert.ok(events.every(e => Number.isFinite(e.duration_ms) && e.duration_ms >= 0));
+    // Correlate one local fixture sequence without admitting any product ID.
+    const trace = crypto.randomUUID();
+    for (const [i, row] of events.entries()) {
+      const { operation, outcome, duration_ms } = row;
+      assert.deepEqual(row, { event: 'operations_admission', role: 'operations', operation, outcome, duration_ms });
+      original(JSON.stringify({ event: 'cygnus.local.operations', trace, sequence: i + 1,
+        step: operation, outcome, elapsedMs: duration_ms }));
+    }
     console.log = () => { throw new Error('sink failure'); };
     const last = state.begin({ id: 'last-sentinel', kind: 'read' });
     state.finish(last);

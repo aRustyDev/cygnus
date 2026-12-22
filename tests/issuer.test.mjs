@@ -95,13 +95,27 @@ test('issuer rejects a public probe and accepts only a protected successful prob
 
 test('issuer persists the original credential receipt before staging and rejects substitution', async () => {
   const originalFetch = globalThis.fetch;
-  const stored = new Map();
+  const stored = new Map(), archive = new Map();
+  const trace = crypto.randomUUID();
+  const observed = [];
+  async function measure(step, run) {
+    const start = performance.now();
+    let outcome = 'error';
+    try {
+      const result = await run();
+      outcome = 'ok';
+      return result;
+    } finally {
+      observed.push({ event: 'cygnus.local.issuer', trace, sequence: observed.length + 1,
+        step, outcome, elapsedMs: performance.now() - start });
+    }
+  }
   let data;
   let stages = 0;
   const key = Buffer.alloc(32, 5).toString('base64');
   const issuer = new Issuer({}, { INTEGRITY_KEY: key, CLOUDFLARE_API_TOKEN:'test', ALLOWED_PROBE_HOSTS:'probe.example.com',
-    OPERATIONS: { async publicationHighWater() { return 0; }, async begin({ id }) { return { id, epoch:1 }; }, async claimIssue() { return true; }, async assertEpoch() {}, async recordReceipt() {}, async completeIssue() {} },
-    RECEIPTS: { async recordReceipt(input) { stored.set(input.jobId, input.digest); }, async getReceipt(input) { return stored.get(input.jobId) ?? null; } },
+    OPERATIONS: { async publicationHighWater() { return 0; }, async begin({ id }) { return { id, epoch:1 }; }, async claimIssue() { return true; }, async assertEpoch() {}, async recordReceipt(input) { await measure('archive', () => archive.set(input.jobId, input.digest)); }, async completeIssue() {} },
+    RECEIPTS: { async recordReceipt(input) { await measure('receipt', () => stored.set(input.jobId, input.digest)); }, async getReceipt(input) { return stored.get(input.jobId) ?? null; } },
     ADAPTER: { async ensureReady() {}, async stageVersion(input) { assert.ok(stored.has(input.operationId)); stages++; data = input.data; return {itemId:'item'}; }, async readVersion() { return {data}; } },
   });
   const input = { accountId:'a'.repeat(32), serviceTokenId:'b'.repeat(36), probeUrl:'https://probe.example.com/', previousExpiresAt:Date.now()+3600000, refreshSeconds:300, path:'staging/test', jobId:'job', version:1 };
@@ -109,11 +123,23 @@ test('issuer persists the original credential receipt before staging and rejects
     globalThis.fetch = async (url, options) => String(url).startsWith('https://api.cloudflare.com/')
       ? Response.json({success:true,result:options.method === 'GET' ? {enabled:true,expires_at:new Date(Date.now()+7200000).toISOString()} : {client_id:'original',client_secret:'original-secret'}})
       : options.headers?.['CF-Access-Client-Secret'] === data.client_secret ? new Response('ok') : new Response(null,{status:403});
-    const issued = await issuer.issue(input);
+    const issued = await measure('issue', () => issuer.issue(input));
+    // The two pre-staging receipts bind the reservation. The returned
+    // verification digest is independently scoped to the staged item.
+    assert.ok(stored.has(input.jobId) && archive.get(input.jobId) === stored.get(input.jobId),
+      'both reservation receipts must match');
     assert.equal(stages,1);
     assert.equal((await issuer.verify(input,issued.itemId)).digest,issued.digest);
+    const originalData = data;
     data = {client_id:'replacement',client_secret:'replacement-secret'};
-    await assert.rejects(issuer.verify(input,issued.itemId), /staged credential differs/);
+    await assert.rejects(measure('verify', () => issuer.verify(input, issued.itemId)), /staged credential differs/);
+    data = originalData;
+    assert.equal((await measure('verify', () => issuer.verify(input, issued.itemId))).digest, issued.digest);
+    assert.deepEqual(observed.map(row => [row.step, row.outcome]), [
+      ['receipt', 'ok'], ['archive', 'ok'], ['issue', 'ok'], ['verify', 'error'], ['verify', 'ok'],
+    ]);
+    assert.doesNotMatch(JSON.stringify(observed), /original|replacement|secret|digest|staged|https?:|jobId/i);
+    for (const row of observed) console.log(JSON.stringify(row));
     stored.clear();
     await assert.rejects(issuer.verify(input,issued.itemId), /receipt missing/);
     issuer.env.RECEIPTS.recordReceipt = async () => { throw Error('storage unavailable'); };
@@ -200,7 +226,10 @@ test('ambiguous rotation leaves its independent issuer claim outstanding', async
       posts++;
       throw Error('response lost');
     };
+    const start = performance.now();
     await assert.rejects(issuer.issue(input), /response lost/);
+    console.log(JSON.stringify({ event: 'cygnus.local.issuer', trace: crypto.randomUUID(), sequence: 1,
+      step: 'issue', outcome: 'uncertain', elapsedMs: performance.now() - start }));
     assert.equal(posts, 1);
     assert.equal(claims, 1);
     assert.equal(completed, 0);
