@@ -1190,7 +1190,7 @@ test('admission telemetry records stale epoch and recovery without identifiers',
 // a Worker. Only the real Operations state may decide admission or restoration.
 test('W-002 isolated rollback retains the original issuer fence across restarts', async t => {
   const { backup } = await import('node:sqlite');
-  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { mkdtemp, rm, writeFile } = await import('node:fs/promises');
   const { join } = await import('node:path');
   const { tmpdir } = await import('node:os');
   const dir = await mkdtemp(join(tmpdir(), 'cygnus-w002-'));
@@ -1249,15 +1249,24 @@ test('W-002 isolated rollback retains the original issuer fence across restarts'
   const {epoch, ...expectedAttempt} = issue;
   const expected = {status: sealed, admissions:[{id:admission.id, kind:'issuer', epoch}],
     attempts:[expectedAttempt], archived:issue, source:'fixture-vault', ...images};
-  const inspect = async (first, reread = observe) => {
+  const readImage = name => readFile(join(dir, name));
+  const inspect = async (first, reread = observe, read = readImage) => {
     assert.deepEqual(first, expected);
     for (const [name, value] of [['before','before'], ['undo','after']]) {
-      const image = database(name, {readOnly:true});
+      // Inspect only the exact authenticated bytes. A path may be replaced
+      // between ledger reads or carry a sidecar from a different snapshot.
+      const bytes = Buffer.from(await read(name));
+      assert.equal(createHash('sha256').update(bytes).digest('hex'), first[name], 'image digest mismatch');
+      const copy = 'sealed-' + crypto.randomUUID();
+      await writeFile(join(dir, copy), bytes, { flag:'wx', mode:0o400 });
       try {
-        assert.equal(image.prepare('SELECT id FROM source').get().id, first.source);
-        assert.equal(marker(image), value);
-        assert.throws(() => image.exec("UPDATE marker SET value = 'write'"), /readonly/);
-      } finally { image.close(); }
+        const image = database(copy, {readOnly:true});
+        try {
+          assert.deepEqual(image.prepare('SELECT id FROM source').all().map(r => r.id), [first.source]);
+          assert.deepEqual(image.prepare('SELECT value FROM marker').all().map(r => r.value), [value]);
+          assert.throws(() => image.exec("UPDATE marker SET value = 'write'"), /readonly/);
+        } finally { image.close(); }
+      } finally { await rm(join(dir, copy)); }
     }
     assert.equal(marker(vault), 'after');
     assert.deepEqual(await reread(), expected);
@@ -1275,6 +1284,20 @@ test('W-002 isolated rollback retains the original issuer fence across restarts'
     await assert.rejects(inspect(await observe(), async () => changed), assert.AssertionError);
   }
   await assert.rejects(inspect(await observe(), async () => { throw Error('lost ledger'); }), /lost ledger/);
+  // Preserve the same source and marker and restore the original path by
+  // the final read. Only a digest check on the bytes actually used catches it.
+  for (const name of ['before','undo']) {
+    await assert.rejects(inspect(await observe(), observe, async key => {
+      const bytes = await readImage(key);
+      if (key === name) bytes[63] ^= 1; // SQLite user_version, unrelated to either marker
+      return bytes;
+    }), /image digest mismatch/);
+    await assert.rejects(inspect(await observe(), observe, key => {
+      if (key === name) throw Error('copy interrupted');
+      return readImage(key);
+    }), /copy interrupted/);
+    assert.deepEqual(await observe(), expected);
+  }
   for (let attempt = 0; attempt < 2; attempt++) {
     // Discard the holder mid-reconciliation. Reopen the independent journal
     // from disk, keeping the same immutable archive across both recoveries.
