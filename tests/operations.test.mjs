@@ -1224,6 +1224,8 @@ test('W-002 isolated rollback retains the original issuer fence across restarts'
   let ledger = database('operations');
   let state = fixture(ledger);
   const archive = state.env.OPERATIONS_ARCHIVE;
+  const start = performance.now();
+  const trace = crypto.randomUUID();
   const admission = state.begin({ id: 'issuer:w002', kind: 'issuer' });
   const issue = { jobId: 'w002', path: 'test/path', accountId: 'fixture', serviceTokenId: 'synthetic',
     version: 1, admissionId: admission.id, epoch: admission.epoch };
@@ -1323,10 +1325,39 @@ test('W-002 isolated rollback retains the original issuer fence across restarts'
     assert.throws(() => state.begin({ id: 'issuer:second', kind: 'issuer' }), /maintenance/);
     await assert.rejects(send(issue), /no longer valid/);
     await assert.rejects(send({ ...issue, jobId: 'second', epoch: sealed.epoch }), /no longer valid/);
+    console.log(JSON.stringify({event:'cygnus.local.issuer', trace, reopen:attempt+1,
+      outstanding:state.status().outstanding, effects, settlement:'held', ageMs:performance.now()-start}));
     assert.equal(effects, 1);
     assert.deepEqual(state.status(), sealed);
   }
 });
+
+// Local reader has access to one synthetic snapshot at a time. Its
+// commitment is captured before the writer schedules recovery. This can
+// detect substitution but cannot establish external provider provenance.
+async function readSealedImage(path) {
+  const { execFileSync } = await import('node:child_process');
+  const reader = `
+    import { readFileSync } from 'node:fs';
+    import { createHash } from 'node:crypto';
+    import { DatabaseSync } from 'node:sqlite';
+    const path = process.argv[1];
+    if (!process.permission || process.permission.has('fs.write') ||
+        process.permission.has('child') || process.permission.has('fs.read')) throw Error('unexpected access');
+    const hash = () => createHash('sha256').update(readFileSync(path)).digest('hex');
+    const digest = hash();
+    const db = new DatabaseSync(path, { readOnly:true });
+    try {
+      const source = db.prepare('SELECT id FROM source').all();
+      const markers = db.prepare('SELECT count(*) AS n FROM marker').get().n;
+      if (source.length !== 1 || source[0].id !== 'drained' || digest !== hash()) throw Error('source drift');
+      process.stdout.write(JSON.stringify({ digest, markers }));
+    } finally { db.close(); }
+  `;
+  return JSON.parse(execFileSync(process.execPath, [
+    '--permission', '--allow-fs-read=' + path, '--input-type=module', '-e', reader, path,
+  ], { env:{}, timeout:5000, maxBuffer:4096, stdio:['ignore','pipe','pipe'] }));
+}
 
 // ADR-09 scenario A has its own drained journal. No outstanding issuer
 // admission from scenario B may be settled to make this rehearsal possible.
@@ -1366,6 +1397,21 @@ test('W-002 sealed scheduling, cold marker rollback and exact undo stay distinct
   await backup(vault, file('undo'));
   const undo = await digest('undo');
   assert.notEqual(prior, undo);
+  const anchors = new Map([
+    ['a-prior', Object.freeze(await readSealedImage(file('before')))],
+    ['z-actual', Object.freeze(await readSealedImage(file('undo')))],
+  ]);
+  assert.deepEqual(anchors.get('a-prior'), {digest:prior, markers:0});
+  assert.deepEqual(anchors.get('z-actual'), {digest:undo, markers:1});
+  const verifyCopy = async (bookmark, image) => {
+    const anchor = anchors.get(bookmark);
+    assert.ok(anchor, 'uncommitted bookmark');
+    assert.deepEqual(await readSealedImage(file(image)), anchor, 'mismatched snapshot');
+  };
+  await assert.rejects(verifyCopy('z-preview','undo'), /uncommitted bookmark/);
+  await assert.rejects(verifyCopy('a-prior','undo'), /mismatched snapshot/);
+  await assert.rejects(verifyCopy('z-actual','before'), /mismatched snapshot/);
+  observe('reader-substitution', 'denied');
   const preview = { id:'11111111-1111-4111-8111-111111111182', target:'vault',
     bookmark:'a-prior', undoBookmark:'z-preview', operator:'fixture', requestId:'preview', reason:'local drill' };
   const subject = { id:preview.id, target:preview.target };
@@ -1383,6 +1429,9 @@ test('W-002 sealed scheduling, cold marker rollback and exact undo stay distinct
     assert.equal(vault.prepare('SELECT id FROM source').get().id, 'drained');
     assert.equal(vault.prepare('SELECT count(*) AS n FROM marker').get().n, 0, 'marker still present');
     assert.equal(await digest('undo'), undo);
+    await verifyCopy(preview.bookmark, 'vault');
+    await verifyCopy(state.restoreStatus(subject).actual_undo_bookmark, 'undo');
+    observe('reader-pair', 'matched');
     await state.recordRestoreVerified({ ...subject, operator:'reader', requestId:'verify' });
   };
   await assert.rejects(readback(), /marker still present/);
