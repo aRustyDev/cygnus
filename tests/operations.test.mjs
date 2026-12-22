@@ -1185,3 +1185,77 @@ test('admission telemetry records stale epoch and recovery without identifiers',
     state.finish(last);
   } finally { console.log = original; }
 });
+
+// ADR-09. The storage copy models isolated restoration. It is never wired to
+// a Worker. Only the real Operations state may decide admission or restoration.
+test('W-002 isolated rollback retains the original issuer fence across restarts', async t => {
+  const { backup } = await import('node:sqlite');
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const dir = await mkdtemp(join(tmpdir(), 'cygnus-w002-'));
+  const open = new Set();
+  const database = (file, options = {}) => {
+    const db = new DatabaseSync(join(dir, file), options);
+    open.add(db);
+    return db;
+  };
+  t.after(async () => {
+    for (const db of open) if (db.isOpen) db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const vault = database('vault');
+  vault.exec("CREATE TABLE marker(value TEXT); INSERT INTO marker VALUES ('before')");
+  await backup(vault, join(dir, 'before'));
+  vault.exec("UPDATE marker SET value = 'after'");
+  await backup(vault, join(dir, 'undo'));
+  let ledger = database('operations');
+  let state = fixture(ledger);
+  const archive = state.env.OPERATIONS_ARCHIVE;
+  const admission = state.begin({ id: 'issuer:w002', kind: 'issuer' });
+  const issue = { jobId: 'w002', path: 'test/path', accountId: 'fixture', serviceTokenId: 'synthetic',
+    version: 1, admissionId: admission.id, epoch: admission.epoch };
+  let effects = 0;
+  async function send(input) {
+    if (await state.claimIssue(input)) {
+      state.assertEpoch(admission);
+      effects++; // provider accepted, but its reply was lost
+    }
+  }
+  await send(issue);
+  await send(issue);
+  assert.equal(effects, 1);
+  const sealed = state.pause();
+  assert.equal(sealed.outstanding, 1);
+  assert.ok(sealed.epoch > admission.epoch);
+  const restore = { id: '11111111-1111-4111-8111-111111111117', target: 'vault',
+    bookmark: 'before', undoBookmark: 'undo', reason: 'synthetic drill', operator: 'fixture', requestId: 'preview' };
+  const marker = db => db.prepare('SELECT value FROM marker').get().value;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    // Discard the holder mid-reconciliation. Reopen the independent journal
+    // from disk, keeping the same immutable archive across both recoveries.
+    ledger.close();
+    ledger = database('operations');
+    state = fixture(ledger);
+    state.env.OPERATIONS_ARCHIVE = archive;
+    assert.deepEqual(state.status(), sealed);
+    await assert.rejects(state.createRestorePreview(restore), /drained/);
+    assert.equal(state.restoreStatus({ id: restore.id }), null);
+    const copy = database('before', { readOnly: true });
+    assert.equal(marker(copy), 'before');
+    assert.throws(() => copy.exec("UPDATE marker SET value = 'write'"), /readonly/);
+    const undo = database('undo', { readOnly: true });
+    assert.equal(marker(undo), 'after');
+    assert.equal(marker(vault), 'after');
+    assert.equal(state.publicationPath({ path: issue.path }).unresolvedIssuance, 1);
+    assert.ok(await archive.head('issuance/w002/attempt.json'));
+    assert.throws(() => state.resume(), /drained/);
+    assert.throws(() => state.begin({ id: 'issuer:second', kind: 'issuer' }), /maintenance/);
+    await assert.rejects(send(issue), /no longer valid/);
+    await assert.rejects(send({ ...issue, jobId: 'second', epoch: sealed.epoch }), /no longer valid/);
+    assert.equal(effects, 1);
+    assert.deepEqual(state.status(), sealed);
+    copy.close();
+    undo.close();
+  }
+});
