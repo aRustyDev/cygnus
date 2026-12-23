@@ -1229,16 +1229,28 @@ test('W-002 isolated rollback retains the original issuer fence across restarts'
   const admission = state.begin({ id: 'issuer:w002', kind: 'issuer' });
   const issue = { jobId: 'w002', path: 'test/path', accountId: 'fixture', serviceTokenId: 'synthetic',
     version: 1, admissionId: admission.id, epoch: admission.epoch };
-  let effects = 0;
+  // The provider double commits independently of the Operations ledger.
+  // Do not deduplicate here. A second effect would have its own row.
+  const journal = database('effects');
+  journal.exec("CREATE TABLE effects (job TEXT, version INTEGER)");
+  const countEffects = () => {
+    const reader = database('effects', { readOnly:true });
+    try {
+      const rows = reader.prepare('SELECT job, version FROM effects').all();
+      assert.ok(rows.every(row => row.job === issue.jobId && row.version === issue.version));
+      return rows.length;
+    } finally { reader.close(); }
+  };
   async function send(input) {
     if (await state.claimIssue(input)) {
       state.assertEpoch(admission);
-      effects++; // provider accepted, but its reply was lost
+      journal.prepare('INSERT INTO effects VALUES (?, ?)').run(input.jobId, input.version);
+      // The provider committed, but the reply was lost.
     }
   }
   await send(issue);
   await send(issue);
-  assert.equal(effects, 1);
+  assert.equal(countEffects(), 1);
   const sealed = state.pause();
   assert.equal(sealed.outstanding, 1);
   assert.ok(sealed.epoch > admission.epoch);
@@ -1326,8 +1338,8 @@ test('W-002 isolated rollback retains the original issuer fence across restarts'
     await assert.rejects(send(issue), /no longer valid/);
     await assert.rejects(send({ ...issue, jobId: 'second', epoch: sealed.epoch }), /no longer valid/);
     console.log(JSON.stringify({event:'cygnus.local.issuer', trace, reopen:attempt+1,
-      outstanding:state.status().outstanding, effects, settlement:'held', ageMs:performance.now()-start}));
-    assert.equal(effects, 1);
+      outstanding:state.status().outstanding, effects:countEffects(), settlement:'held', ageMs:performance.now()-start}));
+    assert.equal(countEffects(), 1);
     assert.deepEqual(state.status(), sealed);
   }
 });
@@ -1392,10 +1404,55 @@ test('W-002 sealed scheduling, cold marker rollback and exact undo stay distinct
   assert.equal(sealed.maintenance, true);
   vault.exec("CREATE TABLE source(id TEXT); INSERT INTO source VALUES ('drained'); CREATE TABLE marker(id TEXT)");
   await backup(vault, file('before'));
-  const prior = await digest('before');
+  let prior = await digest('before');
   vault.exec("INSERT INTO marker VALUES ('pending')");
   await backup(vault, file('undo'));
-  const undo = await digest('undo');
+  let undo = await digest('undo');
+  // An optional lab custodian commits separate images before this process
+  // starts. Only copies inside this fixture are ever restored or modified.
+  const custody = process.env.CYGNUS_LOCAL_CUSTODY;
+  const reference = process.env.CYGNUS_LOCAL_MANIFEST_SHA256;
+  assert.equal(Boolean(custody), Boolean(reference), 'incomplete local custody');
+  if (custody) {
+    const bytes = await readFile(join(custody, 'manifest.json'));
+    assert.match(reference, /^[a-f0-9]{64}$/);
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), reference);
+    const manifest = JSON.parse(bytes);
+    assert.equal(manifest.protocol, 'w1k-custody-v1');
+    assert.equal(manifest.entries.length, 2);
+    const used = new Set();
+    async function copy(role, bookmark, name, markers, entries = manifest.entries) {
+      const matches = entries.filter(e => e.role === role);
+      assert.equal(matches.length, 1, 'ambiguous evidence');
+      const [item] = matches;
+      assert.equal(item.source, 'drained');
+      assert.equal(item.bookmark, bookmark, 'stale bookmark');
+      assert.equal(item.version, 1, 'stale version');
+      assert.deepEqual(item.markers, markers);
+      assert.match(item.synthetic_permit_id, /^[a-f0-9-]{36}$/);
+      assert.ok(!used.has(item.synthetic_permit_id), 'spent permit');
+      const image = await readFile(join(custody, role + '.sqlite'));
+      assert.equal(createHash('sha256').update(image).digest('hex'), item.sha256, 'wrong image');
+      used.add(item.synthetic_permit_id);
+      const { writeFile } = await import('node:fs/promises');
+      await writeFile(file(name), image);
+      assert.deepEqual(await readSealedImage(file(name)), {digest:item.sha256, markers:markers.length});
+      return item.sha256;
+    }
+    const check = entries => copy('restore', 'a-prior', 'before', [], entries);
+    const a = manifest.entries.find(e => e.role === 'restore');
+    const b = manifest.entries.find(e => e.role === 'undo');
+    await assert.rejects(check([]), /ambiguous evidence/);
+    await assert.rejects(check([a,a]), /ambiguous evidence/);
+    await assert.rejects(check([{...a, version:0}]), /stale version/);
+    await assert.rejects(check([{...a, bookmark:b.bookmark}]), /stale bookmark/);
+    await assert.rejects(check([{...a, sha256:b.sha256}]), /wrong image/);
+    prior = await check(manifest.entries);
+    await assert.rejects(check(manifest.entries), /spent permit/);
+    undo = await copy('undo','z-actual','undo',['pending']);
+    assert.equal(used.size, 2);
+    observe('custodian-images', 'verified');
+  }
   assert.notEqual(prior, undo);
   const anchors = new Map([
     ['a-prior', Object.freeze(await readSealedImage(file('before')))],
