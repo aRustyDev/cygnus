@@ -1459,4 +1459,34 @@ test('W-002 sealed scheduling, cold marker rollback and exact undo stay distinct
   assert.deepEqual(state.status(), sealed);
   assert.throws(() => state.begin({ id:'blocked', kind:'issuer' }), /maintenance/);
   observe('undo-preview', 'sealed');
+  // Exercise the undo, rather than treating its preview as completion. The
+  // extra marker represents this second scheduled restore, not the original
+  // data marker that must return with the exact undo image.
+  const undoSubject = { id:reversal.id, target:reversal.target };
+  await state.claimRestore({ id:reversal.id, operator:'fixture', requestId:'undo-claim' });
+  assert.deepEqual(state.consumeRestore(undoSubject), { bookmark:'z-actual' });
+  assert.throws(() => state.consumeRestore(undoSubject), /permit/);
+  await state.recordRestoreBaseline({ ...undoSubject, bookmark:'zz-baseline' });
+  vault.close();
+  vault = new DatabaseSync(file('vault'));
+  vault.exec("INSERT INTO marker VALUES ('undo-scheduled')");
+  await state.recordRestoreUndo({ ...undoSubject, bookmark:'zz-actual' });
+  assert.equal(vault.prepare("SELECT count(*) AS n FROM marker WHERE id='undo-scheduled'").get().n, 1);
+  vault.close();
+  ledger.close();
+  await copyFile(file('undo'), file('vault'));
+  ledger = new DatabaseSync(file('operations'));
+  state = fixture(ledger);
+  state.env.OPERATIONS_ARCHIVE = archive;
+  vault = new DatabaseSync(file('vault'), { readOnly:true });
+  assert.deepEqual(state.status(), sealed);
+  assert.throws(() => state.consumeRestore(undoSubject), /permit/);
+  assert.equal(vault.prepare("SELECT count(*) AS n FROM marker WHERE id='undo-scheduled'").get().n, 0);
+  assert.equal(vault.prepare("SELECT count(*) AS n FROM marker WHERE id='pending'").get().n, 1);
+  await verifyCopy('z-actual', 'vault');
+  await state.recordRestoreVerified({ ...undoSubject, operator:'reader', requestId:'undo-verify' });
+  await state.verifiedRestoreEvidence(undoSubject);
+  assert.deepEqual(state.status(), sealed);
+  assert.throws(() => state.begin({ id:'still-blocked', kind:'issuer' }), /maintenance/);
+  observe('undo-cold-read', 'verified');
 });
